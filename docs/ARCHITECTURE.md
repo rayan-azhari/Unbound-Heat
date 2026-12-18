@@ -25,7 +25,7 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 ### Commissioning, Write Queue & External Override Detection
 - **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric.
 - **Serialised Write Queue:** All Matter attribute writes pass through `enqueueWrite()` and are skipped if the target is already within `0.05 °C` (or mode matches), protecting battery-powered Thread thermostats from redundant radio traffic.
-- **Per-Node Override Detection:** Every controller write is recorded in a 20-second per-node echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override` for that specific `nodeId`. The automation engine activates a timed **Manual Hold** for that room so physical button presses or vendor-app changes are respected rather than overwritten.
+- **Per-Node Override Detection:** Every controller write is recorded in a 35-second per-node echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override` for that specific `nodeId`. The automation engine activates a timed **Manual Hold** for that room so physical button presses or vendor-app changes are respected rather than overwritten.
 
 ---
 

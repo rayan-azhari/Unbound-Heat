@@ -1,6 +1,6 @@
 # Unbound Heat Home Assistant Add-on
 
-Unbound Heat connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to provide adaptive pre-heating, boiler condensing efficiency modelling, Wi-Fi presence geofencing, open-window detection, multi-room schedules, and a mobile-first standalone PWA.
+Unbound Heat connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to provide adaptive pre-heating, boiler condensing efficiency modelling, Wi-Fi presence geofencing, per-room open-window detection, a boiler fault watchdog, dew-point condensation risk monitoring, UK gas cost estimation (fixed or live Octopus Tracker), push notifications, and a mobile-first standalone PWA.
 
 ## Prerequisites
 
@@ -21,5 +21,5 @@ Home Assistant **Ingress** (`ingress: true`) and **D-Bus** (`dbus: true`) are en
 
 1. Start the add-on and click **Open Web UI** (port `8080`).
 2. If no thermostats are paired yet, use the in-app **First-Time Setup** wizard to pair your Matter thermostat or radiator valve (TRV) with its 11-digit or 21-digit pairing code.
-3. Open **Settings** to configure your location postcode/city, boiler flow temperature, home floor area, and Wi-Fi presence phones.
+3. Open **Settings** to configure your location postcode/city, boiler flow temperature, home floor area, Wi-Fi presence phones, gas tariff (Fixed `p/kWh` or Octopus Tracker), watchdog thresholds, and optional push notifications (`ntfy.sh`, Telegram, or Discord/JSON webhook).
 4. For tado° X users, set *Manual control on tado° device* to **Until ended by user** in the tado° app so built-in schedules never override Unbound Heat.
