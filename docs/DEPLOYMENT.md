@@ -49,14 +49,21 @@ journalctl --user -u unbound-heat.service -f
 
 ---
 
-## 3. Running with Docker Compose
+## 3. Running with Docker Compose or Home Assistant Add-on
 
+### Docker Compose (Pre-Built `amd64` + `arm64` GHCR Image)
 ```bash
-docker compose up -d --build
+docker compose up -d
 docker compose logs -f unbound-heat
 ```
 
 > Both containers use `network_mode: host` so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively.
+
+### Home Assistant Add-on Store
+1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
+2. Paste `https://github.com/rayan-azhari/Unbound-Heat` and click **Add**.
+3. Install **Unbound Heat** (ensure the official **Matter Server** add-on is running) and start it.
+4. Click **Open Web UI** and pair additional Matter thermostats or TRVs directly in the browser.
 
 ---
 

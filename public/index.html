@@ -52,6 +52,27 @@
     <main class="content">
       <!-- TAB 1: CONTROL -->
       <section id="tab-home" class="tab-panel active">
+        <!-- First-Run Matter Pairing Wizard (shown only when 0 thermostats paired) -->
+        <div class="card wizard-card hidden" id="setupWizardCard">
+          <div class="card-head">
+            <span>Welcome to Unbound Heat</span>
+            <span class="badge-chip">First-Time Setup</span>
+          </div>
+          <p class="tip-text" style="margin-bottom: 12px;">
+            Pair your Matter-over-Thread thermostat directly over your local Wi-Fi. On tado° X, open
+            <strong>Settings → Rooms &amp; Devices → Matter Connections → Activate Matter</strong>, then enter the 11-digit code from the back of the sensor.
+          </p>
+          <div class="form-grid">
+            <label>Room Name<input type="text" id="wizRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
+            <label>Matter Pairing Code<input type="text" id="wizMatterCode" placeholder="0000-000-0000" /></label>
+          </div>
+          <button class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
+          <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
+        </div>
+
+        <!-- Multi-Room Switcher (shown automatically when 2+ thermostats/TRVs are paired) -->
+        <div class="room-strip hidden" id="roomTabs"></div>
+
         <div class="card dial-card state-idle" id="dialCard">
           <div class="dial-top-meta">
             <span class="badge-chip" id="modeBadge">AUTO</span>
@@ -314,6 +335,23 @@
 
       <!-- TAB 4: SETTINGS -->
       <section id="tab-settings" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <span>Rooms &amp; Matter Thermostats</span>
+            <span class="muted" id="roomsCountBadge">0 paired</span>
+          </div>
+          <div id="roomsEditor" class="phones-editor"></div>
+          <div class="pair-box">
+            <div class="muted" style="margin-bottom: 8px;">Add another Matter thermostat or radiator valve (TRV):</div>
+            <div class="form-grid">
+              <label>Room Name<input type="text" id="addRoomName" placeholder="e.g. Bedroom" /></label>
+              <label>Matter Pairing Code<input type="text" id="addMatterCode" placeholder="11 or 21 digits" /></label>
+            </div>
+            <button class="btn-secondary full" id="btnPairDevice" style="margin-top: 8px;">+ Pair Matter Thermostat / TRV</button>
+            <div class="info-strip hidden" id="pairStatusMsg">Commissioning over local IPv6/Thread...</div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <span>Wi-Fi Presence Phones</span>

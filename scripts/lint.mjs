@@ -57,7 +57,7 @@ for (const file of files) {
     try {
       JSON.parse(fs.readFileSync(file, "utf8"));
     } catch (err) {
-      errors.push(`[json] ${rel}: Invalid JSON — ${err.message}`);
+      errors.push(`[json] ${rel}: Invalid JSON: ${err.message}`);
     }
   }
 }

@@ -12,7 +12,9 @@ services:
     command: --storage-path /data --paa-root-cert-dir /data/credentials
 
   unbound-heat:
-    build: .
+    image: ghcr.io/rayan-azhari/unbound-heat:latest
+    # Uncomment to build from local source instead of pulling GHCR image:
+    # build: .
     container_name: unbound-heat
     restart: unless-stopped
     network_mode: host
@@ -21,6 +23,5 @@ services:
     environment:
       - PORT=8080
       - MATTER_WS_URL=ws://127.0.0.1:5580/ws
-      - MATTER_NODE_ID=1
     volumes:
       - ./data:/app/data

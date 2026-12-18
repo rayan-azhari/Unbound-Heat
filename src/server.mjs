@@ -12,8 +12,18 @@ import { HeatingAutomationEngine } from "./automation.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const PUBLIC_DIR = path.join(ROOT_DIR, "public");
-const DB_PATH = path.join(ROOT_DIR, "data", "thermostat.db");
-const PORT = Number(process.env.PORT || 8080);
+
+// Support Home Assistant Add-on options (/data/options.json) as well as env vars
+let haOptions = {};
+if (fs.existsSync("/data/options.json")) {
+  try {
+    haOptions = JSON.parse(fs.readFileSync("/data/options.json", "utf8"));
+  } catch {}
+}
+
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync("/data/options.json") ? "/data" : path.join(ROOT_DIR, "data"));
+const DB_PATH = path.join(DATA_DIR, "thermostat.db");
+const PORT = Number(process.env.PORT || haOptions.port || 8080);
 const HOST = process.env.HOST || "0.0.0.0";
 
 const MIME = {
@@ -27,11 +37,15 @@ const MIME = {
   ".ico": "image/x-icon",
 };
 
-// Initialize core services
+// Initialise core services
 const db = new ThermostatDB(DB_PATH);
 const initialConfig = db.getConfig();
+const matterConfig = {
+  ...initialConfig.matter,
+  wsUrl: process.env.MATTER_WS_URL || haOptions.matter_ws_url || initialConfig.matter.wsUrl,
+};
 
-const matter = new MatterThermostatClient(initialConfig.matter);
+const matter = new MatterThermostatClient(matterConfig);
 let engine = null;
 const getConfig = () => (engine ? engine.getConfig() : db.getConfig());
 
@@ -152,6 +166,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, engine.getFullStatus());
     }
 
+    if (req.method === "GET" && pathname === "/api/matter/nodes") {
+      return sendJson(res, 200, { connected: matter.connected, nodes: matter.getAllNodes() });
+    }
+
+    if (req.method === "POST" && pathname === "/api/matter/commission") {
+      const body = await readJsonBody(req);
+      const node = await engine.commissionRoom(body.code, body.roomName || "");
+      return sendJson(res, 200, { ok: true, node, status: engine.getFullStatus() });
+    }
+
+    const delNodeMatch = pathname.match(/^\/api\/matter\/nodes\/(\d+)$/);
+    if (req.method === "DELETE" && delNodeMatch) {
+      const resDel = await engine.removeRoom(Number(delNodeMatch[1]));
+      return sendJson(res, 200, { ...resDel, status: engine.getFullStatus() });
+    }
+
+    const roomMatch = pathname.match(/^\/api\/rooms\/(\d+)$/);
+    if (req.method === "POST" && roomMatch) {
+      const body = await readJsonBody(req);
+      const room = await engine.updateRoomConfig(Number(roomMatch[1]), body);
+      return sendJson(res, 200, { ok: true, room, status: engine.getFullStatus() });
+    }
+
     if (req.method === "GET" && pathname === "/api/history") {
       const hours = Math.min(168, Math.max(1, Number(url.searchParams.get("hours") || 24)));
       const sinceMs = Date.now() - hours * 3600 * 1000;
@@ -168,7 +205,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/target") {
       const body = await readJsonBody(req);
       if (typeof body.targetC !== "number") return sendJson(res, 400, { error: "targetC number required" });
-      await engine.setManualTarget(body.targetC, body.holdMinutes);
+      await engine.setManualTarget(body.targetC, body.holdMinutes, body.nodeId);
       return sendJson(res, 200, engine.getFullStatus());
     }
 
@@ -178,12 +215,14 @@ const server = http.createServer(async (req, res) => {
         deltaC: body.deltaC != null ? Number(body.deltaC) : null,
         targetC: body.targetC != null ? Number(body.targetC) : null,
         minutes: Math.min(240, Math.max(5, Number(body.minutes || 30))),
+        nodeId: body.nodeId != null ? Number(body.nodeId) : null,
       });
       return sendJson(res, 200, engine.getFullStatus());
     }
 
     if (req.method === "POST" && pathname === "/api/resume") {
-      await engine.cancelOverrides();
+      const body = await readJsonBody(req);
+      await engine.cancelOverrides(body.nodeId != null ? Number(body.nodeId) : null);
       return sendJson(res, 200, engine.getFullStatus());
     }
 
@@ -221,7 +260,6 @@ const server = http.createServer(async (req, res) => {
       const query = String(body.query || "").trim();
       if (!query) return sendJson(res, 400, { error: "query required" });
 
-      // Try UK postcode lookup first if it looks like a UK postcode
       const cleanPc = query.replace(/\s+/g, "").toUpperCase();
       if (/^[A-Z]{1,2}\d[A-Z\d]?\d[A-Z]{2}$/.test(cleanPc)) {
         const pcRes = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(cleanPc)}`, {
@@ -241,7 +279,6 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Fallback to Open-Meteo geocoding for any city worldwide
       const geoRes = await fetch(
         `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=1`,
         { signal: AbortSignal.timeout(8000) }
@@ -260,12 +297,6 @@ const server = http.createServer(async (req, res) => {
         }
       }
       return sendJson(res, 404, { error: "Location not found" });
-    }
-
-    if (req.method === "PUT" && pathname === "/api/config") {
-      const body = await readJsonBody(req);
-      const updated = engine.updateConfig(body);
-      return sendJson(res, 200, { config: updated, status: engine.getFullStatus() });
     }
 
     // --- Static PWA files ---
@@ -287,11 +318,11 @@ presence.start();
 engine.start();
 
 server.listen(PORT, HOST, () => {
-  console.log(`[unbound-heat] Listening on http://${HOST}:${PORT}`);
+  console.log(`[unbound-heat] Listening on http://${HOST}:${PORT} (data: ${DATA_DIR})`);
 });
 
 function shutdown() {
-  console.log("[server] Shutting down...");
+  console.log("[unbound-heat] Shutting down...");
   engine.stop();
   presence.stop();
   weather.stop();

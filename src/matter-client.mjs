@@ -3,11 +3,30 @@ import { EventEmitter } from "node:events";
 const SYSTEM_MODES = { 0: "off", 1: "auto", 4: "heat" };
 const MODE_TO_NUM = { off: 0, auto: 1, heat: 4 };
 
+function detectEndpoints(attributes = {}) {
+  let thermostatEp = 1;
+  let humidityEp = 2;
+  let hasThermostat = false;
+
+  for (const key of Object.keys(attributes)) {
+    const [epStr, clusterStr] = key.split("/");
+    const ep = Number(epStr);
+    const cluster = Number(clusterStr);
+    if (cluster === 513) {
+      thermostatEp = ep;
+      hasThermostat = true;
+    } else if (cluster === 1029) {
+      humidityEp = ep;
+    }
+  }
+  return { hasThermostat, thermostatEp, humidityEp };
+}
+
 export class MatterThermostatClient extends EventEmitter {
   constructor({ wsUrl = "ws://127.0.0.1:5580/ws", nodeId = 1 } = {}) {
     super();
     this.wsUrl = wsUrl;
-    this.nodeId = nodeId;
+    this.nodeId = nodeId; // Primary/default thermostat node ID
     this.ws = null;
     this.connected = false;
     this.pending = new Map();
@@ -15,22 +34,10 @@ export class MatterThermostatClient extends EventEmitter {
     this.reconnectTimer = null;
     this.stopped = false;
 
-    this.state = {
-      available: false,
-      vendor: "Matter Thermostat",
-      model: "Thermostat",
-      serial: null,
-      firmware: null,
-      temperatureC: null,
-      targetC: null,
-      minC: 5.0,
-      maxC: 30.0,
-      mode: null, // 'heat' | 'off'
-      humidityPct: null,
-      lastUpdatedAt: null,
-    };
+    // Multi-room store: Map<nodeId, nodeState>
+    this.nodes = new Map();
 
-    // Track our own recent writes so we can distinguish human/tado-app overrides from our own automation writes
+    // Track our own recent writes per node to detect external wall/app overrides
     this.recentControllerWrites = [];
     this.writeLock = Promise.resolve();
   }
@@ -79,28 +86,28 @@ export class MatterThermostatClient extends EventEmitter {
         return;
       }
 
-      // First message on connect is server_info
       if (!receivedInfo && msg.fabric_id !== undefined) {
         receivedInfo = true;
         this.connected = true;
         try {
-          const nodes = await this.sendCommand("start_listening");
-          const node = Array.isArray(nodes)
-            ? nodes.find((n) => n.node_id === this.nodeId)
-            : null;
-          if (node) {
-            this.applyNodeSnapshot(node);
-            this.emit("ready", this.getState());
-          } else {
-            this.emit("error_log", `Matter node ${this.nodeId} not found`);
+          const allNodes = await this.sendCommand("start_listening");
+          if (Array.isArray(allNodes)) {
+            for (const node of allNodes) {
+              this.applyNodeSnapshot(node, { silent: true });
+            }
           }
+          // Ensure primary nodeId points to an existing thermostat if configured one is absent
+          if (!this.nodes.has(this.nodeId) && this.nodes.size > 0) {
+            this.nodeId = Array.from(this.nodes.keys()).sort((a, b) => a - b)[0];
+          }
+          this.emit("ready", this.getState());
+          this.emit("nodes_changed", this.getAllNodes());
         } catch (err) {
           this.emit("error_log", `start_listening failed: ${err.message}`);
         }
         return;
       }
 
-      // Response to a pending command
       if (msg.message_id && this.pending.has(msg.message_id)) {
         const { resolve, reject, timer } = this.pending.get(msg.message_id);
         clearTimeout(timer);
@@ -113,20 +120,31 @@ export class MatterThermostatClient extends EventEmitter {
         return;
       }
 
-      // Live pushed events from python-matter-server
       if (msg.event === "attribute_updated" && Array.isArray(msg.data)) {
         const [nodeId, attrPath, value] = msg.data;
-        if (nodeId === this.nodeId) {
-          this.handleAttributeUpdate(attrPath, value);
+        if (this.nodes.has(nodeId)) {
+          this.handleAttributeUpdate(nodeId, attrPath, value);
         }
-      } else if (msg.event === "node_updated" && msg.data?.node_id === this.nodeId) {
-        this.applyNodeSnapshot(msg.data);
+      } else if (msg.event === "node_added" || msg.event === "node_updated") {
+        if (msg.data?.node_id != null) {
+          this.applyNodeSnapshot(msg.data);
+          this.emit("nodes_changed", this.getAllNodes());
+        }
+      } else if (msg.event === "node_removed") {
+        const removedId = typeof msg.data === "number" ? msg.data : msg.data?.node_id;
+        if (removedId != null && this.nodes.has(removedId)) {
+          this.nodes.delete(removedId);
+          this.emit("nodes_changed", this.getAllNodes());
+          this.emit("state", this.getState());
+        }
       }
     });
 
     ws.addEventListener("close", () => {
       this.connected = false;
-      this.state.available = false;
+      for (const node of this.nodes.values()) {
+        node.available = false;
+      }
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
         p.reject(new Error("Matter WebSocket disconnected"));
@@ -166,119 +184,205 @@ export class MatterThermostatClient extends EventEmitter {
     });
   }
 
-  applyNodeSnapshot(node) {
+  applyNodeSnapshot(node, { silent = false } = {}) {
     const a = node.attributes || {};
-    this.state.available = Boolean(node.available);
-    if (a["0/40/1"]) this.state.vendor = a["0/40/1"];
-    if (a["0/40/3"]) this.state.model = a["0/40/3"];
-    if (a["0/40/15"]) this.state.serial = a["0/40/15"];
-    if (a["0/40/10"]) this.state.firmware = a["0/40/10"];
-    if (a["1/513/0"] != null) this.state.temperatureC = Number((a["1/513/0"] / 100).toFixed(2));
-    if (a["1/513/18"] != null) this.state.targetC = Number((a["1/513/18"] / 100).toFixed(2));
-    if (a["1/513/3"] != null) this.state.minC = Number((a["1/513/3"] / 100).toFixed(1));
-    if (a["1/513/4"] != null) this.state.maxC = Number((a["1/513/4"] / 100).toFixed(1));
-    if (a["1/513/28"] != null) this.state.mode = SYSTEM_MODES[a["1/513/28"]] ?? String(a["1/513/28"]);
-    if (a["2/1029/0"] != null) this.state.humidityPct = Number((a["2/1029/0"] / 100).toFixed(2));
-    this.state.lastUpdatedAt = Date.now();
-    this.emit("state", this.getState());
+    const { hasThermostat, thermostatEp, humidityEp } = detectEndpoints(a);
+    if (!hasThermostat) return null;
+
+    const existing = this.nodes.get(node.node_id) || {
+      nodeId: node.node_id,
+      thermostatEp,
+      humidityEp,
+      available: false,
+      vendor: "Matter Thermostat",
+      model: "Thermostat",
+      serial: null,
+      firmware: null,
+      temperatureC: null,
+      targetC: null,
+      minC: 5.0,
+      maxC: 30.0,
+      mode: null,
+      humidityPct: null,
+      lastUpdatedAt: null,
+    };
+
+    existing.thermostatEp = thermostatEp;
+    existing.humidityEp = humidityEp;
+    existing.available = Boolean(node.available);
+    if (a["0/40/1"]) existing.vendor = a["0/40/1"];
+    if (a["0/40/3"]) existing.model = a["0/40/3"];
+    if (a["0/40/15"]) existing.serial = a["0/40/15"];
+    if (a["0/40/10"]) existing.firmware = a["0/40/10"];
+
+    const tPrefix = `${thermostatEp}/513`;
+    const hPrefix = `${humidityEp}/1029`;
+    if (a[`${tPrefix}/0`] != null) existing.temperatureC = Number((a[`${tPrefix}/0`] / 100).toFixed(2));
+    if (a[`${tPrefix}/18`] != null) existing.targetC = Number((a[`${tPrefix}/18`] / 100).toFixed(2));
+    if (a[`${tPrefix}/3`] != null) existing.minC = Number((a[`${tPrefix}/3`] / 100).toFixed(1));
+    if (a[`${tPrefix}/4`] != null) existing.maxC = Number((a[`${tPrefix}/4`] / 100).toFixed(1));
+    if (a[`${tPrefix}/28`] != null) existing.mode = SYSTEM_MODES[a[`${tPrefix}/28`]] ?? String(a[`${tPrefix}/28`]);
+    if (a[`${hPrefix}/0`] != null) existing.humidityPct = Number((a[`${hPrefix}/0`] / 100).toFixed(2));
+    existing.lastUpdatedAt = Date.now();
+
+    this.nodes.set(node.node_id, existing);
+    if (!this.nodes.has(this.nodeId)) this.nodeId = node.node_id;
+
+    if (!silent) {
+      this.emit("node_state", { nodeId: node.node_id, state: this.getState(node.node_id) });
+      this.emit("state", this.getState());
+    }
+    return existing;
   }
 
-  isRecentControllerWrite(kind, value) {
+  isRecentControllerWrite(nodeId, kind, value) {
     const now = Date.now();
     this.recentControllerWrites = this.recentControllerWrites.filter((w) => now - w.ts < 20000);
     return this.recentControllerWrites.some((w) => {
-      if (w.kind !== kind) return false;
+      if (w.nodeId !== nodeId || w.kind !== kind) return false;
       if (kind === "target") return Math.abs(w.value - value) < 0.05;
       return w.value === value;
     });
   }
 
-  handleAttributeUpdate(attrPath, value) {
+  handleAttributeUpdate(nodeId, attrPath, value) {
+    const st = this.nodes.get(nodeId);
+    if (!st) return;
+
     const now = Date.now();
+    const tPrefix = `${st.thermostatEp}/513`;
+    const hPrefix = `${st.humidityEp}/1029`;
     let changed = false;
 
-    if (attrPath === "1/513/0" && value != null) {
+    if (attrPath === `${tPrefix}/0` && value != null) {
       const temp = Number((value / 100).toFixed(2));
-      if (temp !== this.state.temperatureC) {
-        this.state.temperatureC = temp;
+      if (temp !== st.temperatureC) {
+        st.temperatureC = temp;
         changed = true;
       }
-    } else if (attrPath === "1/513/18" && value != null) {
+    } else if (attrPath === `${tPrefix}/18` && value != null) {
       const target = Number((value / 100).toFixed(2));
-      const prev = this.state.targetC;
-      this.state.targetC = target;
+      const prev = st.targetC;
+      st.targetC = target;
       changed = true;
-      if (prev != null && Math.abs(prev - target) >= 0.05 && !this.isRecentControllerWrite("target", target)) {
-        this.emit("external_override", { kind: "target", prev, value: target, ts: now });
+      if (prev != null && Math.abs(prev - target) >= 0.05 && !this.isRecentControllerWrite(nodeId, "target", target)) {
+        this.emit("external_override", { nodeId, kind: "target", prev, value: target, ts: now });
       }
-    } else if (attrPath === "1/513/28" && value != null) {
+    } else if (attrPath === `${tPrefix}/28` && value != null) {
       const mode = SYSTEM_MODES[value] ?? String(value);
-      const prev = this.state.mode;
-      this.state.mode = mode;
+      const prev = st.mode;
+      st.mode = mode;
       changed = true;
-      if (prev != null && prev !== mode && !this.isRecentControllerWrite("mode", mode)) {
-        this.emit("external_override", { kind: "mode", prev, value: mode, ts: now });
+      if (prev != null && prev !== mode && !this.isRecentControllerWrite(nodeId, "mode", mode)) {
+        this.emit("external_override", { nodeId, kind: "mode", prev, value: mode, ts: now });
       }
-    } else if (attrPath === "2/1029/0" && value != null) {
+    } else if (attrPath === `${hPrefix}/0` && value != null) {
       const hum = Number((value / 100).toFixed(2));
-      if (hum !== this.state.humidityPct) {
-        this.state.humidityPct = hum;
+      if (hum !== st.humidityPct) {
+        st.humidityPct = hum;
         changed = true;
       }
     }
 
     if (changed) {
-      this.state.available = true;
-      this.state.lastUpdatedAt = now;
+      st.available = true;
+      st.lastUpdatedAt = now;
+      this.emit("node_state", { nodeId, state: this.getState(nodeId) });
       this.emit("state", this.getState());
     }
   }
 
-  async refreshNode() {
-    const node = await this.sendCommand("get_node", { node_id: this.nodeId });
-    if (node) this.applyNodeSnapshot(node);
-    return this.getState();
+  async commissionWithCode(code, { networkOnly = true } = {}) {
+    const cleaned = String(code || "").replace(/[^0-9A-Za-z-]/g, "").trim();
+    if (!cleaned || cleaned.length < 11) {
+      throw new Error("Enter a valid 11-digit or 21-digit Matter pairing code");
+    }
+    const node = await this.sendCommand(
+      "commission_with_code",
+      { code: cleaned, network_only: Boolean(networkOnly) },
+      95000
+    );
+    if (node?.node_id != null) {
+      this.applyNodeSnapshot(node);
+      this.emit("nodes_changed", this.getAllNodes());
+      return this.getState(node.node_id);
+    }
+    return node;
   }
 
-  async setTargetTemperature(celsius, { source = "controller" } = {}) {
-    const clamped = Math.max(this.state.minC, Math.min(this.state.maxC, Math.round(celsius * 10) / 10));
+  async removeNode(nodeId) {
+    const id = Number(nodeId);
+    await this.sendCommand("remove_node", { node_id: id }, 30000);
+    this.nodes.delete(id);
+    if (this.nodeId === id && this.nodes.size > 0) {
+      this.nodeId = Array.from(this.nodes.keys()).sort((a, b) => a - b)[0];
+    }
+    this.emit("nodes_changed", this.getAllNodes());
+    this.emit("state", this.getState());
+    return { ok: true, removedNodeId: id };
+  }
+
+  async refreshNode(nodeId = this.nodeId) {
+    const node = await this.sendCommand("get_node", { node_id: Number(nodeId) });
+    if (node) this.applyNodeSnapshot(node);
+    return this.getState(nodeId);
+  }
+
+  async setTargetTemperature(celsius, { nodeId = this.nodeId, source = "controller" } = {}) {
+    const id = Number(nodeId);
+    const st = this.nodes.get(id);
+    const minC = st?.minC ?? 5.0;
+    const maxC = st?.maxC ?? 30.0;
+    const ep = st?.thermostatEp ?? 1;
+    const clamped = Math.max(minC, Math.min(maxC, Math.round(celsius * 10) / 10));
     const raw = Math.round(clamped * 100);
 
     return this.enqueueWrite(async () => {
-      if (this.state.targetC != null && Math.abs(this.state.targetC - clamped) < 0.05) {
-        return { skipped: true, targetC: clamped };
+      const cur = this.nodes.get(id);
+      if (cur && cur.targetC != null && Math.abs(cur.targetC - clamped) < 0.05) {
+        return { skipped: true, nodeId: id, targetC: clamped };
       }
-      this.recentControllerWrites.push({ kind: "target", value: clamped, ts: Date.now(), source });
+      this.recentControllerWrites.push({ nodeId: id, kind: "target", value: clamped, ts: Date.now(), source });
       const res = await this.sendCommand("write_attribute", {
-        node_id: this.nodeId,
-        attribute_path: "1/513/18",
+        node_id: id,
+        attribute_path: `${ep}/513/18`,
         value: raw,
       });
-      this.state.targetC = clamped;
-      this.state.lastUpdatedAt = Date.now();
+      if (cur) {
+        cur.targetC = clamped;
+        cur.lastUpdatedAt = Date.now();
+      }
+      this.emit("node_state", { nodeId: id, state: this.getState(id) });
       this.emit("state", this.getState());
-      return { ok: true, targetC: clamped, res };
+      return { ok: true, nodeId: id, targetC: clamped, res };
     });
   }
 
-  async setSystemMode(mode, { source = "controller" } = {}) {
+  async setSystemMode(mode, { nodeId = this.nodeId, source = "controller" } = {}) {
+    const id = Number(nodeId);
     const normalized = String(mode).toLowerCase();
     if (!(normalized in MODE_TO_NUM)) throw new Error(`Invalid mode: ${mode}`);
+    const st = this.nodes.get(id);
+    const ep = st?.thermostatEp ?? 1;
 
     return this.enqueueWrite(async () => {
-      if (this.state.mode === normalized) {
-        return { skipped: true, mode: normalized };
+      const cur = this.nodes.get(id);
+      if (cur && cur.mode === normalized) {
+        return { skipped: true, nodeId: id, mode: normalized };
       }
-      this.recentControllerWrites.push({ kind: "mode", value: normalized, ts: Date.now(), source });
+      this.recentControllerWrites.push({ nodeId: id, kind: "mode", value: normalized, ts: Date.now(), source });
       const res = await this.sendCommand("write_attribute", {
-        node_id: this.nodeId,
-        attribute_path: "1/513/28",
+        node_id: id,
+        attribute_path: `${ep}/513/28`,
         value: MODE_TO_NUM[normalized],
       });
-      this.state.mode = normalized;
-      this.state.lastUpdatedAt = Date.now();
+      if (cur) {
+        cur.mode = normalized;
+        cur.lastUpdatedAt = Date.now();
+      }
+      this.emit("node_state", { nodeId: id, state: this.getState(id) });
       this.emit("state", this.getState());
-      return { ok: true, mode: normalized, res };
+      return { ok: true, nodeId: id, mode: normalized, res };
     });
   }
 
@@ -288,10 +392,35 @@ export class MatterThermostatClient extends EventEmitter {
     return next;
   }
 
-  getState() {
+  getState(nodeId = this.nodeId) {
+    const st = this.nodes.get(Number(nodeId));
+    if (!st) {
+      return {
+        connected: this.connected,
+        nodeId: Number(nodeId),
+        available: false,
+        vendor: "Matter Thermostat",
+        model: "No device paired",
+        serial: null,
+        firmware: null,
+        temperatureC: null,
+        targetC: null,
+        minC: 5.0,
+        maxC: 30.0,
+        mode: null,
+        humidityPct: null,
+        lastUpdatedAt: null,
+      };
+    }
     return {
       connected: this.connected,
-      ...this.state,
+      ...st,
     };
+  }
+
+  getAllNodes() {
+    return Array.from(this.nodes.values())
+      .sort((a, b) => a.nodeId - b.nodeId)
+      .map((st) => ({ connected: this.connected, ...st }));
   }
 }

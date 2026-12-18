@@ -102,6 +102,8 @@ export const DEFAULT_CONFIG = {
     wsUrl: process.env.MATTER_WS_URL || "ws://127.0.0.1:5580/ws",
     nodeId: Number(process.env.MATTER_NODE_ID || 1),
   },
+  // Per-room overrides keyed by Matter nodeId string: { "1": { name: "Living Room", offsetC: 0 } }
+  rooms: {},
 };
 
 export function deepMerge(base, patch) {

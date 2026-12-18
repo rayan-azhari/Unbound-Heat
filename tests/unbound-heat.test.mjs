@@ -228,4 +228,45 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     assert.ok(sum.comfortScore >= 95);
     assert.ok(sum.heatingMinutes > 0);
   });
+
+  it("supports multiple rooms with independent offsets, boosts, and open-window detection", async () => {
+    const multiNodes = new Map([
+      [1, { connected: true, nodeId: 1, available: true, model: "Sensor X", temperatureC: 20.5, targetC: 21.0, mode: "heat", humidityPct: 49 }],
+      [2, { connected: true, nodeId: 2, available: true, model: "TRV X", temperatureC: 19.0, targetC: 19.5, mode: "heat", humidityPct: 51 }],
+    ]);
+    const multiMatter = new EventEmitter();
+    multiMatter.nodeId = 1;
+    multiMatter.getAllNodes = () => Array.from(multiNodes.values());
+    multiMatter.getState = (id = 1) => ({ ...multiNodes.get(Number(id)) });
+    multiMatter.setTargetTemperature = async (c, { nodeId = 1 } = {}) => {
+      multiNodes.get(Number(nodeId)).targetC = c;
+      return { ok: true, nodeId, targetC: c };
+    };
+    multiMatter.setSystemMode = async (m, { nodeId = 1 } = {}) => {
+      multiNodes.get(Number(nodeId)).mode = m;
+      return { ok: true, nodeId, mode: m };
+    };
+
+    const multiEngine = new HeatingAutomationEngine({ db, matter: multiMatter, weather, presence });
+    await multiEngine.updateRoomConfig(1, { name: "Living Room", offsetC: 0 });
+    await multiEngine.updateRoomConfig(2, { name: "Bedroom", offsetC: -1.5 });
+
+    // Boost only Bedroom (Node 2) without affecting Living Room (Node 1)
+    await multiEngine.startBoost({ targetC: 22.5, minutes: 30, nodeId: 2 });
+    const full = multiEngine.getFullStatus();
+    assert.equal(full.rooms.length, 2);
+    assert.equal(full.rooms[0].name, "Living Room");
+    assert.equal(full.rooms[0].boost, null);
+    assert.equal(full.rooms[1].name, "Bedroom");
+    assert.equal(full.rooms[1].boost.targetC, 22.5);
+    assert.equal(multiNodes.get(2).targetC, 22.5);
+
+    // Open window in Bedroom only pauses Bedroom, not Living Room
+    multiEngine.getTempBuffer(2).push({ ts: Date.now() - 3 * 60000, tempC: 20.0, humidityPct: 50, targetC: 22.5, mode: "heat" });
+    multiNodes.get(2).temperatureC = 19.1;
+    multiMatter.emit("node_state", { nodeId: 2, state: multiMatter.getState(2) });
+    assert.equal(multiEngine.computeDecision(2).reasonCode, "open_window");
+    assert.notEqual(multiEngine.computeDecision(1).reasonCode, "open_window");
+    multiEngine.stop();
+  });
 });

@@ -23,7 +23,9 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 ## Highlights
 
 - **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X). No cloud API quotas and no extra hub purchase required.
+- **In-App Matter Pairing Wizard & Multi-Room / TRV Support:** Pair your first thermostat or add extra bedroom radiator valves (TRVs) directly from your phone browser with no terminal commands required. Supports per-room temperature offsets, independent boosts, manual holds, and per-room open-window detection.
 - **Interactive Mobile-First Standalone PWA:** Rotary touch thermostat dial with ambient state lighting, dynamic **System / Light / Dark** theme (tracks your device automatically with manual override), live Server-Sent Events (SSE), 24-hour visual schedule timeline, interactive crosshair history charts, humidity tracking, 12-hour outdoor forecast, and an Android long-press Boost shortcut. Installs as a full-screen standalone app over Tailscale HTTPS.
+- **Home Assistant Add-on & Pre-Built Multi-Arch Docker Images:** Install in two clicks from the Home Assistant Add-on Store or pull `ghcr.io/rayan-azhari/unbound-heat:latest` on `amd64` and `arm64` (Raspberry Pi).
 - **Wi-Fi Presence Geofencing:** Three-layer household phone detection (UDP wake nudges, ICMP ping, kernel ARP, and mDNS) with a configurable away grace period, instant Home trigger, and a 1-click LAN device scanner.
 - **Physics-Informed Thermal Model & Self-Learning:** Models flat floor area, boiler flow temperature (EN 442 radiator curve), condensing return efficiency, directional wind-chill loss, and West-wall afternoon solar gain, then blends its prior with real heat-up and cool-down rates learned from your home in SQLite.
 - **Open Window Detection:** Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilises and warms back up.
@@ -74,25 +76,28 @@ flowchart LR
 - **Docker** (for `ghcr.io/home-assistant-libs/python-matter-server:stable`)
 - Standard Linux network tools: `ip` (`iproute2`), `ping`, `avahi-browse` (`avahi-utils`)
 
-### 1. Start the Matter Server & Commission Your Thermostat
+### 1. Choose Your Deployment Method
+
+#### Option A: Docker Compose (Fastest, Pre-Built Multi-Arch `amd64` / `arm64`)
 ```bash
 git clone https://github.com/rayan-azhari/Unbound-Heat.git
 cd Unbound-Heat
-
-# Start Matter server and Unbound Heat controller
-./start.sh
-```
-
-Commission your thermostat over IPv6/Thread once its Matter pairing window (`CM=1` or `CM=2`) is open:
-```bash
-node matter_cli.mjs commission <11-DIGIT-MATTER-CODE>
-node matter_cli.mjs status
-```
-
-Or deploy both containers together with Docker Compose:
-```bash
 docker compose up -d
 ```
+Then open `http://<host-lan-ip>:8080` on your phone or laptop and use the built-in **First-Time Setup** wizard to paste your 11-digit or 21-digit Matter pairing code.
+
+#### Option B: Home Assistant Add-on (2-Click Install)
+1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**.
+2. Add `https://github.com/rayan-azhari/Unbound-Heat`.
+3. Install **Unbound Heat**, ensure the official **Matter Server** add-on is running, and click **Open Web UI**.
+
+#### Option C: Direct Linux Host (`start.sh`)
+```bash
+git clone https://github.com/rayan-azhari/Unbound-Heat.git
+cd Unbound-Heat
+./start.sh
+```
+*(You can also commission from the terminal anytime via `node matter_cli.mjs commission <11-DIGIT-MATTER-CODE>`.)*
 
 ### 2. Install the Standalone Mobile PWA
 - **Recommended (Standalone App, Home & Away):** Enable **HTTPS Certificates** in Tailscale Admin, trust `tailscale0` on your firewall if needed, run `tailscale serve --bg 8080`, then open `https://<your-host>.<your-tailnet>.ts.net` on your phone and tap **Settings → Install Unbound Heat App** (or Chrome's **Install app**).
@@ -137,6 +142,8 @@ Unbound-Heat/
 ├── .github/
 │   ├── FUNDING.yml           # Ko-fi sponsor integration
 │   └── workflows/ci.yml      # GitHub Actions CI (lint, unit tests, Docker build verification)
+├── unbound-heat/             # Home Assistant Add-on package (config.yaml, DOCS.md, icons)
+├── repository.yaml           # Home Assistant Add-on repository manifest
 ├── matter_cli.mjs            # Standalone CLI for Matter commissioning and inspection
 ├── start.sh                  # Local launcher for Docker Matter server and Node engine
 ├── Dockerfile
@@ -154,9 +161,9 @@ npm test        # Unit and integration tests (node:test)
 npm run check   # Both lint and test
 ```
 
-Every push and pull request runs `.github/workflows/ci.yml`:
+Every push and tag runs `.github/workflows/ci.yml`:
 1. **`lint-and-test`** on Node.js 22 (`npm run lint` and `npm test`)
-2. **`docker-build`** verifying the container image builds cleanly with Docker Buildx
+2. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ---
 

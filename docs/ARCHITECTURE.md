@@ -69,13 +69,17 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/status` | None | Complete live state snapshot |
+| `GET` | `/api/status` | None | Complete live state snapshot (primary zone plus all `rooms`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
+| `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
+| `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
+| `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric |
+| `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
 | `GET` | `/api/history` | `?hours=6\|24\|168` | Downsampled telemetry points and period summary |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
-| `POST` | `/api/target` | `{ targetC, holdMinutes? }` | Manual target adjustment from dashboard |
-| `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes }` | Timed heating boost |
-| `POST` | `/api/resume` | None | Clear Boost, Manual Hold, and Open Window pause |
+| `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
+| `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |
+| `POST` | `/api/resume` | `{ nodeId? }` | Clear Boost, Manual Hold, and Open Window pause |
 | `POST` | `/api/mode` | `{ mode }` | Switch operating mode (`auto`, `eco`, `holiday`, `off`) |
 | `POST` | `/api/wfh` | `{ enabled }` | Toggle Work-From-Home schedule |
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |

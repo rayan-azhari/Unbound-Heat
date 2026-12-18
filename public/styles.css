@@ -184,6 +184,49 @@ html, body {
   box-shadow: var(--card-shadow);
 }
 
+.wizard-card {
+  border-color: rgba(255, 107, 53, 0.35);
+  background: radial-gradient(circle at 50% 0%, rgba(255, 107, 53, 0.14), var(--surface) 75%);
+}
+
+.room-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.room-pill {
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  box-shadow: var(--card-shadow);
+}
+.room-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.room-pill small {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.pair-box {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.btn-secondary.full { width: 100%; }
+
 .card-head {
   display: flex;
   align-items: center;

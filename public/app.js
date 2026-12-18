@@ -1,5 +1,6 @@
 let state = null;
 let editConfig = null;
+let selectedNodeId = null;
 let activeSchedKey = "weekday";
 let historyHours = 24;
 let lastReadings = [];
@@ -178,21 +179,113 @@ function polarPoint(tempC, radius = 112) {
   };
 }
 
+function getActiveRoom(s) {
+  const rooms = s?.rooms || [];
+  if (rooms.length === 0) {
+    return {
+      nodeId: s?.primaryNodeId || 1,
+      name: s?.config?.flatProfile?.roomName || "Unbound Heat",
+      offsetC: 0,
+      thermostat: s?.thermostat || {},
+      decision: s?.decision || {},
+      boost: s?.boost || null,
+      manualHold: s?.manualHold || null,
+      openWindow: s?.openWindow || null,
+    };
+  }
+  const match = rooms.find((r) => r.nodeId === selectedNodeId);
+  if (match) return match;
+  selectedNodeId = rooms[0].nodeId;
+  return rooms[0];
+}
+
+function renderRoomTabs(s) {
+  const rooms = s.rooms || [];
+  const bar = $("roomTabs");
+  if (!bar) return;
+  if (rooms.length <= 1) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = rooms.map((r) => {
+    const t = r.thermostat?.temperatureC != null ? `${r.thermostat.temperatureC.toFixed(1)}°` : "--°";
+    return `<button class="room-pill ${r.nodeId === selectedNodeId ? "active" : ""}" data-room-id="${r.nodeId}">
+      <span>${escapeHtml(r.name)}</span><small>${t}</small>
+    </button>`;
+  }).join("");
+
+  bar.querySelectorAll("[data-room-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedNodeId = Number(btn.dataset.roomId);
+      pendingTarget = null;
+      if (state) renderStatus(state);
+    });
+  });
+}
+
+function renderRoomsEditor(s) {
+  const rooms = s.rooms || [];
+  const badge = $("roomsCountBadge");
+  const container = $("roomsEditor");
+  if (!container) return;
+  if (badge) badge.textContent = `${rooms.length} paired`;
+
+  if (rooms.length === 0) {
+    container.innerHTML = `<div class="muted">No Matter thermostats paired yet. Use the form below to pair your first device.</div>`;
+    return;
+  }
+
+  container.innerHTML = rooms.map((r) => {
+    const t = r.thermostat?.temperatureC != null ? `${r.thermostat.temperatureC.toFixed(1)}°C` : "Offline";
+    return `
+      <div class="phone-edit-card" data-rnode="${r.nodeId}">
+        <div class="phone-edit-top">
+          <strong>Node ${r.nodeId} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${t})</strong>
+          <button class="link-btn" data-save-room="${r.nodeId}">Save</button>
+        </div>
+        <div class="form-grid">
+          <label>Room Name<input type="text" value="${escapeHtml(r.name)}" data-rfield="name" /></label>
+          <label>Schedule Offset (°C)<input type="number" step="0.5" min="-5" max="5" value="${r.offsetC ?? 0}" data-rfield="offsetC" /></label>
+        </div>
+      </div>`;
+  }).join("");
+
+  container.querySelectorAll("[data-save-room]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nodeId = Number(btn.dataset.saveRoom);
+      const card = btn.closest(".phone-edit-card");
+      const name = card.querySelector('[data-rfield="name"]').value.trim();
+      const offsetC = Number(card.querySelector('[data-rfield="offsetC"]').value);
+      try {
+        const res = await api("POST", `/api/rooms/${nodeId}`, { name, offsetC });
+        renderStatus(res.status);
+        showToast(`Saved ${res.room.name}`);
+      } catch (e) { showToast(e.message); }
+    });
+  });
+}
+
 // --- Render Live Status ---
 function renderStatus(s) {
   state = s;
-  const th = s.thermostat || {};
-  const dec = s.decision || {};
+  const activeRoom = getActiveRoom(s);
+  const th = activeRoom.thermostat || {};
+  const dec = activeRoom.decision || {};
   const w = s.weather;
   const p = s.presence || {};
   const loc = s.config?.location || {};
   const fp = s.config?.flatProfile || {};
 
+  // First-run pairing wizard visibility
+  $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
+  renderRoomTabs(s);
+
   // Header & Connection
   const isOnline = Boolean(th.connected && th.available);
   $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
-  $("offlineBanner").classList.toggle("hidden", isOnline);
-  $("topbarTitle").textContent = fp.roomName || "Unbound Heat";
+  $("offlineBanner").classList.toggle("hidden", isOnline || s.needsSetup);
+  $("topbarTitle").textContent = activeRoom.name || fp.roomName || "Unbound Heat";
   const floorLabel = fp.floor ? `${fp.floor}F${fp.isTopFloor ? " Top" : ""} · ` : "";
   $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || "Local Matter"} · Unbound Heat`;
 
@@ -208,15 +301,15 @@ function renderStatus(s) {
 
   const dialCard = $("dialCard");
   dialCard.classList.remove("state-heating", "state-idle", "state-cool");
-  if (isOff || isAway || s.openWindow) dialCard.classList.add("state-cool");
-  else if (th.heatingInferred || s.boost) dialCard.classList.add("state-heating");
+  if (isOff || isAway || activeRoom.openWindow) dialCard.classList.add("state-cool");
+  else if (th.heatingInferred || activeRoom.boost) dialCard.classList.add("state-heating");
   else dialCard.classList.add("state-idle");
 
-  $("modeBadge").textContent = (s.boost ? "BOOST" : s.openWindow ? "WINDOW PAUSE" : s.manualHold ? "MANUAL HOLD" : (s.config?.mode?.activeMode || "auto").toUpperCase());
+  $("modeBadge").textContent = (activeRoom.boost ? "BOOST" : activeRoom.openWindow ? "WINDOW PAUSE" : activeRoom.manualHold ? "MANUAL HOLD" : (s.config?.mode?.activeMode || "auto").toUpperCase());
   $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${th.humidityPct.toFixed(0)}%` : "Humidity --%";
 
   $("dialState").textContent = isOff
-    ? (s.openWindow ? "WINDOW PAUSE" : "HEATING OFF")
+    ? (activeRoom.openWindow ? "WINDOW PAUSE" : "HEATING OFF")
     : th.heatingInferred
       ? "HEATING"
       : "AT TARGET";
@@ -242,7 +335,7 @@ function renderStatus(s) {
   }
 
   $("reasonText").textContent = dec.reasonText || "Active";
-  const hasOverride = Boolean(s.boost || s.manualHold || s.openWindow);
+  const hasOverride = Boolean(activeRoom.boost || activeRoom.manualHold || activeRoom.openWindow);
   $("btnResume").classList.toggle("hidden", !hasOverride);
 
   // Efficiency & Comfort Hero Strip
@@ -272,7 +365,7 @@ function renderStatus(s) {
   }
 
   // Boost meta
-  $("boostMeta").textContent = s.boost ? `Active: ${s.boost.label}` : "Timed warm-up";
+  $("boostMeta").textContent = activeRoom.boost ? `Active: ${activeRoom.boost.label}` : "Timed warm-up";
 
   // Mode segmented + WFH
   const activeMode = s.config?.mode?.activeMode || "auto";
@@ -346,7 +439,43 @@ function renderStatus(s) {
     editConfig = structuredClone(s.config);
     populateForms();
   }
+  if (document.activeElement?.closest("#roomsEditor") == null) {
+    renderRoomsEditor(s);
+  }
 }
+
+// --- Matter Pairing Wizard & Settings Pairing ---
+async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnElId) {
+  const code = $(codeInputId)?.value.trim();
+  const roomName = $(nameInputId)?.value.trim();
+  const statusEl = $(statusElId);
+  const btn = $(btnElId);
+  if (!code) return showToast("Enter an 11 or 21-digit Matter pairing code");
+
+  btn.disabled = true;
+  statusEl?.classList.remove("hidden");
+  if (statusEl) statusEl.textContent = "Commissioning over local IPv6/Thread (takes ~20 to 40s)...";
+  try {
+    const res = await api("POST", "/api/matter/commission", { code, roomName });
+    if ($(codeInputId)) $(codeInputId).value = "";
+    if (res.node?.nodeId) selectedNodeId = res.node.nodeId;
+    renderStatus(res.status);
+    if (statusEl) statusEl.textContent = `Paired ${roomName || "thermostat"} successfully!`;
+    showToast("Matter thermostat paired!");
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Pairing failed: ${err.message}`;
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnWizPair")?.addEventListener("click", () =>
+  handleMatterCommission("wizMatterCode", "wizRoomName", "wizStatus", "btnWizPair")
+);
+$("btnPairDevice")?.addEventListener("click", () =>
+  handleMatterCommission("addMatterCode", "addRoomName", "pairStatusMsg", "btnPairDevice")
+);
 
 // --- Interactive Rotary Dial & Step Buttons ---
 function commitTargetDebounced(val) {
@@ -356,7 +485,7 @@ function commitTargetDebounced(val) {
   targetDebounce = setTimeout(async () => {
     const sendVal = pendingTarget;
     try {
-      const updated = await api("POST", "/api/target", { targetC: sendVal });
+      const updated = await api("POST", "/api/target", { targetC: sendVal, nodeId: selectedNodeId });
       pendingTarget = null;
       renderStatus(updated);
       showToast(`Target set to ${sendVal.toFixed(1)}°C`);
@@ -369,7 +498,8 @@ function commitTargetDebounced(val) {
 
 function adjustTarget(delta) {
   if (!state) return;
-  const base = pendingTarget ?? state.thermostat?.targetC ?? 21.0;
+  const activeRoom = getActiveRoom(state);
+  const base = pendingTarget ?? activeRoom.thermostat?.targetC ?? 21.0;
   const next = Math.max(5, Math.min(30, Math.round((base + delta) * 2) / 2));
   commitTargetDebounced(next);
 }
@@ -420,14 +550,14 @@ $("btnMinus").addEventListener("click", () => adjustTarget(-0.5));
 $("btnPlus").addEventListener("click", () => adjustTarget(+0.5));
 $("btnResume").addEventListener("click", async () => {
   try {
-    renderStatus(await api("POST", "/api/resume"));
+    renderStatus(await api("POST", "/api/resume", { nodeId: selectedNodeId }));
     showToast("Resumed automatic schedule");
   } catch (e) { showToast(e.message); }
 });
 
 document.querySelectorAll("[data-boost-min]").forEach((btn) => {
   btn.addEventListener("click", async () => {
-    const payload = { minutes: Number(btn.dataset.boostMin) };
+    const payload = { minutes: Number(btn.dataset.boostMin), nodeId: selectedNodeId };
     if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
     if (btn.dataset.boostTarget) payload.targetC = Number(btn.dataset.boostTarget);
     try {
