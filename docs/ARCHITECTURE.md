@@ -20,6 +20,7 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 | `<ep>/513/3`, `<ep>/513/4` | Thermostat (`0x0201`) | Min / Max Setpoint Limits | Read-only hardware limits |
 | `<ep>/1029/0` | Relative Humidity (`0x0405`) | `MeasuredValue` | Value in `0.01%` (e.g. `4965` → `49.65%`) |
 | `0/40/*` | Basic Information (`0x0028`) | Device Metadata | Vendor, model, serial, software version |
+| `0/47/14` | Power Source (`0x002F`) | `BatChargeLevel` | `0` = OK, `1` = Warning, `2` = Critical (battery watchdog) |
 
 ### Commissioning, Write Queue & External Override Detection
 - **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric.
@@ -60,8 +61,8 @@ All evaluations execute sequentially through `evalChain` so concurrent events (e
 Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`), automatically pruned to 90 days:
 
 - **`config`**: Key-value JSON persistence:
-  - `key = 'main'`: Full user configuration including `rooms` names/offsets (merged safely on partial `PUT /api/config`).
-  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) restored automatically across restarts or reboots.
+  - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff settings, and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
+  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) and `lastDigestWeek` restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`).
@@ -79,14 +80,15 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/status` | None | Complete live state snapshot (primary zone plus all `rooms`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `watchdog`, `energy24h`, `energy7d`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
 | `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
-| `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric |
+| `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
-| `GET` | `/api/history` | `?hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points and period summary |
+| `GET` | `/api/history` | `?hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points, summary, and period `energy` estimate |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
+| `POST` | `/api/notifications/test` | `{}` | Dispatch a test alert to all enabled notification channels |
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |
 | `POST` | `/api/resume` | `{ nodeId? }` | Clear Boost, Manual Hold, and Open Window pause |

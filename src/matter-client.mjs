@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 
 const SYSTEM_MODES = { 0: "off", 1: "auto", 4: "heat" };
 const MODE_TO_NUM = { off: 0, auto: 1, heat: 4 };
+const BATTERY_LEVELS = { 0: "ok", 1: "warning", 2: "critical" };
 
 function detectEndpoints(attributes = {}) {
   let thermostatEp = 1;
@@ -204,6 +205,7 @@ export class MatterThermostatClient extends EventEmitter {
       maxC: 30.0,
       mode: null,
       humidityPct: null,
+      batteryLevel: null,
       lastUpdatedAt: null,
     };
 
@@ -214,6 +216,7 @@ export class MatterThermostatClient extends EventEmitter {
     if (a["0/40/3"]) existing.model = a["0/40/3"];
     if (a["0/40/15"]) existing.serial = a["0/40/15"];
     if (a["0/40/10"]) existing.firmware = a["0/40/10"];
+    if (a["0/47/14"] != null) existing.batteryLevel = BATTERY_LEVELS[a["0/47/14"]] ?? null;
 
     const tPrefix = `${thermostatEp}/513`;
     const hPrefix = `${humidityEp}/1029`;
@@ -280,6 +283,12 @@ export class MatterThermostatClient extends EventEmitter {
       const hum = Number((value / 100).toFixed(2));
       if (hum !== st.humidityPct) {
         st.humidityPct = hum;
+        changed = true;
+      }
+    } else if (attrPath === "0/47/14" && value != null) {
+      const lvl = BATTERY_LEVELS[value] ?? null;
+      if (lvl !== st.batteryLevel) {
+        st.batteryLevel = lvl;
         changed = true;
       }
     }
@@ -423,6 +432,7 @@ export class MatterThermostatClient extends EventEmitter {
         maxC: 30.0,
         mode: null,
         humidityPct: null,
+        batteryLevel: null,
         lastUpdatedAt: null,
       };
     }

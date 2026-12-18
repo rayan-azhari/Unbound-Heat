@@ -31,6 +31,9 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Wi-Fi Presence Geofencing:** Three-layer household phone detection (UDP wake nudges, ICMP ping, kernel ARP, and mDNS) with a configurable away grace period, instant Home trigger, and a 1-click LAN device scanner.
 - **Physics-Informed Thermal Model & Self-Learning:** Models flat floor area, boiler flow temperature (EN 442 radiator curve), condensing return efficiency, directional wind-chill loss, and West-wall afternoon solar gain, then blends its prior with real heat-up and cool-down rates learned from your home in SQLite.
 - **Open Window Detection:** Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilises and warms back up.
+- **Boiler Fault Watchdog & Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), and calculates real-time indoor dew point and cold-wall condensation/mould risk (`fRsi`).
+- **UK Gas Cost & Savings Estimator:** Tracks estimated 24-hour and 7-day gas spend (`£`) and energy use (`kWh`) using either a fixed `p/kWh` rate or live **Octopus Energy UK Tracker** rates, alongside estimated savings from condensing boiler efficiency, Auto-Away, and Open-Window pauses.
+- **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
 - **Manual Override Respect & Restart Resilience:** Detects when someone adjusts the wall thermostat or vendor app, holds cleanly without fighting back, and persists active Boost, Manual Hold, and Open Window timers in SQLite across restarts.
 - **Zero External npm Dependencies:** Built entirely on Node.js 22 native modules (`node:http`, `node:sqlite`, native `WebSocket`, `fetch`, `node:test`).
 
@@ -123,7 +126,9 @@ Unbound-Heat/
 │   ├── matter-client.mjs     # Multi-room Matter WebSocket client, pairing, external override detection
 │   ├── weather.mjs           # Open-Meteo client and directional wind / West-wall solar exposure model
 │   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker and live LAN scanner
-│   ├── automation.mjs        # Multi-room priority engine, per-room open-window detector, pre-heat, learner
+│   ├── notifications.mjs     # Push notification dispatcher (ntfy.sh, Telegram, Discord / JSON webhooks)
+│   ├── energy.mjs            # Dew-point / mould-risk physics and UK gas cost / Octopus Tracker estimator
+│   ├── automation.mjs        # Multi-room priority engine, watchdogs, open-window detector, pre-heat, learner
 │   └── server.mjs            # Zero-dependency HTTP/SSE API server, HA options loader, PWA host
 ├── public/
 │   ├── index.html            # Mobile-first PWA shell (pairing wizard, room tabs, Control/Insights/Schedule/Settings)
@@ -135,11 +140,12 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (23 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (29 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
-│   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, thermal learning algorithm
+│   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
 │   ├── DEPLOYMENT.md         # In-app pairing, HA add-on, Docker Compose, systemd, Raspberry Pi migration
+│   ├── ROADMAP.md            # Planned smart features and future enhancements
 │   └── screenshots/          # Mobile PWA preview screenshots
 ├── .github/
 │   ├── FUNDING.yml           # Ko-fi sponsor integration
@@ -172,8 +178,9 @@ Every push and tag runs `.github/workflows/ci.yml`:
 ## Detailed Documentation
 
 - **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
-- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, open-window detection, and rolling thermal rate learning.
-- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, and zero-re-pairing migration to a Raspberry Pi.
+- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, dew-point condensation physics, gas cost estimation, and rolling thermal rate learning.
+- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, push notifications setup, and zero-re-pairing migration to a Raspberry Pi.
+- **[Product Roadmap](docs/ROADMAP.md):** Planned smart heating, calendar, GPS pre-arrival, and MQTT enhancements.
 
 ---
 

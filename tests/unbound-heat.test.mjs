@@ -8,6 +8,8 @@ import { EventEmitter } from "node:events";
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { ThermostatDB } from "../src/db.mjs";
 import { computeFlatExposure } from "../src/weather.mjs";
+import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
+import { NotificationService } from "../src/notifications.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
 
@@ -350,6 +352,123 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     engine.getScheduleEvaluation(nextDay);
     assert.equal(engine.getConfig().mode.wfhToday, false);
   });
+
+  it("triggers Boiler Fault Watchdog after 45m with no rise and clears when temperature rises", () => {
+    const t0 = Date.now();
+    matter.state.mode = "heat";
+    matter.state.temperatureC = 19.0;
+    matter.state.targetC = 21.0;
+
+    // Start watching at t0
+    engine.evaluateWatchdogs(t0);
+    assert.equal(engine.getWatchdogStatus(t0).boilerFaults.length, 0);
+
+    // 46 minutes later with no temperature rise -> fault active
+    const t46 = t0 + 46 * 60 * 1000;
+    engine.evaluateWatchdogs(t46);
+    const wdFault = engine.getWatchdogStatus(t46);
+    assert.equal(wdFault.hasActiveAlert, true);
+    assert.equal(wdFault.boilerFaults.length, 1);
+    assert.ok(wdFault.boilerFaults[0].elapsedMinutes >= 46);
+
+    // Temperature rises +0.3°C -> boiler recovered and fault clears
+    matter.state.temperatureC = 19.3;
+    const t50 = t0 + 50 * 60 * 1000;
+    engine.evaluateWatchdogs(t50);
+    assert.equal(engine.getWatchdogStatus(t50).boilerFaults.length, 0);
+  });
+
+  it("suppresses Boiler Fault Watchdog during Open Window pause and tracks offline thermostats", () => {
+    const t0 = Date.now();
+    matter.state.mode = "heat";
+    matter.state.temperatureC = 19.0;
+    matter.state.targetC = 21.0;
+    engine.openWindow = { detectedAt: t0, expiresAt: t0 + 20 * 60000, dropC: 0.8, minTempSeenC: 19.0 };
+
+    engine.evaluateWatchdogs(t0);
+    engine.evaluateWatchdogs(t0 + 60 * 60000);
+    assert.equal(engine.getWatchdogStatus(t0 + 60 * 60000).boilerFaults.length, 0);
+
+    // Thermostat goes offline for 16 minutes -> offline alert raised
+    matter.state.available = false;
+    engine.evaluateWatchdogs(t0);
+    engine.evaluateWatchdogs(t0 + 16 * 60000);
+    assert.equal(engine.getWatchdogStatus(t0 + 16 * 60000).offlineNodes.length, 1);
+
+    // Back online -> clears
+    matter.state.available = true;
+    engine.evaluateWatchdogs(t0 + 18 * 60000);
+    assert.equal(engine.getWatchdogStatus(t0 + 18 * 60000).offlineNodes.length, 0);
+  });
+});
+
+describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () => {
+  it("classifies healthy indoor air vs high condensation / mould risk on cold walls", () => {
+    const healthy = computeAirHealth({ indoorC: 21.0, humidityPct: 48, outdoorC: 8.0, isTopFloor: true });
+    assert.equal(healthy.riskLevel, "low");
+    assert.ok(healthy.dewPointC < healthy.estWallTempC);
+
+    const damp = computeAirHealth({ indoorC: 19.0, humidityPct: 72, outdoorC: 1.0, isTopFloor: true });
+    assert.equal(damp.riskLevel, "high");
+    assert.ok(damp.wallRhPct >= 80);
+  });
+
+  it("calculates gas cost, kWh, condensing savings, and Away/Open-Window savings", () => {
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      energy: { tariffMode: "fixed", unitRatePence: 6.24, boilerOutputKw: 6.0, currencySymbol: "£" },
+    });
+    const svc = new EnergyCostService(() => cfg);
+    const t0 = Date.now() - 3600 * 1000;
+    const readings = [
+      { ts: t0, reason: "away" },
+      { ts: t0 + 5 * 60000, reason: "away" },
+      { ts: t0 + 10 * 60000, reason: "open_window" },
+      { ts: t0 + 15 * 60000, reason: "open_window" },
+    ];
+    const res = svc.computeEnergySummary({
+      summary: { heatingMinutes: 120 },
+      readings,
+      thermal: { estimatedEfficiencyPct: 93 },
+    });
+    assert.equal(res.estKwh, 12);
+    assert.equal(res.estCost, Number(((12 * 6.24) / 100).toFixed(2)));
+    assert.ok(res.condensingSavedGbp > 0);
+    assert.ok(res.automationSavedGbp > 0);
+    assert.equal(res.totalSavedGbp, Number((res.condensingSavedGbp + res.automationSavedGbp).toFixed(2)));
+  });
+
+  it("enforces disabled checks, channel validation, and cooldown deduplication in NotificationService", async () => {
+    let cfg = deepMerge(DEFAULT_CONFIG, { notifications: { enabled: false } });
+    const svc = new NotificationService(() => cfg, null);
+
+    const skippedDisabled = await svc.notify({ eventType: "boilerFault", title: "Test", message: "Msg" });
+    assert.equal(skippedDisabled.skipped, "disabled");
+
+    cfg = deepMerge(DEFAULT_CONFIG, {
+      notifications: {
+        enabled: true,
+        ntfy: { enabled: true, topicUrl: "https://ntfy.sh/unbound-heat-unit-test", token: "" },
+      },
+    });
+
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      return { ok: true, status: 200 };
+    };
+    try {
+      const first = await svc.notify({ eventType: "boilerFault", title: "Fault", message: "Check boiler", cooldownMinutes: 60 });
+      assert.equal(first.sent, true);
+      assert.equal(fetchCalls, 1);
+
+      const second = await svc.notify({ eventType: "boilerFault", title: "Fault", message: "Check boiler", cooldownMinutes: 60 });
+      assert.equal(second.skipped, "cooldown");
+      assert.equal(fetchCalls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 describe("HTTP API Integration & Security", () => {
@@ -371,8 +490,9 @@ describe("HTTP API Integration & Security", () => {
     matter.removeNode = async (id) => ({ ok: true, removedNodeId: id });
     weather = new MockWeather(null);
     presence = new MockPresence(true);
-    engine = new HeatingAutomationEngine({ db, matter, weather, presence });
-    app = createAppServer({ db, matter, weather, presence, engine, apiToken: "secret-test-token" });
+    const notifications = new NotificationService(() => engine.getConfig(), db);
+    engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications });
+    app = createAppServer({ db, matter, weather, presence, engine, notifications, apiToken: "secret-test-token" });
     await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${app.server.address().port}`;
   });
@@ -457,5 +577,34 @@ describe("HTTP API Integration & Security", () => {
     const head = await fetch(`${baseUrl}/manifest.json`, { method: "HEAD" });
     assert.equal(head.status, 200);
     assert.ok(Number(head.headers.get("content-length")) > 0);
+  });
+
+  it("exposes airHealth, watchdog, and energy metrics and handles POST /api/notifications/test", async () => {
+    const stRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(stRes.status, 200);
+    const st = await stRes.json();
+    assert.ok(st.airHealth && Number.isFinite(st.airHealth.dewPointC));
+    assert.ok(st.watchdog && st.watchdog.enabled === true);
+    assert.ok(st.energy24h && st.energy7d);
+
+    const histRes = await fetch(`${baseUrl}/api/history?hours=24`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(histRes.status, 200);
+    const hist = await histRes.json();
+    assert.ok(hist.energy && Number.isFinite(hist.energy.estCost));
+
+    // Without any channel configured -> 400 with clear error
+    const noCh = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-test-token",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noCh.status, 400);
   });
 });

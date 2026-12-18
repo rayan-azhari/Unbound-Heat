@@ -89,3 +89,25 @@ Open-window detection runs independently for every paired room (`Map<nodeId, Arr
 
 - **Heating Inference:** When a thermostat does not report `PIHeatingDemand` over Matter, firing is inferred if `mode === "heat"` and either `T_in <= T_target − 0.15 °C` or `T_in <= T_target + 0.15 °C` while rising (`> +0.05 °C`).
 - **24h Comfort Score (0–100):** Rewards tight indoor tracking around target (`|T_in − T_target|`) during occupied heating periods (excluding Away, Holiday, Off, and deliberate setback cooldowns so energy saving is never penalised), with a gentle penalty only when average humidity falls outside the healthy `35–65%` comfort range.
+
+---
+
+## 8. Dew-Point Condensation & Mould Risk Physics (`src/energy.mjs`)
+
+To protect exposed top-floor and North-facing walls from damp and black mould, `computeAirHealth()` combines the **Magnus-Tetens** saturation vapour pressure equation with the UK Building Regulations surface temperature factor ($f_{Rsi}$):
+
+$$\gamma(T, RH) = \frac{17.625 \cdot T}{243.04 + T} + \ln\!\left(\frac{RH}{100}\right), \qquad T_{\text{dew}} = \frac{243.04 \cdot \gamma}{17.625 - \gamma}$$
+
+$$T_{\text{wall}} = T_{\text{out}} + f_{Rsi} \cdot (T_{\text{in}} - T_{\text{out}})$$
+
+- Uses $f_{Rsi} = 0.72$ for exposed top-floor homes (and $0.78$ otherwise) to approximate cold external corner temperatures.
+- Computes relative humidity directly at the cold wall surface: $RH_{\text{wall}} = \frac{e_a(T_{\text{in}}, RH)}{e_s(T_{\text{wall}})} \times 100\%$.
+- Classifies indoor air into **Healthy air** (`low`), **Elevated moisture** (`moderate`: wall RH `≥ 68%` or dew-point margin `≤ 3.5 °C`), or **Condensation / mould risk** (`high`: wall RH `≥ 80%`, margin `≤ 1.5 °C`, or room RH `≥ 70%`).
+
+---
+
+## 9. UK Gas Cost, Savings & Boiler Fault Watchdog (`src/energy.mjs`, `src/automation.mjs`)
+
+- **Estimated Energy & Spend:** Multiplies inferred boiler firing hours by the configured average modulated boiler output (`energy.boilerOutputKw`, default `5.5 kW` for a modulated condensing combi in a ~60 m² flat) and prices it at either a fixed `p/kWh` rate or the live **Octopus Energy UK Tracker** unit rate (`api.octopus.energy`, refreshed every 6 hours for the configured UK GSP region).
+- **Condensing & Automation Savings:** Compares actual estimated `kWh` against an 83% non-condensing 70 °C baseline to estimate condensing savings, and estimates avoided fuel during logged `away` (`25%` equivalent duty) and `open_window` (`70%` equivalent duty) intervals.
+- **Boiler Fault Watchdog:** Whenever a room actively calls for heat (`target - indoor >= 0.8 °C` in `heat` mode with no Open Window pause), the engine monitors temperature rise. If elapsed time reaches `watchdog.heatingCheckMinutes` (default `45 min`) with less than `0.15 °C` rise, a critical fault alert is raised in the UI and sent via configured push channels, clearing automatically once heating recovers.

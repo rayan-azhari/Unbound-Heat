@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0
+- Added Boiler Fault Watchdog (alerts when calling for heat for 45+ minutes with negligible temperature rise), Thermostat Offline Watchdog, and Matter battery health monitoring (`0/47/14`).
+- Added Dew-Point Condensation & Mould Risk Monitor using Magnus-Tetens saturation vapour pressure and UK cold-wall `fRsi` surface temperature physics.
+- Added zero-dependency Push Notifications supporting `ntfy.sh`, Telegram Bot API, and Discord / generic JSON webhooks with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app Send Test Alert button.
+- Added UK Gas Cost & Savings Estimator supporting fixed `p/kWh` tariffs and live Octopus Energy UK Tracker gas unit rates, showing 24h and 7d estimated spend, `kWh` used, condensing efficiency savings, and Away / Open-Window automation savings.
+- Added `docs/ROADMAP.md` capturing planned future enhancements.
+
 ## 2.0.1
 - Fixed missing `PUT /api/config` endpoint for saving schedules and settings.
 - Added same-origin CSRF protection, optional `api_token` Bearer auth, `X-Confirm-Unpair` guard, prototype pollution guard in `deepMerge`, strict IPv4 validation in presence probing, and strict static path containment.

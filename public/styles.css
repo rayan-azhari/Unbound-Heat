@@ -162,6 +162,37 @@ html, body {
 }
 .pill-home { background: var(--green-soft); color: var(--green); }
 .pill-away { background: var(--blue-soft); color: var(--blue); }
+.pill-warn { background: rgba(251, 191, 36, 0.16); color: var(--amber); }
+.pill-danger { background: rgba(248, 113, 113, 0.16); color: var(--red); }
+
+.alert-card {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: radial-gradient(circle at 50% 0%, rgba(248, 113, 113, 0.16), var(--surface) 75%);
+}
+.badge-danger {
+  background: rgba(248, 113, 113, 0.18);
+  color: var(--red);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+.watchdog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.watchdog-item {
+  background: var(--surface-2);
+  border-left: 3px solid var(--red);
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.watchdog-item.warn { border-left-color: var(--amber); }
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px 12px;
+}
 
 .content {
   padding: 14px 14px 26px;
@@ -628,6 +659,8 @@ canvas { width: 100%; display: block; }
 .act-item.cat-window { border-left-color: var(--blue); }
 .act-item.cat-action { border-left-color: var(--accent); }
 .act-item.cat-error { border-left-color: var(--red); }
+.act-item.cat-alert { border-left-color: var(--red); }
+.act-item.cat-notify { border-left-color: var(--blue); }
 
 .act-top { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 2px; gap: 8px; }
 .act-time { color: var(--muted); font-size: 11px; font-weight: 400; flex-shrink: 0; }
@@ -693,7 +726,7 @@ label {
   color: var(--muted);
 }
 
-input[type="text"], input[type="number"], input[type="time"] {
+input[type="text"], input[type="number"], input[type="time"], input[type="url"], input[type="password"], select {
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);

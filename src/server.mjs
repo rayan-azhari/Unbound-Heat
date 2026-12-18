@@ -8,6 +8,8 @@ import { ThermostatDB } from "./db.mjs";
 import { MatterThermostatClient } from "./matter-client.mjs";
 import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
+import { NotificationService } from "./notifications.mjs";
+import { EnergyCostService } from "./energy.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -89,7 +91,8 @@ function finiteNumberOrNull(v) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-export function createAppServer({ db, matter, weather, presence, engine, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
+export function createAppServer({ db, matter, weather, presence, engine, notifications = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
+  const notifService = notifications || engine.notifications || null;
   const resolvedPublicDir = path.resolve(publicDir);
   const sseClients = new Set();
   let broadcastTimer = null;
@@ -239,7 +242,27 @@ export function createAppServer({ db, matter, weather, presence, engine, publicD
         const sinceMs = Date.now() - hours * 3600 * 1000;
         const readings = db.getReadingsSince(sinceMs, 500, nodeId);
         const summary = db.getDailySummary(sinceMs, nodeId);
-        return sendJson(res, 200, { hours, nodeId, summary, readings });
+        const energy = typeof engine.getEnergySummary === "function"
+          ? engine.getEnergySummary(hours, nodeId, { readings, summary })
+          : null;
+        return sendJson(res, 200, { hours, nodeId, summary, energy, readings });
+      }
+
+      if (req.method === "POST" && pathname === "/api/notifications/test") {
+        if (!notifService) {
+          return sendJson(res, 500, { error: "Notification service not initialised" });
+        }
+        const result = await notifService.notify({
+          eventType: "test",
+          title: "Unbound Heat Test Alert",
+          message: "Push notifications are connected and ready for boiler watchdog, open-window, and air health alerts.",
+          severity: "info",
+          force: true,
+        });
+        if (result.skipped === "no_channels") {
+          return sendJson(res, 400, { error: "Enable and configure at least one notification channel (ntfy, Telegram, or Webhook) first." });
+        }
+        return sendJson(res, 200, { ok: result.sent, ...result });
       }
 
       if (req.method === "GET" && pathname === "/api/activity") {
@@ -416,17 +439,20 @@ if (isMain) {
 
   const weather = new WeatherService(getConfig);
   const presence = new PresenceService(getConfig);
-  engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+  const notifications = new NotificationService(getConfig, db);
+  const energy = new EnergyCostService(getConfig);
+  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy });
 
   matter.on("log", (m) => console.log(`[matter] ${m}`));
   matter.on("error_log", (m) => console.error(`[matter] ${m}`));
   weather.on("error_log", (m) => console.error(`[weather] ${m}`));
 
-  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, apiToken: API_TOKEN });
+  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, apiToken: API_TOKEN });
 
   matter.start();
   weather.start();
   presence.start();
+  energy.start();
   engine.start();
 
   server.listen(PORT, HOST, () => {
@@ -436,6 +462,7 @@ if (isMain) {
   function shutdown() {
     console.log("[unbound-heat] Shutting down...");
     engine.stop();
+    energy.stop();
     presence.stop();
     weather.stop();
     matter.stop();

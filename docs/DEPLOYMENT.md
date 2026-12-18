@@ -95,7 +95,24 @@ Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are inc
 
 ---
 
-## 5. Migrating to a Raspberry Pi / Always-On Box (Zero Re-Pairing)
+## 5. Push Notifications & UK Gas Tariff Setup
+
+Open the **Settings** tab in the PWA:
+
+1. **Gas Tariff & Boiler Watchdog:**
+   - Choose **Fixed p/kWh** (and enter your supplier's gas unit rate) or **Octopus Tracker (UK)** (with your UK GSP region letter, e.g. `C` for London) to pull live daily gas rates automatically.
+   - Adjust **Modulated Output (kW)** to match your boiler's typical space-heating modulation (`4.5–6.5 kW` is typical for a 1 to 2 bedroom flat; `8–12 kW` for a larger house).
+   - Set **Fault Watchdog (min)** (default `45`) and **Offline Alert (min)** (default `15`).
+2. **Push Notifications (Zero Dependencies):**
+   - Enable **Push Notifications** and configure any combination of:
+     - **ntfy.sh:** Install the free ntfy app on iOS/Android, pick a private topic name, and enter `https://ntfy.sh/<your-private-topic>` (plus optional Bearer token for self-hosted/protected servers).
+     - **Telegram Bot:** Create a bot via `@BotFather`, enter the Bot Token and your numeric Chat ID.
+     - **Discord / Generic Webhook:** Paste a Discord webhook URL (auto-formatted) or any JSON webhook endpoint.
+   - Select your preferred alert categories (Boiler fault, Open window, Condensation risk, Offline / Battery, Home / Away, Sunday evening Weekly digest) and tap **Send Test Alert** to verify delivery immediately.
+
+---
+
+## 6. Migrating to a Raspberry Pi / Always-On Box (Zero Re-Pairing)
 
 Because all Matter fabric keys live in `matter-data/` and all settings, schedules, telemetry, and learned thermal samples live in `data/thermostat.db`:
 

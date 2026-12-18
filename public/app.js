@@ -286,6 +286,77 @@ function renderRoomsEditor(s) {
   });
 }
 
+function renderWatchdogBanner(s) {
+  const banner = $("watchdogBanner");
+  const list = $("watchdogList");
+  if (!banner || !list) return;
+  const wd = s.watchdog;
+  if (!wd?.hasActiveAlert) {
+    banner.classList.add("hidden");
+    return;
+  }
+
+  const items = [];
+  for (const f of wd.boilerFaults || []) {
+    items.push(
+      `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${f.elapsedMinutes}m (${f.currentTempC?.toFixed(1) ?? "--"}°C toward ${f.targetC?.toFixed(1) ?? "--"}°C) with ${f.riseC >= 0 ? "+" : ""}${f.riseC.toFixed(2)}°C change. Check boiler pressure or pilot.</div>`
+    );
+  }
+  for (const n of wd.offlineNodes || []) {
+    items.push(
+      `<div class="watchdog-item warn"><strong>Thermostat Offline (${escapeHtml(n.roomName)}):</strong> Unreachable over Matter/Thread for ${n.offlineMinutes}m.</div>`
+    );
+  }
+  for (const b of wd.lowBatteryNodes || []) {
+    items.push(
+      `<div class="watchdog-item warn"><strong>Low Battery (${escapeHtml(b.roomName)}):</strong> Matter reports ${escapeHtml(b.batteryLevel)} battery level.</div>`
+    );
+  }
+
+  list.innerHTML = items.join("");
+  banner.classList.remove("hidden");
+}
+
+function renderAirHealth(air) {
+  const badge = $("airRiskBadge");
+  if (!badge) return;
+  if (!air) {
+    badge.textContent = "Waiting...";
+    badge.className = "pill pill-away";
+    return;
+  }
+  badge.textContent = air.riskLabel;
+  badge.className = `pill ${air.riskLevel === "high" ? "pill-danger" : air.riskLevel === "moderate" ? "pill-warn" : "pill-home"}`;
+  $("airDewPoint").textContent = `${air.dewPointC.toFixed(1)}°C`;
+  $("airMargin").textContent = `Margin +${air.marginToDewC.toFixed(1)}°`;
+  $("airWallTemp").textContent = `${air.estWallTempC.toFixed(1)}°C`;
+  $("airWallRh").textContent = `${air.wallRhPct}%`;
+  $("airAdviceStrip").textContent = air.advice;
+}
+
+function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
+  if (!energy) return;
+  const cur = energy.currency || "£";
+  if ($("energyTariffBadge")) {
+    $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}`;
+  }
+  if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Est. Cost`;
+  if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${energy.estCost.toFixed(2)}`;
+  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${energy.estKwh.toFixed(1)} kWh (${energy.boilerOutputKw} kW)`;
+  if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${energy.condensingSavedGbp.toFixed(2)}`;
+  if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${energy.totalSavedGbp.toFixed(2)}`;
+  if ($("kpiAutoSaved")) {
+    $("kpiAutoSaved").textContent = energy.automationSavedGbp > 0
+      ? `incl. ${cur}${energy.automationSavedGbp.toFixed(2)} Auto`
+      : "Condensing + Auto";
+  }
+  if ($("energyWeekStrip") && energy7d) {
+    const c7 = energy7d.currency || cur;
+    $("energyWeekStrip").textContent =
+      `7-day rolling estimate: ${c7}${energy7d.estCost.toFixed(2)} (${energy7d.estKwh.toFixed(1)} kWh) · Est. saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}`;
+  }
+}
+
 // --- Render Live Status ---
 function renderStatus(s) {
   state = s;
@@ -297,8 +368,9 @@ function renderStatus(s) {
   const loc = s.config?.location || {};
   const fp = s.config?.flatProfile || {};
 
-  // First-run pairing wizard visibility
+  // First-run pairing wizard & watchdog visibility
   $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
+  renderWatchdogBanner(s);
   renderRoomTabs(s);
 
   // Header & Connection
@@ -383,6 +455,16 @@ function renderStatus(s) {
       $("humAvgLabel").textContent = `Avg ${s.summary24h.avgHumidityPct}%`;
     }
   }
+  if (s.energy24h) {
+    const cur = s.energy24h.currency || "£";
+    if ($("heroCostSub")) {
+      $("heroCostSub").textContent = `Est. ${cur}${s.energy24h.estCost.toFixed(2)} · ${s.energy24h.estKwh.toFixed(1)} kWh`;
+    }
+    if (historyHours === 24) {
+      renderEnergyCard(s.energy24h, s.energy7d, "24h");
+    }
+  }
+  renderAirHealth(activeRoom.airHealth || s.airHealth);
 
   // Boost meta
   $("boostMeta").textContent = activeRoom.boost ? `Active: ${activeRoom.boost.label}` : "Timed warm-up";
@@ -631,6 +713,10 @@ async function loadHistory() {
     lastReadings = data.readings || [];
     drawTempChart(lastReadings);
     drawHumidityChart(lastReadings);
+    if (data.energy) {
+      const lbl = historyHours === 168 ? "7d" : `${historyHours}h`;
+      renderEnergyCard(data.energy, state?.energy7d, lbl);
+    }
   } catch {}
 }
 
@@ -918,6 +1004,34 @@ function populateForms() {
   $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
   $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
 
+  const wd = editConfig.watchdog || {};
+  $("cfgWatchdogEnabled").checked = wd.enabled !== false;
+  $("cfgWdHeatMin").value = wd.heatingCheckMinutes ?? 45;
+  $("cfgWdOffMin").value = wd.offlineAlertMinutes ?? 15;
+
+  const en = editConfig.energy || {};
+  $("cfgTariffMode").value = en.tariffMode || "fixed";
+  $("cfgUnitRate").value = en.unitRatePence ?? 6.24;
+  $("cfgBoilerKw").value = en.boilerOutputKw ?? 5.5;
+  $("cfgOctopusRegion").value = en.octopusRegion || "C";
+
+  const nf = editConfig.notifications || {};
+  $("cfgNotifEnabled").checked = Boolean(nf.enabled);
+  $("cfgNtfyEnabled").checked = Boolean(nf.ntfy?.enabled);
+  $("cfgNtfyUrl").value = nf.ntfy?.topicUrl || "";
+  $("cfgNtfyToken").value = nf.ntfy?.token || "";
+  $("cfgTgEnabled").checked = Boolean(nf.telegram?.enabled);
+  $("cfgTgToken").value = nf.telegram?.botToken || "";
+  $("cfgTgChat").value = nf.telegram?.chatId || "";
+  $("cfgWhEnabled").checked = Boolean(nf.webhook?.enabled);
+  $("cfgWhUrl").value = nf.webhook?.url || "";
+  $("cfgEvtBoiler").checked = nf.events?.boilerFault !== false;
+  $("cfgEvtWindow").checked = nf.events?.openWindow !== false;
+  $("cfgEvtMould").checked = nf.events?.condensationRisk !== false;
+  $("cfgEvtOffline").checked = nf.events?.thermostatOffline !== false;
+  $("cfgEvtPresence").checked = Boolean(nf.events?.awayHome);
+  $("cfgEvtDigest").checked = nf.events?.weeklyDigest !== false;
+
   renderScheduleEditor();
   renderPhonesEditor();
 }
@@ -1094,7 +1208,7 @@ $("btnScanLan").addEventListener("click", async () => {
   }
 });
 
-$("btnSaveSettings").addEventListener("click", async () => {
+function collectSettingsIntoEditConfig() {
   editConfig.presence.enabled = $("cfgPresenceEnabled").checked;
   editConfig.presence.awayGraceMinutes = numOr("cfgGraceMin", editConfig.presence.awayGraceMinutes);
   editConfig.location.city = $("cfgCity").value.trim() || editConfig.location.city;
@@ -1113,18 +1227,84 @@ $("btnSaveSettings").addEventListener("click", async () => {
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
   editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
 
+  editConfig.watchdog = {
+    ...(editConfig.watchdog || {}),
+    enabled: $("cfgWatchdogEnabled").checked,
+    heatingCheckMinutes: numOr("cfgWdHeatMin", editConfig.watchdog?.heatingCheckMinutes ?? 45),
+    offlineAlertMinutes: numOr("cfgWdOffMin", editConfig.watchdog?.offlineAlertMinutes ?? 15),
+  };
+
+  editConfig.energy = {
+    ...(editConfig.energy || {}),
+    tariffMode: $("cfgTariffMode").value === "octopus" ? "octopus" : "fixed",
+    unitRatePence: numOr("cfgUnitRate", editConfig.energy?.unitRatePence ?? 6.24),
+    boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
+    octopusRegion: ($("cfgOctopusRegion").value.trim().toUpperCase() || "C"),
+  };
+
+  editConfig.notifications = {
+    enabled: $("cfgNotifEnabled").checked,
+    ntfy: {
+      enabled: $("cfgNtfyEnabled").checked,
+      topicUrl: $("cfgNtfyUrl").value.trim(),
+      token: $("cfgNtfyToken").value.trim(),
+    },
+    telegram: {
+      enabled: $("cfgTgEnabled").checked,
+      botToken: $("cfgTgToken").value.trim(),
+      chatId: $("cfgTgChat").value.trim(),
+    },
+    webhook: {
+      enabled: $("cfgWhEnabled").checked,
+      url: $("cfgWhUrl").value.trim(),
+    },
+    events: {
+      boilerFault: $("cfgEvtBoiler").checked,
+      openWindow: $("cfgEvtWindow").checked,
+      condensationRisk: $("cfgEvtMould").checked,
+      thermostatOffline: $("cfgEvtOffline").checked,
+      awayHome: $("cfgEvtPresence").checked,
+      weeklyDigest: $("cfgEvtDigest").checked,
+    },
+  };
+}
+
+async function persistAllSettings({ silent = false } = {}) {
+  collectSettingsIntoEditConfig();
+  const res = await api("PUT", "/api/config", {
+    location: editConfig.location,
+    presence: editConfig.presence,
+    openWindow: editConfig.openWindow,
+    mode: editConfig.mode,
+    flatProfile: editConfig.flatProfile,
+    watchdog: editConfig.watchdog,
+    energy: editConfig.energy,
+    notifications: editConfig.notifications,
+  });
+  editConfig = structuredClone(res.config);
+  renderStatus(res.status);
+  if (!silent) showToast("All settings saved");
+  return res;
+}
+
+$("btnSaveSettings").addEventListener("click", async () => {
   try {
-    const res = await api("PUT", "/api/config", {
-      location: editConfig.location,
-      presence: editConfig.presence,
-      openWindow: editConfig.openWindow,
-      mode: editConfig.mode,
-      flatProfile: editConfig.flatProfile,
-    });
-    editConfig = structuredClone(res.config);
-    renderStatus(res.status);
-    showToast("All settings saved");
+    await persistAllSettings();
   } catch (e) { showToast(e.message); }
+});
+
+$("btnTestNotif")?.addEventListener("click", async () => {
+  const btn = $("btnTestNotif");
+  btn.disabled = true;
+  try {
+    await persistAllSettings({ silent: true });
+    const res = await api("POST", "/api/notifications/test", {});
+    showToast(res.sent ? "Test alert delivered!" : "Alert failed: check channel credentials");
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 // --- Tabs Navigation ---

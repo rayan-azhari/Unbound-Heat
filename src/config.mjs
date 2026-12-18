@@ -99,6 +99,35 @@ export const DEFAULT_CONFIG = {
     pauseMinutes: 20,             // Pause heating for 20 min (or until temp starts rising)
     minResumeRiseC: 0.15,         // Early resume if temp climbs back by >= 0.15°C after 5 min
   },
+  watchdog: {
+    enabled: true,
+    heatingCheckMinutes: 45,      // Alert if calling for heat >= 45m with < 0.15°C rise
+    minExpectedRiseC: 0.15,
+    offlineAlertMinutes: 15,      // Alert if thermostat stays unavailable on Thread >= 15m
+  },
+  energy: {
+    tariffMode: "fixed",          // "fixed" | "octopus"
+    unitRatePence: 6.24,          // UK gas unit rate (p/kWh)
+    standingChargePence: 31.6,    // Daily gas standing charge (p/day, informational)
+    boilerOutputKw: 5.5,          // Estimated average modulated boiler output while firing (kW)
+    currencySymbol: "£",
+    octopusRegion: "C",           // UK GSP region (C = London)
+    octopusProduct: "SILVER-24-12-31",
+  },
+  notifications: {
+    enabled: false,
+    ntfy: { enabled: false, topicUrl: "", token: "" },
+    telegram: { enabled: false, botToken: "", chatId: "" },
+    webhook: { enabled: false, url: "" },
+    events: {
+      boilerFault: true,
+      openWindow: true,
+      awayHome: false,
+      condensationRisk: true,
+      thermostatOffline: true,
+      weeklyDigest: true,
+    },
+  },
   matter: {
     wsUrl: process.env.MATTER_WS_URL || "ws://127.0.0.1:5580/ws",
     nodeId: Number(process.env.MATTER_NODE_ID || 1),

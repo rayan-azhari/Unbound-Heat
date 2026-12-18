@@ -70,6 +70,15 @@
           <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
         </div>
 
+        <!-- Active Watchdog Alerts (hidden unless a boiler fault, offline thermostat, or low battery is active) -->
+        <div class="card alert-card hidden" id="watchdogBanner" role="alert">
+          <div class="card-head">
+            <span>System Watchdog Alert</span>
+            <span class="badge-chip badge-danger" id="watchdogBadge">ACTION NEEDED</span>
+          </div>
+          <div id="watchdogList" class="watchdog-list"></div>
+        </div>
+
         <!-- Multi-Room Switcher (shown automatically when 2+ thermostats/TRVs are paired) -->
         <div class="room-strip hidden" id="roomTabs"></div>
 
@@ -150,7 +159,7 @@
           <div class="score-tile">
             <div class="score-label">24h Heating</div>
             <div class="score-val accent-amber" id="heroRuntime">0m</div>
-            <div class="score-sub">Est. boiler</div>
+            <div class="score-sub" id="heroCostSub">Est. £0.00</div>
           </div>
         </div>
 
@@ -212,6 +221,32 @@
           <div class="info-strip" id="boilerStrip">Boiler flow advisor: -</div>
         </div>
 
+        <!-- Air Health & Dew-Point Condensation Monitor -->
+        <div class="card">
+          <div class="card-head">
+            <span>Air Health &amp; Condensation Risk</span>
+            <span class="pill pill-home" id="airRiskBadge">Healthy air</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Dew Point</div>
+              <div class="metric-val" id="airDewPoint">--°C</div>
+              <div class="metric-sub" id="airMargin">Margin --°</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Cold Wall Est.</div>
+              <div class="metric-val accent-blue" id="airWallTemp">--°C</div>
+              <div class="metric-sub">North / external</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Wall Surface RH</div>
+              <div class="metric-val" id="airWallRh">--%</div>
+              <div class="metric-sub">Mould &gt;80%</div>
+            </div>
+          </div>
+          <div class="info-strip" id="airAdviceStrip">Calculating indoor moisture margin...</div>
+        </div>
+
         <!-- Presence Card -->
         <div class="card">
           <div class="card-head">
@@ -256,6 +291,31 @@
             <span class="muted" id="humAvgLabel">Avg --%</span>
           </div>
           <canvas id="humChart" height="110"></canvas>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Estimated Gas Cost &amp; Savings</span>
+            <span class="muted" id="energyTariffBadge">Fixed tariff</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label" id="energyRangeLabel">24h Est. Cost</div>
+              <div class="metric-val accent-amber" id="kpiEstCost">£0.00</div>
+              <div class="metric-sub" id="kpiEstKwh">0.0 kWh</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Condensing Saved</div>
+              <div class="metric-val accent-green" id="kpiCondSaved">£0.00</div>
+              <div class="metric-sub">vs 70°C flow</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Total Saved</div>
+              <div class="metric-val accent-green" id="kpiTotalSaved">£0.00</div>
+              <div class="metric-sub" id="kpiAutoSaved">Away + Window</div>
+            </div>
+          </div>
+          <div class="info-strip" id="energyWeekStrip">7-day estimate: calculating...</div>
         </div>
 
         <div class="card">
@@ -425,7 +485,77 @@
             <label>Max Pre-Heat (min)<input type="number" min="15" max="150" id="cfgMaxPreheat" /></label>
             <label>Solar Trim (°C)<input type="number" step="0.5" min="0.5" max="2" id="cfgSolarTrim" /></label>
           </div>
-          <button class="btn-primary full" id="btnSaveSettings">Save All Settings</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Gas Tariff &amp; Boiler Watchdog</span>
+            <label class="inline-switch">
+              <input type="checkbox" id="cfgWatchdogEnabled" />
+              <span>Watchdog</span>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label>Tariff Mode
+              <select id="cfgTariffMode">
+                <option value="fixed">Fixed p/kWh</option>
+                <option value="octopus">Octopus Tracker (UK)</option>
+              </select>
+            </label>
+            <label>Gas Rate (p/kWh)<input type="number" step="0.01" min="1" max="50" id="cfgUnitRate" /></label>
+            <label>Modulated Output (kW)<input type="number" step="0.5" min="2" max="30" id="cfgBoilerKw" /></label>
+            <label>Octopus Region (A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
+            <label>Fault Watchdog (min)<input type="number" min="15" max="180" id="cfgWdHeatMin" /></label>
+            <label>Offline Alert (min)<input type="number" min="5" max="120" id="cfgWdOffMin" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Push Notifications</span>
+            <label class="inline-switch">
+              <input type="checkbox" id="cfgNotifEnabled" />
+              <span>Enabled</span>
+            </label>
+          </div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>ntfy.sh (iOS / Android / Desktop)</span>
+              <input type="checkbox" id="cfgNtfyEnabled" />
+            </label>
+            <div class="form-grid">
+              <label>ntfy Topic URL<input type="url" id="cfgNtfyUrl" placeholder="https://ntfy.sh/your-topic" /></label>
+              <label>Access Token (optional)<input type="password" id="cfgNtfyToken" placeholder="tk_..." /></label>
+            </div>
+            <label class="toggle-row">
+              <span>Telegram Bot</span>
+              <input type="checkbox" id="cfgTgEnabled" />
+            </label>
+            <div class="form-grid">
+              <label>Bot Token<input type="password" id="cfgTgToken" placeholder="123456:ABC..." /></label>
+              <label>Chat ID<input type="text" id="cfgTgChat" placeholder="e.g. 987654321" /></label>
+            </div>
+            <label class="toggle-row">
+              <span>Discord / Generic Webhook</span>
+              <input type="checkbox" id="cfgWhEnabled" />
+            </label>
+            <div class="form-grid single">
+              <label>Webhook URL<input type="url" id="cfgWhUrl" placeholder="https://discord.com/api/webhooks/..." /></label>
+            </div>
+          </div>
+          <div class="muted" style="margin: 10px 0 6px;">Alert events:</div>
+          <div class="check-grid">
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtBoiler" /><span>Boiler fault</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtWindow" /><span>Open window</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtMould" /><span>Condensation risk</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtOffline" /><span>Offline / Battery</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtPresence" /><span>Home / Away</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtDigest" /><span>Weekly digest</span></label>
+          </div>
+          <div class="btn-row" style="margin-top: 12px;">
+            <button class="btn-secondary" id="btnTestNotif">Send Test Alert</button>
+            <button class="btn-primary" id="btnSaveSettings">Save All Settings</button>
+          </div>
         </div>
 
         <div class="card">

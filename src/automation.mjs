@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { deepMerge } from "./config.mjs";
+import { computeAirHealth, EnergyCostService } from "./energy.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -54,14 +55,16 @@ function parseHHMM(str) {
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
-  constructor({ db, matter, weather, presence }) {
+  constructor({ db, matter, weather, presence, notifications = null, energy = null }) {
     super();
     this.db = db;
     this.matter = matter;
     this.weather = weather;
     this.presence = presence;
+    this.notifications = notifications;
 
     this.config = this.db.getConfig();
+    this.energy = energy || new EnergyCostService(() => this.config);
     this.timer = null;
     this.logTimer = null;
 
@@ -69,6 +72,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const savedRuntime = this.db.getRuntimeState();
     const now = Date.now();
     this.roomOverrides = {};
+    this.lastDigestWeek = savedRuntime.lastDigestWeek || null;
 
     if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
       for (const [idStr, ov] of Object.entries(savedRuntime.rooms)) {
@@ -90,9 +94,11 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.evalChain = Promise.resolve();
 
-    // Per-room rolling temperature buffers & decisions
+    // Per-room rolling temperature buffers, decisions & watchdog trackers
     this.tempBuffers = new Map();
     this.roomDecisions = new Map();
+    this.heatingWatch = new Map();
+    this.offlineSince = new Map();
     this.thermalTracker = null;
 
     this.lastDecision = {
@@ -169,6 +175,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       manualHold: primary.manualHold,
       openWindow: primary.openWindow,
       rooms: this.roomOverrides,
+      lastDigestWeek: this.lastDigestWeek,
     });
   }
 
@@ -229,13 +236,18 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     this.presence.on("changed", (pState) => {
-      this.db.logEvent(
-        "presence",
-        pState.isHome ? "Presence: Home" : "Presence: Away",
-        pState.isHome
-          ? "Phone detected on Wi-Fi: resuming home heating"
-          : `All tracked phones left Wi-Fi: dropping to ${this.config.temperatures.awayC}°C`
-      );
+      const detail = pState.isHome
+        ? "Phone detected on Wi-Fi: resuming home heating"
+        : `All tracked phones left Wi-Fi: dropping to ${this.config.temperatures.awayC}°C`;
+      this.db.logEvent("presence", pState.isHome ? "Presence: Home" : "Presence: Away", detail);
+      this.notifications?.notify({
+        eventType: "awayHome",
+        title: pState.isHome ? "Presence: Home" : "Presence: Auto-Away",
+        message: detail,
+        severity: "info",
+        dedupeKey: `presence:${pState.isHome ? "home" : "away"}`,
+        cooldownMinutes: 10,
+      });
       if (!pState.isHome) {
         let cleared = false;
         for (const ov of Object.values(this.roomOverrides)) {
@@ -282,6 +294,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.db.logEvent("config", "Settings updated", "Configuration saved from dashboard");
     this.weather.refresh();
     this.presence.poll();
+    this.energy?.refreshTariff?.();
     this.evaluateAndApply("config_update");
     return this.config;
   }
@@ -333,6 +346,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     delete this.roomOverrides[String(id)];
     this.tempBuffers.delete(id);
     this.roomDecisions.delete(id);
+    this.heatingWatch.delete(id);
+    this.offlineSince.delete(id);
     this.persistRuntime();
     this.db.logEvent("config", `Unpaired Matter node ${id}`, "Removed from local Matter fabric");
     this.emit("update");
@@ -520,6 +535,14 @@ export class HeatingAutomationEngine extends EventEmitter {
         `${room.name}: Open window detected (-${dropC.toFixed(2)}°C in ${Math.max(1, Math.round(dtMin))}m)`,
         `Pausing heating for ${pauseMin} minutes`
       );
+      this.notifications?.notify({
+        eventType: "openWindow",
+        title: `${room.name}: Open window detected`,
+        message: `Temperature dropped -${dropC.toFixed(2)}°C in ${Math.max(1, Math.round(dtMin))}m. Heating paused for ${pauseMin} minutes.`,
+        severity: "warning",
+        dedupeKey: `open_window:${id}`,
+        cooldownMinutes: 15,
+      });
       this.evaluateAndApply("open_window_detected");
     }
   }
@@ -921,6 +944,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
 
+      this.evaluateWatchdogs();
       this.emit("update");
       return primaryDecision || this.lastDecision;
     };
@@ -928,6 +952,244 @@ export class HeatingAutomationEngine extends EventEmitter {
     const next = this.evalChain.then(run, run);
     this.evalChain = next.catch(() => {});
     return next;
+  }
+
+  // --- Boiler Fault Watchdog, Offline/Battery Monitor, Air Health & Weekly Digest ---
+
+  evaluateWatchdogs(now = Date.now()) {
+    const wdCfg = this.config.watchdog || {};
+    const wdEnabled = wdCfg.enabled !== false;
+    const checkMin = Math.max(10, Number(wdCfg.heatingCheckMinutes ?? 45));
+    const minRiseC = Math.max(0.05, Number(wdCfg.minExpectedRiseC ?? 0.15));
+    const offlineMin = Math.max(5, Number(wdCfg.offlineAlertMinutes ?? 15));
+
+    const wData = this.weather.getData();
+    const outdoorC = wData?.current?.tempC ?? null;
+    const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
+
+    const matterNodes = typeof this.matter.getAllNodes === "function"
+      ? this.matter.getAllNodes()
+      : [{ ...this.getRoomState(this.getPrimaryNodeId()), nodeId: this.getPrimaryNodeId() }];
+
+    if (wdEnabled) {
+      for (const mState of matterNodes) {
+        const id = mState.nodeId;
+        const room = this.getRoomConfig(id);
+        const ov = this.getRoomOverrides(id);
+
+        // 1. Thermostat offline watchdog
+        if (!mState.available) {
+          if (!this.offlineSince.has(id)) {
+            this.offlineSince.set(id, { sinceTs: now, alerted: false });
+          } else {
+            const entry = this.offlineSince.get(id);
+            const downMin = (now - entry.sinceTs) / 60000;
+            if (!entry.alerted && downMin >= offlineMin) {
+              entry.alerted = true;
+              const msg = `${room.name} has been unreachable over Matter/Thread for ${Math.round(downMin)} minutes.`;
+              this.db.logEvent("alert", `${room.name}: Thermostat offline`, msg);
+              this.notifications?.notify({
+                eventType: "thermostatOffline",
+                title: `Thermostat Offline (${room.name})`,
+                message: msg,
+                severity: "warning",
+                dedupeKey: `offline:${id}`,
+                cooldownMinutes: 180,
+              });
+            }
+          }
+          // Do not false-trigger boiler fault while sensor is unreachable
+          this.heatingWatch.delete(id);
+          continue;
+        } else if (this.offlineSince.has(id)) {
+          const prev = this.offlineSince.get(id);
+          this.offlineSince.delete(id);
+          if (prev.alerted) {
+            this.db.logEvent("alert", `${room.name}: Thermostat back online`, "Matter/Thread connectivity restored.");
+            this.notifications?.notify({
+              eventType: "thermostatOffline",
+              title: `Thermostat Restored (${room.name})`,
+              message: `${room.name} is back online over Matter/Thread.`,
+              severity: "info",
+              dedupeKey: `online:${id}`,
+              cooldownMinutes: 30,
+            });
+          }
+        }
+
+        // 2. Low battery alert (Matter attribute 0/47/14)
+        if (mState.batteryLevel === "warning" || mState.batteryLevel === "critical") {
+          const sev = mState.batteryLevel === "critical" ? "critical" : "warning";
+          this.notifications?.notify({
+            eventType: "thermostatOffline",
+            title: `Low Thermostat Battery (${room.name})`,
+            message: `${room.name} battery status is ${mState.batteryLevel}. Replace batteries soon to avoid losing heating control.`,
+            severity: sev,
+            dedupeKey: `battery:${id}:${mState.batteryLevel}`,
+            cooldownMinutes: 720,
+          });
+        }
+
+        // 3. Boiler Fault Watchdog
+        const callingForHeat =
+          mState.mode === "heat" &&
+          mState.temperatureC != null &&
+          mState.targetC != null &&
+          mState.targetC - mState.temperatureC >= 0.8 &&
+          !ov.openWindow;
+
+        if (!callingForHeat) {
+          const prev = this.heatingWatch.get(id);
+          if (prev?.faultActive) {
+            this.db.logEvent("alert", `${room.name}: Boiler watchdog cleared`, "Heating demand ended or target reached.");
+          }
+          this.heatingWatch.delete(id);
+        } else {
+          const existing = this.heatingWatch.get(id);
+          if (!existing) {
+            this.heatingWatch.set(id, {
+              startTs: now,
+              startTempC: mState.temperatureC,
+              faultActive: false,
+              alertedAt: null,
+            });
+          } else {
+            const riseC = Number((mState.temperatureC - existing.startTempC).toFixed(2));
+            const elapsedMin = (now - existing.startTs) / 60000;
+            if (riseC >= minRiseC) {
+              if (existing.faultActive) {
+                this.db.logEvent("alert", `${room.name}: Boiler heating recovered`, `Room temperature rose +${riseC.toFixed(2)}°C.`);
+              }
+              this.heatingWatch.set(id, {
+                startTs: now,
+                startTempC: mState.temperatureC,
+                faultActive: false,
+                alertedAt: null,
+              });
+            } else if (elapsedMin >= checkMin && !existing.faultActive) {
+              existing.faultActive = true;
+              existing.alertedAt = now;
+              const msg = `Calling for heat (${mState.temperatureC.toFixed(1)}°C toward ${mState.targetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
+              this.db.logEvent("alert", `${room.name}: Boiler fault suspected`, msg);
+              this.notifications?.notify({
+                eventType: "boilerFault",
+                title: `Boiler Fault Watchdog (${room.name})`,
+                message: msg,
+                severity: "critical",
+                dedupeKey: `boiler_fault:${id}`,
+                cooldownMinutes: 120,
+              });
+            }
+          }
+        }
+      }
+    } else {
+      this.heatingWatch.clear();
+      this.offlineSince.clear();
+    }
+
+    // 4. Primary room Dew-Point / Condensation Risk notification
+    const primaryState = this.getRoomState(this.getPrimaryNodeId());
+    const airHealth = computeAirHealth({
+      indoorC: primaryState.temperatureC,
+      humidityPct: primaryState.humidityPct,
+      outdoorC,
+      isTopFloor,
+    });
+    if (airHealth?.riskLevel === "high") {
+      this.notifications?.notify({
+        eventType: "condensationRisk",
+        title: "High Condensation / Mould Risk",
+        message: `Indoor humidity ${Math.round(primaryState.humidityPct)}%, dew point ${airHealth.dewPointC}°C, cold wall ~${airHealth.estWallTempC}°C (${airHealth.wallRhPct}% surface RH). ${airHealth.advice}`,
+        severity: "warning",
+        dedupeKey: "condensation_risk",
+        cooldownMinutes: 360,
+      });
+    }
+
+    // 5. Sunday Evening Weekly Digest (19:00-20:59 local time, once per Sunday)
+    if (this.notifications && this.notifications.isEventEnabled("weeklyDigest")) {
+      const tz = this.config.location?.timezone || "Europe/London";
+      const local = getLocalNow(tz, new Date(now));
+      if (local.weekday === "Sun" && local.hour >= 19 && local.hour < 21 && this.lastDigestWeek !== local.dateStr) {
+        const energy7d = this.getEnergySummary(168, this.getPrimaryNodeId());
+        const sum7d = this.db.getDailySummary(now - 7 * 24 * 3600 * 1000, this.getPrimaryNodeId());
+        const hrs = (sum7d.heatingMinutes / 60).toFixed(1);
+        const cur = energy7d.currency;
+        const msg = `Last 7 days: ${hrs}h heating (~${energy7d.estKwh} kWh, est. ${cur}${energy7d.estCost.toFixed(2)}). Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortPct ?? "--"}%.`;
+        this.lastDigestWeek = local.dateStr;
+        this.persistRuntime();
+        this.notifications.notify({
+          eventType: "weeklyDigest",
+          title: "Unbound Heat Weekly Digest",
+          message: msg,
+          severity: "info",
+          dedupeKey: `weekly_digest:${local.dateStr}`,
+          cooldownMinutes: 1440,
+        });
+      }
+    }
+  }
+
+  getWatchdogStatus(now = Date.now()) {
+    const boilerFaults = [];
+    for (const [id, w] of this.heatingWatch.entries()) {
+      if (!w.faultActive) continue;
+      const room = this.getRoomConfig(id);
+      const st = this.getRoomState(id);
+      const riseC = st.temperatureC != null ? Number((st.temperatureC - w.startTempC).toFixed(2)) : 0;
+      boilerFaults.push({
+        nodeId: id,
+        roomName: room.name,
+        elapsedMinutes: Math.round((now - w.startTs) / 60000),
+        startTempC: w.startTempC,
+        currentTempC: st.temperatureC,
+        targetC: st.targetC,
+        riseC,
+        alertedAt: w.alertedAt,
+      });
+    }
+
+    const offlineNodes = [];
+    for (const [id, entry] of this.offlineSince.entries()) {
+      if (!entry.alerted) continue;
+      const room = this.getRoomConfig(id);
+      offlineNodes.push({
+        nodeId: id,
+        roomName: room.name,
+        offlineMinutes: Math.round((now - entry.sinceTs) / 60000),
+        sinceTs: entry.sinceTs,
+      });
+    }
+
+    const lowBatteryNodes = [];
+    const nodes = typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : [];
+    for (const n of nodes) {
+      if (n.batteryLevel === "warning" || n.batteryLevel === "critical") {
+        lowBatteryNodes.push({
+          nodeId: n.nodeId,
+          roomName: this.getRoomConfig(n.nodeId).name,
+          batteryLevel: n.batteryLevel,
+        });
+      }
+    }
+
+    return {
+      enabled: this.config.watchdog?.enabled !== false,
+      hasActiveAlert: boilerFaults.length > 0 || offlineNodes.length > 0 || lowBatteryNodes.length > 0,
+      boilerFaults,
+      offlineNodes,
+      lowBatteryNodes,
+    };
+  }
+
+  getEnergySummary(hours = 24, nodeId = null, precomputed = null) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const sinceMs = Date.now() - hours * 3600 * 1000;
+    const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id);
+    const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 1000, id);
+    const thermal = this.getEffectiveThermalRates();
+    return this.energy.computeEnergySummary({ summary, readings, thermal });
   }
 
   isHeatingInferred(mState, nodeId = null) {
@@ -972,12 +1234,25 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   getFullStatus() {
+    const now = Date.now();
     const primaryId = this.getPrimaryNodeId();
     const mState = this.getRoomState(primaryId);
     const wData = this.weather.getData();
     const pState = this.presence.getState();
-    const summary24h = this.db.getDailySummary(Date.now() - 24 * 60 * 60 * 1000);
+    const summary24h = this.db.getDailySummary(now - 24 * 60 * 60 * 1000, primaryId);
     const thermal = this.getEffectiveThermalRates();
+    const outdoorC = wData?.current?.tempC ?? null;
+    const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
+
+    const airHealth = computeAirHealth({
+      indoorC: mState.temperatureC,
+      humidityPct: mState.humidityPct,
+      outdoorC,
+      isTopFloor,
+    });
+    const watchdog = this.getWatchdogStatus(now);
+    const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
+    const energy7d = this.getEnergySummary(168, primaryId);
 
     const matterNodes = typeof this.matter.getAllNodes === "function"
       ? this.matter.getAllNodes()
@@ -996,6 +1271,12 @@ export class HeatingAutomationEngine extends EventEmitter {
           ...n,
           heatingInferred: this.isHeatingInferred(n, n.nodeId),
         },
+        airHealth: computeAirHealth({
+          indoorC: n.temperatureC,
+          humidityPct: n.humidityPct,
+          outdoorC,
+          isTopFloor,
+        }),
         decision: dec,
         boost: ov.boost,
         manualHold: ov.manualHold,
@@ -1004,7 +1285,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     return {
-      now: Date.now(),
+      now,
       needsSetup: matterNodes.length === 0,
       primaryNodeId: primaryId,
       thermostat: {
@@ -1019,6 +1300,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       presence: pState,
       weather: wData,
       thermal,
+      airHealth,
+      watchdog,
+      energy24h,
+      energy7d,
       summary24h,
       config: this.config,
     };
