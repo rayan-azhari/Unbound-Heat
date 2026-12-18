@@ -23,7 +23,7 @@ const WMO_CODES = {
 };
 
 function compassFromDeg(deg) {
-  if (deg == null) return "—";
+  if (deg == null) return "-";
   const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
   return dirs[Math.round(((deg % 360) / 45)) % 8];
 }

@@ -1,5 +1,5 @@
 /**
- * Unbound Heat — Default Configuration
+ * Unbound Heat: Default Configuration
  *
  * Privacy-safe defaults committed to source control.
  * Your live personal settings (exact postcode, phone IPs/MACs, custom schedules,

@@ -64,7 +64,7 @@ docker compose logs -f unbound-heat
 
 Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are included) to install a true standalone WebAPK that opens full-screen without a browser URL bar. Over plain `http://192.168.x.x`, Chrome falls back to creating a browser-tab shortcut.
 
-### Option A: Tailscale HTTPS (Recommended — Works at Home & Away)
+### Option A: Tailscale HTTPS (Recommended, Works at Home & Away)
 1. Enable **HTTPS Certificates** once in your Tailscale Admin Console (**DNS → Enable HTTPS**).
 2. On your Unbound Heat host, allow HTTPS on `tailscale0` (needed on Fedora/firewalld hosts where port `443` is closed by default) and publish port `8080` over trusted Let's Encrypt HTTPS:
    ```bash
@@ -72,7 +72,7 @@ Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are inc
    sudo firewall-cmd --permanent --zone=trusted --add-interface=tailscale0
    sudo firewall-cmd --reload
 
-   # Authorize non-root tailscale serve and publish port 8080 over HTTPS:
+   # Authorise non-root tailscale serve and publish port 8080 over HTTPS:
    sudo tailscale set --operator=$USER
    tailscale serve --bg 8080
    ```

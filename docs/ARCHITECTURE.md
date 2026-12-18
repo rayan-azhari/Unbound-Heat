@@ -59,8 +59,8 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`config`**: Key-value JSON persistence:
   - `key = 'main'`: Full user configuration (merged safely on partial `PUT /api/config`).
   - `key = 'runtime'`: Active timed overrides (`boost`, `manualHold`, `openWindow`) restored automatically across restarts or reboots.
-- **`readings`**: Logged every 2 minutes — `ts`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
-- **`events`**: Timestamped decision & system audit trail (`category`, `title`, `detail`).
+- **`readings`**: Logged every 2 minutes: `ts`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
+- **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`).
 
 ---
@@ -69,17 +69,17 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/status` | — | Complete live state snapshot |
-| `GET` | `/api/events` | — | Server-Sent Events stream (`text/event-stream`) |
-| `GET` | `/api/history` | `?hours=6\|24\|168` | Downsampled telemetry points + period summary |
+| `GET` | `/api/status` | None | Complete live state snapshot |
+| `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
+| `GET` | `/api/history` | `?hours=6\|24\|168` | Downsampled telemetry points and period summary |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `POST` | `/api/target` | `{ targetC, holdMinutes? }` | Manual target adjustment from dashboard |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes }` | Timed heating boost |
-| `POST` | `/api/resume` | — | Clear Boost, Manual Hold, and Open Window pause |
+| `POST` | `/api/resume` | None | Clear Boost, Manual Hold, and Open Window pause |
 | `POST` | `/api/mode` | `{ mode }` | Switch operating mode (`auto`, `eco`, `holiday`, `off`) |
 | `POST` | `/api/wfh` | `{ enabled }` | Toggle Work-From-Home schedule |
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |
-| `POST` | `/api/presence/poll` | — | Trigger immediate Wi-Fi presence poll |
-| `POST` | `/api/presence/scan` | — | Scan LAN (ARP + mDNS) for device assignment |
+| `POST` | `/api/presence/poll` | None | Trigger immediate Wi-Fi presence poll |
+| `POST` | `/api/presence/scan` | None | Scan LAN (ARP and mDNS) for device assignment |
 | `POST` | `/api/location/lookup` | `{ query }` | Resolve UK postcode (`postcodes.io`) or global city (`open-meteo`) |
 | `PUT` | `/api/config` | Partial config JSON | Deep-merge and persist config updates |

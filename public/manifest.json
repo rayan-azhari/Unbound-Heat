@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Unbound Heat",
   "short_name": "Unbound Heat",
-  "description": "Local Matter-over-Thread smart heating controller, adaptive thermal learner, and energy optimizer",
+  "description": "Local Matter-over-Thread smart heating controller, adaptive thermal learner, and energy optimiser",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",

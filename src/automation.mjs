@@ -110,8 +110,8 @@ export class HeatingAutomationEngine extends EventEmitter {
         "presence",
         pState.isHome ? "Presence: Home" : "Presence: Away",
         pState.isHome
-          ? "Phone detected on Wi-Fi — resuming home heating"
-          : `All tracked phones left Wi-Fi — dropping to ${this.config.temperatures.awayC}°C`
+          ? "Phone detected on Wi-Fi: resuming home heating"
+          : `All tracked phones left Wi-Fi: dropping to ${this.config.temperatures.awayC}°C`
       );
       // Clear manual hold when everyone leaves so Away mode actually saves gas
       if (!pState.isHome && this.manualHold) {
@@ -278,8 +278,8 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.persistRuntime();
         this.db.logEvent(
           "window",
-          "Open window closed — resuming heating",
-          `Indoor temp stabilized & rose +${risenC.toFixed(2)}°C`
+          "Open window closed: resuming heating",
+          `Indoor temp stabilised & rose +${risenC.toFixed(2)}°C`
         );
         this.evaluateAndApply("window_closed_early");
       }

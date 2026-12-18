@@ -28,7 +28,7 @@ $$\text{flowFactor} = \left(\frac{T_{\text{flow}} - 20}{60 - 20}\right)^{1.3}, \
 $$R_{\text{prior}} = R_{\text{ref}} \cdot \text{flowFactor} \cdot \text{areaFactor}$$
 
 ### Condensing Boiler Efficiency & Flow Advisor
-Modern condensing gas boilers only recover latent heat from flue water vapor when the **return water temperature drops below ~54–55 °C**:
+Modern condensing gas boilers only recover latent heat from flue water vapour when the **return water temperature drops below ~54–55 °C**:
 - Estimated return temperature: $T_{\text{return}} \approx T_{\text{flow}} - 14\,^\circ\text{C}$.
 - Efficiency curve:
   - $T_{\text{return}} \le 35\,^\circ\text{C}$ → ~95% (peak condensing)

@@ -886,7 +886,7 @@ $("btnLookupLoc").addEventListener("click", async () => {
     $("cfgLat").value = loc.latitude;
     $("cfgLon").value = loc.longitude;
     editConfig.location = { ...editConfig.location, ...loc };
-    showToast(`Found ${loc.city} (${loc.postcode}) — tap Save All Settings`);
+    showToast(`Found ${loc.city} (${loc.postcode}). Tap Save All Settings`);
   } catch (e) {
     showToast(e.message);
   }
@@ -905,7 +905,7 @@ $("btnScanLan").addEventListener("click", async () => {
           <div class="lan-item">
             <div>
               <div><strong>${escapeHtml(title)}</strong></div>
-              <div class="phone-meta">${escapeHtml(d.ip || "—")} · ${escapeHtml(d.mac || d.state)}</div>
+              <div class="phone-meta">${escapeHtml(d.ip || "-")} · ${escapeHtml(d.mac || d.state)}</div>
             </div>
             <div class="lan-btns">
               <button data-assign="0" data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Phone 1</button>
@@ -925,7 +925,7 @@ $("btnScanLan").addEventListener("click", async () => {
         if (btn.dataset.mac) dev.mac = btn.dataset.mac;
         if (btn.dataset.name) dev.mdnsMatch = btn.dataset.name;
         renderPhonesEditor();
-        showToast(`Assigned to ${dev.name} — tap Save All Settings`);
+        showToast(`Assigned to ${dev.name}. Tap Save All Settings`);
       });
     });
   } catch (e) {
