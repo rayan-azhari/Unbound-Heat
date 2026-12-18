@@ -1,18 +1,48 @@
 {
-  "name": "Unbound Heat — Smart Thermostat",
+  "id": "/",
+  "name": "Unbound Heat",
   "short_name": "Unbound Heat",
   "description": "Local Matter-over-Thread smart heating controller, adaptive thermal learner, and energy optimizer",
-  "start_url": "/",
+  "start_url": "/?source=pwa",
+  "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "background_color": "#090c12",
   "theme_color": "#090c12",
   "orientation": "portrait",
+  "categories": ["utilities", "lifestyle"],
   "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
     {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Boost +1°C (30m)",
+      "short_name": "Boost",
+      "url": "/?action=boost",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

@@ -60,10 +60,23 @@ docker compose logs -f unbound-heat
 
 ---
 
-## 4. Remote Access & Mobile PWA Installation
+## 4. Installing as a True Standalone Phone App (No Browser Bar)
 
-- **Local Wi-Fi:** Open `http://<host-ip>:8080` in Chrome (Android) or Safari (iOS), then select **Add to Home Screen**.
-- **Away from Home (Recommended):** Install [Tailscale](https://tailscale.com/) on your host and phones, then bookmark `http://<tailscale-ip>:8080`. No router port forwarding or public exposure needed.
+Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are included) to install a true standalone WebAPK that opens full-screen without a browser URL bar. Over plain `http://192.168.x.x`, Chrome falls back to creating a browser-tab shortcut.
+
+### Option A: Tailscale HTTPS (Recommended — Works at Home & Away)
+1. Enable **HTTPS Certificates** once in your Tailscale Admin Console (**DNS → Enable HTTPS**).
+2. On your Unbound Heat host, publish port `8080` over trusted Let's Encrypt HTTPS:
+   ```bash
+   tailscale serve --bg 8080
+   ```
+3. Open `https://<your-host>.<your-tailnet>.ts.net` on your phone in Chrome/Safari and tap **Install Unbound Heat App** (in **Settings → Install as Standalone App** or Chrome's menu → **Install app**). It installs as a real standalone app with no address bar and works both at home and remotely!
+
+### Option B: Local Wi-Fi Only (Chrome Flag, Zero HTTPS Needed)
+1. On your Android phone, open `chrome://flags/#unsafely-treat-insecure-origin-as-secure` in Chrome.
+2. Enable the flag and add `http://<host-lan-ip>:8080`, then relaunch Chrome.
+3. Open `http://<host-lan-ip>:8080` → **Install app** (now installs as a full-screen standalone app instead of a browser tab).
+
 - **Router Tip for Rock-Solid Wi-Fi Presence:** Enable **DHCP IP Reservation** in your router for each household phone so their LAN IPs remain constant.
 
 ---

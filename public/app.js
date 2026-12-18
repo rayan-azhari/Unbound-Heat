@@ -43,6 +43,111 @@ function timeAgo(ts) {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+let deferredInstallPrompt = null;
+const THEME_STORAGE_KEY = "unbound-heat-theme";
+const colorSchemeMedia = window.matchMedia("(prefers-color-scheme: light)");
+
+function resolveTheme(pref) {
+  if (pref === "light") return "light";
+  if (pref === "dark") return "dark";
+  return colorSchemeMedia.matches ? "light" : "dark";
+}
+
+function applyTheme(pref, { toast = false } = {}) {
+  const valid = ["system", "light", "dark"].includes(pref) ? pref : "system";
+  localStorage.setItem(THEME_STORAGE_KEY, valid);
+  const resolved = resolveTheme(valid);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themePref = valid;
+
+  const meta = $("metaThemeColor");
+  if (meta) meta.setAttribute("content", resolved === "light" ? "#f3f6fb" : "#090c12");
+
+  const icons = { system: "◐", light: "☀", dark: "☾" };
+  const labels = {
+    system: `Follows device (${resolved})`,
+    light: "Light mode",
+    dark: "Dark mode",
+  };
+  if ($("themeQuickIcon")) $("themeQuickIcon").textContent = icons[valid];
+  if ($("themeStatusLabel")) $("themeStatusLabel").textContent = labels[valid];
+  document.querySelectorAll("#themeSegmented button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themePref === valid);
+  });
+
+  if (lastReadings.length) {
+    drawTempChart(lastReadings);
+    drawHumidityChart(lastReadings);
+  }
+  if (toast) showToast(`Theme: ${labels[valid]}`);
+}
+
+function initTheme() {
+  applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "system");
+  colorSchemeMedia.addEventListener("change", () => {
+    if ((localStorage.getItem(THEME_STORAGE_KEY) || "system") === "system") {
+      applyTheme("system");
+    }
+  });
+
+  document.querySelectorAll("#themeSegmented button").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.themePref, { toast: true }));
+  });
+
+  $("btnThemeQuick")?.addEventListener("click", () => {
+    const order = ["system", "light", "dark"];
+    const cur = localStorage.getItem(THEME_STORAGE_KEY) || "system";
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    applyTheme(next, { toast: true });
+  });
+}
+
+function initPwaInstall() {
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  const isSecure = window.isSecureContext;
+  const badge = $("pwaStateBadge");
+  const hint = $("pwaInstallHint");
+  const btn = $("btnInstallPwa");
+
+  if (isStandalone) {
+    if (badge) badge.textContent = "Installed";
+    if (hint) hint.textContent = "Running in standalone app mode without browser chrome.";
+    return;
+  }
+
+  if (!isSecure) {
+    if (badge) badge.textContent = "HTTP (Tab mode)";
+    if (hint) {
+      hint.innerHTML =
+        "Android Chrome requires <strong>HTTPS</strong> to install a standalone app (otherwise it creates a browser-tab shortcut). " +
+        "Open via <strong>Tailscale HTTPS</strong> (<code>tailscale serve --bg 8080</code>) or whitelist this LAN URL in <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, then tap Install.";
+    }
+  }
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (badge) badge.textContent = "Ready to install";
+    if (hint) hint.textContent = "Ready to install as a full-screen standalone app on your home screen.";
+    btn?.classList.remove("hidden");
+  });
+
+  btn?.addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    btn.classList.add("hidden");
+    showToast(outcome === "accepted" ? "Installing Unbound Heat…" : "Install dismissed");
+  });
+
+  window.addEventListener("appinstalled", () => {
+    if (badge) badge.textContent = "Installed";
+    btn?.classList.add("hidden");
+    showToast("Unbound Heat installed as app");
+  });
+}
+
 // Build 37 subtle tick marks around the 270° thermostat dial bezel
 function initDialTicks() {
   const g = $("dialTicks");
@@ -57,7 +162,7 @@ function initDialTicks() {
     const y1 = (140 + r1 * Math.sin(rad)).toFixed(1);
     const x2 = (140 + r2 * Math.cos(rad)).toFixed(1);
     const y2 = (140 + r2 * Math.sin(rad)).toFixed(1);
-    lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ${major ? 'style="stroke:rgba(255,255,255,0.28)"' : ""}/>`);
+    lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ${major ? 'class="major"' : ""}/>`);
   }
   g.innerHTML = lines.join("");
 }
@@ -401,8 +506,14 @@ function drawTempChart(readings, hoverIdx = -1) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
 
+  const isLight = document.documentElement.dataset.theme === "light";
+  const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.06)";
+  const labelCol = isLight ? "#5a677c" : "#8f9db5";
+  const targetCol = isLight ? "#334155" : "#e5e7eb";
+  const crossCol = isLight ? "rgba(15,23,42,0.35)" : "rgba(255,255,255,0.35)";
+
   if (!readings || readings.length < 1) {
-    ctx.fillStyle = "#8f9db5";
+    ctx.fillStyle = labelCol;
     ctx.font = "13px sans-serif";
     ctx.fillText("Collecting temperature history (logs every 2 min)…", 16, h / 2);
     return;
@@ -427,8 +538,8 @@ function drawTempChart(readings, hoverIdx = -1) {
   const yOf = (v) => pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
 
   // Grid
-  ctx.strokeStyle = "rgba(255,255,255,0.06)";
-  ctx.fillStyle = "#8f9db5";
+  ctx.strokeStyle = gridCol;
+  ctx.fillStyle = labelCol;
   ctx.font = "10.5px sans-serif";
   for (let i = 0; i <= 4; i++) {
     const val = minY + ((maxY - minY) * i) / 4;
@@ -485,22 +596,22 @@ function drawTempChart(readings, hoverIdx = -1) {
     ctx.restore();
   };
 
-  drawLine("outdoor_c", "#38bdf8");
-  drawLine("target_c", "#e5e7eb", true);
-  drawLine("indoor_c", "#ff8c42");
+  drawLine("outdoor_c", "#0ea5e9");
+  drawLine("target_c", targetCol, true);
+  drawLine("indoor_c", "#f97316");
 
   // Crosshair on hover/touch
   if (hoverIdx >= 0 && readings[hoverIdx]) {
     const hr = readings[hoverIdx];
     const hx = xOf(hr.ts);
-    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.strokeStyle = crossCol;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, pad.top);
     ctx.lineTo(hx, pad.top + plotH);
     ctx.stroke();
     if (hr.indoor_c != null) {
-      ctx.fillStyle = "#ff8c42";
+      ctx.fillStyle = "#f97316";
       ctx.beginPath();
       ctx.arc(hx, yOf(hr.indoor_c), 4, 0, Math.PI * 2);
       ctx.fill();
@@ -508,7 +619,7 @@ function drawTempChart(readings, hoverIdx = -1) {
   }
 
   const tLabels = [minT, (minT + maxT) / 2, maxT];
-  ctx.fillStyle = "#8f9db5";
+  ctx.fillStyle = labelCol;
   tLabels.forEach((ts, idx) => {
     const label = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const x = idx === 0 ? pad.left : idx === 1 ? pad.left + plotW / 2 - 14 : w - pad.right - 30;
@@ -884,9 +995,21 @@ function connectSSE() {
   };
 }
 
+initTheme();
+initPwaInstall();
 initDialTicks();
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
-api("GET", "/api/status").then(renderStatus).catch(() => {});
+api("GET", "/api/status").then((s) => {
+  renderStatus(s);
+  // Support Android PWA app-icon shortcut (?action=boost)
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("action") === "boost") {
+    history.replaceState({}, "", "/");
+    api("POST", "/api/boost", { deltaC: 1, minutes: 30 })
+      .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
+      .catch(() => {});
+  }
+}).catch(() => {});
 connectSSE();

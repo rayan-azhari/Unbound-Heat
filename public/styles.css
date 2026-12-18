@@ -3,6 +3,8 @@
   --surface: #121722;
   --surface-2: #192130;
   --surface-3: #222c40;
+  --topbar-bg: rgba(9, 12, 18, 0.86);
+  --nav-bg: rgba(9, 12, 18, 0.94);
   --border: rgba(255, 255, 255, 0.08);
   --text: #f4f7fc;
   --muted: #8f9db5;
@@ -14,7 +16,37 @@
   --blue: #38bdf8;
   --blue-soft: rgba(56, 189, 248, 0.15);
   --red: #f87171;
+  --dial-track: rgba(255, 255, 255, 0.08);
+  --dial-tick: rgba(255, 255, 255, 0.14);
+  --dial-tick-major: rgba(255, 255, 255, 0.30);
+  --info-bg: rgba(255, 255, 255, 0.03);
+  --card-shadow: none;
   --radius: 20px;
+}
+
+html[data-theme="light"] {
+  --bg: #f3f6fb;
+  --surface: #ffffff;
+  --surface-2: #eef2f8;
+  --surface-3: #dde5f0;
+  --topbar-bg: rgba(243, 246, 251, 0.88);
+  --nav-bg: rgba(255, 255, 255, 0.94);
+  --border: rgba(15, 23, 42, 0.09);
+  --text: #0f172a;
+  --muted: #5a677c;
+  --accent: #ea580c;
+  --accent-soft: rgba(234, 88, 12, 0.12);
+  --amber: #d97706;
+  --green: #059669;
+  --green-soft: rgba(5, 150, 105, 0.12);
+  --blue: #0284c7;
+  --blue-soft: rgba(2, 132, 199, 0.12);
+  --red: #dc2626;
+  --dial-track: rgba(15, 23, 42, 0.08);
+  --dial-tick: rgba(15, 23, 42, 0.13);
+  --dial-tick-major: rgba(15, 23, 42, 0.30);
+  --info-bg: rgba(15, 23, 42, 0.035);
+  --card-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
 }
 
 * {
@@ -50,7 +82,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   padding: 14px 16px 12px;
-  background: rgba(9, 12, 18, 0.86);
+  background: var(--topbar-bg);
   backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--border);
 }
@@ -61,11 +93,31 @@ html, body {
   gap: 11px;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.icon-pill-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.icon-pill-btn:active { transform: scale(0.92); }
+
 .brand-mark {
   width: 34px;
   height: 34px;
   border-radius: 11px;
-  background: linear-gradient(145deg, #1d2536, #111622);
+  background: var(--surface-2);
   border: 1px solid var(--border);
   display: grid;
   place-items: center;
@@ -129,6 +181,7 @@ html, body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 16px;
+  box-shadow: var(--card-shadow);
 }
 
 .card-head {
@@ -204,14 +257,17 @@ html, body {
 }
 
 .dial-ticks line {
-  stroke: rgba(255, 255, 255, 0.12);
+  stroke: var(--dial-tick);
   stroke-width: 1.5;
   stroke-linecap: round;
+}
+.dial-ticks line.major {
+  stroke: var(--dial-tick-major);
 }
 
 .dial-track {
   fill: none;
-  stroke: rgba(255, 255, 255, 0.07);
+  stroke: var(--dial-track);
   stroke-width: 14;
   stroke-linecap: round;
 }
@@ -224,8 +280,8 @@ html, body {
 }
 
 .dial-current-dot {
-  fill: rgba(255, 255, 255, 0.9);
-  stroke: var(--bg);
+  fill: var(--text);
+  stroke: var(--surface);
   stroke-width: 2;
 }
 
@@ -273,7 +329,7 @@ html, body {
   gap: 6px;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: 12.5px;
   color: var(--muted);
@@ -323,7 +379,7 @@ html, body {
 .btn-resume {
   border: 1px solid var(--accent);
   background: var(--accent-soft);
-  color: #ffc2a3;
+  color: var(--accent);
   font-size: 12px;
   font-weight: 600;
   padding: 6px 14px;
@@ -343,6 +399,7 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 12px;
+  box-shadow: var(--card-shadow);
 }
 .score-label { font-size: 11px; color: var(--muted); }
 .score-val { font-size: 20px; font-weight: 700; margin-top: 3px; letter-spacing: -0.02em; }
@@ -423,8 +480,8 @@ html, body {
   margin-top: 9px;
   padding: 9px 12px;
   border-radius: 11px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.04);
+  background: var(--info-bg);
+  border: 1px solid var(--border);
   font-size: 12px;
   color: var(--muted);
   line-height: 1.4;
@@ -476,14 +533,15 @@ html, body {
   position: absolute;
   top: 8px;
   left: 44px;
-  background: rgba(9, 12, 18, 0.92);
+  background: var(--surface);
   border: 1px solid var(--border);
+  color: var(--text);
   border-radius: 10px;
   padding: 7px 10px;
   font-size: 11.5px;
   line-height: 1.45;
   pointer-events: none;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
 }
 
 canvas { width: 100%; display: block; }
@@ -721,7 +779,7 @@ input[type="text"], input[type="number"], input[type="time"] {
   max-width: 540px;
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  background: rgba(9, 12, 18, 0.94);
+  background: var(--nav-bg);
   backdrop-filter: blur(18px);
   border-top: 1px solid var(--border);
   padding: 7px 8px calc(8px + env(safe-area-inset-bottom));
@@ -750,13 +808,13 @@ input[type="text"], input[type="number"], input[type="time"] {
   bottom: 88px;
   left: 50%;
   transform: translateX(-50%);
-  background: #1f293b;
+  background: var(--surface-3);
   border: 1px solid var(--border);
-  color: #fff;
+  color: var(--text);
   padding: 10px 18px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 500;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
   z-index: 50;
 }

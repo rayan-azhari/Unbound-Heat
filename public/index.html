@@ -3,13 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#090c12" />
+  <meta id="metaThemeColor" name="theme-color" content="#090c12" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Unbound Heat" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Unbound Heat</title>
   <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon-192.png" type="image/png" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <script>
+    (function () {
+      var pref = localStorage.getItem("unbound-heat-theme") || "system";
+      var isLight = pref === "light" || (pref === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+      document.documentElement.dataset.theme = isLight ? "light" : "dark";
+      document.documentElement.dataset.themePref = pref;
+      var m = document.getElementById("metaThemeColor");
+      if (m) m.setAttribute("content", isLight ? "#f3f6fb" : "#090c12");
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -25,6 +38,9 @@
         </div>
       </div>
       <div class="topbar-right">
+        <button id="btnThemeQuick" class="icon-pill-btn" title="Switch theme (System / Light / Dark)" aria-label="Switch theme">
+          <span id="themeQuickIcon">◐</span>
+        </button>
         <span id="presenceBadge" class="pill pill-home">Home</span>
       </div>
     </header>
@@ -374,10 +390,32 @@
           <button class="btn-primary full" id="btnSaveSettings">Save All Settings</button>
         </div>
 
+        <div class="card">
+          <div class="card-head">
+            <span>Appearance</span>
+            <span class="muted" id="themeStatusLabel">Follows device</span>
+          </div>
+          <div class="segmented small" id="themeSegmented" style="margin-top:0;">
+            <button data-theme-pref="system" class="active">System</button>
+            <button data-theme-pref="light">Light</button>
+            <button data-theme-pref="dark">Dark</button>
+          </div>
+        </div>
+
+        <div class="card" id="installCard">
+          <div class="card-head">
+            <span>Install as Standalone App</span>
+            <span class="muted" id="pwaStateBadge">Browser</span>
+          </div>
+          <p class="tip-text" id="pwaInstallHint">
+            Install Unbound Heat on your phone so it opens full-screen without a browser bar.
+          </p>
+          <button class="btn-primary full hidden" id="btnInstallPwa">Install Unbound Heat App</button>
+        </div>
+
         <div class="card muted-card">
-          <div class="card-head"><span>Unbound Heat · Local Matter PWA</span></div>
+          <div class="card-head"><span>tado° App Integration</span></div>
           <p class="tip-text">
-            Install via Chrome/Safari → <strong>Add to Home Screen</strong>.
             Keep tado°'s <em>Manual control on tado° device</em> set to <strong>Until ended by user</strong> so schedules stay unified.
           </p>
         </div>
