@@ -237,7 +237,7 @@ export class MatterThermostatClient extends EventEmitter {
 
   isRecentControllerWrite(nodeId, kind, value) {
     const now = Date.now();
-    this.recentControllerWrites = this.recentControllerWrites.filter((w) => now - w.ts < 20000);
+    this.recentControllerWrites = this.recentControllerWrites.filter((w) => now - w.ts < 35000);
     return this.recentControllerWrites.some((w) => {
       if (w.nodeId !== nodeId || w.kind !== kind) return false;
       if (kind === "target") return Math.abs(w.value - value) < 0.05;
@@ -342,12 +342,19 @@ export class MatterThermostatClient extends EventEmitter {
       if (cur && cur.targetC != null && Math.abs(cur.targetC - clamped) < 0.05) {
         return { skipped: true, nodeId: id, targetC: clamped };
       }
-      this.recentControllerWrites.push({ nodeId: id, kind: "target", value: clamped, ts: Date.now(), source });
-      const res = await this.sendCommand("write_attribute", {
-        node_id: id,
-        attribute_path: `${ep}/513/18`,
-        value: raw,
-      });
+      const echo = { nodeId: id, kind: "target", value: clamped, ts: Date.now(), source };
+      this.recentControllerWrites.push(echo);
+      let res;
+      try {
+        res = await this.sendCommand("write_attribute", {
+          node_id: id,
+          attribute_path: `${ep}/513/18`,
+          value: raw,
+        });
+      } catch (err) {
+        this.recentControllerWrites = this.recentControllerWrites.filter((w) => w !== echo);
+        throw err;
+      }
       if (cur) {
         cur.targetC = clamped;
         cur.lastUpdatedAt = Date.now();
@@ -370,12 +377,19 @@ export class MatterThermostatClient extends EventEmitter {
       if (cur && cur.mode === normalized) {
         return { skipped: true, nodeId: id, mode: normalized };
       }
-      this.recentControllerWrites.push({ nodeId: id, kind: "mode", value: normalized, ts: Date.now(), source });
-      const res = await this.sendCommand("write_attribute", {
-        node_id: id,
-        attribute_path: `${ep}/513/28`,
-        value: MODE_TO_NUM[normalized],
-      });
+      const echo = { nodeId: id, kind: "mode", value: normalized, ts: Date.now(), source };
+      this.recentControllerWrites.push(echo);
+      let res;
+      try {
+        res = await this.sendCommand("write_attribute", {
+          node_id: id,
+          attribute_path: `${ep}/513/28`,
+          value: MODE_TO_NUM[normalized],
+        });
+      } catch (err) {
+        this.recentControllerWrites = this.recentControllerWrites.filter((w) => w !== echo);
+        throw err;
+      }
       if (cur) {
         cur.mode = normalized;
         cur.lastUpdatedAt = Date.now();

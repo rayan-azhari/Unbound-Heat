@@ -44,6 +44,7 @@ export const DEFAULT_CONFIG = {
     // "auto" | "eco" | "holiday" | "off"
     activeMode: "auto",
     wfhToday: false,
+    wfhDate: null,                // YYYY-MM-DD local date for automatic midnight reset
     manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or tado app
   },
   schedules: {
@@ -106,12 +107,15 @@ export const DEFAULT_CONFIG = {
   rooms: {},
 };
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function deepMerge(base, patch) {
   if (patch === null || patch === undefined) return base;
   if (Array.isArray(patch)) return patch;
   if (typeof base !== "object" || typeof patch !== "object") return patch;
   const out = { ...base };
   for (const [k, v] of Object.entries(patch)) {
+    if (FORBIDDEN_KEYS.has(k)) continue;
     if (
       v !== undefined &&
       typeof v === "object" &&

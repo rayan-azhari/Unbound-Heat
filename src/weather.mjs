@@ -28,48 +28,91 @@ function compassFromDeg(deg) {
   return dirs[Math.round(((deg % 360) / 45)) % 8];
 }
 
-// Compute wind exposure factor specifically for a 12th (top) floor flat with:
-// - Long wall facing West (270°)
-// - Narrow wall facing North (0°/360°)
-// - Exposed roof (top floor)
+const WALL_BEARINGS = {
+  north: 0,
+  northeast: 45,
+  ne: 45,
+  east: 90,
+  southeast: 135,
+  se: 135,
+  south: 180,
+  southwest: 225,
+  sw: 225,
+  west: 270,
+  northwest: 315,
+  nw: 315,
+};
+
+function parseExposedWalls(exposedWalls) {
+  const list = Array.isArray(exposedWalls) && exposedWalls.length > 0
+    ? exposedWalls
+    : ["West (long)", "North (narrow)"];
+  const parsed = [];
+  for (const raw of list) {
+    const low = String(raw || "").toLowerCase();
+    let bearing = null;
+    for (const [k, deg] of Object.entries(WALL_BEARINGS)) {
+      if (new RegExp(`\\b${k}\\b`).test(low)) {
+        bearing = deg;
+        break;
+      }
+    }
+    if (bearing === null) continue;
+    const weight = low.includes("long") ? 1.0 : low.includes("narrow") ? 0.72 : 0.85;
+    parsed.push({ bearing, weight, label: raw });
+  }
+  return parsed.length > 0 ? parsed : [{ bearing: 270, weight: 1.0 }, { bearing: 0, weight: 0.72 }];
+}
+
+// Compute wind exposure and solar gain dynamically from flatProfile.exposedWalls and isTopFloor
 export function computeFlatExposure(current, hourly, flatProfile, localHour) {
   const windKmh = current?.wind_speed_10m ?? 0;
   const windDir = current?.wind_direction_10m ?? 0;
+  const walls = parseExposedWalls(flatProfile?.exposedWalls);
 
-  // Angular proximity to West (270°) and North (0°)
   const angDiff = (a, b) => {
     const d = Math.abs(a - b) % 360;
     return d > 180 ? 360 - d : d;
   };
-  const westAlign = Math.max(0, Math.cos((angDiff(windDir, 270) * Math.PI) / 180));
-  const northAlign = Math.max(0, Math.cos((angDiff(windDir, 0) * Math.PI) / 180));
 
-  // Long West wall gets weight 1.0, narrow North wall gets 0.72, top-floor roof baseline 0.45
-  const directionalFactor = Math.max(0.45, westAlign * 1.0, northAlign * 0.72);
+  // Top-floor flats have higher baseline convective roof loss than mid-floor flats
+  const roofBaseline = flatProfile?.isTopFloor === false ? 0.25 : 0.45;
+  let directionalFactor = roofBaseline;
+  for (const w of walls) {
+    const align = Math.max(0, Math.cos((angDiff(windDir, w.bearing) * Math.PI) / 180));
+    directionalFactor = Math.max(directionalFactor, align * w.weight);
+  }
+
   const sensitivity = flatProfile?.windLossSensitivity ?? 0.18;
-  // Extra heat-loss multiplier on 12th floor: 1.0 calm -> up to ~1.55 in strong W/N gale
   const windHeatLossMultiplier = Number(
     (1 + (windKmh / 10) * sensitivity * directionalFactor).toFixed(2)
   );
 
-  // West-facing afternoon solar gain (sun in SW/W/NW sky roughly 11:30–19:30 London time)
+  // Solar gain window adapts to exposed facade orientation (South midday, West afternoon, East morning)
+  const hasWest = walls.some((w) => w.bearing >= 225 && w.bearing <= 315);
+  const hasSouth = walls.some((w) => w.bearing >= 135 && w.bearing <= 225);
+  const hasEast = walls.some((w) => w.bearing >= 45 && w.bearing <= 135);
+  const inSolarWindow =
+    (hasWest && localHour >= 11.5 && localHour <= 19.5) ||
+    (hasSouth && localHour >= 10.0 && localHour <= 16.5) ||
+    (hasEast && localHour >= 7.0 && localHour <= 12.0);
+
   const currentDirect = current?.direct_radiation ?? 0;
   const currentShortwave = current?.shortwave_radiation ?? 0;
   const next2hMaxDirect = Array.isArray(hourly)
     ? Math.max(currentDirect, ...hourly.slice(0, 2).map((h) => h.direct_radiation ?? 0))
     : currentDirect;
 
-  const isAfternoonWindow = localHour >= 11.5 && localHour <= 19.5;
   const threshold = flatProfile?.westSolarThresholdWm2 ?? 260;
   const solarGainActive = Boolean(
     flatProfile?.westSolarGainEnabled &&
-    isAfternoonWindow &&
+    inSolarWindow &&
     (currentDirect >= threshold || next2hMaxDirect >= threshold * 1.15)
   );
 
   let windExposureLabel = "Calm";
-  if (windKmh >= 30) windExposureLabel = `Strong ${compassFromDeg(windDir)} wind (12F high loss)`;
-  else if (windKmh >= 18) windExposureLabel = `Breezy ${compassFromDeg(windDir)} (12F elevated loss)`;
+  if (windKmh >= 30) windExposureLabel = `Strong ${compassFromDeg(windDir)} wind (high loss)`;
+  else if (windKmh >= 18) windExposureLabel = `Breezy ${compassFromDeg(windDir)} (elevated loss)`;
   else if (windKmh >= 8) windExposureLabel = `Light ${compassFromDeg(windDir)} breeze`;
 
   return {
@@ -175,12 +218,23 @@ export class WeatherService extends EventEmitter {
   }
 
   getLocalHour(timezone = "Europe/London") {
-    const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: timezone,
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(new Date());
+    let tz = timezone || "Europe/London";
+    let parts;
+    try {
+      parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: tz,
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(new Date());
+    } catch {
+      parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "UTC",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(new Date());
+    }
     const hh = Number(parts.find((p) => p.type === "hour")?.value || 0);
     const mm = Number(parts.find((p) => p.type === "minute")?.value || 0);
     return hh + mm / 60;

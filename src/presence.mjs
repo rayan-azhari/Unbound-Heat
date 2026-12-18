@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { execFile } from "node:child_process";
 import dgram from "node:dgram";
+import net from "node:net";
 
 function execAsync(cmd, args, timeout = 5000) {
   return new Promise((resolve) => {
@@ -12,6 +13,7 @@ function execAsync(cmd, args, timeout = 5000) {
 
 // Gentle UDP nudge (triggers ARP resolution / wakes sleeping mobile Wi-Fi stacks briefly)
 function udpNudge(ip, port = 5353) {
+  if (!ip || !net.isIPv4(ip)) return Promise.resolve();
   return new Promise((resolve) => {
     try {
       const sock = dgram.createSocket("udp4");
@@ -27,8 +29,8 @@ function udpNudge(ip, port = 5353) {
 }
 
 async function pingHost(ip) {
-  if (!ip) return false;
-  const res = await execAsync("ping", ["-c", "1", "-W", "1", ip], 2500);
+  if (!ip || !net.isIPv4(ip)) return false;
+  const res = await execAsync("ping", ["-c", "1", "-W", "1", "--", ip], 2500);
   return res.ok;
 }
 

@@ -135,7 +135,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit and integration suite (12 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (23 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, thermal learning algorithm

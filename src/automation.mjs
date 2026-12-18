@@ -5,21 +5,47 @@ function roundHalf(c) {
   return Math.round(c * 2) / 2;
 }
 
-function getLondonNow(timezone = "Europe/London") {
-  const now = new Date();
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: timezone,
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).formatToParts(now);
+function getLocalNow(timezone = "Europe/London", dateObj = new Date()) {
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone || "Europe/London",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(dateObj);
+  } catch {
+    parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(dateObj);
+  }
 
+  const year = parts.find((p) => p.type === "year")?.value || "2026";
+  const month = parts.find((p) => p.type === "month")?.value || "01";
+  const day = parts.find((p) => p.type === "day")?.value || "01";
   const weekday = parts.find((p) => p.type === "weekday")?.value || "Mon";
-  const hour = Number(parts.find((p) => p.type === "hour")?.value || 0);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
   const minute = Number(parts.find((p) => p.type === "minute")?.value || 0);
   const isWeekend = weekday === "Sat" || weekday === "Sun";
-  return { weekday, hour, minute, minutesOfDay: hour * 60 + minute, isWeekend };
+  return {
+    dateStr: `${year}-${month}-${day}`,
+    weekday,
+    hour,
+    minute,
+    minutesOfDay: hour * 60 + minute,
+    isWeekend,
+  };
 }
 
 function parseHHMM(str) {
@@ -213,8 +239,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (!pState.isHome) {
         let cleared = false;
         for (const ov of Object.values(this.roomOverrides)) {
-          if (ov.manualHold) {
+          if (ov.manualHold || ov.boost) {
             ov.manualHold = null;
+            ov.boost = null;
             cleared = true;
           }
         }
@@ -231,9 +258,9 @@ export class HeatingAutomationEngine extends EventEmitter {
   start() {
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
-    setInterval(() => this.db.pruneOldData(90), 24 * 60 * 60 * 1000);
+    this.pruneTimer = setInterval(() => this.db.pruneOldData(90), 24 * 60 * 60 * 1000);
 
-    setTimeout(() => {
+    this.startupTimer = setTimeout(() => {
       this.evaluateAndApply("startup");
       this.logTelemetrySnapshot();
     }, 3000);
@@ -242,6 +269,8 @@ export class HeatingAutomationEngine extends EventEmitter {
   stop() {
     if (this.timer) clearInterval(this.timer);
     if (this.logTimer) clearInterval(this.logTimer);
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
+    if (this.startupTimer) clearTimeout(this.startupTimer);
   }
 
   getConfig() {
@@ -347,6 +376,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const ov = this.getRoomOverrides(id);
     ov.openWindow = null;
     ov.manualHold = null;
+    if (this.config.mode.activeMode === "off") {
+      this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto" } }));
+    }
     ov.boost = {
       targetC: clamped,
       startedAt: Date.now(),
@@ -387,8 +419,17 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   async setWfhToday(enabled) {
-    this.config = this.db.saveConfig(deepMerge(this.config, { mode: { wfhToday: Boolean(enabled) } }));
-    this.db.logEvent("schedule", enabled ? "WFH schedule enabled" : "WFH schedule disabled", "");
+    const tz = this.config.location?.timezone || "Europe/London";
+    const todayStr = getLocalNow(tz).dateStr;
+    this.config = this.db.saveConfig(
+      deepMerge(this.config, {
+        mode: {
+          wfhToday: Boolean(enabled),
+          wfhDate: enabled ? todayStr : null,
+        },
+      })
+    );
+    this.db.logEvent("schedule", enabled ? "WFH schedule enabled (today)" : "WFH schedule disabled", "");
     await this.evaluateAndApply("wfh_toggle");
   }
 
@@ -510,12 +551,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     const elapsedHr = (now - this.thermalTracker.startTs) / 3600000;
     const deltaTemp = state.temperatureC - this.thermalTracker.startTempC;
 
+    const flowC = this.config.flatProfile?.boilerFlowTempC ?? null;
     if (desiredKind === "heatup" && elapsedHr >= 0.4 && deltaTemp >= 0.4) {
       const rate = Number((deltaTemp / elapsedHr).toFixed(2));
       if (rate >= 0.3 && rate <= 5.0) {
         const w = this.weather.getData();
         const deltaT = w?.current?.tempC != null ? state.temperatureC - w.current.tempC : 13;
-        this.db.addThermalSample("heatup", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2);
+        this.db.addThermalSample("heatup", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2, flowC);
         this.thermalTracker = { kind: desiredKind, startTs: now, startTempC: state.temperatureC };
       }
     } else if (desiredKind === "cooldown" && elapsedHr >= 0.6 && deltaTemp <= -0.25) {
@@ -523,17 +565,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (rate >= 0.08 && rate <= 2.5) {
         const w = this.weather.getData();
         const deltaT = w?.current?.tempC != null ? state.temperatureC - w.current.tempC : 13;
-        this.db.addThermalSample("cooldown", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2);
+        this.db.addThermalSample("cooldown", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2, flowC);
         this.thermalTracker = { kind: desiredKind, startTs: now, startTempC: state.temperatureC };
       }
     }
   }
 
   getEffectiveThermalRates() {
-    const stats = this.db.getThermalStats();
     const fp = this.config.flatProfile || {};
     const flowC = fp.boilerFlowTempC ?? 58;
     const areaM2 = fp.floorAreaM2 ?? 60;
+    const stats = this.db.getThermalStats(flowC);
 
     const flowFactor = Math.pow(Math.max(0.35, (flowC - 20) / 40), 1.3);
     const areaFactor = Math.max(0.7, Math.min(1.3, 60 / Math.max(25, areaM2)));
@@ -590,26 +632,49 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   // --- Schedule & Decision Engine (Per Room) ---
 
-  getScheduleEvaluation() {
+  getScheduleEvaluation(dateObj = new Date()) {
     const tz = this.config.location?.timezone || "Europe/London";
-    const nowLocal = getLondonNow(tz);
+    const nowLocal = getLocalNow(tz, dateObj);
+
+    // Automatically reset WFH flag when calendar date rolls past midnight
+    if (this.config.mode?.wfhToday && this.config.mode?.wfhDate && this.config.mode.wfhDate !== nowLocal.dateStr) {
+      this.config = this.db.saveConfig(
+        deepMerge(this.config, { mode: { wfhToday: false, wfhDate: null } })
+      );
+      this.db.logEvent("schedule", "WFH schedule auto-reset at midnight", "");
+    }
+
     const schedName = this.config.mode?.wfhToday
       ? "wfh"
       : nowLocal.isWeekend
         ? "weekend"
         : "weekday";
 
-    const rawBlocks = this.config.schedules?.[schedName] || this.config.schedules.weekday;
+    const rawBlocks = this.config.schedules?.[schedName] || this.config.schedules.weekday || [];
     const blocks = [...rawBlocks]
-      .map((b) => ({ ...b, mins: parseHHMM(b.start) }))
+      .filter((b) => b && typeof b.start === "string" && Number.isFinite(Number(b.targetC)))
+      .map((b) => ({ ...b, targetC: Number(b.targetC), mins: parseHHMM(b.start) }))
       .sort((a, b) => a.mins - b.mins);
 
-    let activeIdx = 0;
+    if (blocks.length === 0) {
+      const fallback = { start: "00:00", targetC: this.config.temperatures.dayC, label: "Day", mins: 0 };
+      return {
+        scheduleName: schedName,
+        localTime: `${String(nowLocal.hour).padStart(2, "0")}:${String(nowLocal.minute).padStart(2, "0")}`,
+        weekday: nowLocal.weekday,
+        currentBlock: fallback,
+        nextBlock: fallback,
+        minutesUntilNext: 1440,
+      };
+    }
+
+    // Wrap around to the final block of the previous evening if before the first block of today
+    let activeIdx = blocks.length - 1;
     for (let i = 0; i < blocks.length; i++) {
       if (blocks[i].mins <= nowLocal.minutesOfDay) activeIdx = i;
     }
 
-    const currentBlock = blocks[activeIdx] || { start: "00:00", targetC: this.config.temperatures.dayC, label: "Day", mins: 0 };
+    const currentBlock = blocks[activeIdx];
     const nextIdx = (activeIdx + 1) % blocks.length;
     const nextBlock = blocks[nextIdx];
     let minutesUntilNext = nextBlock.mins - nowLocal.minutesOfDay;
@@ -879,27 +944,31 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   logTelemetrySnapshot() {
-    const pid = this.getPrimaryNodeId();
-    const mState = this.getRoomState(pid);
-    if (mState.temperatureC == null) return;
     const wData = this.weather.getData();
     const pState = this.presence.getState();
+    const now = Date.now();
 
-    this.db.insertReading({
-      ts: Date.now(),
-      indoor_c: mState.temperatureC,
-      target_c: mState.targetC,
-      humidity_pct: mState.humidityPct,
-      mode: mState.mode,
-      heating_inferred: this.isHeatingInferred(mState, pid),
-      outdoor_c: wData?.current?.tempC ?? null,
-      apparent_c: wData?.current?.apparentC ?? null,
-      wind_kmh: wData?.current?.windKmh ?? null,
-      wind_dir: wData?.current?.windDir ?? null,
-      solar_wm2: wData?.current?.directWm2 ?? null,
-      presence_home: pState.isHome,
-      reason: this.lastDecision?.reasonCode || null,
-    });
+    for (const id of this.getRoomIds()) {
+      const mState = this.getRoomState(id);
+      if (mState.temperatureC == null) continue;
+      const dec = this.roomDecisions.get(id) || this.lastDecision;
+      this.db.insertReading({
+        ts: now,
+        node_id: id,
+        indoor_c: mState.temperatureC,
+        target_c: mState.targetC,
+        humidity_pct: mState.humidityPct,
+        mode: mState.mode,
+        heating_inferred: this.isHeatingInferred(mState, id),
+        outdoor_c: wData?.current?.tempC ?? null,
+        apparent_c: wData?.current?.apparentC ?? null,
+        wind_kmh: wData?.current?.windKmh ?? null,
+        wind_dir: wData?.current?.windDir ?? null,
+        solar_wm2: wData?.current?.directWm2 ?? null,
+        presence_home: pState.isHome,
+        reason: dec?.reasonCode || null,
+      });
+    }
   }
 
   getFullStatus() {

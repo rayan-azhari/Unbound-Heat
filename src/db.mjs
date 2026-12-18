@@ -54,10 +54,29 @@ export class ThermostatDB {
         rate_c_per_hr REAL NOT NULL,
         delta_t_c REAL NOT NULL,     -- indoor - outdoor
         wind_kmh REAL,
-        solar_wm2 REAL
+        solar_wm2 REAL,
+        boiler_flow_c REAL
       );
       CREATE INDEX IF NOT EXISTS idx_thermal_ts ON thermal_samples(ts);
     `);
+
+    // Safe forward-compatible migrations for existing databases
+    this.ensureColumn("readings", "node_id", "INTEGER DEFAULT 1");
+    this.ensureColumn("thermal_samples", "boiler_flow_c", "REAL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);");
+  }
+
+  ensureColumn(table, col, colDef) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some((c) => c.name === col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colDef};`);
+    }
+  }
+
+  close() {
+    try {
+      this.db.close();
+    } catch {}
   }
 
   getConfig() {
@@ -104,11 +123,12 @@ export class ThermostatDB {
   insertReading(r) {
     this.db.prepare(`
       INSERT INTO readings (
-        ts, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+        ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
         outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       r.ts ?? Date.now(),
+      r.node_id ?? 1,
       r.indoor_c ?? null,
       r.target_c ?? null,
       r.humidity_pct ?? null,
@@ -124,14 +144,14 @@ export class ThermostatDB {
     );
   }
 
-  getReadingsSince(sinceMs, maxPoints = 600) {
+  getReadingsSince(sinceMs, maxPoints = 600, nodeId = 1) {
     const rows = this.db.prepare(`
-      SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+      SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
              outdoor_c, apparent_c, wind_kmh, solar_wm2, presence_home, reason
       FROM readings
-      WHERE ts >= ?
+      WHERE ts >= ? AND (node_id = ? OR (node_id IS NULL AND ? = 1))
       ORDER BY ts ASC
-    `).all(sinceMs);
+    `).all(sinceMs, nodeId, nodeId);
 
     if (rows.length <= maxPoints) return rows;
     const step = Math.ceil(rows.length / maxPoints);
@@ -154,25 +174,33 @@ export class ThermostatDB {
     `).all(limit);
   }
 
-  addThermalSample(kind, rateCPerHr, deltaTC, windKmh, solarWm2) {
+  addThermalSample(kind, rateCPerHr, deltaTC, windKmh, solarWm2, boilerFlowC = null) {
     this.db.prepare(`
-      INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(Date.now(), kind, rateCPerHr, deltaTC, windKmh ?? null, solarWm2 ?? null);
+      INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(Date.now(), kind, rateCPerHr, deltaTC, windKmh ?? null, solarWm2 ?? null, boilerFlowC ?? null);
   }
 
-  getThermalStats() {
-    const heatup = this.db.prepare(`
-      SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
-      FROM thermal_samples
-      WHERE kind = 'heatup' AND ts >= ?
-    `).get(Date.now() - 30 * 86400 * 1000);
+  getThermalStats(currentFlowC = null) {
+    const since = Date.now() - 30 * 86400 * 1000;
+    const heatup = currentFlowC != null
+      ? this.db.prepare(`
+          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
+          FROM thermal_samples
+          WHERE kind = 'heatup' AND ts >= ?
+            AND (boiler_flow_c IS NULL OR ABS(boiler_flow_c - ?) <= 5)
+        `).get(since, currentFlowC)
+      : this.db.prepare(`
+          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
+          FROM thermal_samples
+          WHERE kind = 'heatup' AND ts >= ?
+        `).get(since);
 
     const cooldown = this.db.prepare(`
       SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
       FROM thermal_samples
       WHERE kind = 'cooldown' AND ts >= ?
-    `).get(Date.now() - 30 * 86400 * 1000);
+    `).get(since);
 
     return {
       heatupSamples: heatup?.n || 0,
@@ -182,16 +210,16 @@ export class ThermostatDB {
     };
   }
 
-  getDailySummary(sinceMs) {
+  getDailySummary(sinceMs, nodeId = 1) {
     const rows = this.db.prepare(`
-      SELECT ts, indoor_c, target_c, humidity_pct, heating_inferred, outdoor_c
+      SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred, outdoor_c, presence_home, reason
       FROM readings
-      WHERE ts >= ?
+      WHERE ts >= ? AND (node_id = ? OR (node_id IS NULL AND ? = 1))
       ORDER BY ts ASC
-    `).all(sinceMs);
+    `).all(sinceMs, nodeId, nodeId);
 
     if (rows.length === 0) {
-      return { samples: 0, heatingMinutes: 0, avgIndoorC: null, minIndoorC: null, maxIndoorC: null, avgOutdoorC: null };
+      return { samples: 0, heatingMinutes: 0, avgIndoorC: null, minIndoorC: null, maxIndoorC: null, avgOutdoorC: null, avgHumidityPct: null, comfortScore: null };
     }
 
     let heatingMs = 0;
@@ -207,7 +235,10 @@ export class ThermostatDB {
         cntIn++;
         if (r.indoor_c < minIn) minIn = r.indoor_c;
         if (r.indoor_c > maxIn) maxIn = r.indoor_c;
-        if (r.target_c != null) {
+        // Measure comfort tracking only when occupied, heating active, and not in deliberate setback cooldown
+        const occupied = r.presence_home !== 0 && r.reason !== "away" && r.reason !== "holiday";
+        const notCoolingSetback = r.target_c != null && (r.indoor_c - r.target_c) <= 1.2;
+        if (occupied && r.mode !== "off" && r.target_c != null && notCoolingSetback) {
           sumAbsErr += Math.abs(r.indoor_c - r.target_c);
           cntErr++;
         }

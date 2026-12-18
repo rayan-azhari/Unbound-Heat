@@ -23,5 +23,9 @@ services:
     environment:
       - PORT=8080
       - MATTER_WS_URL=ws://127.0.0.1:5580/ws
+      # Optional: set a shared bearer token to require auth on /api/*
+      # - UNBOUND_HEAT_TOKEN=your-secret-token
     volumes:
       - ./data:/app/data
+      - /run/dbus:/run/dbus:ro
+      - /var/run/avahi-daemon:/var/run/avahi-daemon:ro

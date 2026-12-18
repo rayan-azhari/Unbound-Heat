@@ -18,10 +18,13 @@ function showToast(msg) {
   showToast._t = setTimeout(() => t.classList.add("hidden"), 2600);
 }
 
-async function api(method, url, body) {
+async function api(method, url, body, extraHeaders = {}) {
   const res = await fetch(url, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: {
+      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...extraHeaders,
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json();
@@ -242,7 +245,10 @@ function renderRoomsEditor(s) {
       <div class="phone-edit-card" data-rnode="${r.nodeId}">
         <div class="phone-edit-top">
           <strong>Node ${r.nodeId} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${t})</strong>
-          <button class="link-btn" data-save-room="${r.nodeId}">Save</button>
+          <div style="display:flex;gap:10px;align-items:center;">
+            <button class="link-btn" data-save-room="${r.nodeId}">Save</button>
+            <button class="link-btn" style="color:var(--red);" data-remove-room="${r.nodeId}" data-rname="${escapeHtml(r.name)}">Unpair</button>
+          </div>
         </div>
         <div class="form-grid">
           <label>Room Name<input type="text" value="${escapeHtml(r.name)}" data-rfield="name" /></label>
@@ -258,9 +264,23 @@ function renderRoomsEditor(s) {
       const name = card.querySelector('[data-rfield="name"]').value.trim();
       const offsetC = Number(card.querySelector('[data-rfield="offsetC"]').value);
       try {
-        const res = await api("POST", `/api/rooms/${nodeId}`, { name, offsetC });
+        const res = await api("POST", `/api/rooms/${nodeId}`, { name, offsetC: Number.isFinite(offsetC) ? offsetC : 0 });
         renderStatus(res.status);
         showToast(`Saved ${res.room.name}`);
+      } catch (e) { showToast(e.message); }
+    });
+  });
+
+  container.querySelectorAll("[data-remove-room]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nodeId = Number(btn.dataset.removeRoom);
+      const rname = btn.dataset.rname || `Node ${nodeId}`;
+      if (!window.confirm(`Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`)) return;
+      try {
+        const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" });
+        if (selectedNodeId === nodeId) selectedNodeId = null;
+        renderStatus(res.status);
+        showToast(`Unpaired ${rname}`);
       } catch (e) { showToast(e.message); }
     });
   });
@@ -435,11 +455,14 @@ function renderStatus(s) {
     b.classList.toggle("active", b.dataset.presence === forceVal);
   });
 
-  if (!editConfig && s.config) {
+  // Sync editConfig across devices whenever user is not actively typing in Schedule or Settings
+  const activeInput = document.activeElement;
+  const editingForm = Boolean(activeInput && activeInput.closest("#tab-schedule, #tab-settings"));
+  if (s.config && (!editConfig || (!editingForm && JSON.stringify(editConfig) !== JSON.stringify(s.config)))) {
     editConfig = structuredClone(s.config);
     populateForms();
   }
-  if (document.activeElement?.closest("#roomsEditor") == null) {
+  if (!activeInput?.closest("#roomsEditor")) {
     renderRoomsEditor(s);
   }
 }
@@ -603,7 +626,8 @@ $("btnPollPresence").addEventListener("click", async () => {
 // --- Charts & Tooltips ---
 async function loadHistory() {
   try {
-    const data = await api("GET", `/api/history?hours=${historyHours}`);
+    const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
+    const data = await api("GET", `/api/history?hours=${historyHours}${qNode}`);
     lastReadings = data.readings || [];
     drawTempChart(lastReadings);
     drawHumidityChart(lastReadings);
@@ -944,12 +968,19 @@ $("btnAddBlock").addEventListener("click", () => {
   renderScheduleEditor();
 });
 
+function numOr(id, fallback) {
+  const raw = $(id)?.value;
+  if (raw === "" || raw == null) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 $("btnSaveSchedule").addEventListener("click", async () => {
-  editConfig.temperatures.dayC = Number($("cfgDayC").value);
-  editConfig.temperatures.nightC = Number($("cfgNightC").value);
-  editConfig.temperatures.awayC = Number($("cfgAwayC").value);
-  editConfig.temperatures.ecoC = Number($("cfgEcoC").value);
-  editConfig.temperatures.holidayC = Number($("cfgHolidayC").value);
+  editConfig.temperatures.dayC = numOr("cfgDayC", editConfig.temperatures.dayC);
+  editConfig.temperatures.nightC = numOr("cfgNightC", editConfig.temperatures.nightC);
+  editConfig.temperatures.awayC = numOr("cfgAwayC", editConfig.temperatures.awayC);
+  editConfig.temperatures.ecoC = numOr("cfgEcoC", editConfig.temperatures.ecoC);
+  editConfig.temperatures.holidayC = numOr("cfgHolidayC", editConfig.temperatures.holidayC);
   try {
     const res = await api("PUT", "/api/config", {
       temperatures: editConfig.temperatures,
@@ -1065,22 +1096,22 @@ $("btnScanLan").addEventListener("click", async () => {
 
 $("btnSaveSettings").addEventListener("click", async () => {
   editConfig.presence.enabled = $("cfgPresenceEnabled").checked;
-  editConfig.presence.awayGraceMinutes = Number($("cfgGraceMin").value);
-  editConfig.location.city = $("cfgCity").value.trim();
+  editConfig.presence.awayGraceMinutes = numOr("cfgGraceMin", editConfig.presence.awayGraceMinutes);
+  editConfig.location.city = $("cfgCity").value.trim() || editConfig.location.city;
   editConfig.location.postcode = $("cfgPostcode").value.trim();
-  editConfig.location.latitude = Number($("cfgLat").value);
-  editConfig.location.longitude = Number($("cfgLon").value);
+  editConfig.location.latitude = numOr("cfgLat", editConfig.location.latitude);
+  editConfig.location.longitude = numOr("cfgLon", editConfig.location.longitude);
   editConfig.openWindow.enabled = $("cfgWindowEnabled").checked;
-  editConfig.openWindow.dropThresholdC = Number($("cfgWinDrop").value);
-  editConfig.openWindow.windowMinutes = Number($("cfgWinLookback").value);
-  editConfig.openWindow.pauseMinutes = Number($("cfgWinPause").value);
-  editConfig.mode.manualHoldMinutes = Number($("cfgManualHold").value);
+  editConfig.openWindow.dropThresholdC = numOr("cfgWinDrop", editConfig.openWindow.dropThresholdC);
+  editConfig.openWindow.windowMinutes = numOr("cfgWinLookback", editConfig.openWindow.windowMinutes);
+  editConfig.openWindow.pauseMinutes = numOr("cfgWinPause", editConfig.openWindow.pauseMinutes);
+  editConfig.mode.manualHoldMinutes = numOr("cfgManualHold", editConfig.mode.manualHoldMinutes);
   editConfig.flatProfile.weatherCompEnabled = $("cfgWeatherComp").checked;
   editConfig.flatProfile.westSolarGainEnabled = $("cfgWestSolar").checked;
-  editConfig.flatProfile.floorAreaM2 = Number($("cfgAreaM2").value);
-  editConfig.flatProfile.boilerFlowTempC = Number($("cfgBoilerFlow").value);
-  editConfig.flatProfile.maxPreheatMinutes = Number($("cfgMaxPreheat").value);
-  editConfig.flatProfile.westSolarTrimC = Number($("cfgSolarTrim").value);
+  editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
+  editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
+  editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
+  editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
 
   try {
     const res = await api("PUT", "/api/config", {
@@ -1111,19 +1142,43 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
   });
 });
 
-// --- Live SSE Connection ---
+// --- Live SSE Connection (battery-friendly background pause) ---
+let activeEventSource = null;
+let sseReconnectTimer = null;
+let bgDisconnectTimer = null;
+
+function disconnectSSE() {
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+  if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
+}
+
 function connectSSE() {
+  if (document.hidden) return;
+  disconnectSSE();
   const es = new EventSource("/api/events");
+  activeEventSource = es;
   es.onmessage = (evt) => {
     try {
       renderStatus(JSON.parse(evt.data));
     } catch {}
   };
   es.onerror = () => {
-    es.close();
-    setTimeout(connectSSE, 4000);
+    disconnectSSE();
+    if (!document.hidden) {
+      sseReconnectTimer = setTimeout(connectSSE, 4000);
+    }
   };
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    bgDisconnectTimer = setTimeout(disconnectSSE, 15000);
+  } else {
+    if (bgDisconnectTimer) { clearTimeout(bgDisconnectTimer); bgDisconnectTimer = null; }
+    api("GET", "/api/status").then(renderStatus).catch(() => {});
+    if (!activeEventSource) connectSSE();
+  }
+});
 
 initTheme();
 initPwaInstall();

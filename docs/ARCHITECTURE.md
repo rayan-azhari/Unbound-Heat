@@ -72,7 +72,10 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 ## 4. REST, SSE & Static PWA Server (`src/server.mjs`)
 
-Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers for clean reverse-proxy and Service Worker validation.
+- Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers and strict `path.relative` traversal containment.
+- All mutating endpoints (`POST`, `PUT`, `DELETE`) enforce same-origin checks (`Sec-Fetch-Site` and `Origin` vs `Host`) to block cross-site CSRF requests.
+- Setting `UNBOUND_HEAT_TOKEN` (or Home Assistant add-on option `api_token`) enables constant-time Bearer token authentication across `/api/*` (`Authorization: Bearer <token>`, or `?token=` for SSE).
+- Destructive node unpairing (`DELETE /api/matter/nodes/:id`) requires `X-Confirm-Unpair: true`.
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
