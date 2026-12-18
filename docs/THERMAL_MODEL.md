@@ -6,16 +6,16 @@ Unbound Heat combines **building-physics priors** with **online empirical learni
 
 ## 1. Directional Wind-Chill & Exposed-Facade Model (`src/weather.mjs`)
 
-Elevated or corner flats with exposed external walls and roof surfaces lose heat significantly faster in high winds due to convective surface heat transfer and air infiltration.
+Elevated or corner homes with exposed external walls and roof surfaces lose heat significantly faster in high winds due to convective surface heat transfer and air infiltration.
 
-Using Open-Meteo current wind speed $v_{\text{wind}}$ (km/h) and wind bearing $\theta$ (degrees), Unbound Heat computes directional alignment against exposed **West (270°)** and **North (0°)** walls plus a roof/baseline factor:
+Using Open-Meteo current wind speed $v_{\text{wind}}$ (km/h) and wind bearing $\theta$ (degrees), Unbound Heat dynamically parses `flatProfile.exposedWalls` (any combination of compass directions, with `"long"` walls weighted `1.0`, `"narrow"` walls `0.72`, and standard walls `0.85`) plus a roof baseline (`0.45` when `isTopFloor` is true, `0.25` otherwise):
 
-$$\text{directionalFactor} = \max\Big(0.45,\; \cos(\Delta\theta_{270^\circ}) \cdot 1.0,\; \cos(\Delta\theta_{0^\circ}) \cdot 0.72\Big)$$
+$$\text{directionalFactor} = \max\!\Big(\text{roofBaseline},\; \max_{w \in \text{walls}} \big(\max(0, \cos(\Delta\theta_w)) \cdot \text{weight}_w\big)\Big)$$
 
 $$\text{windHeatLossMultiplier} = 1 + \frac{v_{\text{wind}}}{10} \cdot s_{\text{wind}} \cdot \text{directionalFactor}$$
 
 - Calm conditions produce `1.0×`.
-- Strong winds blowing directly onto the long West facade scale up to `~1.45×–1.55×`, automatically extending adaptive pre-heating lead times.
+- Strong winds blowing directly onto an exposed long wall scale up to `~1.45×–1.55×`, automatically extending adaptive pre-heating lead times.
 
 ---
 
@@ -53,9 +53,9 @@ Heating begins early precisely when `minutesUntilNext <= leadMinutes`.
 
 ---
 
-## 4. West-Wall Afternoon Solar Anti-Overshoot
+## 4. Facade Solar Anti-Overshoot
 
-On clear afternoons (`11:30–19:30` local time), strong sunlight entering West-facing windows provides free passive heating. When current `direct_radiation ≥ 260 W/m²` (or the upcoming 2-hour forecast exceeds `1.15×` threshold) and the room is already within `0.6 °C` of a comfort target (`≥ 19.0 °C`), the target is trimmed by `0.5 °C` so the boiler shuts off ahead of free solar gain.
+Solar gain windows adapt automatically to your `flatProfile.exposedWalls` orientation (East morning `07:00–12:00`, South midday `10:00–16:30`, West afternoon `11:30–19:30` local time). When current `direct_radiation ≥ 260 W/m²` (or the upcoming 2-hour forecast exceeds `1.15×` threshold) and the room is already within `0.6 °C` of a comfort target (`≥ 19.0 °C`), the target is trimmed by `0.5 °C` so the boiler shuts off ahead of free solar gain.
 
 ---
 
@@ -68,7 +68,7 @@ On clear afternoons (`11:30–19:30` local time), strong sunlight entering West-
 | **Heat-up** | `mode == "heat"` and `target - indoor >= 0.8 °C` | Duration `≥ 24 min` and rise `≥ +0.40 °C` | `0.30 – 5.00 °C/hr` |
 | **Cool-down** | `mode == "off"` or `indoor - target >= 0.8 °C` | Duration `≥ 36 min` and drop `≥ 0.25 °C` | `0.08 – 2.50 °C/hr` |
 
-Captured samples are persisted to `thermal_samples` in SQLite. Over a rolling 30-day window, the empirical mean is blended smoothly with the physics prior:
+Captured samples are persisted to `thermal_samples` in SQLite alongside the active `boiler_flow_c`. Over a rolling 30-day window, heat-up samples are filtered to within `±5 °C` of your current boiler flow temperature (so changing your boiler from `70 °C` to `58 °C` never pollutes the new curve), and the empirical mean is blended smoothly with the physics prior:
 
 $$w = \min\!\left(0.8,\; \frac{N_{\text{samples}}}{10}\right), \qquad R_{\text{effective}} = (1 - w)\cdot R_{\text{prior}} + w \cdot \bar{R}_{\text{learned}}$$
 
@@ -88,4 +88,4 @@ Open-window detection runs independently for every paired room (`Map<nodeId, Arr
 ## 7. Boiler Activity Inference & Comfort Score
 
 - **Heating Inference:** When a thermostat does not report `PIHeatingDemand` over Matter, firing is inferred if `mode === "heat"` and either `T_in <= T_target − 0.15 °C` or `T_in <= T_target + 0.15 °C` while rising (`> +0.05 °C`).
-- **24h Comfort Score (0–100):** Rewards tight indoor tracking around target (`|T_in − T_target|`) with a gentle penalty only when average humidity falls outside the healthy `35–65%` comfort range.
+- **24h Comfort Score (0–100):** Rewards tight indoor tracking around target (`|T_in − T_target|`) during occupied heating periods (excluding Away, Holiday, Off, and deliberate setback cooldowns so energy saving is never penalised), with a gentle penalty only when average humidity falls outside the healthy `35–65%` comfort range.

@@ -62,9 +62,9 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`config`**: Key-value JSON persistence:
   - `key = 'main'`: Full user configuration including `rooms` names/offsets (merged safely on partial `PUT /api/config`).
   - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) restored automatically across restarts or reboots.
-- **`readings`**: Logged every 2 minutes: `ts`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
+- **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
-- **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`).
+- **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`).
 
 > **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
@@ -85,7 +85,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
-| `GET` | `/api/history` | `?hours=6\|24\|168` | Downsampled telemetry points and period summary |
+| `GET` | `/api/history` | `?hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points and period summary |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |

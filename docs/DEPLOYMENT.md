@@ -58,7 +58,7 @@ docker compose up -d
 docker compose logs -f unbound-heat
 ```
 
-> Both containers use `network_mode: host` so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively.
+> Both containers use `network_mode: host` and mount `/run/dbus` and `/var/run/avahi-daemon` (read-only) so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` if you want optional Bearer token auth on `/api/*`.
 
 ### Home Assistant Add-on Store
 1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.

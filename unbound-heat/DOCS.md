@@ -13,6 +13,9 @@ Unbound Heat connects directly to your existing Home Assistant **Matter Server**
 | :--- | :--- | :--- |
 | `port` | `8080` | HTTP port for the Unbound Heat web UI and REST/SSE API |
 | `matter_ws_url` | `ws://127.0.0.1:5580/ws` | WebSocket URL of your Matter Server add-on |
+| `api_token` | `""` (disabled) | Optional Bearer token to require authentication on `/api/*` endpoints |
+
+Home Assistant **Ingress** (`ingress: true`) and **D-Bus** (`dbus: true`) are enabled out of the box so you can open Unbound Heat directly from the Home Assistant sidebar and use mDNS/ARP Wi-Fi presence detection.
 
 ## First-Time Setup
 
