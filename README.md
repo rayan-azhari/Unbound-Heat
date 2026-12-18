@@ -14,7 +14,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 ## Highlights
 
 - **100% Local Matter-over-Thread Control** — Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X / Bridge X). No cloud API quotas, no hub purchase required.
-- **Interactive Mobile-First PWA** — Rotary touch thermostat dial with dynamic ambient state theming, instant live Server-Sent Events (SSE), 24-hour visual schedule timeline, interactive crosshair history charts, humidity tracking, and 12-hour outdoor forecast. Install directly via *Add to Home Screen* on iOS & Android.
+- **Interactive Mobile-First Standalone PWA** — Rotary touch thermostat dial with ambient state theming, dynamic **System / Light / Dark** theme (tracks device OS mode automatically with manual override), instant live Server-Sent Events (SSE), 24-hour visual schedule timeline, interactive crosshair history charts, humidity tracking, 12-hour outdoor forecast, and Android long-press Boost shortcut. Installs as a true full-screen standalone app over Tailscale HTTPS.
 - **Wi-Fi Presence Geofencing** — Three-layer household phone detection (UDP wake nudges + ICMP ping + kernel ARP + mDNS) with configurable away grace period, instant Home trigger, and a 1-click LAN device scanner.
 - **Physics-Informed Thermal Model & Self-Learning** — Models flat floor area, boiler flow temperature (EN 442 radiator curve), condensing return efficiency, directional wind-chill loss, and West-wall afternoon solar gain—then automatically blends its prior with real heat-up and cool-down rates learned from your home in SQLite.
 - **Open Window Detection** — Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilizes and warms back up.
@@ -85,10 +85,9 @@ Or deploy both containers together with Docker Compose:
 docker compose up -d
 ```
 
-### 2. Open the Mobile PWA
-- On home Wi-Fi: `http://<host-lan-ip>:8080`
-- Remote access: connect via **Tailscale** (`http://<host-tailscale-ip>:8080`) with zero exposed router ports
-- Tap **Add to Home Screen** in Chrome (Android) or Safari (iOS) for a native full-screen app experience
+### 2. Install the Standalone Mobile PWA
+- **Recommended (Standalone App — Home & Away):** Enable **HTTPS Certificates** in Tailscale Admin, trust `tailscale0` on your firewall if needed, run `tailscale serve --bg 8080`, then open `https://<your-host>.<your-tailnet>.ts.net` on your phone and tap **Settings → Install Unbound Heat App** (or Chrome's **Install app**).
+- **Local Wi-Fi fallback:** Open `http://<host-lan-ip>:8080` in any browser on your LAN (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Chrome's local standalone flag).
 
 ### 3. Configure in Settings
 1. **Location:** Enter your postcode or city and tap **Lookup**.
@@ -112,11 +111,11 @@ Unbound-Heat/
 │   └── server.mjs            # Zero-dependency HTTP/SSE API server & PWA static host
 ├── public/
 │   ├── index.html            # Mobile-first PWA shell (Control, Insights, Schedule, Settings)
-│   ├── styles.css            # Adaptive ambient-glow dark UI
-│   ├── app.js                # Rotary SVG dial, interactive Canvas charts, SSE client, editors
-│   ├── manifest.json         # Installable PWA manifest
+│   ├── styles.css            # Dynamic System/Light/Dark adaptive UI
+│   ├── app.js                # Rotary SVG dial, theme manager, PWA installer, Canvas charts, SSE
+│   ├── manifest.json         # Standalone WebAPK manifest + Boost shortcut
 │   ├── sw.js                 # Service worker
-│   └── icon.svg              # Vector app icon
+│   └── icon*.{svg,png}       # Vector & PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, style, and privacy-leak linter
 ├── tests/

@@ -98,22 +98,28 @@ function readJsonBody(req) {
   });
 }
 
-function serveStatic(reqPath, res) {
+function serveStatic(reqPath, res, headOnly = false) {
   const cleanPath = reqPath === "/" ? "/index.html" : reqPath;
   const safePath = path.normalize(cleanPath).replace(/^(\.\.[/\\])+/, "");
   const fullPath = path.join(PUBLIC_DIR, safePath);
 
   if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     res.writeHead(404, { "Content-Type": "text/plain" });
-    res.end("Not found");
+    res.end(headOnly ? undefined : "Not found");
     return;
   }
 
   const ext = path.extname(fullPath);
+  const stat = fs.statSync(fullPath);
   res.writeHead(200, {
     "Content-Type": MIME[ext] || "application/octet-stream",
+    "Content-Length": stat.size,
     "Cache-Control": ext === ".html" || ext === ".js" || ext === ".css" ? "no-cache" : "public, max-age=3600",
   });
+  if (headOnly) {
+    res.end();
+    return;
+  }
   fs.createReadStream(fullPath).pipe(res);
 }
 
@@ -263,8 +269,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     // --- Static PWA files ---
-    if (req.method === "GET") {
-      return serveStatic(pathname, res);
+    if (req.method === "GET" || req.method === "HEAD") {
+      return serveStatic(pathname, res, req.method === "HEAD");
     }
 
     sendJson(res, 404, { error: "Not found" });

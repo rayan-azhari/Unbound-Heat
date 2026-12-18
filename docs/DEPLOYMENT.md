@@ -66,11 +66,17 @@ Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are inc
 
 ### Option A: Tailscale HTTPS (Recommended — Works at Home & Away)
 1. Enable **HTTPS Certificates** once in your Tailscale Admin Console (**DNS → Enable HTTPS**).
-2. On your Unbound Heat host, publish port `8080` over trusted Let's Encrypt HTTPS:
+2. On your Unbound Heat host, allow HTTPS on `tailscale0` (needed on Fedora/firewalld hosts where port `443` is closed by default) and publish port `8080` over trusted Let's Encrypt HTTPS:
    ```bash
+   # On Fedora / firewalld hosts:
+   sudo firewall-cmd --permanent --zone=trusted --add-interface=tailscale0
+   sudo firewall-cmd --reload
+
+   # Authorize non-root tailscale serve and publish port 8080 over HTTPS:
+   sudo tailscale set --operator=$USER
    tailscale serve --bg 8080
    ```
-3. Open `https://<your-host>.<your-tailnet>.ts.net` on your phone in Chrome/Safari and tap **Install Unbound Heat App** (in **Settings → Install as Standalone App** or Chrome's menu → **Install app**). It installs as a real standalone app with no address bar and works both at home and remotely!
+3. Open `https://<your-host>.<your-tailnet>.ts.net` on your phone in Chrome/Safari and tap **Install Unbound Heat App** (in **Settings → Install as Standalone App** or Chrome's menu → **Install app**). It installs as a real standalone app in your app drawer with no address bar, dynamic Light/Dark theme, and a long-press **Boost +1°C** shortcut!
 
 ### Option B: Local Wi-Fi Only (Chrome Flag, Zero HTTPS Needed)
 1. On your Android phone, open `chrome://flags/#unsafely-treat-insecure-origin-as-secure` in Chrome.
