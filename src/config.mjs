@@ -1,0 +1,127 @@
+/**
+ * Unbound Heat — Default Configuration
+ *
+ * Privacy-safe defaults committed to source control.
+ * Your live personal settings (exact postcode, phone IPs/MACs, custom schedules,
+ * boiler flow temp, and learned thermal profile) are persisted locally in
+ * gitignored `data/thermostat.db` and editable anytime from the PWA Settings tab.
+ */
+
+export const DEFAULT_CONFIG = {
+  location: {
+    city: "London",
+    postcode: "SW1A 1AA",
+    latitude: 51.5014,
+    longitude: -0.1419,
+    timezone: "Europe/London",
+  },
+  flatProfile: {
+    roomName: "Living Room",
+    floor: 1,
+    isTopFloor: false,
+    floorAreaM2: 60,
+    boilerFlowTempC: 58,          // Boiler CH flow temperature (°C)
+    exposedWalls: ["West (long)", "North (narrow)"],
+    // Base physics priors at 60°C reference flow (auto-scaled by boilerFlowTempC & refined from SQLite)
+    heatUpRateCPerHour: 1.8,      // °C/hr baseline for 60m² at 60°C flow & ΔT=13°C
+    coolDownRateCPerHour: 0.48,   // °C/hr passive cooling at ΔT=13°C
+    windLossSensitivity: 0.18,    // Extra heat-loss factor per 10 km/h of exposed wind
+    westSolarGainEnabled: true,   // Trim heating slightly ahead of strong afternoon West sun
+    westSolarThresholdWm2: 260,   // Direct solar radiation threshold (W/m²) for afternoon solar gain
+    westSolarTrimC: 0.5,          // Max °C trim when strong afternoon sun hits West facade
+    weatherCompEnabled: true,     // Enable adaptive pre-heat & weather compensation
+    maxPreheatMinutes: 90,        // Cap adaptive pre-heating lead time
+  },
+  temperatures: {
+    dayC: 21.0,
+    nightC: 17.5,
+    awayC: 16.0,
+    ecoC: 18.5,
+    holidayC: 14.0,
+    frostMinC: 8.0,
+  },
+  mode: {
+    // "auto" | "eco" | "holiday" | "off"
+    activeMode: "auto",
+    wfhToday: false,
+    manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or tado app
+  },
+  schedules: {
+    // 24h HH:MM blocks sorted ascending. Active block is the latest start <= current time.
+    weekday: [
+      { start: "00:00", targetC: 17.5, label: "Night" },
+      { start: "06:45", targetC: 21.0, label: "Morning" },
+      { start: "09:00", targetC: 21.0, label: "Day" },
+      { start: "22:30", targetC: 17.5, label: "Night" },
+    ],
+    weekend: [
+      { start: "00:00", targetC: 17.5, label: "Night" },
+      { start: "08:00", targetC: 21.0, label: "Day" },
+      { start: "23:00", targetC: 17.5, label: "Night" },
+    ],
+    wfh: [
+      { start: "00:00", targetC: 17.5, label: "Night" },
+      { start: "07:15", targetC: 21.0, label: "WFH Day" },
+      { start: "22:45", targetC: 17.5, label: "Night" },
+    ],
+  },
+  presence: {
+    enabled: true,
+    awayGraceMinutes: 15,         // Wait 15m after last phone disappears before switching to Away
+    pollIntervalSeconds: 45,
+    // Configure your household phones via Settings -> Scan Wi-Fi Devices
+    devices: [
+      {
+        id: "phone-1",
+        name: "Phone 1",
+        ip: "",
+        mac: "",
+        mdnsMatch: "",
+        enabled: true,
+      },
+      {
+        id: "phone-2",
+        name: "Phone 2",
+        ip: "",
+        mac: "",
+        mdnsMatch: "",
+        enabled: true,
+      },
+    ],
+    // Optional override: null | "home" | "away"
+    forceState: null,
+  },
+  openWindow: {
+    enabled: true,
+    dropThresholdC: 0.6,          // Trigger if temp drops >= 0.6°C within windowMinutes
+    windowMinutes: 6,             // Lookback window in minutes
+    pauseMinutes: 20,             // Pause heating for 20 min (or until temp starts rising)
+    minResumeRiseC: 0.15,         // Early resume if temp climbs back by >= 0.15°C after 5 min
+  },
+  matter: {
+    wsUrl: process.env.MATTER_WS_URL || "ws://127.0.0.1:5580/ws",
+    nodeId: Number(process.env.MATTER_NODE_ID || 1),
+  },
+};
+
+export function deepMerge(base, patch) {
+  if (patch === null || patch === undefined) return base;
+  if (Array.isArray(patch)) return patch;
+  if (typeof base !== "object" || typeof patch !== "object") return patch;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (
+      v !== undefined &&
+      typeof v === "object" &&
+      !Array.isArray(v) &&
+      base[k] &&
+      typeof base[k] === "object" &&
+      !Array.isArray(base[k])
+    ) {
+      out[k] = deepMerge(base[k], v);
+    } else if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out;
+}

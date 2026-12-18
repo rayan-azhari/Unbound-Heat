@@ -1,0 +1,18 @@
+# Runtime secrets, Matter fabric keys, and local SQLite telemetry
+matter-data/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & local overrides
+.env
+.env.local
+config.local.json
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+node_modules/

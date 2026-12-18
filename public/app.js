@@ -1,0 +1,892 @@
+let state = null;
+let editConfig = null;
+let activeSchedKey = "weekday";
+let historyHours = 24;
+let lastReadings = [];
+let pendingTarget = null;
+let targetDebounce = null;
+let draggingDial = false;
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.remove("hidden");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => t.classList.add("hidden"), 2600);
+}
+
+async function api(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function escapeHtml(str) {
+  return String(str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function timeAgo(ts) {
+  if (!ts) return "never";
+  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ${min % 60}m ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+// Build 37 subtle tick marks around the 270° thermostat dial bezel
+function initDialTicks() {
+  const g = $("dialTicks");
+  const lines = [];
+  for (let i = 0; i <= 36; i++) {
+    const angle = 135 + (i / 36) * 270;
+    const rad = (angle * Math.PI) / 180;
+    const major = i % 6 === 0;
+    const r1 = major ? 126 : 128;
+    const r2 = 134;
+    const x1 = (140 + r1 * Math.cos(rad)).toFixed(1);
+    const y1 = (140 + r1 * Math.sin(rad)).toFixed(1);
+    const x2 = (140 + r2 * Math.cos(rad)).toFixed(1);
+    const y2 = (140 + r2 * Math.sin(rad)).toFixed(1);
+    lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ${major ? 'style="stroke:rgba(255,255,255,0.28)"' : ""}/>`);
+  }
+  g.innerHTML = lines.join("");
+}
+
+function polarPoint(tempC, radius = 112) {
+  const pct = Math.max(0, Math.min(1, (tempC - 5) / 25));
+  const angleDeg = 135 + pct * 270;
+  const rad = (angleDeg * Math.PI) / 180;
+  return {
+    pct,
+    x: 140 + radius * Math.cos(rad),
+    y: 140 + radius * Math.sin(rad),
+  };
+}
+
+// --- Render Live Status ---
+function renderStatus(s) {
+  state = s;
+  const th = s.thermostat || {};
+  const dec = s.decision || {};
+  const w = s.weather;
+  const p = s.presence || {};
+  const loc = s.config?.location || {};
+  const fp = s.config?.flatProfile || {};
+
+  // Header & Connection
+  const isOnline = Boolean(th.connected && th.available);
+  $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
+  $("offlineBanner").classList.toggle("hidden", isOnline);
+  $("topbarTitle").textContent = fp.roomName || "Unbound Heat";
+  const floorLabel = fp.floor ? `${fp.floor}F${fp.isTopFloor ? " Top" : ""} · ` : "";
+  $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || "Local Matter"} · Unbound Heat`;
+
+  const pBadge = $("presenceBadge");
+  pBadge.textContent = p.isHome ? (p.forced ? "Home · Forced" : "Home") : (p.forced ? "Away · Forced" : "Away");
+  pBadge.className = `pill ${p.isHome ? "pill-home" : "pill-away"}`;
+
+  // Dial state & ambient theme
+  const displayTarget = pendingTarget ?? th.targetC ?? 21.0;
+  const indoor = th.temperatureC;
+  const isOff = th.mode === "off";
+  const isAway = dec.reasonCode === "away" || dec.reasonCode === "holiday";
+
+  const dialCard = $("dialCard");
+  dialCard.classList.remove("state-heating", "state-idle", "state-cool");
+  if (isOff || isAway || s.openWindow) dialCard.classList.add("state-cool");
+  else if (th.heatingInferred || s.boost) dialCard.classList.add("state-heating");
+  else dialCard.classList.add("state-idle");
+
+  $("modeBadge").textContent = (s.boost ? "BOOST" : s.openWindow ? "WINDOW PAUSE" : s.manualHold ? "MANUAL HOLD" : (s.config?.mode?.activeMode || "auto").toUpperCase());
+  $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${th.humidityPct.toFixed(0)}%` : "Humidity --%";
+
+  $("dialState").textContent = isOff
+    ? (s.openWindow ? "WINDOW PAUSE" : "HEATING OFF")
+    : th.heatingInferred
+      ? "HEATING"
+      : "AT TARGET";
+  $("indoorTemp").textContent = indoor != null ? indoor.toFixed(1) : "--.-";
+  $("targetTemp").textContent = isOff ? "Off" : `${Number(displayTarget).toFixed(1)}°C`;
+
+  // SVG Arc & Thumb
+  const targetPt = polarPoint(displayTarget, 112);
+  const arcLen = isOff ? 0 : targetPt.pct * 527.8;
+  const prog = $("dialProgress");
+  prog.setAttribute("stroke-dasharray", `${arcLen.toFixed(1)} 704`);
+  prog.setAttribute("stroke", (isOff || isAway) ? "url(#arcCool)" : "url(#arcHeat)");
+
+  const thumb = $("dialThumb");
+  thumb.setAttribute("cx", targetPt.x.toFixed(1));
+  thumb.setAttribute("cy", targetPt.y.toFixed(1));
+  thumb.style.opacity = isOff ? "0.35" : "1";
+
+  if (indoor != null) {
+    const inPt = polarPoint(indoor, 112);
+    $("dialCurrentDot").setAttribute("cx", inPt.x.toFixed(1));
+    $("dialCurrentDot").setAttribute("cy", inPt.y.toFixed(1));
+  }
+
+  $("reasonText").textContent = dec.reasonText || "Active";
+  const hasOverride = Boolean(s.boost || s.manualHold || s.openWindow);
+  $("btnResume").classList.toggle("hidden", !hasOverride);
+
+  // Efficiency & Comfort Hero Strip
+  if (s.thermal) {
+    $("heroEff").textContent = `${s.thermal.estimatedEfficiencyPct ?? "--"}%`;
+    $("heroSavings").textContent = s.thermal.estimatedSavingsPct > 0
+      ? `~${s.thermal.estimatedSavingsPct}% vs 70°C`
+      : "Baseline 70°C";
+    $("kpiHeatRate").textContent = `+${s.thermal.heatUpRateCPerHour}°/h`;
+    $("kpiHeatN").textContent = `${s.thermal.heatupSamples} learned runs`;
+    $("kpiCoolRate").textContent = `-${s.thermal.coolDownRateCPerHour}°/h`;
+    $("kpiCoolN").textContent = `${s.thermal.cooldownSamples} learned runs`;
+    $("boilerStrip").textContent =
+      `Boiler ${s.thermal.boilerFlowTempC}°C (est. return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}) · Suggested today: ${s.thermal.recommendedFlowC}°C`;
+  }
+  if (s.summary24h) {
+    $("heroComfort").textContent = s.summary24h.comfortScore != null ? `${s.summary24h.comfortScore}/100` : "--";
+    const hm = s.summary24h.heatingMinutes || 0;
+    $("heroRuntime").textContent = hm >= 60 ? `${Math.floor(hm / 60)}h ${hm % 60}m` : `${hm}m`;
+    if (s.summary24h.minIndoorC != null) {
+      $("kpiRange").textContent = `${s.summary24h.minIndoorC.toFixed(1)}–${s.summary24h.maxIndoorC.toFixed(1)}°`;
+      $("kpiAvg").textContent = `Avg ${s.summary24h.avgIndoorC.toFixed(1)}°`;
+    }
+    if (s.summary24h.avgHumidityPct != null) {
+      $("humAvgLabel").textContent = `Avg ${s.summary24h.avgHumidityPct}%`;
+    }
+  }
+
+  // Boost meta
+  $("boostMeta").textContent = s.boost ? `Active: ${s.boost.label}` : "Timed warm-up";
+
+  // Mode segmented + WFH
+  const activeMode = s.config?.mode?.activeMode || "auto";
+  document.querySelectorAll("#modeSegmented button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === activeMode);
+  });
+  $("wfhToggle").checked = Boolean(s.config?.mode?.wfhToday);
+
+  // Weather & Forecast
+  $("weatherCardTitle").textContent = `${loc.postcode || loc.city || "Local"} Weather · Thermal Model`;
+  if (w?.current) {
+    $("weatherCond").textContent = `${w.current.icon} ${w.current.condition}`;
+    $("outTemp").textContent = `${w.current.tempC?.toFixed(1) ?? "--"}°C`;
+    $("outFeels").textContent = `Feels ${w.current.apparentC?.toFixed(1) ?? "--"}°`;
+    $("outWind").textContent = `${Math.round(w.current.windKmh || 0)} km/h ${w.current.windCompass}`;
+    $("windLoss").textContent = `Loss ×${w.exposure?.windHeatLossMultiplier ?? 1}`;
+    $("outSolar").textContent = `${Math.round(w.current.directWm2 || 0)} W/m²`;
+    $("solarStatus").textContent = w.exposure?.solarGainActive ? "West gain active" : "No solar trim";
+
+    if (Array.isArray(w.upcoming)) {
+      $("forecastStrip").innerHTML = w.upcoming.slice(0, 12).map((u) => {
+        const hh = (u.time || "").slice(11, 16);
+        return `
+          <div class="fc-item">
+            <div class="fc-time">${escapeHtml(hh)}</div>
+            <div class="fc-temp">${u.temp_c != null ? Math.round(u.temp_c) : "--"}°</div>
+            <div class="fc-meta">${Math.round(u.wind_kmh || 0)} km/h</div>
+            <div class="fc-meta">${Math.round(u.direct_radiation || 0)} W</div>
+          </div>`;
+      }).join("");
+    }
+  }
+
+  const sched = dec.details?.sched;
+  const preheat = dec.details?.preheatInfo;
+  if (preheat) {
+    $("preheatStrip").textContent =
+      `Next: ${preheat.nextLabel} (${preheat.nextTargetC}°C at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${preheat.effectiveRateCPerHr}°C/h)`;
+  } else if (sched?.nextBlock) {
+    $("preheatStrip").textContent =
+      `Next: ${sched.nextBlock.label} (${sched.nextBlock.targetC}°C at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;
+  }
+
+  // Presence list
+  $("presenceList").innerHTML = (p.devices || []).map((d) => {
+    const dotClass = (d.online || d.withinGrace) ? "online" : "offline";
+    const statusLabel = d.online
+      ? `Connected (${d.method || "Wi-Fi"})`
+      : d.withinGrace
+        ? `Grace period · seen ${timeAgo(d.lastSeenAt)}`
+        : `Away · last seen ${timeAgo(d.lastSeenAt)}`;
+    return `
+      <div class="phone-row">
+        <div class="phone-left">
+          <span class="status-dot ${dotClass}"></span>
+          <div>
+            <div><strong>${escapeHtml(d.name)}</strong></div>
+            <div class="phone-meta">${escapeHtml(statusLabel)}</div>
+          </div>
+        </div>
+        <div class="phone-meta">${escapeHtml(d.lastIp || d.ip || d.mdnsMatch || "Unset")}</div>
+      </div>`;
+  }).join("");
+
+  const forceVal = p.forced || "auto";
+  document.querySelectorAll("#presenceSegmented button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.presence === forceVal);
+  });
+
+  if (!editConfig && s.config) {
+    editConfig = structuredClone(s.config);
+    populateForms();
+  }
+}
+
+// --- Interactive Rotary Dial & Step Buttons ---
+function commitTargetDebounced(val) {
+  pendingTarget = val;
+  if (state) renderStatus(state);
+  clearTimeout(targetDebounce);
+  targetDebounce = setTimeout(async () => {
+    const sendVal = pendingTarget;
+    try {
+      const updated = await api("POST", "/api/target", { targetC: sendVal });
+      pendingTarget = null;
+      renderStatus(updated);
+      showToast(`Target set to ${sendVal.toFixed(1)}°C`);
+    } catch (err) {
+      pendingTarget = null;
+      showToast(`Error: ${err.message}`);
+    }
+  }, 550);
+}
+
+function adjustTarget(delta) {
+  if (!state) return;
+  const base = pendingTarget ?? state.thermostat?.targetC ?? 21.0;
+  const next = Math.max(5, Math.min(30, Math.round((base + delta) * 2) / 2));
+  commitTargetDebounced(next);
+}
+
+function updateDialFromPointer(evt) {
+  const wrap = $("dialInteract");
+  const rect = wrap.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const dx = evt.clientX - cx;
+  const dy = evt.clientY - cy;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 42) return; // Ignore center taps
+
+  let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  if (deg < 0) deg += 360;
+  // Convert to offset from 135° start (clockwise 270° sweep)
+  let rel = (deg - 135 + 360) % 360;
+  if (rel > 270) {
+    rel = rel > 315 ? 0 : 270;
+  }
+  const rawC = 5 + (rel / 270) * 25;
+  const snapped = Math.max(5, Math.min(30, Math.round(rawC * 2) / 2));
+  if (snapped !== pendingTarget) {
+    pendingTarget = snapped;
+    if (state) renderStatus(state);
+  }
+}
+
+const dialEl = $("dialInteract");
+dialEl.addEventListener("pointerdown", (e) => {
+  draggingDial = true;
+  dialEl.setPointerCapture(e.pointerId);
+  updateDialFromPointer(e);
+});
+dialEl.addEventListener("pointermove", (e) => {
+  if (draggingDial) updateDialFromPointer(e);
+});
+dialEl.addEventListener("pointerup", () => {
+  if (draggingDial && pendingTarget != null) {
+    commitTargetDebounced(pendingTarget);
+  }
+  draggingDial = false;
+});
+dialEl.addEventListener("pointercancel", () => { draggingDial = false; });
+
+$("btnMinus").addEventListener("click", () => adjustTarget(-0.5));
+$("btnPlus").addEventListener("click", () => adjustTarget(+0.5));
+$("btnResume").addEventListener("click", async () => {
+  try {
+    renderStatus(await api("POST", "/api/resume"));
+    showToast("Resumed automatic schedule");
+  } catch (e) { showToast(e.message); }
+});
+
+document.querySelectorAll("[data-boost-min]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const payload = { minutes: Number(btn.dataset.boostMin) };
+    if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
+    if (btn.dataset.boostTarget) payload.targetC = Number(btn.dataset.boostTarget);
+    try {
+      renderStatus(await api("POST", "/api/boost", payload));
+      showToast(`Boost active for ${payload.minutes}m`);
+    } catch (e) { showToast(e.message); }
+  });
+});
+
+document.querySelectorAll("#modeSegmented button").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    try {
+      renderStatus(await api("POST", "/api/mode", { mode: btn.dataset.mode }));
+      showToast(`Mode: ${btn.dataset.mode.toUpperCase()}`);
+    } catch (e) { showToast(e.message); }
+  });
+});
+
+$("wfhToggle").addEventListener("change", async (e) => {
+  try {
+    renderStatus(await api("POST", "/api/wfh", { enabled: e.target.checked }));
+    showToast(e.target.checked ? "WFH schedule active" : "Normal schedule active");
+  } catch (err) { showToast(err.message); }
+});
+
+document.querySelectorAll("#presenceSegmented button").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const val = btn.dataset.presence === "auto" ? null : btn.dataset.presence;
+    try {
+      renderStatus(await api("POST", "/api/presence/override", { forceState: val }));
+      showToast(val ? `Presence forced: ${val}` : "Presence: Auto Wi-Fi");
+    } catch (e) { showToast(e.message); }
+  });
+});
+
+$("btnPollPresence").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/presence/poll");
+    showToast("Wi-Fi presence scanned");
+  } catch (e) { showToast(e.message); }
+});
+
+// --- Charts & Tooltips ---
+async function loadHistory() {
+  try {
+    const data = await api("GET", `/api/history?hours=${historyHours}`);
+    lastReadings = data.readings || [];
+    drawTempChart(lastReadings);
+    drawHumidityChart(lastReadings);
+  } catch {}
+}
+
+async function loadActivity() {
+  try {
+    const { events } = await api("GET", "/api/activity?limit=40");
+    $("activityFeed").innerHTML = (events || []).map((ev) => {
+      const dt = new Date(ev.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      return `
+        <div class="act-item cat-${escapeHtml(ev.category)}">
+          <div class="act-top"><span>${escapeHtml(ev.title)}</span><span class="act-time">${dt}</span></div>
+          ${ev.detail ? `<div class="act-detail">${escapeHtml(ev.detail)}</div>` : ""}
+        </div>`;
+    }).join("") || `<div class="muted">No events logged yet.</div>`;
+  } catch {}
+}
+
+function drawTempChart(readings, hoverIdx = -1) {
+  const canvas = $("tempChart");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(280, rect.width || 340);
+  const h = 220;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  if (!readings || readings.length < 1) {
+    ctx.fillStyle = "#8f9db5";
+    ctx.font = "13px sans-serif";
+    ctx.fillText("Collecting temperature history (logs every 2 min)…", 16, h / 2);
+    return;
+  }
+
+  const pad = { top: 16, right: 12, bottom: 26, left: 36 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+
+  const vals = [];
+  for (const r of readings) {
+    if (r.indoor_c != null) vals.push(r.indoor_c);
+    if (r.target_c != null) vals.push(r.target_c);
+    if (r.outdoor_c != null) vals.push(r.outdoor_c);
+  }
+  const minY = Math.floor(Math.min(...vals, 10) - 1);
+  const maxY = Math.ceil(Math.max(...vals, 22) + 1);
+  const minT = readings[0].ts;
+  const maxT = Math.max(readings[readings.length - 1].ts, minT + 60000);
+
+  const xOf = (ts) => pad.left + ((ts - minT) / (maxT - minT)) * plotW;
+  const yOf = (v) => pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
+
+  // Grid
+  ctx.strokeStyle = "rgba(255,255,255,0.06)";
+  ctx.fillStyle = "#8f9db5";
+  ctx.font = "10.5px sans-serif";
+  for (let i = 0; i <= 4; i++) {
+    const val = minY + ((maxY - minY) * i) / 4;
+    const y = yOf(val);
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(w - pad.right, y);
+    ctx.stroke();
+    ctx.fillText(`${Math.round(val)}°`, 4, y + 3);
+  }
+
+  // Heating active shading + bottom heat ribbon
+  for (let i = 1; i < readings.length; i++) {
+    if (readings[i].heating_inferred) {
+      const x0 = xOf(readings[i - 1].ts);
+      const x1 = xOf(readings[i].ts);
+      const bw = Math.max(2, x1 - x0);
+      ctx.fillStyle = "rgba(255, 107, 53, 0.12)";
+      ctx.fillRect(x0, pad.top, bw, plotH);
+      ctx.fillStyle = "rgba(255, 107, 53, 0.7)";
+      ctx.fillRect(x0, pad.top + plotH - 3, bw, 3);
+    }
+  }
+
+  // Gradient area under indoor temp
+  const indoorPts = readings.filter((r) => r.indoor_c != null);
+  if (indoorPts.length > 1) {
+    const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+    grad.addColorStop(0, "rgba(255, 140, 66, 0.28)");
+    grad.addColorStop(1, "rgba(255, 140, 66, 0.0)");
+    ctx.beginPath();
+    ctx.moveTo(xOf(indoorPts[0].ts), pad.top + plotH);
+    for (const r of indoorPts) ctx.lineTo(xOf(r.ts), yOf(r.indoor_c));
+    ctx.lineTo(xOf(indoorPts[indoorPts.length - 1].ts), pad.top + plotH);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+
+  const drawLine = (key, color, dashed = false) => {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.5 : 2.3;
+    if (dashed) ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    let started = false;
+    for (const r of readings) {
+      if (r[key] == null) continue;
+      const x = xOf(r.ts), y = yOf(r[key]);
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  drawLine("outdoor_c", "#38bdf8");
+  drawLine("target_c", "#e5e7eb", true);
+  drawLine("indoor_c", "#ff8c42");
+
+  // Crosshair on hover/touch
+  if (hoverIdx >= 0 && readings[hoverIdx]) {
+    const hr = readings[hoverIdx];
+    const hx = xOf(hr.ts);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hx, pad.top);
+    ctx.lineTo(hx, pad.top + plotH);
+    ctx.stroke();
+    if (hr.indoor_c != null) {
+      ctx.fillStyle = "#ff8c42";
+      ctx.beginPath();
+      ctx.arc(hx, yOf(hr.indoor_c), 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  const tLabels = [minT, (minT + maxT) / 2, maxT];
+  ctx.fillStyle = "#8f9db5";
+  tLabels.forEach((ts, idx) => {
+    const label = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const x = idx === 0 ? pad.left : idx === 1 ? pad.left + plotW / 2 - 14 : w - pad.right - 30;
+    ctx.fillText(label, x, h - 6);
+  });
+}
+
+function drawHumidityChart(readings) {
+  const canvas = $("humChart");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(280, rect.width || 340);
+  const h = 110;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const pts = (readings || []).filter((r) => r.humidity_pct != null);
+  if (pts.length < 2) return;
+
+  const pad = { top: 10, right: 12, bottom: 16, left: 36 };
+  const plotW = w - pad.left - pad.right;
+  const plotH = h - pad.top - pad.bottom;
+  const minT = pts[0].ts;
+  const maxT = Math.max(pts[pts.length - 1].ts, minT + 60000);
+  const xOf = (ts) => pad.left + ((ts - minT) / (maxT - minT)) * plotW;
+  const yOf = (v) => pad.top + (1 - (Math.max(20, Math.min(80, v)) - 20) / 60) * plotH;
+
+  // Ideal 40-60% band
+  ctx.fillStyle = "rgba(52, 211, 153, 0.08)";
+  ctx.fillRect(pad.left, yOf(60), plotW, yOf(40) - yOf(60));
+
+  ctx.fillStyle = "#8f9db5";
+  ctx.font = "10px sans-serif";
+  [30, 50, 70].forEach((v) => {
+    const y = yOf(v);
+    ctx.fillText(`${v}%`, 4, y + 3);
+  });
+
+  ctx.strokeStyle = "#34d399";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const x = xOf(p.ts), y = yOf(p.humidity_pct);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+// Interactive tooltip on tempChart
+const tempCanvas = $("tempChart");
+function handleChartHover(clientX) {
+  if (!lastReadings.length) return;
+  const rect = tempCanvas.getBoundingClientRect();
+  const relX = Math.max(0, Math.min(1, (clientX - rect.left - 36) / Math.max(1, rect.width - 48)));
+  const idx = Math.min(lastReadings.length - 1, Math.round(relX * (lastReadings.length - 1)));
+  const r = lastReadings[idx];
+  drawTempChart(lastReadings, idx);
+  const tip = $("chartTooltip");
+  tip.classList.remove("hidden");
+  const t = new Date(r.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  tip.innerHTML = `<strong>${t}</strong> · In ${r.indoor_c?.toFixed(2) ?? "--"}° · Target ${r.target_c?.toFixed(1) ?? "--"}°<br>Out ${r.outdoor_c?.toFixed(1) ?? "--"}° · Hum ${r.humidity_pct?.toFixed(0) ?? "--"}%`;
+}
+tempCanvas.addEventListener("pointermove", (e) => handleChartHover(e.clientX));
+tempCanvas.addEventListener("pointerleave", () => {
+  $("chartTooltip").classList.add("hidden");
+  drawTempChart(lastReadings, -1);
+});
+
+document.querySelectorAll("#rangePills button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#rangePills button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    historyHours = Number(btn.dataset.hours);
+    loadHistory();
+  });
+});
+$("btnRefreshActivity").addEventListener("click", loadActivity);
+
+// --- Schedule & 24h Timeline ---
+function parseMin(hhmm) {
+  const [h, m] = String(hhmm || "00:00").split(":").map(Number);
+  return (h || 0) * 60 + (m || 0);
+}
+
+function tempColor(c) {
+  if (c >= 21) return "linear-gradient(135deg, #ff7a3d, #e8482e)";
+  if (c >= 19) return "linear-gradient(135deg, #f59e0b, #d97706)";
+  if (c >= 17) return "linear-gradient(135deg, #3b82f6, #2563eb)";
+  return "linear-gradient(135deg, #1e3a5f, #172554)";
+}
+
+function renderScheduleTimeline() {
+  const blocks = [...(editConfig?.schedules?.[activeSchedKey] || [])]
+    .map((b) => ({ ...b, mins: parseMin(b.start) }))
+    .sort((a, b) => a.mins - b.mins);
+  if (!blocks.length) return;
+
+  const segs = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const start = blocks[i].mins;
+    const end = i + 1 < blocks.length ? blocks[i + 1].mins : 1440;
+    const widthPct = Math.max(0, ((end - start) / 1440) * 100);
+    if (widthPct <= 0) continue;
+    segs.push(`<div class="tl-seg" style="width:${widthPct.toFixed(2)}%;background:${tempColor(blocks[i].targetC)}" title="${escapeHtml(blocks[i].label)} ${blocks[i].targetC}°C">${widthPct > 11 ? `${blocks[i].targetC}°` : ""}</div>`);
+  }
+  const now = new Date();
+  const nowPct = ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100;
+  $("timelineBar").innerHTML = segs.join("") + `<div class="tl-now" style="left:${nowPct.toFixed(2)}%"></div>`;
+  $("schedActiveLabel").textContent = activeSchedKey.toUpperCase();
+}
+
+function populateForms() {
+  if (!editConfig) return;
+  $("cfgDayC").value = editConfig.temperatures.dayC;
+  $("cfgNightC").value = editConfig.temperatures.nightC;
+  $("cfgAwayC").value = editConfig.temperatures.awayC;
+  $("cfgEcoC").value = editConfig.temperatures.ecoC;
+  $("cfgHolidayC").value = editConfig.temperatures.holidayC;
+
+  $("cfgPresenceEnabled").checked = Boolean(editConfig.presence.enabled);
+  $("cfgGraceMin").value = editConfig.presence.awayGraceMinutes;
+
+  $("cfgCity").value = editConfig.location.city || "";
+  $("cfgPostcode").value = editConfig.location.postcode || "";
+  $("cfgLat").value = editConfig.location.latitude ?? "";
+  $("cfgLon").value = editConfig.location.longitude ?? "";
+
+  $("cfgWindowEnabled").checked = Boolean(editConfig.openWindow.enabled);
+  $("cfgWinDrop").value = editConfig.openWindow.dropThresholdC;
+  $("cfgWinLookback").value = editConfig.openWindow.windowMinutes;
+  $("cfgWinPause").value = editConfig.openWindow.pauseMinutes;
+  $("cfgManualHold").value = editConfig.mode.manualHoldMinutes;
+
+  $("cfgWeatherComp").checked = Boolean(editConfig.flatProfile.weatherCompEnabled);
+  $("cfgWestSolar").checked = Boolean(editConfig.flatProfile.westSolarGainEnabled);
+  $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
+  $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
+  $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
+  $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
+
+  renderScheduleEditor();
+  renderPhonesEditor();
+}
+
+function renderScheduleEditor() {
+  const blocks = editConfig.schedules[activeSchedKey] || [];
+  renderScheduleTimeline();
+  $("scheduleEditor").innerHTML = blocks.map((b, i) => `
+    <div class="block-row" data-idx="${i}">
+      <input type="time" value="${escapeHtml(b.start)}" data-field="start" />
+      <input type="text" value="${escapeHtml(b.label)}" data-field="label" placeholder="Label" />
+      <input type="number" step="0.5" min="8" max="26" value="${b.targetC}" data-field="targetC" />
+      <button class="btn-icon" data-del-block="${i}" title="Remove">×</button>
+    </div>
+  `).join("");
+
+  $("scheduleEditor").querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const idx = Number(inp.closest(".block-row").dataset.idx);
+      const field = inp.dataset.field;
+      editConfig.schedules[activeSchedKey][idx][field] =
+        field === "targetC" ? Number(inp.value) : inp.value;
+      renderScheduleTimeline();
+    });
+  });
+
+  $("scheduleEditor").querySelectorAll("[data-del-block]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.delBlock);
+      if (editConfig.schedules[activeSchedKey].length <= 1) return;
+      editConfig.schedules[activeSchedKey].splice(idx, 1);
+      renderScheduleEditor();
+    });
+  });
+}
+
+document.querySelectorAll("#schedTypeTabs button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#schedTypeTabs button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeSchedKey = btn.dataset.sched;
+    renderScheduleEditor();
+  });
+});
+
+$("btnAddBlock").addEventListener("click", () => {
+  editConfig.schedules[activeSchedKey].push({ start: "18:00", targetC: 21.0, label: "Evening" });
+  renderScheduleEditor();
+});
+
+$("btnSaveSchedule").addEventListener("click", async () => {
+  editConfig.temperatures.dayC = Number($("cfgDayC").value);
+  editConfig.temperatures.nightC = Number($("cfgNightC").value);
+  editConfig.temperatures.awayC = Number($("cfgAwayC").value);
+  editConfig.temperatures.ecoC = Number($("cfgEcoC").value);
+  editConfig.temperatures.holidayC = Number($("cfgHolidayC").value);
+  try {
+    const res = await api("PUT", "/api/config", {
+      temperatures: editConfig.temperatures,
+      schedules: editConfig.schedules,
+    });
+    editConfig = structuredClone(res.config);
+    renderStatus(res.status);
+    showToast("Schedules & presets saved");
+  } catch (e) { showToast(e.message); }
+});
+
+function renderPhonesEditor() {
+  const list = editConfig.presence.devices || [];
+  $("phonesEditor").innerHTML = list.map((d, i) => `
+    <div class="phone-edit-card" data-pidx="${i}">
+      <div class="phone-edit-top">
+        <input type="text" value="${escapeHtml(d.name)}" data-pfield="name" placeholder="Phone Name" />
+        <label class="inline-switch"><input type="checkbox" ${d.enabled ? "checked" : ""} data-pfield="enabled" /><span>On</span></label>
+        <button class="btn-icon" data-del-phone="${i}">×</button>
+      </div>
+      <div class="form-grid">
+        <label>IP Address<input type="text" value="${escapeHtml(d.ip)}" data-pfield="ip" placeholder="192.168.x.x" /></label>
+        <label>MAC Address<input type="text" value="${escapeHtml(d.mac)}" data-pfield="mac" placeholder="aa:bb:cc:dd:ee:ff" /></label>
+      </div>
+      <label>mDNS Name Match (optional)<input type="text" value="${escapeHtml(d.mdnsMatch)}" data-pfield="mdnsMatch" placeholder="e.g. Phone name" /></label>
+    </div>
+  `).join("");
+
+  $("phonesEditor").querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const idx = Number(inp.closest(".phone-edit-card").dataset.pidx);
+      const f = inp.dataset.pfield;
+      editConfig.presence.devices[idx][f] = inp.type === "checkbox" ? inp.checked : inp.value.trim();
+    });
+  });
+
+  $("phonesEditor").querySelectorAll("[data-del-phone]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      editConfig.presence.devices.splice(Number(btn.dataset.delPhone), 1);
+      renderPhonesEditor();
+    });
+  });
+}
+
+$("btnAddPhone").addEventListener("click", () => {
+  editConfig.presence.devices.push({
+    id: `phone-${Date.now()}`,
+    name: "New Phone",
+    ip: "",
+    mac: "",
+    mdnsMatch: "",
+    enabled: true,
+  });
+  renderPhonesEditor();
+});
+
+$("btnLookupLoc").addEventListener("click", async () => {
+  const q = $("cfgLocQuery").value.trim();
+  if (!q) return showToast("Enter a postcode or city");
+  try {
+    const loc = await api("POST", "/api/location/lookup", { query: q });
+    $("cfgCity").value = loc.city;
+    $("cfgPostcode").value = loc.postcode;
+    $("cfgLat").value = loc.latitude;
+    $("cfgLon").value = loc.longitude;
+    editConfig.location = { ...editConfig.location, ...loc };
+    showToast(`Found ${loc.city} (${loc.postcode}) — tap Save All Settings`);
+  } catch (e) {
+    showToast(e.message);
+  }
+});
+
+$("btnScanLan").addEventListener("click", async () => {
+  const box = $("lanScanResults");
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="muted">Scanning Wi-Fi devices…</div>`;
+  try {
+    const { devices } = await api("POST", "/api/presence/scan");
+    box.innerHTML = `<div class="muted">Tap a device to assign it to Phone 1 or Phone 2:</div>` +
+      devices.map((d) => {
+        const title = d.names?.length ? d.names.join(", ") : (d.ip || "Unknown");
+        return `
+          <div class="lan-item">
+            <div>
+              <div><strong>${escapeHtml(title)}</strong></div>
+              <div class="phone-meta">${escapeHtml(d.ip || "—")} · ${escapeHtml(d.mac || d.state)}</div>
+            </div>
+            <div class="lan-btns">
+              <button data-assign="0" data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Phone 1</button>
+              <button data-assign="1" data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Phone 2</button>
+            </div>
+          </div>`;
+      }).join("");
+
+    box.querySelectorAll("[data-assign]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.assign);
+        while (editConfig.presence.devices.length <= idx) {
+          editConfig.presence.devices.push({ id: `phone-${idx + 1}`, name: `Phone ${idx + 1}`, ip: "", mac: "", mdnsMatch: "", enabled: true });
+        }
+        const dev = editConfig.presence.devices[idx];
+        if (btn.dataset.ip) dev.ip = btn.dataset.ip;
+        if (btn.dataset.mac) dev.mac = btn.dataset.mac;
+        if (btn.dataset.name) dev.mdnsMatch = btn.dataset.name;
+        renderPhonesEditor();
+        showToast(`Assigned to ${dev.name} — tap Save All Settings`);
+      });
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="muted">Scan failed: ${escapeHtml(e.message)}</div>`;
+  }
+});
+
+$("btnSaveSettings").addEventListener("click", async () => {
+  editConfig.presence.enabled = $("cfgPresenceEnabled").checked;
+  editConfig.presence.awayGraceMinutes = Number($("cfgGraceMin").value);
+  editConfig.location.city = $("cfgCity").value.trim();
+  editConfig.location.postcode = $("cfgPostcode").value.trim();
+  editConfig.location.latitude = Number($("cfgLat").value);
+  editConfig.location.longitude = Number($("cfgLon").value);
+  editConfig.openWindow.enabled = $("cfgWindowEnabled").checked;
+  editConfig.openWindow.dropThresholdC = Number($("cfgWinDrop").value);
+  editConfig.openWindow.windowMinutes = Number($("cfgWinLookback").value);
+  editConfig.openWindow.pauseMinutes = Number($("cfgWinPause").value);
+  editConfig.mode.manualHoldMinutes = Number($("cfgManualHold").value);
+  editConfig.flatProfile.weatherCompEnabled = $("cfgWeatherComp").checked;
+  editConfig.flatProfile.westSolarGainEnabled = $("cfgWestSolar").checked;
+  editConfig.flatProfile.floorAreaM2 = Number($("cfgAreaM2").value);
+  editConfig.flatProfile.boilerFlowTempC = Number($("cfgBoilerFlow").value);
+  editConfig.flatProfile.maxPreheatMinutes = Number($("cfgMaxPreheat").value);
+  editConfig.flatProfile.westSolarTrimC = Number($("cfgSolarTrim").value);
+
+  try {
+    const res = await api("PUT", "/api/config", {
+      location: editConfig.location,
+      presence: editConfig.presence,
+      openWindow: editConfig.openWindow,
+      mode: editConfig.mode,
+      flatProfile: editConfig.flatProfile,
+    });
+    editConfig = structuredClone(res.config);
+    renderStatus(res.status);
+    showToast("All settings saved");
+  } catch (e) { showToast(e.message); }
+});
+
+// --- Tabs Navigation ---
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab;
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+    if (tab === "history") {
+      loadHistory();
+      loadActivity();
+    } else if (tab === "schedule") {
+      renderScheduleTimeline();
+    }
+  });
+});
+
+// --- Live SSE Connection ---
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.onmessage = (evt) => {
+    try {
+      renderStatus(JSON.parse(evt.data));
+    } catch {}
+  };
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSSE, 4000);
+  };
+}
+
+initDialTicks();
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+api("GET", "/api/status").then(renderStatus).catch(() => {});
+connectSSE();

@@ -1,0 +1,21 @@
+{
+  "name": "unbound-heat",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Unbound Heat — Local Matter-over-Thread smart heating controller, adaptive thermal learner, and mobile PWA",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rayan-azhari/Unbound-Heat.git"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/server.mjs",
+    "lint": "node scripts/lint.mjs",
+    "test": "node --no-warnings=ExperimentalWarning --test tests/*.test.mjs",
+    "check": "npm run lint && npm test",
+    "cli": "node matter_cli.mjs"
+  }
+}

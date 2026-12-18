@@ -1,0 +1,162 @@
+# Unbound Heat
+
+[![CI](https://github.com/rayan-azhari/Unbound-Heat/actions/workflows/ci.yml/badge.svg)](https://github.com/rayan-azhari/Unbound-Heat/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Matter](https://img.shields.io/badge/Protocol-Matter%20over%20Thread-ff6b35)](https://csa-iot.org/all-solutions/matter/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**Unbound Heat** is a local-first, zero-subscription smart heating controller, adaptive thermal learning engine, and mobile-first Progressive Web App (PWA) for **Matter-over-Thread thermostats** (built and battle-tested on **tado° X** with gas condensing boilers).
+
+It replaces cloud-locked membership features (geofencing, open-window detection, energy insights) with **100% local control**, zero API rate limits, zero external npm dependencies, and physics-informed heating optimization tailored to your exact home.
+
+---
+
+## Highlights
+
+- **100% Local Matter-over-Thread Control** — Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X / Bridge X). No cloud API quotas, no hub purchase required.
+- **Interactive Mobile-First PWA** — Rotary touch thermostat dial with dynamic ambient state theming, instant live Server-Sent Events (SSE), 24-hour visual schedule timeline, interactive crosshair history charts, humidity tracking, and 12-hour outdoor forecast. Install directly via *Add to Home Screen* on iOS & Android.
+- **Wi-Fi Presence Geofencing** — Three-layer household phone detection (UDP wake nudges + ICMP ping + kernel ARP + mDNS) with configurable away grace period, instant Home trigger, and a 1-click LAN device scanner.
+- **Physics-Informed Thermal Model & Self-Learning** — Models flat floor area, boiler flow temperature (EN 442 radiator curve), condensing return efficiency, directional wind-chill loss, and West-wall afternoon solar gain—then automatically blends its prior with real heat-up and cool-down rates learned from your home in SQLite.
+- **Open Window Detection** — Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilizes and warms back up.
+- **Manual Override Respect & Restart Resilience** — Automatically detects when someone adjusts the wall thermostat or vendor app, holds cleanly without fighting back, and persists active Boost / Manual Hold / Open Window timers in SQLite across restarts.
+- **Zero External npm Dependencies** — Built entirely on Node.js 22 native modules (`node:http`, `node:sqlite`, native `WebSocket`, `fetch`, `node:test`).
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  subgraph Hardware["Local Heating Hardware"]
+    Boiler["Condensing Gas Boiler"]
+    TBR["Thread Border Router\n(e.g. tado° Wireless Receiver X)"]
+    Thermostat["Matter Thermostat\n(e.g. tado° Sensor X)"]
+    Boiler <-->|"Relay / Control"| TBR
+    TBR <-->|"Thread 1.3 Mesh"| Thermostat
+  end
+
+  subgraph Host["Local Linux Host / Raspberry Pi"]
+    MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws"]
+    UH["Unbound Heat (Node.js 22)\nsrc/server.mjs · :8080"]
+    DB[("SQLite WAL\ndata/thermostat.db")]
+    LAN["Wi-Fi Presence\n(ping · ARP · mDNS)"]
+    UH <-->|"Matter WS"| MS
+    UH <--> DB
+    UH --> LAN
+  end
+
+  subgraph Clients["Clients & Weather"]
+    OM["Open-Meteo API\n(Free Local Weather)"]
+    PWA["Phone & Desktop PWA\n(LAN / Tailscale)"]
+  end
+
+  MS <-->|"Matter IPv6/UDP 5540"| Thermostat
+  UH --> OM
+  PWA <-->|"HTTP + SSE"| UH
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Linux host on the same Wi-Fi/LAN as your Thread Border Router (with IPv6 route to the Thread mesh)
+- **Node.js 22+** (for native `node:sqlite` and `WebSocket`)
+- **Docker** (for `ghcr.io/home-assistant-libs/python-matter-server:stable`)
+- Standard Linux network tools: `ip` (`iproute2`), `ping`, `avahi-browse` (`avahi-utils`)
+
+### 1. Start the Matter Server & Commission Your Thermostat
+```bash
+git clone https://github.com/rayan-azhari/Unbound-Heat.git
+cd Unbound-Heat
+
+# Start Matter server + Unbound Heat controller
+./start.sh
+```
+
+Commission your thermostat over IPv6/Thread once its Matter pairing window (`CM=1` or `CM=2`) is open:
+```bash
+node matter_cli.mjs commission <11-DIGIT-MATTER-CODE>
+node matter_cli.mjs status
+```
+
+Or deploy both containers together with Docker Compose:
+```bash
+docker compose up -d
+```
+
+### 2. Open the Mobile PWA
+- On home Wi-Fi: `http://<host-lan-ip>:8080`
+- Remote access: connect via **Tailscale** (`http://<host-tailscale-ip>:8080`) with zero exposed router ports
+- Tap **Add to Home Screen** in Chrome (Android) or Safari (iOS) for a native full-screen app experience
+
+### 3. Configure in Settings
+1. **Location:** Enter your postcode or city and tap **Lookup**.
+2. **Wi-Fi Presence:** Tap **Scan Wi-Fi Devices** to assign household phones (and optionally reserve their DHCP IPs in your router).
+3. **Thermal Profile:** Enter your home's floor area (`m²`) and boiler central-heating flow temperature (`°C`).
+4. **tado° App Integration:** In the tado° app (*Settings → Rooms & Devices → [Room] → Manual control on tado° device*), select **Until ended by user** so schedules never fight.
+
+---
+
+## Project Structure
+
+```text
+Unbound-Heat/
+├── src/
+│   ├── config.mjs            # Default schema & recursive deepMerge helper
+│   ├── db.mjs                # SQLite WAL store (readings, events, thermal samples, runtime state)
+│   ├── matter-client.mjs     # Persistent Matter WebSocket client, write queue, external override detection
+│   ├── weather.mjs           # Open-Meteo client + directional wind & West-wall solar exposure model
+│   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker + live LAN scanner
+│   ├── automation.mjs        # Priority decision engine, open-window detector, adaptive pre-heat, learner
+│   └── server.mjs            # Zero-dependency HTTP/SSE API server & PWA static host
+├── public/
+│   ├── index.html            # Mobile-first PWA shell (Control, Insights, Schedule, Settings)
+│   ├── styles.css            # Adaptive ambient-glow dark UI
+│   ├── app.js                # Rotary SVG dial, interactive Canvas charts, SSE client, editors
+│   ├── manifest.json         # Installable PWA manifest
+│   ├── sw.js                 # Service worker
+│   └── icon.svg              # Vector app icon
+├── scripts/
+│   └── lint.mjs              # Zero-dependency syntax, JSON, style, and privacy-leak linter
+├── tests/
+│   └── unbound-heat.test.mjs # Native node:test unit & integration suite
+├── docs/
+│   ├── ARCHITECTURE.md       # System design, Matter clusters, priority stack, API spec
+│   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing math, thermal learning algorithm
+│   └── DEPLOYMENT.md         # Commissioning, systemd service, Docker Compose, Raspberry Pi migration
+├── .github/workflows/ci.yml  # GitHub Actions CI (lint, unit tests, Docker build verification)
+├── matter_cli.mjs            # Standalone CLI for Matter commissioning & inspection
+├── start.sh                  # Local launcher for Docker Matter server + Node engine
+├── Dockerfile
+└── docker-compose.yml
+```
+
+---
+
+## Quality, Linting & CI/CD
+
+Run all checks locally:
+```bash
+npm run lint    # Syntax checks, JSON validation, hygiene & privacy/secret leak guard
+npm test        # Unit & integration tests (node:test)
+npm run check   # Both lint + test
+```
+
+Every push and pull request runs `.github/workflows/ci.yml`:
+1. **`lint-and-test`** on Node.js 22 (`npm run lint` + `npm test`)
+2. **`docker-build`** verifying the container image builds cleanly with Docker Buildx
+
+---
+
+## Detailed Documentation
+
+- **[Architecture & API Reference](docs/ARCHITECTURE.md)** — Component interactions, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
+- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md)** — EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, open-window detection, and rolling thermal rate learning.
+- **[Deployment & Operations Guide](docs/DEPLOYMENT.md)** — Matter commissioning over Thread, systemd user service setup, Docker Compose, Tailscale remote access, and zero-re-pairing migration to a Raspberry Pi.
+
+---
+
+## License
+
+[MIT](LICENSE)

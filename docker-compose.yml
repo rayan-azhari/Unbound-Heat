@@ -1,0 +1,26 @@
+services:
+  matter-server:
+    image: ghcr.io/home-assistant-libs/python-matter-server:stable
+    container_name: matter-server
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - apparmor=unconfined
+    volumes:
+      - ./matter-data:/data
+      - /run/dbus:/run/dbus:ro
+    command: --storage-path /data --paa-root-cert-dir /data/credentials
+
+  unbound-heat:
+    build: .
+    container_name: unbound-heat
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - matter-server
+    environment:
+      - PORT=8080
+      - MATTER_WS_URL=ws://127.0.0.1:5580/ws
+      - MATTER_NODE_ID=1
+    volumes:
+      - ./data:/app/data

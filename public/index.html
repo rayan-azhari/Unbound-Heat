@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#090c12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Unbound Heat</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark">
+          <span id="connDot" class="status-dot offline" title="Matter link"></span>
+        </div>
+        <div>
+          <div class="topbar-title" id="topbarTitle">Unbound Heat</div>
+          <div class="topbar-sub" id="topbarSub">Connecting to Matter…</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="presenceBadge" class="pill pill-home">Home</span>
+      </div>
+    </header>
+
+    <div id="offlineBanner" class="offline-banner hidden">
+      Reconnecting to local Matter bridge…
+    </div>
+
+    <main class="content">
+      <!-- TAB 1: CONTROL -->
+      <section id="tab-home" class="tab-panel active">
+        <div class="card dial-card state-idle" id="dialCard">
+          <div class="dial-top-meta">
+            <span class="badge-chip" id="modeBadge">AUTO</span>
+            <span class="badge-chip subtle" id="humidityChip">Humidity --%</span>
+          </div>
+
+          <div class="dial-wrap" id="dialInteract" title="Drag around the arc to set temperature">
+            <svg viewBox="0 0 280 280" class="dial-svg" aria-label="Interactive thermostat dial">
+              <defs>
+                <linearGradient id="arcHeat" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#ffb347" />
+                  <stop offset="55%" stop-color="#ff6b35" />
+                  <stop offset="100%" stop-color="#ff3b5c" />
+                </linearGradient>
+                <linearGradient id="arcCool" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#38bdf8" />
+                  <stop offset="100%" stop-color="#818cf8" />
+                </linearGradient>
+                <filter id="arcGlow" x="-20%" y="-20%" width="140%" height="140%">
+                  <feGaussianBlur stdDeviation="4" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+              </defs>
+              <g id="dialTicks" class="dial-ticks"></g>
+              <!-- Background 270 deg track (r=112, C=703.72, 270deg=527.79) -->
+              <circle cx="140" cy="140" r="112" class="dial-track"
+                stroke-dasharray="527.8 704" stroke-dashoffset="0"
+                transform="rotate(135 140 140)" />
+              <!-- Active target arc -->
+              <circle id="dialProgress" cx="140" cy="140" r="112" class="dial-progress"
+                stroke="url(#arcHeat)" filter="url(#arcGlow)"
+                stroke-dasharray="0 704" stroke-dashoffset="0"
+                transform="rotate(135 140 140)" />
+              <!-- Current indoor temp marker -->
+              <circle id="dialCurrentDot" cx="140" cy="28" r="4.5" class="dial-current-dot" />
+              <!-- Draggable target thumb -->
+              <circle id="dialThumb" cx="140" cy="28" r="10.5" class="dial-thumb" />
+            </svg>
+
+            <div class="dial-center">
+              <div class="dial-state" id="dialState">CONNECTING</div>
+              <div class="dial-indoor"><span id="indoorTemp">--.-</span><span class="unit">°</span></div>
+              <div class="dial-target-pill">
+                <span>Target</span>
+                <strong id="targetTemp">--.-°C</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="dial-controls">
+            <button class="step-btn" id="btnMinus" aria-label="Decrease target">−</button>
+            <div class="reason-box">
+              <div class="reason-text" id="reasonText">Initializing controller…</div>
+              <button class="btn-resume hidden" id="btnResume">Resume Auto</button>
+            </div>
+            <button class="step-btn" id="btnPlus" aria-label="Increase target">+</button>
+          </div>
+        </div>
+
+        <!-- Efficiency & Comfort Score Hero Strip -->
+        <div class="score-strip">
+          <div class="score-tile">
+            <div class="score-label">Boiler Efficiency</div>
+            <div class="score-val accent-green" id="heroEff">--%</div>
+            <div class="score-sub" id="heroSavings">Condensing</div>
+          </div>
+          <div class="score-tile">
+            <div class="score-label">Comfort Score</div>
+            <div class="score-val" id="heroComfort">--</div>
+            <div class="score-sub">24h stability</div>
+          </div>
+          <div class="score-tile">
+            <div class="score-label">24h Heating</div>
+            <div class="score-val accent-amber" id="heroRuntime">0m</div>
+            <div class="score-sub">Est. boiler</div>
+          </div>
+        </div>
+
+        <!-- Quick Boost -->
+        <div class="card">
+          <div class="card-head">
+            <span>Quick Boost</span>
+            <span class="muted" id="boostMeta">Timed warm-up</span>
+          </div>
+          <div class="chip-row">
+            <button class="chip-btn" data-boost-delta="1" data-boost-min="30"><strong>+1°</strong><span>30 min</span></button>
+            <button class="chip-btn" data-boost-delta="1.5" data-boost-min="60"><strong>+1.5°</strong><span>1 hour</span></button>
+            <button class="chip-btn" data-boost-target="22" data-boost-min="45"><strong>22°</strong><span>45 min</span></button>
+            <button class="chip-btn" data-boost-target="23" data-boost-min="30"><strong>23°</strong><span>30 min</span></button>
+          </div>
+        </div>
+
+        <!-- Mode & WFH -->
+        <div class="card">
+          <div class="card-head">
+            <span>Operating Mode</span>
+            <label class="inline-switch">
+              <input type="checkbox" id="wfhToggle" />
+              <span>WFH Schedule</span>
+            </label>
+          </div>
+          <div class="segmented" id="modeSegmented">
+            <button data-mode="auto" class="active">Auto</button>
+            <button data-mode="eco">Eco</button>
+            <button data-mode="holiday">Holiday</button>
+            <button data-mode="off">Off</button>
+          </div>
+        </div>
+
+        <!-- Weather & Thermal Physics Card -->
+        <div class="card">
+          <div class="card-head">
+            <span id="weatherCardTitle">Local Weather & Thermal Model</span>
+            <span class="muted" id="weatherCond">—</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Outdoor</div>
+              <div class="metric-val" id="outTemp">--°C</div>
+              <div class="metric-sub" id="outFeels">Feels --°</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Wind Loss</div>
+              <div class="metric-val" id="outWind">-- km/h</div>
+              <div class="metric-sub" id="windLoss">Loss ×1.0</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">West Solar</div>
+              <div class="metric-val" id="outSolar">0 W/m²</div>
+              <div class="metric-sub" id="solarStatus">No gain</div>
+            </div>
+          </div>
+          <div class="info-strip" id="preheatStrip">Next schedule block: —</div>
+          <div class="info-strip" id="boilerStrip">Boiler flow advisor: —</div>
+        </div>
+
+        <!-- Presence Card -->
+        <div class="card">
+          <div class="card-head">
+            <span>Wi-Fi Presence</span>
+            <button class="link-btn" id="btnPollPresence">Scan Now</button>
+          </div>
+          <div id="presenceList" class="presence-list"></div>
+          <div class="segmented small" id="presenceSegmented">
+            <button data-presence="auto" class="active">Auto Wi-Fi</button>
+            <button data-presence="home">Force Home</button>
+            <button data-presence="away">Force Away</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: INSIGHTS & HISTORY -->
+      <section id="tab-history" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <span>Temperature & Boiler Activity</span>
+            <div class="range-pills" id="rangePills">
+              <button data-hours="6">6h</button>
+              <button data-hours="24" class="active">24h</button>
+              <button data-hours="168">7d</button>
+            </div>
+          </div>
+          <div class="chart-legend">
+            <span><i class="dot amber"></i>Indoor</span>
+            <span><i class="dot white"></i>Target</span>
+            <span><i class="dot blue"></i>Outdoor</span>
+            <span><i class="dot heat"></i>Heating</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="tempChart" height="220"></canvas>
+            <div id="chartTooltip" class="chart-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Humidity Trend</span>
+            <span class="muted" id="humAvgLabel">Avg --%</span>
+          </div>
+          <canvas id="humChart" height="110"></canvas>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Learned Flat Thermal Physics</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Heat-Up Rate</div>
+              <div class="metric-val accent-amber" id="kpiHeatRate">--°/h</div>
+              <div class="metric-sub" id="kpiHeatN">0 learned runs</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Cool-Down</div>
+              <div class="metric-val accent-blue" id="kpiCoolRate">--°/h</div>
+              <div class="metric-sub" id="kpiCoolN">0 learned runs</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Indoor Range</div>
+              <div class="metric-val" id="kpiRange">--</div>
+              <div class="metric-sub" id="kpiAvg">Avg --°</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>12-Hour Outdoor Forecast</span>
+            <span class="muted">Open-Meteo</span>
+          </div>
+          <div id="forecastStrip" class="forecast-strip"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Decision & Activity Log</span>
+            <button class="link-btn" id="btnRefreshActivity">Refresh</button>
+          </div>
+          <div id="activityFeed" class="activity-feed"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SCHEDULE -->
+      <section id="tab-schedule" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <span>Temperature Presets</span>
+          </div>
+          <div class="form-grid">
+            <label>Day (°C)<input type="number" step="0.5" min="10" max="26" id="cfgDayC" /></label>
+            <label>Night (°C)<input type="number" step="0.5" min="10" max="24" id="cfgNightC" /></label>
+            <label>Away (°C)<input type="number" step="0.5" min="8" max="22" id="cfgAwayC" /></label>
+            <label>Eco (°C)<input type="number" step="0.5" min="10" max="24" id="cfgEcoC" /></label>
+            <label>Holiday (°C)<input type="number" step="0.5" min="8" max="20" id="cfgHolidayC" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>24-Hour Schedule</span>
+            <span class="muted" id="schedActiveLabel">Weekday</span>
+          </div>
+          <div class="segmented small" id="schedTypeTabs">
+            <button data-sched="weekday" class="active">Weekday</button>
+            <button data-sched="weekend">Weekend</button>
+            <button data-sched="wfh">WFH</button>
+          </div>
+          <div id="timelineBar" class="timeline-bar"></div>
+          <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+          <div id="scheduleEditor" class="schedule-editor"></div>
+          <div class="btn-row">
+            <button class="btn-secondary" id="btnAddBlock">+ Add Block</button>
+            <button class="btn-primary" id="btnSaveSchedule">Save Schedules</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <span>Wi-Fi Presence Phones</span>
+            <label class="inline-switch">
+              <input type="checkbox" id="cfgPresenceEnabled" />
+              <span>Enabled</span>
+            </label>
+          </div>
+          <div class="form-grid single">
+            <label>Away Grace Period (minutes after leaving Wi-Fi)
+              <input type="number" min="2" max="60" id="cfgGraceMin" />
+            </label>
+          </div>
+          <div id="phonesEditor" class="phones-editor"></div>
+          <div class="btn-row">
+            <button class="btn-secondary" id="btnScanLan">Scan Wi-Fi Devices</button>
+            <button class="btn-secondary" id="btnAddPhone">+ Add Phone</button>
+          </div>
+          <div id="lanScanResults" class="lan-results hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Location & Weather Station</span>
+          </div>
+          <div class="lookup-row">
+            <input type="text" id="cfgLocQuery" placeholder="UK postcode or city (e.g. SW1A 1AA)" />
+            <button class="btn-secondary" id="btnLookupLoc">Lookup</button>
+          </div>
+          <div class="form-grid" style="margin-top: 10px;">
+            <label>City<input type="text" id="cfgCity" /></label>
+            <label>Postcode<input type="text" id="cfgPostcode" /></label>
+            <label>Latitude<input type="number" step="0.0001" id="cfgLat" /></label>
+            <label>Longitude<input type="number" step="0.0001" id="cfgLon" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Open Window & Manual Hold</span>
+            <label class="inline-switch">
+              <input type="checkbox" id="cfgWindowEnabled" />
+              <span>Open Window</span>
+            </label>
+          </div>
+          <div class="form-grid">
+            <label>Drop Threshold (°C)<input type="number" step="0.1" min="0.2" max="3" id="cfgWinDrop" /></label>
+            <label>Lookback (min)<input type="number" min="2" max="20" id="cfgWinLookback" /></label>
+            <label>Pause Duration (min)<input type="number" min="5" max="60" id="cfgWinPause" /></label>
+            <label>Manual Hold (min)<input type="number" min="15" max="480" id="cfgManualHold" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>Home Thermal Profile & Boiler</span>
+          </div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Adaptive Pre-Heating & Wind Compensation</span>
+              <input type="checkbox" id="cfgWeatherComp" />
+            </label>
+            <label class="toggle-row">
+              <span>West-Wall Afternoon Solar Anti-Overshoot</span>
+              <input type="checkbox" id="cfgWestSolar" />
+            </label>
+          </div>
+          <div class="form-grid">
+            <label>Flat Area (m²)<input type="number" min="20" max="300" id="cfgAreaM2" /></label>
+            <label>Boiler Flow Temp (°C)<input type="number" min="40" max="80" id="cfgBoilerFlow" /></label>
+            <label>Max Pre-Heat (min)<input type="number" min="15" max="150" id="cfgMaxPreheat" /></label>
+            <label>Solar Trim (°C)<input type="number" step="0.5" min="0.5" max="2" id="cfgSolarTrim" /></label>
+          </div>
+          <button class="btn-primary full" id="btnSaveSettings">Save All Settings</button>
+        </div>
+
+        <div class="card muted-card">
+          <div class="card-head"><span>Unbound Heat · Local Matter PWA</span></div>
+          <p class="tip-text">
+            Install via Chrome/Safari → <strong>Add to Home Screen</strong>.
+            Keep tado°'s <em>Manual control on tado° device</em> set to <strong>Until ended by user</strong> so schedules stay unified.
+          </p>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="home">
+        <svg viewBox="0 0 24 24" class="nav-ico"><path d="M12 2.5c2.6 3.5 5 6.4 5 10.2a5 5 0 1 1-10 0c0-2.1.9-4.1 2.1-5.8.2 1.7 1.1 2.7 1.8 2.9-.6-2.5.3-4.9 1.1-7.3z"/></svg>
+        <small>Control</small>
+      </button>
+      <button class="nav-btn" data-tab="history">
+        <svg viewBox="0 0 24 24" class="nav-ico"><path d="M4 18V6m0 12h16M7 14l4-4 3 3 5-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <small>Insights</small>
+      </button>
+      <button class="nav-btn" data-tab="schedule">
+        <svg viewBox="0 0 24 24" class="nav-ico"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 3v4m8-4v4M3.5 10h17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <small>Schedule</small>
+      </button>
+      <button class="nav-btn" data-tab="settings">
+        <svg viewBox="0 0 24 24" class="nav-ico"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+        <small>Settings</small>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
