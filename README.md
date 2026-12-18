@@ -1,9 +1,11 @@
 # Unbound Heat
 
 [![CI](https://github.com/rayan-azhari/Unbound-Heat/actions/workflows/ci.yml/badge.svg)](https://github.com/rayan-azhari/Unbound-Heat/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/rayan-azhari/Unbound-Heat?color=ff6b35)](https://github.com/rayan-azhari/Unbound-Heat/releases)
+[![Docker](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white)](https://github.com/rayan-azhari/Unbound-Heat/pkgs/container/unbound-heat)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Matter](https://img.shields.io/badge/Protocol-Matter%20over%20Thread-ff6b35)](https://csa-iot.org/all-solutions/matter/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](LICENSE)
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/rayanazhari)
 
 **Unbound Heat** is a local-first, zero-subscription smart heating controller, adaptive thermal learning engine, and mobile-first Progressive Web App (PWA) for **Matter-over-Thread thermostats** (built and tested on **tado° X** with gas condensing boilers).
@@ -118,30 +120,30 @@ Unbound-Heat/
 ├── src/
 │   ├── config.mjs            # Default schema and recursive deepMerge helper
 │   ├── db.mjs                # SQLite WAL store (readings, events, thermal samples, runtime state)
-│   ├── matter-client.mjs     # Persistent Matter WebSocket client, write queue, external override detection
+│   ├── matter-client.mjs     # Multi-room Matter WebSocket client, pairing, external override detection
 │   ├── weather.mjs           # Open-Meteo client and directional wind / West-wall solar exposure model
 │   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker and live LAN scanner
-│   ├── automation.mjs        # Priority decision engine, open-window detector, adaptive pre-heat, learner
-│   └── server.mjs            # Zero-dependency HTTP/SSE API server and PWA static host
+│   ├── automation.mjs        # Multi-room priority engine, per-room open-window detector, pre-heat, learner
+│   └── server.mjs            # Zero-dependency HTTP/SSE API server, HA options loader, PWA host
 ├── public/
-│   ├── index.html            # Mobile-first PWA shell (Control, Insights, Schedule, Settings)
+│   ├── index.html            # Mobile-first PWA shell (pairing wizard, room tabs, Control/Insights/Schedule/Settings)
 │   ├── styles.css            # Dynamic System/Light/Dark adaptive UI
-│   ├── app.js                # Rotary SVG dial, theme manager, PWA installer, Canvas charts, SSE
+│   ├── app.js                # Rotary SVG dial, multi-room switcher, theme manager, PWA installer, charts
 │   ├── manifest.json         # Standalone WebAPK manifest and Boost shortcut
 │   ├── sw.js                 # Service worker
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit and integration suite
+│   └── unbound-heat.test.mjs # Native node:test unit and integration suite (12 tests)
 ├── docs/
-│   ├── ARCHITECTURE.md       # System design, Matter clusters, priority stack, API spec
+│   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, thermal learning algorithm
-│   ├── DEPLOYMENT.md         # Commissioning, systemd service, Docker Compose, Raspberry Pi migration
+│   ├── DEPLOYMENT.md         # In-app pairing, HA add-on, Docker Compose, systemd, Raspberry Pi migration
 │   └── screenshots/          # Mobile PWA preview screenshots
 ├── .github/
 │   ├── FUNDING.yml           # Ko-fi sponsor integration
-│   └── workflows/ci.yml      # GitHub Actions CI (lint, unit tests, Docker build verification)
+│   └── workflows/ci.yml      # GitHub Actions CI and multi-arch GHCR container publish
 ├── unbound-heat/             # Home Assistant Add-on package (config.yaml, DOCS.md, icons)
 ├── repository.yaml           # Home Assistant Add-on repository manifest
 ├── matter_cli.mjs            # Standalone CLI for Matter commissioning and inspection
@@ -171,7 +173,7 @@ Every push and tag runs `.github/workflows/ci.yml`:
 
 - **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
 - **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, open-window detection, and rolling thermal rate learning.
-- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** Matter commissioning over Thread, systemd user service setup, Docker Compose, Tailscale HTTPS remote access, and zero-re-pairing migration to a Raspberry Pi.
+- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, and zero-re-pairing migration to a Raspberry Pi.
 
 ---
 

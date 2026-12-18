@@ -1,20 +1,21 @@
 # Deployment & Operations Guide
 
-## 1. Pairing a tado° X Thermostat over Matter
+## 1. Pairing Matter-over-Thread Thermostats & TRVs (tado° X)
 
 1. Ensure your host machine is on the same Wi-Fi/LAN subnet as your **tado° Wireless Receiver X** or **Bridge X** and has IPv6 enabled.
-2. Verify IPv6 Thread routing is visible from your host:
+2. *(Optional check)* Verify IPv6 Thread routing is visible from your host:
    ```bash
    avahi-browse -r -t _matterc._udp
    ip -6 route
    ```
 3. In the tado° app, open your thermostat's **Matter Connections** screen and tap **Activate Matter** (this opens Basic Commissioning Mode `CM=1`, even if the phone app spinner times out).
-4. Start the Matter server and commission directly over IPv6/Thread using the 11-digit Matter code printed on the back of the sensor:
-   ```bash
-   ./start.sh &
-   node matter_cli.mjs commission <11-DIGIT-CODE>
-   node matter_cli.mjs status
-   ```
+4. Start Unbound Heat (`docker compose up -d`, Home Assistant Add-on, or `./start.sh`) and pair using **either** method:
+   - **In-App Setup Wizard (Recommended):** Open `http://<host-lan-ip>:8080` in your browser. On first run, the **Welcome to Unbound Heat** card appears automatically. Enter a room name, paste the 11-digit Matter code printed on the back of the sensor, and click **Pair Thermostat Over Local Thread**. To add extra rooms or radiator valves (TRVs) later, open **Settings → Rooms & Matter Thermostats**.
+   - **Terminal CLI Alternative:**
+     ```bash
+     node matter_cli.mjs commission <11-DIGIT-CODE>
+     node matter_cli.mjs status
+     ```
 5. In the tado° app, go to **Settings → Rooms & Devices → [Room] → Manual control on tado° device** and select **Until ended by user**.
 
 ---

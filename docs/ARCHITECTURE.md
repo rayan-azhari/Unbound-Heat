@@ -8,26 +8,29 @@ Unbound Heat communicates exclusively over your local network using the open **M
 2. **Matter Controller (`python-matter-server`):** Runs with host networking (`--network=host`) to discover and talk directly to Matter nodes over IPv6 UDP port `5540`. Fabric keys and operational credentials live in gitignored `matter-data/`.
 3. **WebSocket Push Subscription (`src/matter-client.mjs`):** On connect to `ws://127.0.0.1:5580/ws`, the client issues `start_listening` and receives real-time `attribute_updated` events whenever temperature, humidity, setpoint, or mode changes.
 
-### Matter Endpoints & Attributes
+### Multi-Room Discovery & Matter Attributes
 
-| Attribute Path | Cluster | Name | Notes |
+On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node_removed`), `MatterThermostatClient` inspects every commissioned Matter node via `detectEndpoints()` to automatically discover all thermostats and radiator valves (TRVs), regardless of endpoint numbering:
+
+| Attribute Pattern | Cluster | Name | Notes |
 | :--- | :--- | :--- | :--- |
-| `1/513/0` | Thermostat (`0x0201`) | `LocalTemperature` | Value in `0.01 °C` (e.g. `2105` → `21.05 °C`) |
-| `1/513/18` | Thermostat (`0x0201`) | `OccupiedHeatingSetpoint` | Writable in `0.01 °C` (`500`–`3000`) |
-| `1/513/28` | Thermostat (`0x0201`) | `SystemMode` | Writable (`0` = Off, `4` = Heat) |
-| `1/513/3`, `1/513/4` | Thermostat (`0x0201`) | Min / Max Setpoint Limits | Read-only hardware limits |
-| `2/1029/0` | Relative Humidity (`0x0405`) | `MeasuredValue` | Value in `0.01%` (e.g. `4965` → `49.65%`) |
+| `<ep>/513/0` | Thermostat (`0x0201`) | `LocalTemperature` | Value in `0.01 °C` (e.g. `2105` → `21.05 °C`) |
+| `<ep>/513/18` | Thermostat (`0x0201`) | `OccupiedHeatingSetpoint` | Writable in `0.01 °C` (`500`–`3000`) |
+| `<ep>/513/28` | Thermostat (`0x0201`) | `SystemMode` | Writable (`0` = Off, `4` = Heat) |
+| `<ep>/513/3`, `<ep>/513/4` | Thermostat (`0x0201`) | Min / Max Setpoint Limits | Read-only hardware limits |
+| `<ep>/1029/0` | Relative Humidity (`0x0405`) | `MeasuredValue` | Value in `0.01%` (e.g. `4965` → `49.65%`) |
 | `0/40/*` | Basic Information (`0x0028`) | Device Metadata | Vendor, model, serial, software version |
 
-### Write Queue & External Override Detection
-- All Matter attribute writes pass through a serialized promise queue (`enqueueWrite`) and are skipped if the target is already within `0.05 °C` (or mode matches), protecting battery-powered Thread thermostats from redundant radio traffic.
-- Every controller write is recorded in a 20-second echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override`. The automation engine immediately activates a timed **Manual Hold** so physical button presses or vendor-app changes are respected rather than overwritten.
+### Commissioning, Write Queue & External Override Detection
+- **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric.
+- **Serialised Write Queue:** All Matter attribute writes pass through `enqueueWrite()` and are skipped if the target is already within `0.05 °C` (or mode matches), protecting battery-powered Thread thermostats from redundant radio traffic.
+- **Per-Node Override Detection:** Every controller write is recorded in a 20-second per-node echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override` for that specific `nodeId`. The automation engine activates a timed **Manual Hold** for that room so physical button presses or vendor-app changes are respected rather than overwritten.
 
 ---
 
-## 2. Automation Decision Priority Stack
+## 2. Multi-Room Automation Priority Stack
 
-`HeatingAutomationEngine.computeDecision()` evaluates a strict, deterministic precedence order every 30 seconds and on every state-change event:
+`HeatingAutomationEngine.computeDecision(nodeId)` evaluates a strict, deterministic precedence order independently for **each room** every 30 seconds and on every state-change event. Per-room temperature offsets (`offsetC`, `-5 °C` to `+5 °C`) apply to Auto Schedule and Eco targets while Home/Away, Holiday, and System Off keep the whole home synchronised:
 
 ```mermaid
 flowchart TD
@@ -57,15 +60,19 @@ All evaluations execute sequentially through `evalChain` so concurrent events (e
 Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`), automatically pruned to 90 days:
 
 - **`config`**: Key-value JSON persistence:
-  - `key = 'main'`: Full user configuration (merged safely on partial `PUT /api/config`).
-  - `key = 'runtime'`: Active timed overrides (`boost`, `manualHold`, `openWindow`) restored automatically across restarts or reboots.
+  - `key = 'main'`: Full user configuration including `rooms` names/offsets (merged safely on partial `PUT /api/config`).
+  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes: `ts`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`).
 
+> **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
+
 ---
 
-## 4. REST & SSE API (`src/server.mjs`)
+## 4. REST, SSE & Static PWA Server (`src/server.mjs`)
+
+Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers for clean reverse-proxy and Service Worker validation.
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |

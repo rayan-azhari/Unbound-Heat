@@ -41,7 +41,7 @@ Modern condensing gas boilers only recover latent heat from flue water vapour wh
 
 ## 3. Adaptive Pre-Heating
 
-When the next schedule block calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$), the engine estimates the effective heat-up rate under current weather:
+When the next schedule block calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$, after applying any per-room `offsetC`), the engine estimates the effective heat-up rate under current weather:
 
 $$\text{coldPenalty} = \text{clamp}\!\left(\frac{T_{\text{next}} - T_{\text{out}}}{13}, 0.75, 1.45\right)$$
 
@@ -74,11 +74,13 @@ $$w = \min\!\left(0.8,\; \frac{N_{\text{samples}}}{10}\right), \qquad R_{\text{e
 
 ---
 
-## 6. Open Window Detection
+## 6. Per-Room Open Window Detection
 
-- Buffers 45 minutes of high-resolution (`0.01 °C`) readings in memory.
+Open-window detection runs independently for every paired room (`Map<nodeId, Array>`), so opening a bedroom window only pauses that room's TRV without turning off the rest of the home:
+
+- Buffers 45 minutes of high-resolution (`0.01 °C`) readings in memory per room.
 - Triggers when indoor temperature drops by `≥ dropThresholdC` (default `0.6 °C`) relative to the peak inside the last `windowMinutes` (default `6 min`) while `T_in − T_out ≥ 2.5 °C`.
-- Sets thermostat `mode = off` for `pauseMinutes` (default `20 min`).
+- Sets that room's thermostat `mode = off` for `pauseMinutes` (default `20 min`).
 - **Early Auto-Resume:** Tracks the minimum temperature seen during the pause; after 5 minutes, if temperature climbs back by `≥ 0.15 °C`, heating resumes automatically.
 
 ---
