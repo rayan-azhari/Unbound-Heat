@@ -75,7 +75,9 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     return d > 180 ? 360 - d : d;
   };
 
-  // Top-floor flats have higher baseline convective roof loss than mid-floor flats
+  // Wind-driven infiltration (ASHRAE Fundamentals / CIBSE Guide A) dominates over external surface
+  // resistance changes (BS EN ISO 6946 Annex C), especially on exposed high-rise upper floors where
+  // boundary-layer wind speeds exceed 10 m weather-station readings.
   const roofBaseline = flatProfile?.isTopFloor === false ? 0.25 : 0.45;
   let directionalFactor = roofBaseline;
   for (const w of walls) {
@@ -83,7 +85,7 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     directionalFactor = Math.max(directionalFactor, align * w.weight);
   }
 
-  const sensitivity = flatProfile?.windLossSensitivity ?? 0.18;
+  const sensitivity = flatProfile?.windLossSensitivity ?? 0.14;
   const windHeatLossMultiplier = Number(
     (1 + (windKmh / 10) * sensitivity * directionalFactor).toFixed(2)
   );

@@ -224,9 +224,10 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     engine.updateConfig({ flatProfile: { boilerFlowTempC: 58, floorAreaM2: 60 } });
     const at58 = engine.getEffectiveThermalRates();
 
+    assert.equal(at70.estimatedEfficiencyPct, 84);
+    assert.equal(at58.estimatedEfficiencyPct, 91);
     assert.ok(at58.heatUpRateCPerHour < at70.heatUpRateCPerHour);
-    assert.ok(at58.estimatedEfficiencyPct > at70.estimatedEfficiencyPct);
-    assert.ok(at58.estimatedSavingsPct > 0);
+    assert.ok(at58.estimatedSavingsPct > 7 && at58.estimatedSavingsPct < 9);
   });
 
   it("blends learned thermal samples with the physics prior", () => {
@@ -428,7 +429,7 @@ describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () =>
     const res = svc.computeEnergySummary({
       summary: { heatingMinutes: 120 },
       readings,
-      thermal: { estimatedEfficiencyPct: 93 },
+      thermal: { estimatedEfficiencyPct: 91 },
     });
     assert.equal(res.estKwh, 12);
     assert.equal(res.estCost, Number(((12 * 6.24) / 100).toFixed(2)));

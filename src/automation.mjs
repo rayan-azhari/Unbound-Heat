@@ -600,7 +600,18 @@ export class HeatingAutomationEngine extends EventEmitter {
     const areaM2 = fp.floorAreaM2 ?? 60;
     const stats = this.db.getThermalStats(flowC);
 
-    const flowFactor = Math.pow(Math.max(0.35, (flowC - 20) / 40), 1.3);
+    // BS EN 442 logarithmic mean water-to-air temperature difference (ΔT_ln)
+    // Assumes a mid-range 14°C radiator drop (between 11°C legacy UK and 20°C condensing design) at 20°C room air
+    const calcEn442DeltaT = (tFlow) => {
+      const tRet = Math.max(24, tFlow - 14);
+      const dFlow = Math.max(2, tFlow - 20);
+      const dRet = Math.max(1, tRet - 20);
+      if (Math.abs(dFlow - dRet) < 0.2) return (dFlow + dRet) / 2;
+      return (dFlow - dRet) / Math.log(dFlow / dRet);
+    };
+    const dtActual = calcEn442DeltaT(flowC);
+    const dtRef60 = calcEn442DeltaT(60);
+    const flowFactor = Math.pow(Math.max(0.3, dtActual / dtRef60), 1.3);
     const areaFactor = Math.max(0.7, Math.min(1.3, 60 / Math.max(25, areaM2)));
     const priorHeat = (fp.heatUpRateCPerHour ?? 1.8) * flowFactor * areaFactor;
     const priorCool = fp.coolDownRateCPerHour ?? 0.48;
@@ -617,17 +628,21 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const estReturnC = Math.round(flowC - 14);
     const condensingStatus =
-      estReturnC <= 46 ? "High efficiency (deep condensing)" :
-      estReturnC <= 54 ? "Good (condensing)" :
-      "Low condensing (flow temp high)";
+      estReturnC <= 45 ? "High efficiency (deep condensing)" :
+      estReturnC <= 53 ? "Good (condensing)" :
+      "Non-condensing (flow temp high)";
 
+    // Gross (HHV) boiler operating efficiency curve calibrated to Nesta / Salford Energy House (2022)
+    // and CIBSE condensing data: ~84% at 70°C flow (56°C return), ~88% at 60°C, ~91% at 58°C, up to ~94% <=35°C return
     const estimatedEfficiencyPct =
-      estReturnC <= 35 ? 95 :
-      estReturnC <= 45 ? 93 :
-      estReturnC <= 52 ? 90 :
-      estReturnC <= 55 ? 87 :
-      83;
-    const estimatedSavingsPct = Math.max(0, Number((((estimatedEfficiencyPct - 83) / 83) * 100).toFixed(1)));
+      estReturnC <= 35 ? 94 :
+      estReturnC <= 42 ? 92 :
+      estReturnC <= 45 ? 91 :
+      estReturnC <= 50 ? 88 :
+      estReturnC <= 54 ? 86 :
+      84;
+    // Exact space-heating fuel reduction vs 70°C non-condensing baseline (84% HHV): 1 - (84 / eff)
+    const estimatedSavingsPct = Math.max(0, Number((((estimatedEfficiencyPct - 84) / estimatedEfficiencyPct) * 100).toFixed(1)));
 
     const w = this.weather.getData();
     const outC = w?.current?.tempC ?? 8;

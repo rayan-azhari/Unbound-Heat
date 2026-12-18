@@ -25,7 +25,7 @@ export const DEFAULT_CONFIG = {
     // Base physics priors at 60°C reference flow (auto-scaled by boilerFlowTempC & refined from SQLite)
     heatUpRateCPerHour: 1.8,      // °C/hr baseline for 60m² at 60°C flow & ΔT=13°C
     coolDownRateCPerHour: 0.48,   // °C/hr passive cooling at ΔT=13°C
-    windLossSensitivity: 0.18,    // Extra heat-loss factor per 10 km/h of exposed wind
+    windLossSensitivity: 0.14,    // Heuristic wind-infiltration sensitivity per 10 km/h of windward speed
     westSolarGainEnabled: true,   // Trim heating slightly ahead of strong afternoon West sun
     westSolarThresholdWm2: 260,   // Direct solar radiation threshold (W/m²) for afternoon solar gain
     westSolarTrimC: 0.5,          // Max °C trim when strong afternoon sun hits West facade

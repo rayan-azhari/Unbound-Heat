@@ -3,7 +3,7 @@
  * Supports fixed p/kWh tariffs and live Octopus Energy UK Tracker gas unit rates.
  */
 
-// Magnus-Tetens saturation vapour pressure & dew-point calculation
+// Alduchov & Eskridge (1996) Magnus saturation vapour pressure & dew-point calculation
 export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = true }) {
   if (!Number.isFinite(indoorC) || !Number.isFinite(humidityPct)) {
     return null;
@@ -14,12 +14,13 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = 
   const gamma = (a * indoorC) / (b + indoorC) + Math.log(rh / 100);
   const dewPointC = Number(((b * gamma) / (a - gamma)).toFixed(1));
 
-  // Estimate cold external wall / North corner interior surface temperature using UK fRsi factor
+  // Estimate cold external corner surface temperature via BS EN ISO 13788 / BRE IP 1/06 temperature factor (fRsi).
+  // Statutory UK dwelling minimum is 0.75; 0.72 is a conservative exposed-corner proxy for top-floor junctions.
   const outC = Number.isFinite(outdoorC) ? outdoorC : indoorC - 12;
   const fRsi = isTopFloor ? 0.72 : 0.78;
   const estWallTempC = Number((outC + fRsi * (indoorC - outC)).toFixed(1));
 
-  // Relative humidity right at the cold wall surface (mould risk starts above ~80% surface RH)
+  // Relative humidity at the cold wall surface (BS EN ISO 13788: sustained >= 80% surface RH risks mould growth)
   const satVp = (t) => Math.exp((a * t) / (b + t));
   const actualVp = (rh / 100) * satVp(indoorC);
   const wallRhPct = Math.min(100, Math.round((actualVp / satVp(estWallTempC)) * 100));
@@ -33,7 +34,7 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = 
   if (wallRhPct >= 80 || marginToDewC <= 1.5 || rh >= 70) {
     riskLevel = "high";
     riskLabel = "Condensation / mould risk";
-    advice = "Cold external walls are close to dew point. Open windows for 5 minutes to purge moist air.";
+    advice = "Cold external corners are near dew point (sustained >=80% surface RH risks mould). Ventilate for 5 minutes to purge moisture.";
   } else if (wallRhPct >= 68 || marginToDewC <= 3.5 || rh >= 62) {
     riskLevel = "moderate";
     riskLabel = "Elevated moisture";
@@ -123,9 +124,10 @@ export class EnergyCostService {
     const estKwh = Number((heatingHours * boilerKw).toFixed(2));
     const estCost = Number(((estKwh * unitRatePence) / 100).toFixed(2));
 
-    // Condensing efficiency savings compared to legacy 70°C non-condensing baseline (83%)
-    const effPct = thermal?.estimatedEfficiencyPct ?? 93;
-    const condensingFraction = Math.max(0, (effPct - 83) / effPct);
+    // Condensing efficiency savings compared to 70°C non-condensing baseline (84% gross HHV, Salford Energy House)
+    const effPct = thermal?.estimatedEfficiencyPct ?? 91;
+    const baselineEffPct = 84;
+    const condensingFraction = Math.max(0, (effPct - baselineEffPct) / effPct);
     const baselineKwhIf70C = condensingFraction > 0 ? estKwh / (1 - condensingFraction) : estKwh;
     const condensingSavedKwh = Math.max(0, baselineKwhIf70C - estKwh);
     const condensingSavedGbp = Number(((condensingSavedKwh * unitRatePence) / 100).toFixed(2));
