@@ -33,22 +33,26 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 - Automatically calibrate `boilerOutputKw` by comparing metered gas `kWh` during heating windows against inferred boiler firing time.
 - Compute the home's real empirical **Heat Transfer Coefficient (HTC, W/K)** from metered space-heating energy and logged indoor-outdoor `ΔT` degree-hours.
 
-### 2. Direct Boiler Modulation Bridge (EMS-ESP & OpenTherm Gateway)
+### 2. Psychrometric Outdoor Dew-Point Ventilation Advice
+- Pull `relative_humidity_2m` from Open-Meteo (free in the existing weather API request) strictly to compute **outdoor dew point** (`T_dew,out`).
+- Upgrade the **Air Health & Condensation Risk** card so it only recommends *"Open windows to purge moisture"* when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`), and advises *"Use extractor fan / dehumidifier (outdoor air is humid)"* on muggy shoulder-season days.
+
+### 3. Direct Boiler Modulation Bridge (EMS-ESP & OpenTherm Gateway)
 - Optional local HTTP/MQTT integration with **EMS-ESP** (for Worcester Bosch / Buderus boilers) and **OpenTherm Gateway (OTGW)** to read true return water temperatures, real burner modulation %, and exact boiler error codes, and dynamically modulate flow temperature automatically.
 
-### 3. Thermal Fingerprint & Insulation / Draft Analytics
+### 4. Thermal Fingerprint & Insulation / Draft Analytics
 - Plot learned heat-loss rate (`°C/hr`) against indoor-outdoor temperature difference (`ΔT`) and directional wind speed in the Insights tab, surfacing an estimated **Home Thermal Loss Coefficient (HTC)** in W/K.
 
-### 4. Private Calendar Automation (`.ics` Feed)
+### 5. Private Calendar Automation (`.ics` Feed)
 - Poll a private read-only iCalendar (`.ics`) URL (Google Calendar, iCloud, Fastmail, Nextcloud) to toggle **WFH Schedule** or schedule **Holiday Return** dates automatically from calendar events.
 
-### 5. Independent Per-Room 24-Hour Schedules & Heat-Demand Aggregation
+### 6. Independent Per-Room 24-Hour Schedules & Heat-Demand Aggregation
 - Extend multi-room support beyond global schedule + per-room `offsetC` so each room can maintain an independent 24-hour timetable, with optional boiler relay heat-demand aggregation.
 
-### 6. Local MQTT Broker & Home Assistant Auto-Discovery
+### 7. Local MQTT Broker & Home Assistant Auto-Discovery
 - Publish real-time room telemetry, dew point, estimated cost, grid carbon intensity, and watchdog alerts to a local MQTT broker with Home Assistant MQTT Discovery payloads.
 
-### 7. Domestic Hot Water (DHW) Cylinder Control
+### 8. Domestic Hot Water (DHW) Cylinder Control
 - Support Matter Water Heater clusters (`Matter 1.3+`) for UK system and regular boilers with hot water cylinders, including boost and anti-legionella pasteurisation schedules.
 
 ---
