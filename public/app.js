@@ -1569,7 +1569,172 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+const HELP_TOPICS = {
+  dial: {
+    title: "Interactive Thermostat Dial",
+    body: "Drag around the arc or tap - / + to set a temporary target temperature over local Matter-over-Thread. The small dot on the ring shows your current room temperature, while the glowing handle marks the active setpoint.",
+    tip: "Manual changes (whether on this dial, the physical wall sensor, or the vendor app) hold for your configured Manual Hold duration instead of fighting your schedule. Tap Resume Auto anytime to return early.",
+  },
+  boilerEfficiency: {
+    title: "Boiler Condensing Efficiency (Gross HHV)",
+    body: "Modern condensing gas boilers only recover latent heat from flue water vapour when return water drops below roughly 54°C. Lowering your boiler central-heating flow dial from 70°C (non-condensing, ~84% gross efficiency) to 58°C (return ~44°C, ~91% gross efficiency) cuts space-heating gas use by roughly 6% to 9%.",
+    tip: "Based on Nesta / University of Salford Energy House (2022) lab results and UK Gross Calorific Value (HHV) billing, matching your actual gas bill.",
+  },
+  comfortScore: {
+    title: "24-Hour Comfort Score",
+    body: "Scores how tightly your indoor temperature tracked your target (0 to 100) during occupied heating hours over the last 24 hours, with a gentle penalty only if average humidity drifts outside the healthy 35% to 65% band.",
+    tip: "Energy-saving periods (Away, Holiday, Off, and deliberate evening setback cooldowns) are excluded so saving gas never penalises your score.",
+  },
+  heating24h: {
+    title: "24h Boiler Runtime & Estimated Cost",
+    body: "Estimates total boiler firing time over the past 24 hours from live Matter temperature and setpoint telemetry, then multiplies firing hours by your boiler's modulated output (kW) and unit tariff (p/kWh).",
+    tip: "You can refine your boiler's modulated output (e.g. 4.5 to 6.5 kW for a flat) and switch between Fixed or live Octopus tariffs in Settings.",
+  },
+  quickBoost: {
+    title: "Quick Boost",
+    body: "Starts an immediate timed warm-up for the currently selected room without changing your underlying schedule. Boost timers are saved in SQLite so they survive service restarts.",
+    tip: "Boost cancels automatically if everyone leaves home (Auto-Away) so you never heat an empty flat by mistake.",
+  },
+  operatingMode: {
+    title: "Operating Modes & WFH Schedule",
+    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time. Off pauses heating completely.",
+    tip: "Toggling WFH Schedule switches to your Work-From-Home timetable for today only and automatically resets at midnight.",
+  },
+  weatherModel: {
+    title: "Local Weather & Thermal Exposure Model",
+    body: "Combines live Open-Meteo weather with your home's floor area, boiler flow temperature (BS EN 442 radiator physics), and exposed external walls to predict how early morning pre-heating should start.",
+    tip: "Wind Loss accounts for windward infiltration on exposed upper floors; West Solar trims heating by 0.5°C on bright clear afternoons to avoid solar overshoot.",
+  },
+  airHealth: {
+    title: "Air Health, Dew Point & Condensation Risk",
+    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates the interior temperature of your coldest external wall corner using the UK building-physics surface factor (fRsi, BS EN ISO 13788 / BRE IP 1/06).",
+    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. If risk climbs to High, opening a window for 5 minutes purges moist air quickly.",
+  },
+  presence: {
+    title: "Local Wi-Fi Presence & Pre-Arrival",
+    body: "Detects whether household phones are on your local Wi-Fi using three layers (UDP wake nudges, ICMP ping, ARP neighbour table, and mDNS) with zero GPS apps or cloud location sharing. When all phones leave for longer than the grace period, the home drops to Away temperature.",
+    tip: "Use Heading Home (or the Pre-Arrival GPS Webhook in Settings) to start warming your home during your commute before your phone rejoins Wi-Fi.",
+  },
+  tempChart: {
+    title: "Temperature & Boiler Activity Chart",
+    body: "Plots indoor temperature (amber), active setpoint (dashed), outdoor temperature (blue), and inferred boiler firing bands (shaded orange ribbon) across 6 hours, 24 hours, or 7 days.",
+    tip: "Touch or hover anywhere on the chart to inspect exact readings at that timestamp.",
+  },
+  humidityChart: {
+    title: "Humidity Trend",
+    body: "Tracks indoor relative humidity over the selected window. The shaded green band marks the healthy 40% to 60% comfort zone.",
+    tip: "Sharp upward spikes usually reflect cooking, showering, or drying laundry indoors.",
+  },
+  energyCost: {
+    title: "Estimated Gas Cost & Savings",
+    body: "Calculates estimated energy used (kWh) and spend (£) for the chosen window, alongside estimated savings from condensing boiler operation (compared with an 84% HHV 70°C baseline) plus avoided fuel during Auto-Away and Open-Window pauses.",
+    tip: "Supports Fixed p/kWh rates as well as live UK Octopus Tracker (Gas), Octopus Agile, and Octopus Cosy tariffs.",
+  },
+  learnedPhysics: {
+    title: "Learned Flat Thermal Physics",
+    body: "Automatically captures clean heating and cooling runs from your home (excluding open-window events) and blends them smoothly with the BS EN 442 physics prior so pre-heating lead times calibrate to your exact building.",
+    tip: "Heat-up samples are filtered to within ±5°C of your active boiler flow temperature so changing your boiler dial never pollutes the new thermal curve.",
+  },
+  gridCare: {
+    title: "UK Grid Carbon Intensity & Boiler Care",
+    body: "Displays live postcode-level electricity grid carbon intensity (gCO₂/kWh) from the UK National Grid ESO API, plus your annual Gas Safe boiler service countdown and cumulative heating hours toward your next pressure and radiator-bleed check.",
+    tip: "If you use a heat pump or dynamic electricity tariff, enable Grid Carbon / Agile Thermal Shifting in Settings to pre-warm during clean or cheap windows.",
+  },
+  activityLog: {
+    title: "Decision & Activity Log",
+    body: "A chronological local audit trail of every automatic schedule change, Matter write, presence transition, open-window pause, boost, watchdog alert, and push notification.",
+    tip: "Everything is stored locally in SQLite and automatically pruned after 90 days.",
+  },
+  suggestions: {
+    title: "Smart Schedule Suggestions",
+    body: "Analyses the last 21 days of your manual adjustments and boosts in SQLite. When you repeatedly nudge heating to a different temperature around the same weekday or weekend time, Unbound Heat suggests updating that block.",
+    tip: "Unlike cloud thermostats that silently rewrite your schedule, nothing changes unless you tap Apply.",
+  },
+  presets: {
+    title: "Temperature Presets",
+    body: "Defines your core comfort and setback targets: Day (occupied), Night (sleeping), Away (nobody on Wi-Fi), Eco (reduced comfort), and Holiday (frost-guard while travelling).",
+    tip: "Tap Save Schedules below after editing any preset.",
+  },
+  schedule24h: {
+    title: "24-Hour Visual Schedule",
+    body: "Configure separate timetables for Weekdays, Weekends, and Work-From-Home days. The colour bar visualises warmer and cooler blocks across 24 hours, with the white line showing the current time.",
+    tip: "Blocks wrap cleanly past midnight automatically, and adaptive pre-heating warms ahead of warmer blocks so the room is ready on time.",
+  },
+  roomsMatter: {
+    title: "Rooms, Matter Pairing & Follow-Me Sensors",
+    body: "Pair additional Matter-over-Thread thermostats, smart radiator valves (TRVs), or passive Matter temperature sensors directly from your browser. Each room supports a custom name and schedule offset (-5°C to +5°C).",
+    tip: "Follow-Me Sensor Steering lets passive room sensors (such as a Bedroom sensor at night) steer your single master boiler thermostat accurately within a ±3°C safety limit.",
+  },
+  presencePhones: {
+    title: "Wi-Fi Presence & Pre-Arrival GPS Webhook",
+    body: "Assign household phones using Scan Wi-Fi Devices (reserving their DHCP IPs in your router makes detection rock-solid). The Away Grace Period avoids false Away triggers if a phone briefly drops Wi-Fi.",
+    tip: "Use the Pre-Arrival Webhook URL with iOS Shortcuts, Android Tasker, or OwnTracks to trigger commute warm-up before you reach Wi-Fi range. Protect it with an optional Webhook Secret.",
+  },
+  location: {
+    title: "Location & Weather Station",
+    body: "Sets your postcode or city for hourly Open-Meteo local forecasts (temperature, wind speed/direction, direct solar radiation) and UK National Grid ESO regional carbon intensity.",
+    tip: "Enter any UK postcode or global city and tap Lookup to populate coordinates automatically.",
+  },
+  openWindow: {
+    title: "Open Window Detection & Manual Hold",
+    body: "Monitors high-resolution (0.01°C) temperature drops per room. If temperature falls sharply within the lookback window while it is colder outside, heating pauses automatically and resumes early once the room stabilises and warms back up.",
+    tip: "Manual Hold sets how long a physical wall-sensor or dashboard adjustment stays active before returning to automatic schedule control.",
+  },
+  thermalBoiler: {
+    title: "Thermal Profile, Coast-In & Grid Shifting",
+    body: "Configures your home's floor area, boiler central-heating flow temperature, adaptive pre-heating cap, West-wall solar anti-overshoot, Thermal-Inertia Coast-In (trims -0.5°C when rising briskly just below target to stop radiator overshoot), and optional Grid Carbon / Agile thermal shifting.",
+    tip: "Keep Boiler Flow Temp matched to the actual central-heating dial on your boiler for accurate condensing efficiency and pre-heat timing.",
+  },
+  tariffWatchdog: {
+    title: "Gas Tariff, Boiler Watchdog & Maintenance",
+    body: "Sets your energy tariff (Fixed p/kWh, live Octopus Tracker Gas, Octopus Agile, or Octopus Cosy) and average modulated boiler output (kW). The Boiler Fault Watchdog alerts you if the room calls for heat for 45+ minutes with less than 0.15°C rise, catching low boiler pressure or lockouts.",
+    tip: "Enter your Last Boiler Service date to track annual Gas Safe reminders alongside heating-hour checks for boiler pressure and radiator bleeding.",
+  },
+  notifications: {
+    title: "Zero-Dependency Push Notifications",
+    body: "Send instant alerts directly from your local host via ntfy.sh (free iOS/Android app), Telegram Bot, or Discord / generic JSON webhooks with built-in cooldown deduplication so you are never spammed.",
+    tip: "Configure at least one channel, choose your alert categories (including Sunday evening Weekly Digests), and tap Send Test Alert to verify delivery immediately.",
+  },
+};
+
+function openHelpModal(topicKey) {
+  const info = HELP_TOPICS[topicKey];
+  const modal = $("helpModal");
+  if (!info || !modal) return;
+  $("helpModalTitle").textContent = info.title;
+  $("helpModalBody").textContent = info.body;
+  const tipEl = $("helpModalTip");
+  if (info.tip) {
+    tipEl.textContent = info.tip;
+    tipEl.classList.remove("hidden");
+  } else {
+    tipEl.classList.add("hidden");
+  }
+  modal.classList.remove("hidden");
+}
+
+function closeHelpModal() {
+  $("helpModal")?.classList.add("hidden");
+}
+
+function initHelpSystem() {
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest?.(".help-btn[data-help]");
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openHelpModal(btn.dataset.help);
+  });
+  $("helpBackdrop")?.addEventListener("click", closeHelpModal);
+  $("btnCloseHelp")?.addEventListener("click", closeHelpModal);
+  $("btnGotItHelp")?.addEventListener("click", closeHelpModal);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeHelpModal();
+  });
+}
+
 initTheme();
+initHelpSystem();
 initPwaInstall();
 initDialTicks();
 if ("serviceWorker" in navigator) {

@@ -84,7 +84,10 @@
 
         <div class="card dial-card state-idle" id="dialCard">
           <div class="dial-top-meta">
-            <span class="badge-chip" id="modeBadge">AUTO</span>
+            <div class="head-with-help">
+              <span class="badge-chip" id="modeBadge">AUTO</span>
+              <button type="button" class="help-btn" data-help="dial" aria-label="About the thermostat dial">i</button>
+            </div>
             <span class="badge-chip subtle" id="humidityChip">Humidity --%</span>
           </div>
 
@@ -147,17 +150,26 @@
         <!-- Efficiency & Comfort Score Hero Strip -->
         <div class="score-strip">
           <div class="score-tile">
-            <div class="score-label">Boiler Efficiency</div>
+            <div class="score-head">
+              <div class="score-label">Boiler Efficiency</div>
+              <button type="button" class="help-btn sm" data-help="boilerEfficiency" aria-label="About Boiler Efficiency">i</button>
+            </div>
             <div class="score-val accent-green" id="heroEff">--%</div>
             <div class="score-sub" id="heroSavings">Condensing</div>
           </div>
           <div class="score-tile">
-            <div class="score-label">Comfort Score</div>
+            <div class="score-head">
+              <div class="score-label">Comfort Score</div>
+              <button type="button" class="help-btn sm" data-help="comfortScore" aria-label="About Comfort Score">i</button>
+            </div>
             <div class="score-val" id="heroComfort">--</div>
             <div class="score-sub">24h stability</div>
           </div>
           <div class="score-tile">
-            <div class="score-label">24h Heating</div>
+            <div class="score-head">
+              <div class="score-label">24h Heating</div>
+              <button type="button" class="help-btn sm" data-help="heating24h" aria-label="About 24h Heating">i</button>
+            </div>
             <div class="score-val accent-amber" id="heroRuntime">0m</div>
             <div class="score-sub" id="heroCostSub">Est. £0.00</div>
           </div>
@@ -166,7 +178,7 @@
         <!-- Quick Boost -->
         <div class="card">
           <div class="card-head">
-            <span>Quick Boost</span>
+            <span class="head-with-help">Quick Boost <button type="button" class="help-btn" data-help="quickBoost" aria-label="About Quick Boost">i</button></span>
             <span class="muted" id="boostMeta">Timed warm-up</span>
           </div>
           <div class="chip-row">
@@ -180,7 +192,7 @@
         <!-- Mode & WFH -->
         <div class="card">
           <div class="card-head">
-            <span>Operating Mode</span>
+            <span class="head-with-help">Operating Mode <button type="button" class="help-btn" data-help="operatingMode" aria-label="About Operating Modes">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="wfhToggle" />
               <span>WFH Schedule</span>
@@ -205,7 +217,7 @@
         <!-- Weather & Thermal Physics Card -->
         <div class="card">
           <div class="card-head">
-            <span id="weatherCardTitle">Local Weather & Thermal Model</span>
+            <span class="head-with-help"><span id="weatherCardTitle">Local Weather &amp; Thermal Model</span> <button type="button" class="help-btn" data-help="weatherModel" aria-label="About Local Weather and Thermal Model">i</button></span>
             <span class="muted" id="weatherCond">-</span>
           </div>
           <div class="metrics-grid">
@@ -232,7 +244,7 @@
         <!-- Air Health & Dew-Point Condensation Monitor -->
         <div class="card">
           <div class="card-head">
-            <span>Air Health &amp; Condensation Risk</span>
+            <span class="head-with-help">Air Health &amp; Condensation Risk <button type="button" class="help-btn" data-help="airHealth" aria-label="About Air Health and Dew Point">i</button></span>
             <span class="pill pill-home" id="airRiskBadge">Healthy air</span>
           </div>
           <div class="metrics-grid">
@@ -258,7 +270,7 @@
         <!-- Presence Card -->
         <div class="card">
           <div class="card-head">
-            <span>Wi-Fi Presence</span>
+            <span class="head-with-help">Wi-Fi Presence <button type="button" class="help-btn" data-help="presence" aria-label="About Wi-Fi Presence">i</button></span>
             <div style="display:flex;gap:12px;align-items:center;">
               <button class="link-btn hidden" id="btnHeadingHome">Heading Home</button>
               <button class="link-btn" id="btnPollPresence">Scan Now</button>
@@ -278,7 +290,7 @@
       <section id="tab-history" class="tab-panel">
         <div class="card">
           <div class="card-head">
-            <span>Temperature & Boiler Activity</span>
+            <span class="head-with-help">Temperature &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Temperature Chart">i</button></span>
             <div class="range-pills" id="rangePills">
               <button data-hours="6">6h</button>
               <button data-hours="24" class="active">24h</button>
@@ -299,7 +311,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Humidity Trend</span>
+            <span class="head-with-help">Humidity Trend <button type="button" class="help-btn" data-help="humidityChart" aria-label="About Humidity Trend">i</button></span>
             <span class="muted" id="humAvgLabel">Avg --%</span>
           </div>
           <canvas id="humChart" height="110"></canvas>
@@ -307,7 +319,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Estimated Gas Cost &amp; Savings</span>
+            <span class="head-with-help">Estimated Gas Cost &amp; Savings <button type="button" class="help-btn" data-help="energyCost" aria-label="About Gas Cost and Savings">i</button></span>
             <span class="muted" id="energyTariffBadge">Fixed tariff</span>
           </div>
           <div class="metrics-grid">
@@ -332,7 +344,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Learned Flat Thermal Physics</span>
+            <span class="head-with-help">Learned Flat Thermal Physics <button type="button" class="help-btn" data-help="learnedPhysics" aria-label="About Learned Thermal Physics">i</button></span>
           </div>
           <div class="metrics-grid">
             <div class="metric">
@@ -355,7 +367,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>UK Grid Carbon &amp; Boiler Care</span>
+            <span class="head-with-help">UK Grid Carbon &amp; Boiler Care <button type="button" class="help-btn" data-help="gridCare" aria-label="About UK Grid Carbon and Boiler Care">i</button></span>
             <span class="pill pill-home" id="gridIndexBadge">--</span>
           </div>
           <div class="metrics-grid">
@@ -389,7 +401,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Decision & Activity Log</span>
+            <span class="head-with-help">Decision &amp; Activity Log <button type="button" class="help-btn" data-help="activityLog" aria-label="About Activity Log">i</button></span>
             <button class="link-btn" id="btnRefreshActivity">Refresh</button>
           </div>
           <div id="activityFeed" class="activity-feed"></div>
@@ -400,7 +412,7 @@
       <section id="tab-schedule" class="tab-panel">
         <div class="card hidden" id="suggestionsCard">
           <div class="card-head">
-            <span>Smart Schedule Suggestions</span>
+            <span class="head-with-help">Smart Schedule Suggestions <button type="button" class="help-btn" data-help="suggestions" aria-label="About Smart Schedule Suggestions">i</button></span>
             <span class="badge-chip">Learned</span>
           </div>
           <div id="suggestionsList" class="watchdog-list"></div>
@@ -408,7 +420,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Temperature Presets</span>
+            <span class="head-with-help">Temperature Presets <button type="button" class="help-btn" data-help="presets" aria-label="About Temperature Presets">i</button></span>
           </div>
           <div class="form-grid">
             <label>Day (°C)<input type="number" step="0.5" min="10" max="26" id="cfgDayC" /></label>
@@ -421,7 +433,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>24-Hour Schedule</span>
+            <span class="head-with-help">24-Hour Schedule <button type="button" class="help-btn" data-help="schedule24h" aria-label="About 24-Hour Schedule">i</button></span>
             <span class="muted" id="schedActiveLabel">Weekday</span>
           </div>
           <div class="segmented small" id="schedTypeTabs">
@@ -443,7 +455,7 @@
       <section id="tab-settings" class="tab-panel">
         <div class="card">
           <div class="card-head">
-            <span>Rooms &amp; Matter Thermostats</span>
+            <span class="head-with-help">Rooms &amp; Matter Thermostats <button type="button" class="help-btn" data-help="roomsMatter" aria-label="About Rooms and Follow-Me Sensors">i</button></span>
             <span class="muted" id="roomsCountBadge">0 paired</span>
           </div>
           <div id="roomsEditor" class="phones-editor"></div>
@@ -477,7 +489,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Wi-Fi Presence Phones</span>
+            <span class="head-with-help">Wi-Fi Presence Phones <button type="button" class="help-btn" data-help="presencePhones" aria-label="About Wi-Fi Presence and Pre-Arrival GPS Webhook">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgPresenceEnabled" />
               <span>Enabled</span>
@@ -509,7 +521,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Location & Weather Station</span>
+            <span class="head-with-help">Location &amp; Weather Station <button type="button" class="help-btn" data-help="location" aria-label="About Location and Weather Station">i</button></span>
           </div>
           <div class="lookup-row">
             <input type="text" id="cfgLocQuery" placeholder="UK postcode or city (e.g. SW1A 1AA)" />
@@ -525,7 +537,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Open Window & Manual Hold</span>
+            <span class="head-with-help">Open Window &amp; Manual Hold <button type="button" class="help-btn" data-help="openWindow" aria-label="About Open Window Detection and Manual Hold">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgWindowEnabled" />
               <span>Open Window</span>
@@ -541,7 +553,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Home Thermal Profile & Boiler</span>
+            <span class="head-with-help">Home Thermal Profile &amp; Boiler <button type="button" class="help-btn" data-help="thermalBoiler" aria-label="About Thermal Profile, Coast-In and Grid Shifting">i</button></span>
           </div>
           <div class="toggle-list">
             <label class="toggle-row">
@@ -571,7 +583,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Gas Tariff &amp; Boiler Watchdog</span>
+            <span class="head-with-help">Gas Tariff &amp; Boiler Watchdog <button type="button" class="help-btn" data-help="tariffWatchdog" aria-label="About Gas Tariff, Boiler Watchdog and Maintenance">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgWatchdogEnabled" />
               <span>Watchdog</span>
@@ -598,7 +610,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span>Push Notifications</span>
+            <span class="head-with-help">Push Notifications <button type="button" class="help-btn" data-help="notifications" aria-label="About Push Notifications">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgNotifEnabled" />
               <span>Enabled</span>
@@ -696,6 +708,19 @@
         <small>Settings</small>
       </button>
     </nav>
+  </div>
+
+  <div id="helpModal" class="help-modal hidden" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
+    <div class="help-backdrop" id="helpBackdrop"></div>
+    <div class="help-sheet">
+      <div class="help-sheet-head">
+        <strong id="helpModalTitle">Information</strong>
+        <button type="button" class="help-close" id="btnCloseHelp" aria-label="Close help">×</button>
+      </div>
+      <p class="help-body" id="helpModalBody"></p>
+      <div class="help-tip hidden" id="helpModalTip"></div>
+      <button type="button" class="btn-primary full" id="btnGotItHelp">Got it</button>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden"></div>
