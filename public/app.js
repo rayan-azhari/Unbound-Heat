@@ -47,6 +47,37 @@ function timeAgo(ts) {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+const SERIES_STORAGE_KEY = "unbound-heat-chart-series";
+const DEFAULT_CHART_SERIES = { indoor: true, target: true, outdoor: true, humidity: true, heating: true };
+let chartSeries = { ...DEFAULT_CHART_SERIES };
+try {
+  const savedSeries = JSON.parse(localStorage.getItem(SERIES_STORAGE_KEY) || "null");
+  if (savedSeries && typeof savedSeries === "object") {
+    chartSeries = { ...DEFAULT_CHART_SERIES, ...savedSeries };
+  }
+} catch {}
+
+function syncSeriesToggleButtons() {
+  document.querySelectorAll("#chartSeriesToggles .series-btn").forEach((btn) => {
+    const key = btn.dataset.series;
+    const on = Boolean(chartSeries[key]);
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
+}
+
+function initChartSeriesToggles() {
+  syncSeriesToggleButtons();
+  document.querySelectorAll("#chartSeriesToggles .series-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.series;
+      chartSeries[key] = !chartSeries[key];
+      try { localStorage.setItem(SERIES_STORAGE_KEY, JSON.stringify(chartSeries)); } catch {}
+      syncSeriesToggleButtons();
+      drawTempChart(lastReadings);
+    });
+  });
+}
 let deferredInstallPrompt = null;
 const THEME_STORAGE_KEY = "unbound-heat-theme";
 const colorSchemeMedia = window.matchMedia("(prefers-color-scheme: light)");
@@ -81,7 +112,6 @@ function applyTheme(pref, { toast = false } = {}) {
 
   if (lastReadings.length) {
     drawTempChart(lastReadings);
-    drawHumidityChart(lastReadings);
   }
   if (toast) showToast(`Theme: ${labels[valid]}`);
 }
@@ -522,8 +552,8 @@ function renderStatus(s) {
       $("kpiRange").textContent = `${s.summary24h.minIndoorC.toFixed(1)}–${s.summary24h.maxIndoorC.toFixed(1)}°`;
       $("kpiAvg").textContent = `Avg ${s.summary24h.avgIndoorC.toFixed(1)}°`;
     }
-    if (s.summary24h.avgHumidityPct != null) {
-      $("humAvgLabel").textContent = `Avg ${s.summary24h.avgHumidityPct}%`;
+    if (s.summary24h.avgHumidityPct != null && $("humToggleLabel")) {
+      $("humToggleLabel").textContent = `Humidity ${Math.round(s.summary24h.avgHumidityPct)}%`;
     }
   }
   if (s.energy24h) {
@@ -860,8 +890,10 @@ async function loadHistory() {
     const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
     const data = await api("GET", `/api/history?hours=${historyHours}${qNode}`);
     lastReadings = data.readings || [];
+    if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
+      $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
+    }
     drawTempChart(lastReadings);
-    drawHumidityChart(lastReadings);
     if (data.energy) {
       const lbl = historyHours === 168 ? "7d" : `${historyHours}h`;
       renderEnergyCard(data.energy, state?.energy7d, lbl);
@@ -885,10 +917,11 @@ async function loadActivity() {
 
 function drawTempChart(readings, hoverIdx = -1) {
   const canvas = $("tempChart");
+  if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(280, rect.width || 340);
-  const h = 220;
+  const h = 245;
   canvas.width = w * dpr;
   canvas.height = h * dpr;
   const ctx = canvas.getContext("2d");
@@ -898,86 +931,134 @@ function drawTempChart(readings, hoverIdx = -1) {
   const isLight = document.documentElement.dataset.theme === "light";
   const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.06)";
   const labelCol = isLight ? "#5a677c" : "#8f9db5";
+  const humAxisCol = isLight ? "#059669" : "#34d399";
   const targetCol = isLight ? "#334155" : "#e5e7eb";
   const crossCol = isLight ? "rgba(15,23,42,0.35)" : "rgba(255,255,255,0.35)";
 
   if (!readings || readings.length < 1) {
     ctx.fillStyle = labelCol;
     ctx.font = "13px sans-serif";
-    ctx.fillText("Collecting temperature history (logs every 2 min)…", 16, h / 2);
+    ctx.fillText("Collecting climate history (logs every 2 min)…", 16, h / 2);
     return;
   }
 
-  const pad = { top: 16, right: 12, bottom: 26, left: 36 };
-  const plotW = w - pad.left - pad.right;
+  const showIndoor = Boolean(chartSeries.indoor);
+  const showTarget = Boolean(chartSeries.target);
+  const showOutdoor = Boolean(chartSeries.outdoor);
+  const showHumidity = Boolean(chartSeries.humidity);
+  const showHeating = Boolean(chartSeries.heating);
+  const hasAnyTemp = showIndoor || showTarget || showOutdoor;
+
+  const pad = {
+    top: 16,
+    right: showHumidity ? 38 : 12,
+    bottom: 26,
+    left: hasAnyTemp ? 36 : 14,
+  };
+  const plotW = Math.max(100, w - pad.left - pad.right);
   const plotH = h - pad.top - pad.bottom;
 
+  // Dynamic temperature Y-axis based only on currently visible temperature series
   const vals = [];
   for (const r of readings) {
-    if (r.indoor_c != null) vals.push(r.indoor_c);
-    if (r.target_c != null) vals.push(r.target_c);
-    if (r.outdoor_c != null) vals.push(r.outdoor_c);
+    if (showIndoor && r.indoor_c != null) vals.push(r.indoor_c);
+    if (showTarget && r.target_c != null) vals.push(r.target_c);
+    if (showOutdoor && r.outdoor_c != null) vals.push(r.outdoor_c);
   }
-  const minY = Math.floor(Math.min(...vals, 10) - 1);
-  const maxY = Math.ceil(Math.max(...vals, 22) + 1);
+  const minY = vals.length ? Math.floor(Math.min(...vals) - 1) : 10;
+  const maxY = vals.length ? Math.ceil(Math.max(...vals) + 1) : 23;
+  const spanY = Math.max(2, maxY - minY);
+
+  // Right-hand Humidity Y-axis (auto-fitted cleanly around 20-80%, expanding if needed)
+  const humVals = showHumidity ? readings.map((r) => r.humidity_pct).filter((v) => v != null) : [];
+  const minHum = humVals.length ? Math.max(0, Math.min(20, Math.floor((Math.min(...humVals) - 5) / 10) * 10)) : 20;
+  const maxHum = humVals.length ? Math.min(100, Math.max(80, Math.ceil((Math.max(...humVals) + 5) / 10) * 10)) : 80;
+  const spanHum = Math.max(20, maxHum - minHum);
+
   const minT = readings[0].ts;
   const maxT = Math.max(readings[readings.length - 1].ts, minT + 60000);
 
   const xOf = (ts) => pad.left + ((ts - minT) / (maxT - minT)) * plotW;
-  const yOf = (v) => pad.top + (1 - (v - minY) / (maxY - minY)) * plotH;
+  const yOf = (v) => pad.top + (1 - (v - minY) / spanY) * plotH;
+  const yOfHum = (v) => pad.top + (1 - (v - minHum) / spanHum) * plotH;
 
-  // Grid
+  // Horizontal grid + Left (°C) and Right (%) axes
   ctx.strokeStyle = gridCol;
-  ctx.fillStyle = labelCol;
   ctx.font = "10.5px sans-serif";
   for (let i = 0; i <= 4; i++) {
-    const val = minY + ((maxY - minY) * i) / 4;
-    const y = yOf(val);
+    const frac = i / 4;
+    const y = pad.top + (1 - frac) * plotH;
     ctx.beginPath();
     ctx.moveTo(pad.left, y);
     ctx.lineTo(w - pad.right, y);
     ctx.stroke();
-    ctx.fillText(`${Math.round(val)}°`, 4, y + 3);
+
+    if (hasAnyTemp) {
+      const tVal = minY + spanY * frac;
+      ctx.fillStyle = labelCol;
+      ctx.textAlign = "left";
+      ctx.fillText(`${Math.round(tVal)}°`, 4, y + 3);
+    }
+    if (showHumidity) {
+      const hVal = minHum + spanHum * frac;
+      ctx.fillStyle = humAxisCol;
+      ctx.textAlign = "right";
+      ctx.fillText(`${Math.round(hVal)}%`, w - 4, y + 3);
+    }
+  }
+  ctx.textAlign = "left";
+
+  // Subtle ideal 40-60% humidity band when Humidity is shown without indoor fill
+  if (showHumidity && !showIndoor) {
+    const y60 = yOfHum(Math.min(maxHum, 60));
+    const y40 = yOfHum(Math.max(minHum, 40));
+    ctx.fillStyle = "rgba(52, 211, 153, 0.08)";
+    ctx.fillRect(pad.left, y60, plotW, Math.max(0, y40 - y60));
   }
 
   // Heating active shading + bottom heat ribbon
-  for (let i = 1; i < readings.length; i++) {
-    if (readings[i].heating_inferred) {
-      const x0 = xOf(readings[i - 1].ts);
-      const x1 = xOf(readings[i].ts);
-      const bw = Math.max(2, x1 - x0);
-      ctx.fillStyle = "rgba(255, 107, 53, 0.12)";
-      ctx.fillRect(x0, pad.top, bw, plotH);
-      ctx.fillStyle = "rgba(255, 107, 53, 0.7)";
-      ctx.fillRect(x0, pad.top + plotH - 3, bw, 3);
+  if (showHeating) {
+    for (let i = 1; i < readings.length; i++) {
+      if (readings[i].heating_inferred) {
+        const x0 = xOf(readings[i - 1].ts);
+        const x1 = xOf(readings[i].ts);
+        const bw = Math.max(2, x1 - x0);
+        ctx.fillStyle = "rgba(255, 107, 53, 0.12)";
+        ctx.fillRect(x0, pad.top, bw, plotH);
+        ctx.fillStyle = "rgba(255, 107, 53, 0.72)";
+        ctx.fillRect(x0, pad.top + plotH - 3, bw, 3);
+      }
     }
   }
 
   // Gradient area under indoor temp
-  const indoorPts = readings.filter((r) => r.indoor_c != null);
-  if (indoorPts.length > 1) {
-    const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
-    grad.addColorStop(0, "rgba(255, 140, 66, 0.28)");
-    grad.addColorStop(1, "rgba(255, 140, 66, 0.0)");
-    ctx.beginPath();
-    ctx.moveTo(xOf(indoorPts[0].ts), pad.top + plotH);
-    for (const r of indoorPts) ctx.lineTo(xOf(r.ts), yOf(r.indoor_c));
-    ctx.lineTo(xOf(indoorPts[indoorPts.length - 1].ts), pad.top + plotH);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
+  if (showIndoor) {
+    const indoorPts = readings.filter((r) => r.indoor_c != null);
+    if (indoorPts.length > 1) {
+      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+      grad.addColorStop(0, "rgba(255, 140, 66, 0.24)");
+      grad.addColorStop(1, "rgba(255, 140, 66, 0.0)");
+      ctx.beginPath();
+      ctx.moveTo(xOf(indoorPts[0].ts), pad.top + plotH);
+      for (const r of indoorPts) ctx.lineTo(xOf(r.ts), yOf(r.indoor_c));
+      ctx.lineTo(xOf(indoorPts[indoorPts.length - 1].ts), pad.top + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
   }
 
-  const drawLine = (key, color, dashed = false) => {
+  const drawSeries = (key, yMapper, color, { dashed = false, lineWidth = 2.2 } = {}) => {
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = dashed ? 1.5 : 2.3;
+    ctx.lineWidth = lineWidth;
     if (dashed) ctx.setLineDash([4, 4]);
     ctx.beginPath();
     let started = false;
     for (const r of readings) {
       if (r[key] == null) continue;
-      const x = xOf(r.ts), y = yOf(r[key]);
+      const x = xOf(r.ts);
+      const y = yMapper(r[key]);
       if (!started) { ctx.moveTo(x, y); started = true; }
       else ctx.lineTo(x, y);
     }
@@ -985,9 +1066,10 @@ function drawTempChart(readings, hoverIdx = -1) {
     ctx.restore();
   };
 
-  drawLine("outdoor_c", "#0ea5e9");
-  drawLine("target_c", targetCol, true);
-  drawLine("indoor_c", "#f97316");
+  if (showOutdoor) drawSeries("outdoor_c", yOf, "#0ea5e9", { lineWidth: 2.1 });
+  if (showHumidity) drawSeries("humidity_pct", yOfHum, humAxisCol, { lineWidth: 1.9 });
+  if (showTarget) drawSeries("target_c", yOf, targetCol, { dashed: true, lineWidth: 1.5 });
+  if (showIndoor) drawSeries("indoor_c", yOf, "#f97316", { lineWidth: 2.3 });
 
   // Crosshair on hover/touch
   if (hoverIdx >= 0 && readings[hoverIdx]) {
@@ -999,12 +1081,16 @@ function drawTempChart(readings, hoverIdx = -1) {
     ctx.moveTo(hx, pad.top);
     ctx.lineTo(hx, pad.top + plotH);
     ctx.stroke();
-    if (hr.indoor_c != null) {
-      ctx.fillStyle = "#f97316";
+
+    const drawDot = (yVal, color) => {
+      ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(hx, yOf(hr.indoor_c), 4, 0, Math.PI * 2);
+      ctx.arc(hx, yVal, 4, 0, Math.PI * 2);
       ctx.fill();
-    }
+    };
+    if (showIndoor && hr.indoor_c != null) drawDot(yOf(hr.indoor_c), "#f97316");
+    if (showOutdoor && hr.outdoor_c != null) drawDot(yOf(hr.outdoor_c), "#0ea5e9");
+    if (showHumidity && hr.humidity_pct != null) drawDot(yOfHum(hr.humidity_pct), humAxisCol);
   }
 
   const tLabels = [minT, (minT + maxT) / 2, maxT];
@@ -1016,64 +1102,28 @@ function drawTempChart(readings, hoverIdx = -1) {
   });
 }
 
-function drawHumidityChart(readings) {
-  const canvas = $("humChart");
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(280, rect.width || 340);
-  const h = 110;
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  const ctx = canvas.getContext("2d");
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, h);
-
-  const pts = (readings || []).filter((r) => r.humidity_pct != null);
-  if (pts.length < 2) return;
-
-  const pad = { top: 10, right: 12, bottom: 16, left: 36 };
-  const plotW = w - pad.left - pad.right;
-  const plotH = h - pad.top - pad.bottom;
-  const minT = pts[0].ts;
-  const maxT = Math.max(pts[pts.length - 1].ts, minT + 60000);
-  const xOf = (ts) => pad.left + ((ts - minT) / (maxT - minT)) * plotW;
-  const yOf = (v) => pad.top + (1 - (Math.max(20, Math.min(80, v)) - 20) / 60) * plotH;
-
-  // Ideal 40-60% band
-  ctx.fillStyle = "rgba(52, 211, 153, 0.08)";
-  ctx.fillRect(pad.left, yOf(60), plotW, yOf(40) - yOf(60));
-
-  ctx.fillStyle = "#8f9db5";
-  ctx.font = "10px sans-serif";
-  [30, 50, 70].forEach((v) => {
-    const y = yOf(v);
-    ctx.fillText(`${v}%`, 4, y + 3);
-  });
-
-  ctx.strokeStyle = "#34d399";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  pts.forEach((p, i) => {
-    const x = xOf(p.ts), y = yOf(p.humidity_pct);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-}
-
-// Interactive tooltip on tempChart
+// Interactive tooltip on unified tempChart
 const tempCanvas = $("tempChart");
 function handleChartHover(clientX) {
   if (!lastReadings.length) return;
   const rect = tempCanvas.getBoundingClientRect();
-  const relX = Math.max(0, Math.min(1, (clientX - rect.left - 36) / Math.max(1, rect.width - 48)));
+  const leftPad = (chartSeries.indoor || chartSeries.target || chartSeries.outdoor) ? 36 : 14;
+  const rightPad = chartSeries.humidity ? 38 : 12;
+  const relX = Math.max(0, Math.min(1, (clientX - rect.left - leftPad) / Math.max(1, rect.width - leftPad - rightPad)));
   const idx = Math.min(lastReadings.length - 1, Math.round(relX * (lastReadings.length - 1)));
   const r = lastReadings[idx];
   drawTempChart(lastReadings, idx);
   const tip = $("chartTooltip");
   tip.classList.remove("hidden");
   const t = new Date(r.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  tip.innerHTML = `<strong>${t}</strong> · In ${r.indoor_c?.toFixed(2) ?? "--"}° · Target ${r.target_c?.toFixed(1) ?? "--"}°<br>Out ${r.outdoor_c?.toFixed(1) ?? "--"}° · Hum ${r.humidity_pct?.toFixed(0) ?? "--"}%`;
+  const parts1 = [`<strong>${t}</strong>`];
+  if (chartSeries.indoor) parts1.push(`In ${r.indoor_c?.toFixed(2) ?? "--"}°`);
+  if (chartSeries.target) parts1.push(`Target ${r.target_c?.toFixed(1) ?? "--"}°`);
+  const parts2 = [];
+  if (chartSeries.outdoor) parts2.push(`Out ${r.outdoor_c?.toFixed(1) ?? "--"}°`);
+  if (chartSeries.humidity) parts2.push(`Hum ${r.humidity_pct?.toFixed(0) ?? "--"}%`);
+  if (chartSeries.heating && r.heating_inferred) parts2.push("Heating");
+  tip.innerHTML = parts2.length ? `${parts1.join(" · ")}<br>${parts2.join(" · ")}` : parts1.join(" · ");
 }
 tempCanvas.addEventListener("pointermove", (e) => handleChartHover(e.clientX));
 tempCanvas.addEventListener("pointerleave", () => {
@@ -1650,14 +1700,9 @@ const HELP_TOPICS = {
     tip: "Use Heading Home (or the Pre-Arrival GPS Webhook in Settings) to start warming your home during your commute before your phone rejoins Wi-Fi.",
   },
   tempChart: {
-    title: "Temperature & Boiler Activity Chart",
-    body: "Plots indoor temperature (amber), active setpoint (dashed), outdoor temperature (blue), and inferred boiler firing bands (shaded orange ribbon) across 6 hours, 24 hours, or 7 days.",
-    tip: "Touch or hover anywhere on the chart to inspect exact readings at that timestamp.",
-  },
-  humidityChart: {
-    title: "Humidity Trend",
-    body: "Tracks indoor relative humidity over the selected window. The shaded green band marks the healthy 40% to 60% comfort zone.",
-    tip: "Sharp upward spikes usually reflect cooking, showering, or drying laundry indoors.",
+    title: "Climate & Boiler Activity Chart",
+    body: "A dual-axis chart plotting Indoor temperature (amber), Target setpoint (dashed), Outdoor temperature (blue), relative Humidity (green, right axis %), and inferred Boiler firing bands (shaded orange ribbon) across 6 hours, 24 hours, or 7 days.",
+    tip: "Tap any pill above the chart (Indoor, Target, Outdoor, Humidity, Heating) to show or hide that series. Hiding Outdoor zooms the temperature axis right onto indoor stability; touch or hover the chart to inspect exact readings.",
   },
   energyCost: {
     title: "Estimated Gas Cost & Savings",
@@ -1773,6 +1818,7 @@ function initHelpSystem() {
 }
 
 initTheme();
+initChartSeriesToggles();
 initHelpSystem();
 initPwaInstall();
 initDialTicks();

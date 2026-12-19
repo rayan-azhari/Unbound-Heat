@@ -290,34 +290,27 @@
       <section id="tab-history" class="tab-panel">
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">Temperature &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Temperature Chart">i</button></span>
+            <span class="head-with-help">Climate &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Climate and Boiler Activity Chart">i</button></span>
             <div class="range-pills" id="rangePills">
               <button data-hours="6">6h</button>
               <button data-hours="24" class="active">24h</button>
               <button data-hours="168">7d</button>
             </div>
           </div>
-          <div class="chart-legend">
-            <span><i class="dot amber"></i>Indoor</span>
-            <span><i class="dot white"></i>Target</span>
-            <span><i class="dot blue"></i>Outdoor</span>
-            <span><i class="dot heat"></i>Heating</span>
+          <div class="series-toggles" id="chartSeriesToggles" role="group" aria-label="Toggle chart series">
+            <button type="button" class="series-btn active" data-series="indoor"><i class="dot amber"></i>Indoor</button>
+            <button type="button" class="series-btn active" data-series="target"><i class="dot white"></i>Target</button>
+            <button type="button" class="series-btn active" data-series="outdoor"><i class="dot blue"></i>Outdoor</button>
+            <button type="button" class="series-btn active" data-series="humidity"><i class="dot green"></i><span id="humToggleLabel">Humidity</span></button>
+            <button type="button" class="series-btn active" data-series="heating"><i class="dot heat"></i>Heating</button>
           </div>
           <div class="chart-box">
-            <canvas id="tempChart" height="220"></canvas>
+            <canvas id="tempChart" height="245"></canvas>
             <div id="chartTooltip" class="chart-tooltip hidden"></div>
           </div>
           <div class="btn-row" style="margin-top: 10px;">
             <button class="btn-secondary" id="btnExportCsv">Export All Telemetry (CSV)</button>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="head-with-help">Humidity Trend <button type="button" class="help-btn" data-help="humidityChart" aria-label="About Humidity Trend">i</button></span>
-            <span class="muted" id="humAvgLabel">Avg --%</span>
-          </div>
-          <canvas id="humChart" height="110"></canvas>
         </div>
 
         <div class="card">
