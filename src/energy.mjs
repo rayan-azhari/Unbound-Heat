@@ -70,13 +70,47 @@ export class EnergyCostService {
 
   async refreshTariff() {
     const eCfg = this.getConfig().energy || {};
-    if (eCfg.tariffMode !== "octopus") {
+    const mode = eCfg.tariffMode || "fixed";
+    if (!["octopus", "octopus_agile", "octopus_cosy"].includes(mode)) {
       this.liveTariff = null;
       return null;
     }
 
-    // Fetch current Octopus Tracker Gas unit rate for configured UK region (default C = London)
     const region = String(eCfg.octopusRegion || "C").toUpperCase().replace(/[^A-Z]/g, "") || "C";
+
+    // Octopus Agile / Cosy half-hourly electricity tariffs (for heat pump / electric shifting)
+    if (mode === "octopus_agile" || mode === "octopus_cosy") {
+      const product = mode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
+      const tariffCode = `E-1R-${product}-${region}`;
+      const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/electricity-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=48`;
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const nowMs = Date.now();
+        const items = (json.results || []).filter((r) => Number.isFinite(Number(r.value_inc_vat)));
+        const active = items.find((r) => {
+          const from = Date.parse(r.valid_from);
+          const to = Date.parse(r.valid_to);
+          return nowMs >= from && nowMs < to;
+        }) || items[0];
+        if (active) {
+          const rates = items.map((r) => Number(r.value_inc_vat)).sort((a, b) => a - b);
+          this.liveTariff = {
+            unitRatePence: Number(Number(active.value_inc_vat).toFixed(2)),
+            source: `Octopus ${mode === "octopus_cosy" ? "Cosy" : "Agile"} (${region})`,
+            isDynamicElec: true,
+            p30Pence: rates.length ? rates[Math.floor(rates.length * 0.3)] : null,
+            p80Pence: rates.length ? rates[Math.floor(rates.length * 0.8)] : null,
+            fetchedAt: nowMs,
+          };
+          return this.liveTariff;
+        }
+      } catch {}
+      return this.liveTariff;
+    }
+
+    // Fetch current Octopus Tracker Gas unit rate for configured UK region (default C = London)
     const product = String(eCfg.octopusProduct || "SILVER-24-12-31").replace(/[^A-Za-z0-9-]/g, "");
     const tariffCode = `G-1R-${product}-${region}`;
     const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/gas-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=1`;
@@ -90,6 +124,7 @@ export class EnergyCostService {
         this.liveTariff = {
           unitRatePence: Number(Number(latest.value_inc_vat).toFixed(2)),
           source: `Octopus ${product} (Region ${region})`,
+          isDynamicElec: false,
           fetchedAt: Date.now(),
         };
         return this.liveTariff;
@@ -102,15 +137,21 @@ export class EnergyCostService {
 
   getActiveUnitRatePence() {
     const eCfg = this.getConfig().energy || {};
-    if (eCfg.tariffMode === "octopus" && this.liveTariff?.unitRatePence) {
+    if (["octopus", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveTariff?.unitRatePence != null) {
       return {
         unitRatePence: this.liveTariff.unitRatePence,
         source: this.liveTariff.source,
+        isDynamicElec: Boolean(this.liveTariff.isDynamicElec),
+        p30Pence: this.liveTariff.p30Pence ?? null,
+        p80Pence: this.liveTariff.p80Pence ?? null,
       };
     }
     return {
       unitRatePence: Number(eCfg.unitRatePence ?? 6.24),
       source: "Fixed tariff",
+      isDynamicElec: false,
+      p30Pence: null,
+      p80Pence: null,
     };
   }
 

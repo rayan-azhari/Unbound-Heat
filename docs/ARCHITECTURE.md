@@ -18,6 +18,7 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 | `<ep>/513/18` | Thermostat (`0x0201`) | `OccupiedHeatingSetpoint` | Writable in `0.01 °C` (`500`–`3000`) |
 | `<ep>/513/28` | Thermostat (`0x0201`) | `SystemMode` | Writable (`0` = Off, `4` = Heat) |
 | `<ep>/513/3`, `<ep>/513/4` | Thermostat (`0x0201`) | Min / Max Setpoint Limits | Read-only hardware limits |
+| `<ep>/1026/0` | Temperature Measurement (`0x0402`) | `MeasuredValue` | Passive Matter room sensors for Follow-Me steering (`0.01 °C`) |
 | `<ep>/1029/0` | Relative Humidity (`0x0405`) | `MeasuredValue` | Value in `0.01%` (e.g. `4965` → `49.65%`) |
 | `0/40/*` | Basic Information (`0x0028`) | Device Metadata | Vendor, model, serial, software version |
 | `0/47/14` | Power Source (`0x002F`) | `BatChargeLevel` | `0` = OK, `1` = Warning, `2` = Critical (battery watchdog) |
@@ -97,5 +98,10 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |
 | `POST` | `/api/presence/poll` | None | Trigger immediate Wi-Fi presence poll |
 | `POST` | `/api/presence/scan` | None | Scan LAN (ARP and mDNS) for device assignment |
+| `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | Pre-Arrival GPS geofence webhook (supports `X-Webhook-Secret` / `?secret=`) |
+| `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
+| `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |
+| `POST` | `/api/suggestions/dismiss` | `{ id }` | Dismiss a learned schedule suggestion |
+| `POST` | `/api/maintenance/ack-bleed` | `{}` | Reset cumulative heating-hour counter after boiler pressure / radiator check |
 | `POST` | `/api/location/lookup` | `{ query }` | Resolve UK postcode (`postcodes.io`) or global city (`open-meteo`) |
 | `PUT` | `/api/config` | Partial config JSON | Deep-merge and persist config updates |

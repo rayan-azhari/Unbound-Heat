@@ -357,6 +357,77 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
   }
 }
 
+function renderGridAndMaintenance(s) {
+  const g = s.grid;
+  const badge = $("gridIndexBadge");
+  if (badge) {
+    if (g && g.currentGco2 != null) {
+      const idx = String(g.index || "moderate");
+      badge.textContent = idx.toUpperCase();
+      badge.className = `pill ${idx.includes("low") ? "pill-home" : idx.includes("high") ? "pill-danger" : "pill-warn"}`;
+      $("kpiGridGco2").textContent = `${g.currentGco2} g`;
+      $("kpiGridRegion").textContent = `${g.regionName || "GB"} · gCO₂/kWh`;
+    } else {
+      badge.textContent = "LIVE";
+      badge.className = "pill pill-away";
+    }
+  }
+  const m = s.maintenance;
+  if (m) {
+    if ($("kpiMaintHours")) $("kpiMaintHours").textContent = `${m.totalHeatingHours.toFixed(1)}h`;
+    if ($("kpiMaintBleed")) $("kpiMaintBleed").textContent = `Check @ ${m.bleedIntervalHours}h`;
+    if ($("kpiServiceDays")) {
+      $("kpiServiceDays").textContent = m.daysUntilService != null
+        ? (m.daysUntilService < 0 ? `${Math.abs(m.daysUntilService)}d late` : `${m.daysUntilService}d`)
+        : "--";
+    }
+    if ($("kpiServiceDate")) $("kpiServiceDate").textContent = m.nextServiceDate || "Not set";
+    if ($("maintSummaryStrip")) $("maintSummaryStrip").textContent = m.summary;
+    $("btnAckBleed")?.classList.toggle("hidden", !m.bleedCheckDue);
+  }
+}
+
+function renderSuggestions(s) {
+  const card = $("suggestionsCard");
+  const list = $("suggestionsList");
+  if (!card || !list) return;
+  const items = s.suggestions || [];
+  card.classList.toggle("hidden", items.length === 0);
+  if (!items.length) return;
+
+  list.innerHTML = items.map((sg) => `
+    <div class="suggestion-item">
+      <div>${escapeHtml(sg.reason)}</div>
+      <div class="btn-row" style="margin-top:0;">
+        <button class="btn-primary" data-apply-sug="${escapeHtml(sg.id)}">Apply (${sg.suggestedTargetC.toFixed(1)}°C)</button>
+        <button class="btn-secondary" data-dismiss-sug="${escapeHtml(sg.id)}">Dismiss</button>
+      </div>
+    </div>
+  `).join("");
+
+  list.querySelectorAll("[data-apply-sug]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/suggestions/apply", { id: btn.dataset.applySug });
+        editConfig = structuredClone(res.status.config);
+        renderStatus(res.status);
+        populateForms();
+        showToast("Schedule updated from learned suggestion");
+      } catch (e) { showToast(e.message); }
+    });
+  });
+
+  list.querySelectorAll("[data-dismiss-sug]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/suggestions/dismiss", { id: btn.dataset.dismissSug });
+        renderStatus(res.status);
+        showToast("Suggestion dismissed");
+      } catch (e) { showToast(e.message); }
+    });
+  });
+}
+
 // --- Render Live Status ---
 function renderStatus(s) {
   state = s;
@@ -469,12 +540,45 @@ function renderStatus(s) {
   // Boost meta
   $("boostMeta").textContent = activeRoom.boost ? `Active: ${activeRoom.boost.label}` : "Timed warm-up";
 
-  // Mode segmented + WFH
+  // Mode segmented + WFH + Holiday return box
   const activeMode = s.config?.mode?.activeMode || "auto";
   document.querySelectorAll("#modeSegmented button").forEach((b) => {
     b.classList.toggle("active", b.dataset.mode === activeMode);
   });
   $("wfhToggle").checked = Boolean(s.config?.mode?.wfhToday);
+  const holBox = $("holidayReturnBox");
+  if (holBox) {
+    holBox.classList.toggle("hidden", activeMode !== "holiday");
+    const retIso = s.config?.mode?.holidayReturnAt;
+    const inp = $("holidayReturnInput");
+    if (inp && document.activeElement !== inp) {
+      inp.value = retIso ? new Date(retIso).toISOString().slice(0, 16) : "";
+    }
+  }
+
+  // Pre-arrival warm-up status & quick button when Away
+  const preStrip = $("preArrivalStrip");
+  if (preStrip) {
+    if (s.preArrival) {
+      const rem = Math.max(1, Math.ceil((s.preArrival.expiresAt - Date.now()) / 60000));
+      preStrip.textContent = `Pre-arrival warm-up active (${s.preArrival.person}) · expires in ${rem}m or when Wi-Fi joins`;
+      preStrip.classList.remove("hidden");
+    } else {
+      preStrip.classList.add("hidden");
+    }
+  }
+  $("btnHeadingHome")?.classList.toggle("hidden", Boolean(p.isHome || s.preArrival));
+
+  renderGridAndMaintenance(s);
+  renderSuggestions(s);
+
+  // Discovered Matter sensors inventory for Follow-Me
+  if ($("sensorsInventoryStrip")) {
+    const sens = s.sensors || [];
+    $("sensorsInventoryStrip").textContent = sens.length
+      ? `Discovered sensors: ${sens.map((x) => `Node ${x.nodeId} ${x.name} (${x.temperatureC != null ? `${x.temperatureC.toFixed(1)}°C` : "offline"}${x.isPassiveSensor ? ", sensor" : ""})`).join(" · ")}`
+      : "Discovered sensors: none paired yet";
+  }
 
   // Weather & Forecast
   $("weatherCardTitle").textContent = `${loc.postcode || loc.city || "Local"} Weather · Thermal Model`;
@@ -703,6 +807,51 @@ $("btnPollPresence").addEventListener("click", async () => {
     await api("POST", "/api/presence/poll");
     showToast("Wi-Fi presence scanned");
   } catch (e) { showToast(e.message); }
+});
+
+$("btnHeadingHome")?.addEventListener("click", async () => {
+  try {
+    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" });
+    renderStatus(res.status);
+    showToast("Pre-arrival warm-up started");
+  } catch (e) { showToast(e.message); }
+});
+
+$("btnSetHolidayReturn")?.addEventListener("click", async () => {
+  const val = $("holidayReturnInput")?.value;
+  if (!val) return showToast("Pick a return date and time first");
+  try {
+    const iso = new Date(val).toISOString();
+    renderStatus(await api("POST", "/api/holiday", { returnAt: iso }));
+    showToast("Holiday return pre-heating scheduled");
+  } catch (e) { showToast(e.message); }
+});
+
+$("btnClearHolidayReturn")?.addEventListener("click", async () => {
+  try {
+    renderStatus(await api("POST", "/api/holiday", { returnAt: null }));
+    showToast("Holiday return date cleared");
+  } catch (e) { showToast(e.message); }
+});
+
+$("btnAckBleed")?.addEventListener("click", async () => {
+  try {
+    const res = await api("POST", "/api/maintenance/ack-bleed", {});
+    renderStatus(res.status);
+    showToast("Radiator & pressure check logged");
+  } catch (e) { showToast(e.message); }
+});
+
+$("btnCopyWebhook")?.addEventListener("click", async () => {
+  const url = $("arrivalWebhookUrl")?.value || "";
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast("Webhook URL copied");
+  } catch {
+    $("arrivalWebhookUrl")?.select();
+    showToast("Select and copy the URL");
+  }
 });
 
 // --- Charts & Tooltips ---
@@ -999,10 +1148,28 @@ function populateForms() {
 
   $("cfgWeatherComp").checked = Boolean(editConfig.flatProfile.weatherCompEnabled);
   $("cfgWestSolar").checked = Boolean(editConfig.flatProfile.westSolarGainEnabled);
+  $("cfgAntiOvershoot").checked = editConfig.flatProfile.antiOvershootEnabled !== false;
+  $("cfgGridOptEnabled").checked = Boolean(editConfig.gridOpt?.enabled);
   $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
   $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
   $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
   $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
+
+  const sc = editConfig.sensorControl || {};
+  $("cfgSensorMode").value = sc.mode || "primary";
+  $("cfgNightStart").value = sc.nightStart || "22:00";
+  $("cfgNightEnd").value = sc.nightEnd || "07:00";
+  $("cfgDaySensors").value = (sc.daySensorIds || []).join(", ");
+  $("cfgNightSensors").value = (sc.nightSensorIds || []).join(", ");
+
+  $("cfgArrivalSecret").value = editConfig.presence?.arrivalWebhookSecret || "";
+  $("cfgArrivalHold").value = editConfig.presence?.arrivalHoldMinutes ?? 45;
+  const secretParam = editConfig.presence?.arrivalWebhookSecret
+    ? `?secret=${encodeURIComponent(editConfig.presence.arrivalWebhookSecret)}`
+    : "";
+  if ($("arrivalWebhookUrl")) {
+    $("arrivalWebhookUrl").value = `${window.location.origin}/api/presence/arriving${secretParam}`;
+  }
 
   const wd = editConfig.watchdog || {};
   $("cfgWatchdogEnabled").checked = wd.enabled !== false;
@@ -1014,6 +1181,10 @@ function populateForms() {
   $("cfgUnitRate").value = en.unitRatePence ?? 6.24;
   $("cfgBoilerKw").value = en.boilerOutputKw ?? 5.5;
   $("cfgOctopusRegion").value = en.octopusRegion || "C";
+
+  const mt = editConfig.maintenance || {};
+  $("cfgLastServiceDate").value = mt.lastServiceDate || "";
+  $("cfgBleedHours").value = mt.bleedCheckHours ?? 500;
 
   const nf = editConfig.notifications || {};
   $("cfgNotifEnabled").checked = Boolean(nf.enabled);
@@ -1031,6 +1202,8 @@ function populateForms() {
   $("cfgEvtOffline").checked = nf.events?.thermostatOffline !== false;
   $("cfgEvtPresence").checked = Boolean(nf.events?.awayHome);
   $("cfgEvtDigest").checked = nf.events?.weeklyDigest !== false;
+  $("cfgEvtArrival").checked = nf.events?.arrival !== false;
+  $("cfgEvtMaint").checked = nf.events?.maintenance !== false;
 
   renderScheduleEditor();
   renderPhonesEditor();
@@ -1208,9 +1381,18 @@ $("btnScanLan").addEventListener("click", async () => {
   }
 });
 
+function parseIdList(str) {
+  return String(str || "")
+    .split(/[,\s]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
+}
+
 function collectSettingsIntoEditConfig() {
   editConfig.presence.enabled = $("cfgPresenceEnabled").checked;
   editConfig.presence.awayGraceMinutes = numOr("cfgGraceMin", editConfig.presence.awayGraceMinutes);
+  editConfig.presence.arrivalWebhookSecret = $("cfgArrivalSecret").value.trim();
+  editConfig.presence.arrivalHoldMinutes = numOr("cfgArrivalHold", editConfig.presence.arrivalHoldMinutes ?? 45);
   editConfig.location.city = $("cfgCity").value.trim() || editConfig.location.city;
   editConfig.location.postcode = $("cfgPostcode").value.trim();
   editConfig.location.latitude = numOr("cfgLat", editConfig.location.latitude);
@@ -1222,10 +1404,30 @@ function collectSettingsIntoEditConfig() {
   editConfig.mode.manualHoldMinutes = numOr("cfgManualHold", editConfig.mode.manualHoldMinutes);
   editConfig.flatProfile.weatherCompEnabled = $("cfgWeatherComp").checked;
   editConfig.flatProfile.westSolarGainEnabled = $("cfgWestSolar").checked;
+  editConfig.flatProfile.antiOvershootEnabled = $("cfgAntiOvershoot").checked;
   editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
   editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
   editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
+
+  editConfig.sensorControl = {
+    mode: $("cfgSensorMode").value || "primary",
+    nightStart: $("cfgNightStart").value || "22:00",
+    nightEnd: $("cfgNightEnd").value || "07:00",
+    daySensorIds: parseIdList($("cfgDaySensors").value),
+    nightSensorIds: parseIdList($("cfgNightSensors").value),
+  };
+
+  editConfig.gridOpt = {
+    ...(editConfig.gridOpt || {}),
+    enabled: $("cfgGridOptEnabled").checked,
+  };
+
+  editConfig.maintenance = {
+    ...(editConfig.maintenance || {}),
+    lastServiceDate: $("cfgLastServiceDate").value.trim(),
+    bleedCheckHours: numOr("cfgBleedHours", editConfig.maintenance?.bleedCheckHours ?? 500),
+  };
 
   editConfig.watchdog = {
     ...(editConfig.watchdog || {}),
@@ -1234,9 +1436,11 @@ function collectSettingsIntoEditConfig() {
     offlineAlertMinutes: numOr("cfgWdOffMin", editConfig.watchdog?.offlineAlertMinutes ?? 15),
   };
 
+  const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy"];
+  const selTariff = $("cfgTariffMode").value;
   editConfig.energy = {
     ...(editConfig.energy || {}),
-    tariffMode: $("cfgTariffMode").value === "octopus" ? "octopus" : "fixed",
+    tariffMode: validTariffs.includes(selTariff) ? selTariff : "fixed",
     unitRatePence: numOr("cfgUnitRate", editConfig.energy?.unitRatePence ?? 6.24),
     boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
     octopusRegion: ($("cfgOctopusRegion").value.trim().toUpperCase() || "C"),
@@ -1265,6 +1469,8 @@ function collectSettingsIntoEditConfig() {
       thermostatOffline: $("cfgEvtOffline").checked,
       awayHome: $("cfgEvtPresence").checked,
       weeklyDigest: $("cfgEvtDigest").checked,
+      arrival: $("cfgEvtArrival").checked,
+      maintenance: $("cfgEvtMaint").checked,
     },
   };
 }
@@ -1277,6 +1483,9 @@ async function persistAllSettings({ silent = false } = {}) {
     openWindow: editConfig.openWindow,
     mode: editConfig.mode,
     flatProfile: editConfig.flatProfile,
+    sensorControl: editConfig.sensorControl,
+    gridOpt: editConfig.gridOpt,
+    maintenance: editConfig.maintenance,
     watchdog: editConfig.watchdog,
     energy: editConfig.energy,
     notifications: editConfig.notifications,

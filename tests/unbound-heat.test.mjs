@@ -10,6 +10,8 @@ import { ThermostatDB } from "../src/db.mjs";
 import { computeFlatExposure } from "../src/weather.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
+import { computeGridShift } from "../src/grid.mjs";
+import { computeScheduleSuggestions, computeMaintenanceStatus } from "../src/insights.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
 
@@ -401,6 +403,111 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     engine.evaluateWatchdogs(t0 + 18 * 60000);
     assert.equal(engine.getWatchdogStatus(t0 + 18 * 60000).offlineNodes.length, 0);
   });
+
+  it("pre-heats ahead of dated Holiday return and auto-resumes Auto mode on arrival", async () => {
+    const now = Date.now();
+    matter.state.temperatureC = 14.5;
+    // Return in 24 hours -> stay in Holiday frost-guard (14°C)
+    await engine.setHolidayReturn(now + 24 * 3600 * 1000);
+    const farDec = engine.computeDecision(1, now);
+    assert.equal(farDec.reasonCode, "holiday");
+    assert.equal(farDec.desiredTargetC, 14.0);
+
+    // Return in 90 minutes (needs +6.5°C rise) -> triggers holiday_preheat to dayC (21°C)
+    await engine.setHolidayReturn(now + 90 * 60 * 1000);
+    const nearDec = engine.computeDecision(1, now);
+    assert.equal(nearDec.reasonCode, "holiday_preheat");
+    assert.equal(nearDec.desiredTargetC, 21.0);
+
+    // After return timestamp passes -> automatically resumes Auto mode
+    const afterDec = engine.computeDecision(1, now + 95 * 60 * 1000);
+    assert.equal(engine.getConfig().mode.activeMode, "auto");
+    assert.notEqual(afterDec.reasonCode, "holiday");
+  });
+
+  it("overrides Away with Pre-Arrival GPS warm-up and clears when Wi-Fi phone joins", async () => {
+    presence.state.isHome = false;
+    assert.equal(engine.computeDecision().reasonCode, "away");
+
+    await engine.triggerPreArrival({ minutesAway: 20, holdMinutes: 45, person: "Commuter" });
+    const dec = engine.computeDecision();
+    assert.equal(dec.reasonCode, "pre_arrival");
+    assert.ok(dec.desiredTargetC >= 17.5);
+
+    // Phone joins Wi-Fi -> pre-arrival clears seamlessly
+    presence.state.isHome = true;
+    presence.emit("changed", presence.getState());
+    assert.equal(engine.preArrival, null);
+  });
+
+  it("applies Follow-Me active sensor compensation for a colder Bedroom sensor at night", () => {
+    matter.nodeId = 1;
+    matter.state.temperatureC = 20.5;
+    matter.getAllSensors = () => [
+      { nodeId: 1, available: true, temperatureC: 20.5, isPassiveSensor: false },
+      { nodeId: 2, available: true, temperatureC: 18.5, isPassiveSensor: true },
+    ];
+    engine.updateConfig({
+      sensorControl: { mode: "schedule", nightStart: "22:00", nightEnd: "07:00", daySensorIds: [1], nightSensorIds: [2] },
+    });
+
+    // At 23:30 UTC (night window) -> Bedroom (18.5°C) is 2.0°C colder than Living Room (20.5°C) -> +2.0°C compensation
+    const nightTs = Date.parse("2026-12-16T23:30:00Z");
+    const dec = engine.computeDecision(1, nightTs);
+    assert.equal(dec.details.followMe.active, true);
+    assert.equal(dec.details.followMe.compensationC, 2.0);
+    assert.equal(dec.desiredTargetC, 19.5); // 17.5°C night schedule + 2.0°C compensation
+  });
+
+  it("engages Thermal-Inertia Anti-Overshoot (Coast-In) when rising briskly just below target", () => {
+    const dayTs = Date.parse("2026-12-16T14:00:00Z"); // Weekday 14:00 -> 21.0°C target
+    matter.state.mode = "heat";
+    matter.state.temperatureC = 20.8; // 0.2°C below 21.0°C target (within 0.3°C coast margin)
+    engine.tempBuffers.set(1, [
+      { ts: dayTs - 12 * 60000, tempC: 20.5, targetC: 21.0, mode: "heat" },
+      { ts: dayTs, tempC: 20.8, targetC: 21.0, mode: "heat" }, // +1.5°C/h rise rate
+    ]);
+    const dec = engine.computeDecision(1, dayTs);
+    assert.equal(dec.reasonCode, "coast_in");
+    assert.equal(dec.desiredTargetC, 20.5);
+  });
+});
+
+describe("Schedule Suggestions, Grid Carbon Shifting & Maintenance Reminders", () => {
+  it("detects recurring manual boosts and builds a transparent schedule suggestion", () => {
+    const events = [
+      { ts: Date.parse("2026-12-14T21:20:00Z"), category: "boost", title: "Living Room: Boost 22.0°C", detail: "" },
+      { ts: Date.parse("2026-12-15T21:15:00Z"), category: "manual", title: "Living Room: Target set to 22.0°C", detail: "" },
+      { ts: Date.parse("2026-12-16T21:25:00Z"), category: "boost", title: "Living Room: Boost 22.0°C", detail: "" },
+    ];
+    const sugs = computeScheduleSuggestions({ events, schedules: DEFAULT_CONFIG.schedules, timezone: "Europe/London" });
+    assert.equal(sugs.length, 1);
+    assert.equal(sugs[0].scheduleKey, "weekday");
+    assert.equal(sugs[0].suggestedTargetC, 22.0);
+  });
+
+  it("shifts heating +0.5°C during low-carbon / cheap windows and -0.5°C during peak windows", () => {
+    const cfg = { enabled: true, preheatBoostC: 0.5, peakTrimC: 0.5, lowCarbonThresholdGco2: 140, highCarbonThresholdGco2: 240 };
+    const green = computeGridShift({ gridData: { currentGco2: 95, index: "low" }, gridCfg: cfg, localHour: 13 });
+    assert.equal(green.deltaC, 0.5);
+    assert.equal(green.state, "preheat");
+
+    const dirty = computeGridShift({ gridData: { currentGco2: 280, index: "high" }, gridCfg: cfg, localHour: 17 });
+    assert.equal(dirty.deltaC, -0.5);
+    assert.equal(dirty.state, "coast");
+  });
+
+  it("tracks annual boiler service due date and cumulative runtime radiator checks", () => {
+    const now = Date.parse("2026-12-18T12:00:00Z");
+    const status = computeMaintenanceStatus({
+      maintenanceCfg: { enabled: true, lastServiceDate: "2025-12-25", serviceIntervalMonths: 12, bleedCheckHours: 500, lastBleedHours: 0 },
+      totalHeatingHours: 520,
+      now,
+    });
+    assert.equal(status.serviceDue, true);
+    assert.equal(status.bleedCheckDue, true);
+    assert.ok(status.daysUntilService <= 30);
+  });
 });
 
 describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () => {
@@ -607,5 +714,42 @@ describe("HTTP API Integration & Security", () => {
       body: JSON.stringify({}),
     });
     assert.equal(noCh.status, 400);
+  });
+
+  it("authenticates POST /api/presence/arriving via scoped webhook secret and supports Holiday & Maintenance endpoints", async () => {
+    engine.updateConfig({ presence: { arrivalWebhookSecret: "gps-hook-123" } });
+
+    const denied = await fetch(`${baseUrl}/api/presence/arriving`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Webhook-Secret": "wrong" },
+      body: JSON.stringify({ minutesAway: 15 }),
+    });
+    assert.equal(denied.status, 401);
+
+    const ok = await fetch(`${baseUrl}/api/presence/arriving`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Webhook-Secret": "gps-hook-123" },
+      body: JSON.stringify({ minutesAway: 15, person: "Shortcut" }),
+    });
+    assert.equal(ok.status, 200);
+    const arrJson = await ok.json();
+    assert.equal(arrJson.preArrival.person, "Shortcut");
+
+    const hol = await fetch(`${baseUrl}/api/holiday`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ returnAt: new Date(Date.now() + 86400000).toISOString() }),
+    });
+    assert.equal(hol.status, 200);
+    const holJson = await hol.json();
+    assert.equal(holJson.config.mode.activeMode, "holiday");
+    assert.ok(holJson.config.mode.holidayReturnAt);
+
+    const ack = await fetch(`${baseUrl}/api/maintenance/ack-bleed`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(ack.status, 200);
   });
 });

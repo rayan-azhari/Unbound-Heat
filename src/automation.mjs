@@ -1,6 +1,8 @@
 import { EventEmitter } from "node:events";
 import { deepMerge } from "./config.mjs";
 import { computeAirHealth, EnergyCostService } from "./energy.mjs";
+import { computeGridShift } from "./grid.mjs";
+import { computeScheduleSuggestions, applyScheduleSuggestion, computeMaintenanceStatus } from "./insights.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -55,13 +57,14 @@ function parseHHMM(str) {
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
-  constructor({ db, matter, weather, presence, notifications = null, energy = null }) {
+  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null }) {
     super();
     this.db = db;
     this.matter = matter;
     this.weather = weather;
     this.presence = presence;
     this.notifications = notifications;
+    this.grid = grid;
 
     this.config = this.db.getConfig();
     this.energy = energy || new EnergyCostService(() => this.config);
@@ -73,6 +76,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const now = Date.now();
     this.roomOverrides = {};
     this.lastDigestWeek = savedRuntime.lastDigestWeek || null;
+    this.preArrival = savedRuntime.preArrival && savedRuntime.preArrival.expiresAt > now ? savedRuntime.preArrival : null;
 
     if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
       for (const [idStr, ov] of Object.entries(savedRuntime.rooms)) {
@@ -100,6 +104,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.heatingWatch = new Map();
     this.offlineSince = new Map();
     this.thermalTracker = null;
+    this.overshootTracker = null;
 
     this.lastDecision = {
       desiredMode: "heat",
@@ -176,6 +181,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       openWindow: primary.openWindow,
       rooms: this.roomOverrides,
       lastDigestWeek: this.lastDigestWeek,
+      preArrival: this.preArrival,
     });
   }
 
@@ -209,6 +215,14 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.matter.on("nodes_changed", () => {
       this.evaluateAndApply("nodes_changed");
+    });
+
+    this.matter.on("sensor_state", () => {
+      this.evaluateAndApply("sensor_state");
+    });
+
+    this.grid?.on?.("update", () => {
+      this.evaluateAndApply("grid_update");
     });
 
     this.matter.on("external_override", (evt) => {
@@ -248,6 +262,10 @@ export class HeatingAutomationEngine extends EventEmitter {
         dedupeKey: `presence:${pState.isHome ? "home" : "away"}`,
         cooldownMinutes: 10,
       });
+      if (pState.isHome && this.preArrival) {
+        this.preArrival = null;
+        this.persistRuntime();
+      }
       if (!pState.isHome) {
         let cleared = false;
         for (const ov of Object.values(this.roomOverrides)) {
@@ -295,6 +313,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.weather.refresh();
     this.presence.poll();
     this.energy?.refreshTariff?.();
+    this.grid?.refresh?.();
     this.evaluateAndApply("config_update");
     return this.config;
   }
@@ -456,6 +475,179 @@ export class HeatingAutomationEngine extends EventEmitter {
     await this.evaluateAndApply("presence_override");
   }
 
+  async setHolidayReturn(returnAt = null) {
+    let iso = null;
+    if (returnAt) {
+      const ms = typeof returnAt === "number" ? returnAt : Date.parse(String(returnAt));
+      if (!Number.isFinite(ms)) throw new Error("Invalid holiday return date/time");
+      iso = new Date(ms).toISOString();
+    }
+    const patch = { mode: { holidayReturnAt: iso } };
+    if (iso) patch.mode.activeMode = "holiday";
+    this.config = this.db.saveConfig(deepMerge(this.config, patch));
+    this.db.logEvent(
+      "mode",
+      iso ? `Holiday return scheduled (${iso.slice(0, 16).replace("T", " ")})` : "Holiday return date cleared",
+      iso ? "Adaptive return pre-heating will warm the home ahead of arrival" : ""
+    );
+    await this.evaluateAndApply("holiday_return");
+    return this.config.mode;
+  }
+
+  async triggerPreArrival({ minutesAway = 20, holdMinutes = null, person = "Household" } = {}) {
+    const mins = Math.max(10, Math.min(180, Number(holdMinutes ?? this.config.presence?.arrivalHoldMinutes ?? 45)));
+    const awayMin = Math.max(0, Math.min(180, Number(minutesAway ?? 20)));
+    const who = String(person || "Household").trim().slice(0, 40) || "Household";
+    const now = Date.now();
+    this.preArrival = {
+      startedAt: now,
+      expiresAt: now + mins * 60 * 1000,
+      minutesAway: awayMin,
+      person: who,
+    };
+    this.persistRuntime();
+    const detail = `${who} ~${awayMin}m away: pre-warming home for up to ${mins}m until Wi-Fi joins`;
+    this.db.logEvent("presence", "Pre-arrival warm-up triggered", detail);
+    this.notifications?.notify({
+      eventType: "arrival",
+      title: "Pre-Arrival Warm-Up Started",
+      message: detail,
+      severity: "info",
+      dedupeKey: "pre_arrival",
+      cooldownMinutes: 15,
+    });
+    await this.evaluateAndApply("pre_arrival");
+    return this.preArrival;
+  }
+
+  getScheduleSuggestions() {
+    const sinceMs = Date.now() - 21 * 86400 * 1000;
+    const events = this.db.getEventsSince(sinceMs, ["manual", "boost", "override"]);
+    return computeScheduleSuggestions({
+      events,
+      schedules: this.config.schedules,
+      dismissedIds: this.config.dismissedSuggestions || [],
+      timezone: this.config.location?.timezone || "Europe/London",
+    });
+  }
+
+  async applySuggestion(id) {
+    const list = this.getScheduleSuggestions();
+    const found = list.find((s) => s.id === id);
+    if (!found) throw new Error("Schedule suggestion not found or already applied");
+    const nextSchedules = applyScheduleSuggestion(this.config.schedules, found);
+    this.config = this.db.saveConfig(deepMerge(this.config, { schedules: nextSchedules }));
+    this.db.logEvent(
+      "schedule",
+      `Applied suggestion: ${found.scheduleKey} ${found.startHHMM} → ${found.suggestedTargetC.toFixed(1)}°C`,
+      found.reason
+    );
+    await this.evaluateAndApply("suggestion_applied");
+    return found;
+  }
+
+  dismissSuggestion(id) {
+    const clean = String(id || "").trim();
+    if (!clean) throw new Error("Suggestion id required");
+    const existing = Array.isArray(this.config.dismissedSuggestions) ? this.config.dismissedSuggestions : [];
+    if (!existing.includes(clean)) {
+      this.config = this.db.saveConfig(deepMerge(this.config, { dismissedSuggestions: [...existing, clean].slice(-40) }));
+    }
+    this.emit("update");
+    return { ok: true, id: clean };
+  }
+
+  getMaintenanceStatus(now = Date.now()) {
+    const totalHeatingHours = this.db.getTotalHeatingHours(this.getPrimaryNodeId());
+    return computeMaintenanceStatus({
+      maintenanceCfg: this.config.maintenance || {},
+      totalHeatingHours,
+      now,
+    });
+  }
+
+  markRadiatorsChecked() {
+    const totalHeatingHours = this.db.getTotalHeatingHours(this.getPrimaryNodeId());
+    this.config = this.db.saveConfig(
+      deepMerge(this.config, { maintenance: { lastBleedHours: totalHeatingHours } })
+    );
+    this.db.logEvent("config", "Boiler pressure & radiator check logged", `Reset counter at ${totalHeatingHours.toFixed(1)}h runtime`);
+    this.emit("update");
+    return this.getMaintenanceStatus();
+  }
+
+  getFollowMeCompensation(nodeId, dateObj = new Date()) {
+    const primaryId = this.getPrimaryNodeId();
+    const sc = this.config.sensorControl || { mode: "primary" };
+    const mState = this.getRoomState(nodeId);
+    if (Number(nodeId) !== primaryId || !sc.mode || sc.mode === "primary" || mState.temperatureC == null) {
+      return { active: false, mode: sc.mode || "primary", compensationC: 0, controlTempC: mState.temperatureC, activeSensors: [] };
+    }
+
+    const allSensors = typeof this.matter.getAllSensors === "function"
+      ? this.matter.getAllSensors()
+      : (typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : []);
+    const available = allSensors.filter((s) => s.available && Number.isFinite(s.temperatureC));
+    if (available.length <= 1) {
+      return { active: false, mode: sc.mode, compensationC: 0, controlTempC: mState.temperatureC, activeSensors: [] };
+    }
+
+    const tz = this.config.location?.timezone || "Europe/London";
+    const nowLocal = getLocalNow(tz, dateObj);
+    let chosenIds = [];
+    let period = "all";
+
+    if (sc.mode === "schedule") {
+      const startM = parseHHMM(sc.nightStart || "22:00");
+      const endM = parseHHMM(sc.nightEnd || "07:00");
+      const isNight = startM > endM
+        ? (nowLocal.minutesOfDay >= startM || nowLocal.minutesOfDay < endM)
+        : (nowLocal.minutesOfDay >= startM && nowLocal.minutesOfDay < endM);
+      period = isNight ? "night" : "day";
+      chosenIds = (isNight ? sc.nightSensorIds : sc.daySensorIds) || [];
+    } else if (sc.mode === "average") {
+      chosenIds = (sc.daySensorIds && sc.daySensorIds.length) ? sc.daySensorIds : available.map((s) => s.nodeId);
+    }
+
+    const chosenSet = new Set(chosenIds.map(Number));
+    const activeSensors = chosenSet.size > 0
+      ? available.filter((s) => chosenSet.has(Number(s.nodeId)))
+      : available;
+
+    if (activeSensors.length === 0) {
+      return { active: false, mode: sc.mode, period, compensationC: 0, controlTempC: mState.temperatureC, activeSensors: [] };
+    }
+
+    const controlTempC = Number(
+      (activeSensors.reduce((sum, s) => sum + s.temperatureC, 0) / activeSensors.length).toFixed(2)
+    );
+    const rawDelta = mState.temperatureC - controlTempC;
+    const compensationC = Math.max(-3.0, Math.min(3.0, roundHalf(rawDelta)));
+
+    return {
+      active: Math.abs(rawDelta) >= 0.15 || activeSensors.some((s) => s.nodeId !== primaryId),
+      mode: sc.mode,
+      period,
+      controlTempC,
+      compensationC,
+      activeSensors: activeSensors.map((s) => ({
+        nodeId: s.nodeId,
+        name: this.getRoomConfig(s.nodeId).name,
+        temperatureC: s.temperatureC,
+      })),
+    };
+  }
+
+  getRecentRiseRateCPerHr(nodeId, now = Date.now()) {
+    const buf = this.getTempBuffer(nodeId).filter((s) => now - s.ts <= 18 * 60 * 1000);
+    if (buf.length < 2) return 0;
+    const oldest = buf[0];
+    const newest = buf[buf.length - 1];
+    const dtHr = (newest.ts - oldest.ts) / 3600000;
+    if (dtHr < 0.05) return 0; // Need at least 3 minutes
+    return Number(((newest.tempC - oldest.tempC) / dtHr).toFixed(2));
+  }
+
   // --- Open Window Detection (Per Room) ---
 
   recordTempSample(state, nodeId = null) {
@@ -560,6 +752,23 @@ export class HeatingAutomationEngine extends EventEmitter {
         : state.mode === "off" || gap <= -0.8
           ? "cooldown"
           : null;
+
+    // Track post-heating thermal-inertia overshoot for 20 minutes after approaching target
+    if (this.overshootTracker) {
+      if (state.temperatureC > this.overshootTracker.peakTempC) {
+        this.overshootTracker.peakTempC = state.temperatureC;
+      }
+      const elapsedMin = (now - this.overshootTracker.startedAt) / 60000;
+      if (elapsedMin >= 20) {
+        const coastC = Number((this.overshootTracker.peakTempC - this.overshootTracker.baseTempC).toFixed(2));
+        if (coastC >= 0.1 && coastC <= 1.8) {
+          this.db.addThermalSample("overshoot", coastC, 0, null, null, this.config.flatProfile?.boilerFlowTempC ?? null);
+        }
+        this.overshootTracker = null;
+      }
+    } else if (this.thermalTracker?.kind === "heatup" && gap <= 0.15 && gap >= -0.3) {
+      this.overshootTracker = { startedAt: now, baseTempC: state.temperatureC, peakTempC: state.temperatureC };
+    }
 
     if (!desiredKind) {
       this.thermalTracker = null;
@@ -728,18 +937,25 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
   }
 
-  computeDecision(nodeId = null) {
+  computeDecision(nodeId = null, nowOverride = null) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
-    const now = Date.now();
+    const now = nowOverride ?? Date.now();
+    const dateObj = new Date(now);
     const mState = this.getRoomState(id);
     const room = this.getRoomConfig(id);
     const ov = this.getRoomOverrides(id);
     const wData = this.weather.getData();
     const pState = this.presence.getState();
     const thermal = this.getEffectiveThermalRates();
-    const sched = this.getScheduleEvaluation();
+    const sched = this.getScheduleEvaluation(dateObj);
+    const followMe = this.getFollowMeCompensation(id, dateObj);
 
     let runtimeChanged = false;
+    if (this.preArrival && now >= this.preArrival.expiresAt) {
+      this.preArrival = null;
+      runtimeChanged = true;
+      this.db.logEvent("presence", "Pre-arrival window expired", "No phone joined Wi-Fi: returning to Away control");
+    }
     if (ov.openWindow && now >= ov.openWindow.expiresAt) {
       ov.openWindow = null;
       runtimeChanged = true;
@@ -765,7 +981,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: this.config.temperatures.frostMinC,
         reasonCode: "system_off",
         reasonText: "Heating turned Off",
-        details: { sched, thermal },
+        details: { sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
@@ -779,7 +995,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: mState.targetC ?? this.config.temperatures.awayC,
         reasonCode: "open_window",
         reasonText: `Open window pause (-${ov.openWindow.dropC}°C drop) · ${remMin}m left`,
-        details: { openWindow: ov.openWindow, sched, thermal },
+        details: { openWindow: ov.openWindow, sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
@@ -793,7 +1009,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: ov.boost.targetC,
         reasonCode: "boost",
         reasonText: `Boost active (${ov.boost.targetC.toFixed(1)}°C) · ${remMin}m left`,
-        details: { boost: ov.boost, sched, thermal },
+        details: { boost: ov.boost, sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
@@ -807,33 +1023,79 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: ov.manualHold.targetC ?? this.config.temperatures.dayC,
         reasonCode: "manual_hold",
         reasonText: `Manual hold (${ov.manualHold.source}) · ${remMin}m left`,
-        details: { manualHold: ov.manualHold, sched, thermal },
+        details: { manualHold: ov.manualHold, sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
 
-    // 5. Holiday
+    const exposure = wData?.exposure;
+    const outdoorC = wData?.current?.tempC ?? 10;
+    const indoorC = followMe.controlTempC ?? mState.temperatureC ?? this.config.temperatures.dayC;
+
+    // 5. Holiday (with automatic dated return pre-heating)
     if (this.config.mode?.activeMode === "holiday") {
-      return {
-        nodeId: id,
-        desiredMode: "heat",
-        desiredTargetC: this.config.temperatures.holidayC,
-        reasonCode: "holiday",
-        reasonText: `Holiday frost-guard mode (${this.config.temperatures.holidayC}°C)`,
-        details: { sched, thermal },
-        evaluatedAt: now,
-      };
+      const retRaw = this.config.mode?.holidayReturnAt;
+      const retMs = retRaw ? Date.parse(String(retRaw)) : NaN;
+      if (Number.isFinite(retMs)) {
+        if (now >= retMs) {
+          this.config = this.db.saveConfig(
+            deepMerge(this.config, { mode: { activeMode: "auto", holidayReturnAt: null } })
+          );
+          this.db.logEvent("mode", "Holiday ended: resumed Auto schedule", "Welcome home");
+        } else {
+          const minsUntilReturn = Math.ceil((retMs - now) / 60000);
+          const returnTargetC = Math.max(8, Math.min(26, roundHalf(this.config.temperatures.dayC + room.offsetC)));
+          const neededRiseC = Math.max(0, returnTargetC - indoorC);
+          const deltaT = Math.max(4, returnTargetC - outdoorC);
+          const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
+          const windMult = exposure?.windHeatLossMultiplier ?? 1.0;
+          const effRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
+          const requiredLeadMin = Math.min(240, Math.ceil((neededRiseC / effRate) * 60 + 10));
+
+          if (neededRiseC > 0.2 && minsUntilReturn <= requiredLeadMin) {
+            return {
+              nodeId: id,
+              desiredMode: "heat",
+              desiredTargetC: returnTargetC,
+              reasonCode: "holiday_preheat",
+              reasonText: `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m)`,
+              details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, followMe },
+              evaluatedAt: now,
+            };
+          }
+          return {
+            nodeId: id,
+            desiredMode: "heat",
+            desiredTargetC: this.config.temperatures.holidayC,
+            reasonCode: "holiday",
+            reasonText: `Holiday frost-guard (${this.config.temperatures.holidayC}°C) · return pre-heat scheduled`,
+            details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, followMe },
+            evaluatedAt: now,
+          };
+        }
+      } else {
+        return {
+          nodeId: id,
+          desiredMode: "heat",
+          desiredTargetC: this.config.temperatures.holidayC,
+          reasonCode: "holiday",
+          reasonText: `Holiday frost-guard mode (${this.config.temperatures.holidayC}°C)`,
+          details: { sched, thermal, followMe },
+          evaluatedAt: now,
+        };
+      }
     }
 
-    // 6. Presence Away
-    if (this.config.presence?.enabled && !pState.isHome) {
+    // 6. Presence Away (overridden gracefully by Pre-Arrival GPS warm-up)
+    const preArrivalActive = Boolean(this.preArrival && now < this.preArrival.expiresAt);
+    if (this.config.presence?.enabled && !pState.isHome && !preArrivalActive) {
       return {
         nodeId: id,
         desiredMode: "heat",
         desiredTargetC: this.config.temperatures.awayC,
         reasonCode: "away",
         reasonText: `Auto-Away (no phones on Wi-Fi) · ${this.config.temperatures.awayC}°C`,
-        details: { sched, thermal },
+        details: { sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
@@ -847,22 +1109,21 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: ecoT,
         reasonCode: "eco",
         reasonText: `Eco mode active (${ecoT.toFixed(1)}°C)`,
-        details: { sched, thermal },
+        details: { sched, thermal, followMe },
         evaluatedAt: now,
       };
     }
 
-    // 8. Auto Schedule + Room Offset + Adaptive Pre-Heating + Solar Trim
+    // 8. Auto Schedule + Pre-Arrival + Adaptive Pre-Heating + Solar Trim + Grid Shift + Coast-In + Follow-Me
     let targetC = Math.max(8, Math.min(26, roundHalf(sched.currentBlock.targetC + room.offsetC)));
     const nextBlockTargetC = Math.max(8, Math.min(26, roundHalf(sched.nextBlock.targetC + room.offsetC)));
-    let reasonCode = "schedule";
+    let reasonCode = preArrivalActive ? "pre_arrival" : "schedule";
     const offTag = room.offsetC !== 0 ? ` (${room.offsetC > 0 ? "+" : ""}${room.offsetC}° room offset)` : "";
-    let reasonText = `${sched.scheduleName.toUpperCase()} schedule · ${sched.currentBlock.label} (${targetC.toFixed(1)}°C)${offTag}`;
+    let reasonText = preArrivalActive
+      ? `Pre-arrival warm-up (${this.preArrival.person}) · heating to ${targetC.toFixed(1)}°C`
+      : `${sched.scheduleName.toUpperCase()} schedule · ${sched.currentBlock.label} (${targetC.toFixed(1)}°C)${offTag}`;
 
     const weatherCompOn = this.config.flatProfile?.weatherCompEnabled !== false;
-    const exposure = wData?.exposure;
-    const outdoorC = wData?.current?.tempC ?? 10;
-    const indoorC = mState.temperatureC ?? targetC;
 
     let preheatInfo = null;
     if (weatherCompOn && nextBlockTargetC > targetC + 0.4) {
@@ -907,13 +1168,59 @@ export class HeatingAutomationEngine extends EventEmitter {
       reasonText = `West-wall solar gain (${exposure.currentDirectWm2} W/m²) · trimmed -${trim}°C to avoid overshoot`;
     }
 
+    // Optional Dynamic UK Grid Carbon / Octopus Agile-Cosy thermal-mass shift
+    let gridShift = { deltaC: 0, state: "disabled", reason: "" };
+    if (reasonCode === "schedule" && targetC >= 18.5) {
+      const tz = this.config.location?.timezone || "Europe/London";
+      const localHour = getLocalNow(tz, dateObj).hour;
+      gridShift = computeGridShift({
+        gridData: this.grid?.getData?.() || null,
+        gridCfg: this.config.gridOpt,
+        energyTariff: this.energy?.getActiveUnitRatePence?.() || null,
+        localHour,
+      });
+      if (gridShift.deltaC !== 0) {
+        targetC = Math.max(15.0, Math.min(25.0, roundHalf(targetC + gridShift.deltaC)));
+        reasonCode = gridShift.state === "preheat" ? "grid_preheat" : "grid_coast";
+        reasonText = gridShift.reason;
+      }
+    }
+
+    // Thermal-inertia Anti-Overshoot (Coast-In) when rising briskly just below target
+    let coastInActive = false;
+    if (
+      this.config.flatProfile?.antiOvershootEnabled !== false &&
+      (reasonCode === "schedule" || reasonCode === "preheat") &&
+      mState.mode === "heat" &&
+      targetC >= 18.0
+    ) {
+      const learnedCoast = thermal.overshootSamples >= 3 && thermal.overshootAvgC
+        ? Math.max(0.2, Math.min(0.6, thermal.overshootAvgC * 0.8))
+        : (this.config.flatProfile?.coastMarginC ?? 0.3);
+      const riseRate = this.getRecentRiseRateCPerHr(id, now);
+      const gap = targetC - indoorC;
+      if (riseRate >= 0.8 && gap >= 0.05 && gap <= learnedCoast) {
+        targetC = roundHalf(targetC - 0.5);
+        coastInActive = true;
+        reasonCode = "coast_in";
+        reasonText = `Thermal-inertia coast-in (-0.5°C, rising +${riseRate}°C/h) to prevent overshoot`;
+      }
+    }
+
+    // Follow-Me Active Sensor Compensation (bounded ±3.0°C for master boiler thermostat)
+    if (followMe.active && followMe.compensationC !== 0) {
+      targetC = Math.max(8.0, Math.min(26.0, roundHalf(targetC + followMe.compensationC)));
+      const names = followMe.activeSensors.map((s) => s.name).join(" + ");
+      reasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+    }
+
     return {
       nodeId: id,
       desiredMode: "heat",
       desiredTargetC: roundHalf(targetC),
       reasonCode,
       reasonText,
-      details: { sched, thermal, preheatInfo, solarTrimmed },
+      details: { sched, thermal, preheatInfo, solarTrimmed, gridShift, coastInActive, followMe, preArrivalActive },
       evaluatedAt: now,
     };
   }
@@ -1131,7 +1438,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         const sum7d = this.db.getDailySummary(now - 7 * 24 * 3600 * 1000, this.getPrimaryNodeId());
         const hrs = (sum7d.heatingMinutes / 60).toFixed(1);
         const cur = energy7d.currency;
-        const msg = `Last 7 days: ${hrs}h heating (~${energy7d.estKwh} kWh, est. ${cur}${energy7d.estCost.toFixed(2)}). Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortPct ?? "--"}%.`;
+        const msg = `Last 7 days: ${hrs}h heating (~${energy7d.estKwh} kWh, est. ${cur}${energy7d.estCost.toFixed(2)}). Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortScore ?? "--"}/100.`;
         this.lastDigestWeek = local.dateStr;
         this.persistRuntime();
         this.notifications.notify({
@@ -1143,6 +1450,19 @@ export class HeatingAutomationEngine extends EventEmitter {
           cooldownMinutes: 1440,
         });
       }
+    }
+
+    // 6. Annual Boiler Service & Runtime Radiator-Bleed / Pressure Check Reminder (30-day cooldown)
+    const maint = this.getMaintenanceStatus(now);
+    if (maint.enabled && (maint.serviceDue || maint.bleedCheckDue)) {
+      this.notifications?.notify({
+        eventType: "maintenance",
+        title: maint.serviceDue ? "Boiler Service Reminder" : "Radiator & Boiler Pressure Check",
+        message: maint.summary,
+        severity: maint.serviceOverdue ? "warning" : "info",
+        dedupeKey: maint.serviceDue ? `service:${maint.nextServiceDate}` : `bleed:${maint.bleedIntervalHours}`,
+        cooldownMinutes: 30 * 24 * 60,
+      });
     }
   }
 
@@ -1268,6 +1588,16 @@ export class HeatingAutomationEngine extends EventEmitter {
     const watchdog = this.getWatchdogStatus(now);
     const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
     const energy7d = this.getEnergySummary(168, primaryId);
+    const followMe = this.getFollowMeCompensation(primaryId, new Date(now));
+    const sensors = typeof this.matter.getAllSensors === "function"
+      ? this.matter.getAllSensors().map((s) => ({
+          ...s,
+          name: this.getRoomConfig(s.nodeId).name,
+        }))
+      : [];
+    const grid = this.grid?.getData?.() || null;
+    const suggestions = this.getScheduleSuggestions();
+    const maintenance = this.getMaintenanceStatus(now);
 
     const matterNodes = typeof this.matter.getAllNodes === "function"
       ? this.matter.getAllNodes()
@@ -1311,14 +1641,20 @@ export class HeatingAutomationEngine extends EventEmitter {
       boost: this.boost,
       manualHold: this.manualHold,
       openWindow: this.openWindow,
+      preArrival: this.preArrival && this.preArrival.expiresAt > now ? this.preArrival : null,
       rooms,
+      sensors,
+      followMe,
       presence: pState,
       weather: wData,
+      grid,
       thermal,
       airHealth,
       watchdog,
       energy24h,
       energy7d,
+      suggestions,
+      maintenance,
       summary24h,
       config: this.config,
     };

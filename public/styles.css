@@ -726,7 +726,7 @@ label {
   color: var(--muted);
 }
 
-input[type="text"], input[type="number"], input[type="time"], input[type="url"], input[type="password"], select {
+input[type="text"], input[type="number"], input[type="time"], input[type="url"], input[type="password"], input[type="date"], input[type="datetime-local"], select {
   background: var(--bg);
   border: 1px solid var(--border);
   color: var(--text);
@@ -734,6 +734,24 @@ input[type="text"], input[type="number"], input[type="time"], input[type="url"],
   border-radius: 10px;
   font-size: 14px;
   width: 100%;
+}
+
+.holiday-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.suggestion-item {
+  background: var(--surface-2);
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
 }
 
 .inline-switch {

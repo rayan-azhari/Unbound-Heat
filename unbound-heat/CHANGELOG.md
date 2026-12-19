@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.0
+- Added **Dated Holiday Return Pre-Heating** (`POST /api/holiday`): schedules automatic BS EN 442 + weather-compensated warm-up ahead of your return date/time and switches back to Auto mode upon arrival.
+- Added **Pre-Arrival GPS Geofence Webhook** (`POST /api/presence/arriving`) with scoped `X-Webhook-Secret` / `?secret=` authentication for iOS Shortcuts, Android Tasker, MacroDroid, and OwnTracks, plus a 1-tap **Heading Home** button in the UI.
+- Added **Follow-Me Active Sensor Steering** and passive **Matter Temperature Sensor** discovery (`0x0402` / cluster `1026`), letting day/night room sensors or multi-room averages steer a single master boiler thermostat (bounded ±3.0 °C).
+- Added **Transparent Nest-Style Schedule Suggestions** (`POST /api/suggestions/apply`, `POST /api/suggestions/dismiss`) that analyse 21 days of manual boosts/overrides in SQLite and propose 1-tap schedule refinements without silent edits.
+- Added **Thermal-Inertia Anti-Overshoot (Coast-In)** with automatic post-heating overshoot learning in SQLite.
+- Added **UK National Grid Carbon Intensity** (`src/grid.mjs`) and **Octopus Energy Agile / Cosy** half-hourly tariff support with optional low-carbon / off-peak thermal-mass shifting.
+- Added **Annual Boiler Service & Runtime Radiator-Bleed / Pressure Check Reminders** (`POST /api/maintenance/ack-bleed`).
+
 ## 2.1.0
 - Added Boiler Fault Watchdog (alerts when calling for heat for 45+ minutes with negligible temperature rise), Thermostat Offline Watchdog, and Matter battery health monitoring (`0/47/14`).
 - Added Dew-Point Condensation & Mould Risk Monitor using Magnus-Tetens saturation vapour pressure and UK cold-wall `fRsi` surface temperature physics.

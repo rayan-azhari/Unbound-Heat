@@ -174,6 +174,41 @@ export class ThermostatDB {
     `).all(limit);
   }
 
+  getEventsSince(sinceMs, categories = null) {
+    if (Array.isArray(categories) && categories.length > 0) {
+      const ph = categories.map(() => "?").join(", ");
+      return this.db.prepare(`
+        SELECT id, ts, category, title, detail
+        FROM events
+        WHERE ts >= ? AND category IN (${ph})
+        ORDER BY ts ASC
+      `).all(sinceMs, ...categories);
+    }
+    return this.db.prepare(`
+      SELECT id, ts, category, title, detail
+      FROM events
+      WHERE ts >= ?
+      ORDER BY ts ASC
+    `).all(sinceMs);
+  }
+
+  getTotalHeatingHours(nodeId = 1) {
+    const rows = this.db.prepare(`
+      SELECT ts, heating_inferred
+      FROM readings
+      WHERE (node_id = ? OR (node_id IS NULL AND ? = 1))
+      ORDER BY ts ASC
+    `).all(nodeId, nodeId);
+    let heatingMs = 0;
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i].heating_inferred) {
+        const dt = Math.min(rows[i].ts - rows[i - 1].ts, 5 * 60 * 1000);
+        if (dt > 0) heatingMs += dt;
+      }
+    }
+    return Number((heatingMs / 3600000).toFixed(2));
+  }
+
   addThermalSample(kind, rateCPerHr, deltaTC, windKmh, solarWm2, boilerFlowC = null) {
     this.db.prepare(`
       INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c)
@@ -202,11 +237,19 @@ export class ThermostatDB {
       WHERE kind = 'cooldown' AND ts >= ?
     `).get(since);
 
+    const overshoot = this.db.prepare(`
+      SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_overshoot
+      FROM thermal_samples
+      WHERE kind = 'overshoot' AND ts >= ?
+    `).get(since);
+
     return {
       heatupSamples: heatup?.n || 0,
       heatupAvgRate: heatup?.avg_rate || null,
       cooldownSamples: cooldown?.n || 0,
       cooldownAvgRate: cooldown?.avg_rate || null,
+      overshootSamples: overshoot?.n || 0,
+      overshootAvgC: overshoot?.avg_overshoot ? Number(overshoot.avg_overshoot.toFixed(2)) : null,
     };
   }
 

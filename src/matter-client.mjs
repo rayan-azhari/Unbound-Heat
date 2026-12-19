@@ -7,7 +7,9 @@ const BATTERY_LEVELS = { 0: "ok", 1: "warning", 2: "critical" };
 function detectEndpoints(attributes = {}) {
   let thermostatEp = 1;
   let humidityEp = 2;
+  let tempSensorEp = null;
   let hasThermostat = false;
+  let hasTempSensor = false;
 
   for (const key of Object.keys(attributes)) {
     const [epStr, clusterStr] = key.split("/");
@@ -18,9 +20,12 @@ function detectEndpoints(attributes = {}) {
       hasThermostat = true;
     } else if (cluster === 1029) {
       humidityEp = ep;
+    } else if (cluster === 1026) {
+      tempSensorEp = ep;
+      hasTempSensor = true;
     }
   }
-  return { hasThermostat, thermostatEp, humidityEp };
+  return { hasThermostat, hasTempSensor, thermostatEp, humidityEp, tempSensorEp };
 }
 
 export class MatterThermostatClient extends EventEmitter {
@@ -35,8 +40,9 @@ export class MatterThermostatClient extends EventEmitter {
     this.reconnectTimer = null;
     this.stopped = false;
 
-    // Multi-room store: Map<nodeId, nodeState>
+    // Multi-room store: Map<nodeId, nodeState> (thermostats) & Map<nodeId, sensorState> (passive temp sensors)
     this.nodes = new Map();
+    this.sensors = new Map();
 
     // Track our own recent writes per node to detect external wall/app overrides
     this.recentControllerWrites = [];
@@ -125,6 +131,8 @@ export class MatterThermostatClient extends EventEmitter {
         const [nodeId, attrPath, value] = msg.data;
         if (this.nodes.has(nodeId)) {
           this.handleAttributeUpdate(nodeId, attrPath, value);
+        } else if (this.sensors.has(nodeId)) {
+          this.handleSensorAttributeUpdate(nodeId, attrPath, value);
         }
       } else if (msg.event === "node_added" || msg.event === "node_updated") {
         if (msg.data?.node_id != null) {
@@ -133,8 +141,9 @@ export class MatterThermostatClient extends EventEmitter {
         }
       } else if (msg.event === "node_removed") {
         const removedId = typeof msg.data === "number" ? msg.data : msg.data?.node_id;
-        if (removedId != null && this.nodes.has(removedId)) {
+        if (removedId != null && (this.nodes.has(removedId) || this.sensors.has(removedId))) {
           this.nodes.delete(removedId);
+          this.sensors.delete(removedId);
           this.emit("nodes_changed", this.getAllNodes());
           this.emit("state", this.getState());
         }
@@ -145,6 +154,9 @@ export class MatterThermostatClient extends EventEmitter {
       this.connected = false;
       for (const node of this.nodes.values()) {
         node.available = false;
+      }
+      for (const sensor of this.sensors.values()) {
+        sensor.available = false;
       }
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
@@ -187,8 +199,39 @@ export class MatterThermostatClient extends EventEmitter {
 
   applyNodeSnapshot(node, { silent = false } = {}) {
     const a = node.attributes || {};
-    const { hasThermostat, thermostatEp, humidityEp } = detectEndpoints(a);
-    if (!hasThermostat) return null;
+    const { hasThermostat, hasTempSensor, thermostatEp, humidityEp, tempSensorEp } = detectEndpoints(a);
+    if (!hasThermostat) {
+      if (!hasTempSensor) return null;
+      const existingSensor = this.sensors.get(node.node_id) || {
+        nodeId: node.node_id,
+        tempSensorEp,
+        humidityEp,
+        isPassiveSensor: true,
+        available: false,
+        vendor: "Matter Sensor",
+        model: "Temperature Sensor",
+        serial: null,
+        firmware: null,
+        temperatureC: null,
+        humidityPct: null,
+        batteryLevel: null,
+        lastUpdatedAt: null,
+      };
+      existingSensor.tempSensorEp = tempSensorEp;
+      existingSensor.humidityEp = humidityEp;
+      existingSensor.available = Boolean(node.available);
+      if (a["0/40/1"]) existingSensor.vendor = a["0/40/1"];
+      if (a["0/40/3"]) existingSensor.model = a["0/40/3"];
+      if (a["0/40/15"]) existingSensor.serial = a["0/40/15"];
+      if (a["0/40/10"]) existingSensor.firmware = a["0/40/10"];
+      if (a["0/47/14"] != null) existingSensor.batteryLevel = BATTERY_LEVELS[a["0/47/14"]] ?? null;
+      if (a[`${tempSensorEp}/1026/0`] != null) existingSensor.temperatureC = Number((a[`${tempSensorEp}/1026/0`] / 100).toFixed(2));
+      if (a[`${humidityEp}/1029/0`] != null) existingSensor.humidityPct = Number((a[`${humidityEp}/1029/0`] / 100).toFixed(2));
+      existingSensor.lastUpdatedAt = Date.now();
+      this.sensors.set(node.node_id, existingSensor);
+      if (!silent) this.emit("sensor_state", { nodeId: node.node_id, state: { connected: this.connected, ...existingSensor } });
+      return existingSensor;
+    }
 
     const existing = this.nodes.get(node.node_id) || {
       nodeId: node.node_id,
@@ -298,6 +341,27 @@ export class MatterThermostatClient extends EventEmitter {
       st.lastUpdatedAt = now;
       this.emit("node_state", { nodeId, state: this.getState(nodeId) });
       this.emit("state", this.getState());
+    }
+  }
+
+  handleSensorAttributeUpdate(nodeId, attrPath, value) {
+    const st = this.sensors.get(nodeId);
+    if (!st) return;
+    let changed = false;
+    if (attrPath === `${st.tempSensorEp}/1026/0` && value != null) {
+      const temp = Number((value / 100).toFixed(2));
+      if (temp !== st.temperatureC) { st.temperatureC = temp; changed = true; }
+    } else if (attrPath === `${st.humidityEp}/1029/0` && value != null) {
+      const hum = Number((value / 100).toFixed(2));
+      if (hum !== st.humidityPct) { st.humidityPct = hum; changed = true; }
+    } else if (attrPath === "0/47/14" && value != null) {
+      const lvl = BATTERY_LEVELS[value] ?? null;
+      if (lvl !== st.batteryLevel) { st.batteryLevel = lvl; changed = true; }
+    }
+    if (changed) {
+      st.available = true;
+      st.lastUpdatedAt = Date.now();
+      this.emit("sensor_state", { nodeId, state: { connected: this.connected, ...st } });
     }
   }
 
@@ -446,5 +510,16 @@ export class MatterThermostatClient extends EventEmitter {
     return Array.from(this.nodes.values())
       .sort((a, b) => a.nodeId - b.nodeId)
       .map((st) => ({ connected: this.connected, ...st }));
+  }
+
+  getAllSensors() {
+    const list = [];
+    for (const st of this.nodes.values()) {
+      list.push({ connected: this.connected, isPassiveSensor: false, ...st });
+    }
+    for (const st of this.sensors.values()) {
+      list.push({ connected: this.connected, isPassiveSensor: true, ...st });
+    }
+    return list.sort((a, b) => a.nodeId - b.nodeId);
   }
 }

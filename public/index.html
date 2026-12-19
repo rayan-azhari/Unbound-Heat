@@ -192,6 +192,14 @@
             <button data-mode="holiday">Holiday</button>
             <button data-mode="off">Off</button>
           </div>
+          <div id="holidayReturnBox" class="holiday-box hidden">
+            <div class="muted" style="margin-bottom:6px;">Schedule automatic return pre-heating (warms flat before you arrive):</div>
+            <div class="lookup-row">
+              <input type="datetime-local" id="holidayReturnInput" />
+              <button class="btn-secondary" id="btnSetHolidayReturn">Set</button>
+              <button class="btn-icon" id="btnClearHolidayReturn" title="Clear return date">×</button>
+            </div>
+          </div>
         </div>
 
         <!-- Weather & Thermal Physics Card -->
@@ -251,8 +259,12 @@
         <div class="card">
           <div class="card-head">
             <span>Wi-Fi Presence</span>
-            <button class="link-btn" id="btnPollPresence">Scan Now</button>
+            <div style="display:flex;gap:12px;align-items:center;">
+              <button class="link-btn hidden" id="btnHeadingHome">Heading Home</button>
+              <button class="link-btn" id="btnPollPresence">Scan Now</button>
+            </div>
           </div>
+          <div id="preArrivalStrip" class="info-strip hidden" style="margin-top:0;margin-bottom:8px;"></div>
           <div id="presenceList" class="presence-list"></div>
           <div class="segmented small" id="presenceSegmented">
             <button data-presence="auto" class="active">Auto Wi-Fi</button>
@@ -343,6 +355,32 @@
 
         <div class="card">
           <div class="card-head">
+            <span>UK Grid Carbon &amp; Boiler Care</span>
+            <span class="pill pill-home" id="gridIndexBadge">--</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Grid Intensity</div>
+              <div class="metric-val accent-green" id="kpiGridGco2">-- g</div>
+              <div class="metric-sub" id="kpiGridRegion">gCO₂/kWh</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Runtime Logged</div>
+              <div class="metric-val" id="kpiMaintHours">0h</div>
+              <div class="metric-sub" id="kpiMaintBleed">Check @ 500h</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Annual Service</div>
+              <div class="metric-val" id="kpiServiceDays">--</div>
+              <div class="metric-sub" id="kpiServiceDate">Not set</div>
+            </div>
+          </div>
+          <div class="info-strip" id="maintSummaryStrip">Set your last boiler service date in Settings for annual reminders.</div>
+          <button class="btn-secondary full hidden" id="btnAckBleed" style="margin-top:8px;">Mark Boiler Pressure &amp; Radiators Checked</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <span>12-Hour Outdoor Forecast</span>
             <span class="muted">Open-Meteo</span>
           </div>
@@ -360,6 +398,14 @@
 
       <!-- TAB 3: SCHEDULE -->
       <section id="tab-schedule" class="tab-panel">
+        <div class="card hidden" id="suggestionsCard">
+          <div class="card-head">
+            <span>Smart Schedule Suggestions</span>
+            <span class="badge-chip">Learned</span>
+          </div>
+          <div id="suggestionsList" class="watchdog-list"></div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <span>Temperature Presets</span>
@@ -410,6 +456,23 @@
             <button class="btn-secondary full" id="btnPairDevice" style="margin-top: 8px;">+ Pair Matter Thermostat / TRV</button>
             <div class="info-strip hidden" id="pairStatusMsg">Commissioning over local IPv6/Thread...</div>
           </div>
+          <div class="pair-box">
+            <div class="muted" style="margin-bottom: 8px;">Follow-Me Active Sensor Steering (pair passive Matter room sensors to steer the master boiler):</div>
+            <div class="form-grid">
+              <label>Sensor Steering Mode
+                <select id="cfgSensorMode">
+                  <option value="primary">Primary thermostat only</option>
+                  <option value="average">Average active sensors</option>
+                  <option value="schedule">Time-of-day Follow-Me</option>
+                </select>
+              </label>
+              <label>Night Window Start<input type="time" id="cfgNightStart" /></label>
+              <label>Night Window End<input type="time" id="cfgNightEnd" /></label>
+              <label>Day Sensor Node IDs<input type="text" id="cfgDaySensors" placeholder="e.g. 1" /></label>
+              <label>Night Sensor Node IDs<input type="text" id="cfgNightSensors" placeholder="e.g. 2" /></label>
+            </div>
+            <div class="info-strip" id="sensorsInventoryStrip">Discovered sensors: checking...</div>
+          </div>
         </div>
 
         <div class="card">
@@ -431,6 +494,17 @@
             <button class="btn-secondary" id="btnAddPhone">+ Add Phone</button>
           </div>
           <div id="lanScanResults" class="lan-results hidden"></div>
+          <div class="pair-box">
+            <div class="muted" style="margin-bottom: 8px;">Pre-Arrival GPS Geofence Webhook (iOS Shortcuts / Android Tasker / OwnTracks):</div>
+            <div class="form-grid">
+              <label>Webhook Secret (optional)<input type="password" id="cfgArrivalSecret" placeholder="shared-secret" /></label>
+              <label>Warm-Up Hold (min)<input type="number" min="10" max="180" id="cfgArrivalHold" /></label>
+            </div>
+            <div class="lookup-row" style="margin-top:8px;">
+              <input type="text" id="arrivalWebhookUrl" readonly />
+              <button class="btn-secondary" id="btnCopyWebhook">Copy</button>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -478,6 +552,14 @@
               <span>West-Wall Afternoon Solar Anti-Overshoot</span>
               <input type="checkbox" id="cfgWestSolar" />
             </label>
+            <label class="toggle-row">
+              <span>Thermal-Inertia Anti-Overshoot (Coast-In)</span>
+              <input type="checkbox" id="cfgAntiOvershoot" />
+            </label>
+            <label class="toggle-row">
+              <span>Dynamic Grid Carbon / Agile Thermal Shifting</span>
+              <input type="checkbox" id="cfgGridOptEnabled" />
+            </label>
           </div>
           <div class="form-grid">
             <label>Flat Area (m²)<input type="number" min="20" max="300" id="cfgAreaM2" /></label>
@@ -499,7 +581,9 @@
             <label>Tariff Mode
               <select id="cfgTariffMode">
                 <option value="fixed">Fixed p/kWh</option>
-                <option value="octopus">Octopus Tracker (UK)</option>
+                <option value="octopus">Octopus Tracker (UK Gas)</option>
+                <option value="octopus_agile">Octopus Agile (UK Elec)</option>
+                <option value="octopus_cosy">Octopus Cosy (Heat Pump)</option>
               </select>
             </label>
             <label>Gas Rate (p/kWh)<input type="number" step="0.01" min="1" max="50" id="cfgUnitRate" /></label>
@@ -507,6 +591,8 @@
             <label>Octopus Region (A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
             <label>Fault Watchdog (min)<input type="number" min="15" max="180" id="cfgWdHeatMin" /></label>
             <label>Offline Alert (min)<input type="number" min="5" max="120" id="cfgWdOffMin" /></label>
+            <label>Last Boiler Service<input type="date" id="cfgLastServiceDate" /></label>
+            <label>Radiator Check (hrs)<input type="number" min="100" max="2000" id="cfgBleedHours" /></label>
           </div>
         </div>
 
@@ -551,6 +637,8 @@
             <label class="inline-switch"><input type="checkbox" id="cfgEvtOffline" /><span>Offline / Battery</span></label>
             <label class="inline-switch"><input type="checkbox" id="cfgEvtPresence" /><span>Home / Away</span></label>
             <label class="inline-switch"><input type="checkbox" id="cfgEvtDigest" /><span>Weekly digest</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtArrival" /><span>Pre-arrival</span></label>
+            <label class="inline-switch"><input type="checkbox" id="cfgEvtMaint" /><span>Maintenance</span></label>
           </div>
           <div class="btn-row" style="margin-top: 12px;">
             <button class="btn-secondary" id="btnTestNotif">Send Test Alert</button>

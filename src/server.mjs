@@ -10,6 +10,7 @@ import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
 import { EnergyCostService } from "./energy.mjs";
+import { GridCarbonService } from "./grid.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -91,8 +92,9 @@ function finiteNumberOrNull(v) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-export function createAppServer({ db, matter, weather, presence, engine, notifications = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
+export function createAppServer({ db, matter, weather, presence, engine, notifications = null, grid = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
   const notifService = notifications || engine.notifications || null;
+  const gridService = grid || engine.grid || null;
   const resolvedPublicDir = path.resolve(publicDir);
   const sseClients = new Set();
   let broadcastTimer = null;
@@ -116,6 +118,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
   engine.on("update", scheduleBroadcast);
   presence.on("update", scheduleBroadcast);
   weather.on("update", scheduleBroadcast);
+  gridService?.on?.("update", scheduleBroadcast);
 
   function serveStatic(reqPath, res, headOnly = false) {
     let decoded;
@@ -158,7 +161,15 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 
     try {
       // Optional Bearer / query token authentication for /api/*
-      if (isApi && apiToken) {
+      // Note: POST /api/presence/arriving also accepts scoped arrivalWebhookSecret for iOS Shortcuts / Tasker
+      const isArrivalWebhook = req.method === "POST" && pathname === "/api/presence/arriving";
+      const configuredWebhookSecret = String(engine.getConfig()?.presence?.arrivalWebhookSecret || "").trim();
+      const providedWebhookSecret = String(req.headers["x-webhook-secret"] || url.searchParams.get("secret") || "").trim();
+      const hasValidWebhookSecret = Boolean(
+        isArrivalWebhook && configuredWebhookSecret && timingSafeEqualsStr(providedWebhookSecret, configuredWebhookSecret)
+      );
+
+      if (isApi && apiToken && !hasValidWebhookSecret) {
         const authHeader = String(req.headers.authorization || "");
         const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
         const queryTok = url.searchParams.get("token") || "";
@@ -169,7 +180,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       }
 
       // Same-origin / CSRF guard for all mutating API endpoints
-      if (isApi && isMutating && !isSameOriginAllowed(req)) {
+      if (isApi && isMutating && !hasValidWebhookSecret && !isSameOriginAllowed(req)) {
         return sendJson(res, 403, { error: "Cross-origin request blocked" });
       }
 
@@ -341,6 +352,47 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, 200, { devices });
       }
 
+      if (req.method === "POST" && pathname === "/api/presence/arriving") {
+        if (configuredWebhookSecret && !hasValidWebhookSecret) {
+          return sendJson(res, 401, { error: "Invalid or missing arrival webhook secret" });
+        }
+        const body = await readJsonBody(req);
+        const minutesAway = finiteNumberOrNull(body.minutesAway);
+        const holdMinutes = finiteNumberOrNull(body.holdMinutes);
+        if (Number.isNaN(minutesAway) || Number.isNaN(holdMinutes)) {
+          return sendJson(res, 400, { error: "Invalid numeric parameter" });
+        }
+        const preArrival = await engine.triggerPreArrival({
+          minutesAway: minutesAway ?? 20,
+          holdMinutes,
+          person: body.person || "Household",
+        });
+        return sendJson(res, 200, { ok: true, preArrival, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/holiday") {
+        const body = await readJsonBody(req);
+        await engine.setHolidayReturn(body.returnAt || null);
+        return sendJson(res, 200, engine.getFullStatus());
+      }
+
+      if (req.method === "POST" && pathname === "/api/suggestions/apply") {
+        const body = await readJsonBody(req);
+        const applied = await engine.applySuggestion(body.id);
+        return sendJson(res, 200, { ok: true, applied, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/suggestions/dismiss") {
+        const body = await readJsonBody(req);
+        engine.dismissSuggestion(body.id);
+        return sendJson(res, 200, { ok: true, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/maintenance/ack-bleed") {
+        const maintenance = engine.markRadiatorsChecked();
+        return sendJson(res, 200, { ok: true, maintenance, status: engine.getFullStatus() });
+      }
+
       if (req.method === "POST" && pathname === "/api/location/lookup") {
         const body = await readJsonBody(req);
         const query = String(body.query || "").trim();
@@ -441,18 +493,20 @@ if (isMain) {
   const presence = new PresenceService(getConfig);
   const notifications = new NotificationService(getConfig, db);
   const energy = new EnergyCostService(getConfig);
-  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy });
+  const grid = new GridCarbonService(getConfig);
+  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy, grid });
 
   matter.on("log", (m) => console.log(`[matter] ${m}`));
   matter.on("error_log", (m) => console.error(`[matter] ${m}`));
   weather.on("error_log", (m) => console.error(`[weather] ${m}`));
 
-  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, apiToken: API_TOKEN });
+  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, grid, apiToken: API_TOKEN });
 
   matter.start();
   weather.start();
   presence.start();
   energy.start();
+  grid.start();
   engine.start();
 
   server.listen(PORT, HOST, () => {
@@ -462,6 +516,7 @@ if (isMain) {
   function shutdown() {
     console.log("[unbound-heat] Shutting down...");
     engine.stop();
+    grid.stop();
     energy.stop();
     presence.stop();
     weather.stop();

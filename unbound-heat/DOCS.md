@@ -1,6 +1,6 @@
 # Unbound Heat Home Assistant Add-on
 
-Unbound Heat connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to provide adaptive pre-heating, boiler condensing efficiency modelling, Wi-Fi presence geofencing, per-room open-window detection, a boiler fault watchdog, dew-point condensation risk monitoring, UK gas cost estimation (fixed or live Octopus Tracker), push notifications, and a mobile-first standalone PWA.
+Unbound Heat connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to provide BS EN 442 adaptive pre-heating, Gross (HHV) boiler condensing efficiency modelling, Wi-Fi presence geofencing, a Pre-Arrival GPS webhook, dated Holiday return pre-heating, Follow-Me passive Matter sensor steering, thermal-inertia coast-in, transparent schedule suggestions, UK National Grid carbon intensity and Octopus Tracker/Agile/Cosy support, dew-point condensation monitoring, boiler fault and maintenance watchdogs, push notifications, and a mobile-first standalone PWA.
 
 ## Prerequisites
 

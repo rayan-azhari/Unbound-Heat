@@ -108,7 +108,14 @@ Open the **Settings** tab in the PWA:
      - **ntfy.sh:** Install the free ntfy app on iOS/Android, pick a private topic name, and enter `https://ntfy.sh/<your-private-topic>` (plus optional Bearer token for self-hosted/protected servers).
      - **Telegram Bot:** Create a bot via `@BotFather`, enter the Bot Token and your numeric Chat ID.
      - **Discord / Generic Webhook:** Paste a Discord webhook URL (auto-formatted) or any JSON webhook endpoint.
-   - Select your preferred alert categories (Boiler fault, Open window, Condensation risk, Offline / Battery, Home / Away, Sunday evening Weekly digest) and tap **Send Test Alert** to verify delivery immediately.
+   - Select your preferred alert categories (Boiler fault, Open window, Condensation risk, Offline / Battery, Home / Away, Sunday evening Weekly digest, Pre-arrival, Maintenance) and tap **Send Test Alert** to verify delivery immediately.
+3. **Pre-Arrival GPS Webhook (iOS Shortcuts / Android Tasker / OwnTracks):**
+   - In **Settings → Wi-Fi Presence Phones**, enter an optional **Webhook Secret**, save settings, and tap **Copy** to grab your `POST /api/presence/arriving?secret=...` URL.
+   - Configure a geofence automation in **iOS Shortcuts** (*Arrive / Leave radius*) or **Android Tasker / MacroDroid** to send a `POST` request with JSON body `{"minutesAway": 20, "person": "YourName"}` when approaching home. Unbound Heat warms the flat immediately and hands over seamlessly once your phone joins home Wi-Fi (or falls back to Away if nobody arrives before the hold expires).
+4. **Dated Holiday Return, Follow-Me Sensors & Boiler Care:**
+   - Switch to **Holiday** mode on the Control tab to reveal the **Return Date & Time** picker for automatic adaptive return pre-heating.
+   - Pair additional passive Matter temperature sensors (`0x0402`) in **Settings → Rooms & Matter Thermostats** and select **Time-of-day Follow-Me** to track e.g. the Bedroom at night and Living Room by day.
+   - Enter your **Last Boiler Service** date in Settings to track annual Gas Safe reminders alongside cumulative heating-hour radiator checks.
 
 ---
 

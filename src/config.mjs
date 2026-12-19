@@ -31,6 +31,8 @@ export const DEFAULT_CONFIG = {
     westSolarTrimC: 0.5,          // Max °C trim when strong afternoon sun hits West facade
     weatherCompEnabled: true,     // Enable adaptive pre-heat & weather compensation
     maxPreheatMinutes: 90,        // Cap adaptive pre-heating lead time
+    antiOvershootEnabled: true,   // Coast-in trim when rising briskly near target
+    coastMarginC: 0.3,            // Prior thermal-inertia coast margin (°C, refined from SQLite)
   },
   temperatures: {
     dayC: 21.0,
@@ -46,6 +48,7 @@ export const DEFAULT_CONFIG = {
     wfhToday: false,
     wfhDate: null,                // YYYY-MM-DD local date for automatic midnight reset
     manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or tado app
+    holidayReturnAt: null,        // Optional ISO datetime for automatic Holiday return pre-heating
   },
   schedules: {
     // 24h HH:MM blocks sorted ascending. Active block is the latest start <= current time.
@@ -91,6 +94,8 @@ export const DEFAULT_CONFIG = {
     ],
     // Optional override: null | "home" | "away"
     forceState: null,
+    arrivalWebhookSecret: "",     // Optional secret for POST /api/presence/arriving (iOS Shortcuts / Tasker)
+    arrivalHoldMinutes: 45,       // Pre-arrival warm-up window before falling back to Away
   },
   openWindow: {
     enabled: true,
@@ -126,8 +131,33 @@ export const DEFAULT_CONFIG = {
       condensationRisk: true,
       thermostatOffline: true,
       weeklyDigest: true,
+      arrival: true,
+      maintenance: true,
     },
   },
+  sensorControl: {
+    // "primary" | "average" | "schedule" (Follow-Me: e.g. Living Room by day, Bedroom sensor at night)
+    mode: "primary",
+    nightStart: "22:00",
+    nightEnd: "07:00",
+    daySensorIds: [],
+    nightSensorIds: [],
+  },
+  gridOpt: {
+    enabled: false,               // Optional thermal-mass shifting for heat pumps / Agile / low-carbon grid
+    preheatBoostC: 0.5,
+    peakTrimC: 0.5,
+    lowCarbonThresholdGco2: 140,
+    highCarbonThresholdGco2: 240,
+  },
+  maintenance: {
+    enabled: true,
+    lastServiceDate: "",          // YYYY-MM-DD of last annual Gas Safe boiler service
+    serviceIntervalMonths: 12,
+    bleedCheckHours: 500,         // Remind to check pressure / bleed radiators every N heating hours
+    lastBleedHours: 0,
+  },
+  dismissedSuggestions: [],
   matter: {
     wsUrl: process.env.MATTER_WS_URL || "ws://127.0.0.1:5580/ws",
     nodeId: Number(process.env.MATTER_NODE_ID || 1),
