@@ -540,9 +540,53 @@ describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () =>
     });
     assert.equal(res.estKwh, 12);
     assert.equal(res.estCost, Number(((12 * 6.24) / 100).toFixed(2)));
+    assert.ok(res.standingChargeGbp > 0);
+    assert.ok(res.totalWithStandingGbp > res.estCost);
     assert.ok(res.condensingSavedGbp > 0);
     assert.ok(res.automationSavedGbp > 0);
     assert.equal(res.totalSavedGbp, Number((res.condensingSavedGbp + res.automationSavedGbp).toFixed(2)));
+  });
+
+  it("evaluates 3-band static Time-of-Use electricity windows (Green / Amber / Red) accurately", () => {
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      energy: {
+        tariffMode: "tou_static",
+        tou: {
+          enabled: true,
+          name: "3-Band ToU",
+          standingChargePence: 36.06,
+          greenStart: "23:00",
+          greenEnd: "06:00",
+          greenRatePence: 16.85,
+          amberRatePence: 24.65,
+          redStart: "16:00",
+          redEnd: "19:00",
+          redRatePence: 45.85,
+        },
+      },
+    });
+    const svc = new EnergyCostService(() => cfg);
+
+    const green = svc.getActiveElectricityBand(new Date("2026-12-19T02:30:00Z"));
+    assert.equal(green.band, "green");
+    assert.equal(green.ratePence, 16.85);
+
+    const amber = svc.getActiveElectricityBand(new Date("2026-12-19T12:00:00Z"));
+    assert.equal(amber.band, "amber");
+    assert.equal(amber.ratePence, 24.65);
+
+    const red = svc.getActiveElectricityBand(new Date("2026-12-19T17:30:00Z"));
+    assert.equal(red.band, "red");
+    assert.equal(red.ratePence, 45.85);
+
+    const shiftRed = computeGridShift({
+      gridData: null,
+      gridCfg: { enabled: true, preheatBoostC: 0.5, peakTrimC: 0.5 },
+      energyTariff: svc.getActiveUnitRatePence(new Date("2026-12-19T17:30:00Z")),
+      localHour: 17,
+    });
+    assert.equal(shiftRed.state, "coast");
+    assert.equal(shiftRed.deltaC, -0.5);
   });
 
   it("enforces disabled checks, channel validation, and cooldown deduplication in NotificationService", async () => {

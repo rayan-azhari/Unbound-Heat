@@ -111,13 +111,25 @@ export const DEFAULT_CONFIG = {
     offlineAlertMinutes: 15,      // Alert if thermostat stays unavailable on Thread >= 15m
   },
   energy: {
-    tariffMode: "fixed",          // "fixed" | "octopus"
+    tariffMode: "fixed",          // "fixed" | "octopus" | "octopus_agile" | "octopus_cosy" | "tou_static"
     unitRatePence: 6.24,          // UK gas unit rate (p/kWh)
-    standingChargePence: 31.6,    // Daily gas standing charge (p/day, informational)
+    standingChargePence: 31.6,    // Daily gas standing charge (p/day)
     boilerOutputKw: 5.5,          // Estimated average modulated boiler output while firing (kW)
     currencySymbol: "£",
     octopusRegion: "C",           // UK GSP region (C = London)
     octopusProduct: "SILVER-24-12-31",
+    tou: {
+      enabled: false,             // 3-band Time-of-Use electricity tariff (e.g. EDF Freephase / Economy 7)
+      name: "3-Band Time-of-Use",
+      standingChargePence: 36.0,
+      greenStart: "23:00",
+      greenEnd: "06:00",
+      greenRatePence: 16.0,
+      amberRatePence: 25.0,
+      redStart: "16:00",
+      redEnd: "19:00",
+      redRatePence: 45.0,
+    },
   },
   notifications: {
     enabled: false,

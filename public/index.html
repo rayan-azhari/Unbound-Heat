@@ -383,6 +383,7 @@
               <div class="metric-sub" id="kpiServiceDate">Not set</div>
             </div>
           </div>
+          <div class="info-strip hidden" id="elecBandStrip"></div>
           <div class="info-strip" id="maintSummaryStrip">Set your last boiler service date in Settings for annual reminders.</div>
           <button class="btn-secondary full hidden" id="btnAckBleed" style="margin-top:8px;">Mark Boiler Pressure &amp; Radiators Checked</button>
         </div>
@@ -592,15 +593,34 @@
                 <option value="octopus">Octopus Tracker (UK Gas)</option>
                 <option value="octopus_agile">Octopus Agile (UK Elec)</option>
                 <option value="octopus_cosy">Octopus Cosy (Heat Pump)</option>
+                <option value="tou_static">Static 3-Band ToU (Elec)</option>
               </select>
             </label>
             <label>Gas Rate (p/kWh)<input type="number" step="0.01" min="1" max="50" id="cfgUnitRate" /></label>
+            <label>Gas Standing (p/day)<input type="number" step="0.01" min="0" max="150" id="cfgGasStanding" /></label>
             <label>Modulated Output (kW)<input type="number" step="0.5" min="2" max="30" id="cfgBoilerKw" /></label>
             <label>Octopus Region (A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
             <label>Fault Watchdog (min)<input type="number" min="15" max="180" id="cfgWdHeatMin" /></label>
             <label>Offline Alert (min)<input type="number" min="5" max="120" id="cfgWdOffMin" /></label>
             <label>Last Boiler Service<input type="date" id="cfgLastServiceDate" /></label>
             <label>Radiator Check (hrs)<input type="number" min="100" max="2000" id="cfgBleedHours" /></label>
+          </div>
+          <div class="pair-box">
+            <label class="toggle-row" style="margin-bottom:8px;">
+              <span>3-Band Time-of-Use Electricity Tariff (Green / Amber / Red)</span>
+              <input type="checkbox" id="cfgTouEnabled" />
+            </label>
+            <div class="form-grid">
+              <label>Tariff Name<input type="text" id="cfgTouName" placeholder="e.g. EDF Freephase Static" /></label>
+              <label>Elec Standing (p/day)<input type="number" step="0.01" min="0" max="150" id="cfgTouStanding" /></label>
+              <label>Green Off-Peak (p/kWh)<input type="number" step="0.01" min="0" max="100" id="cfgTouGreenRate" /></label>
+              <label>Amber Standard (p/kWh)<input type="number" step="0.01" min="0" max="100" id="cfgTouAmberRate" /></label>
+              <label>Red Peak (p/kWh)<input type="number" step="0.01" min="0" max="150" id="cfgTouRedRate" /></label>
+              <label>Green Start<input type="time" id="cfgTouGreenStart" /></label>
+              <label>Green End<input type="time" id="cfgTouGreenEnd" /></label>
+              <label>Red Peak Start<input type="time" id="cfgTouRedStart" /></label>
+              <label>Red Peak End<input type="time" id="cfgTouRedEnd" /></label>
+            </div>
           </div>
         </div>
 

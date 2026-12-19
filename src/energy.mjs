@@ -135,8 +135,97 @@ export class EnergyCostService {
     return this.liveTariff;
   }
 
-  getActiveUnitRatePence() {
+  getActiveElectricityBand(dateObj = new Date()) {
+    const cfg = this.getConfig();
+    const tou = cfg.energy?.tou;
+    if (!tou?.enabled) return null;
+
+    const tz = cfg.location?.timezone || "Europe/London";
+    let parts;
+    try {
+      parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: tz,
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(dateObj);
+    } catch {
+      parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "UTC",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(dateObj);
+    }
+    const hh = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
+    const mm = Number(parts.find((p) => p.type === "minute")?.value || 0);
+    const mins = hh * 60 + mm;
+
+    const toMin = (str, def) => {
+      const [h, m] = String(str || def).split(":").map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+    const inRange = (m, start, end) => (start > end ? (m >= start || m < end) : (m >= start && m < end));
+
+    const gStart = toMin(tou.greenStart, "23:00");
+    const gEnd = toMin(tou.greenEnd, "06:00");
+    const rStart = toMin(tou.redStart, "16:00");
+    const rEnd = toMin(tou.redEnd, "19:00");
+
+    const greenRate = Number(tou.greenRatePence ?? 16.0);
+    const amberRate = Number(tou.amberRatePence ?? 25.0);
+    const redRate = Number(tou.redRatePence ?? 45.0);
+
+    let band = "amber";
+    let label = "Amber (Standard)";
+    let ratePence = amberRate;
+    let nextLabel = "";
+
+    if (inRange(mins, gStart, gEnd)) {
+      band = "green";
+      label = "Green (Off-Peak)";
+      ratePence = greenRate;
+      nextLabel = `Amber (${amberRate}p) at ${tou.greenEnd || "06:00"}`;
+    } else if (inRange(mins, rStart, rEnd)) {
+      band = "red";
+      label = "Red (Peak)";
+      ratePence = redRate;
+      nextLabel = `Amber (${amberRate}p) at ${tou.redEnd || "19:00"} · Green (${greenRate}p) at ${tou.greenStart || "23:00"}`;
+    } else if (mins < rStart) {
+      nextLabel = `Red Peak (${redRate}p) at ${tou.redStart || "16:00"}`;
+    } else {
+      nextLabel = `Green Off-Peak (${greenRate}p) at ${tou.greenStart || "23:00"}`;
+    }
+
+    return {
+      enabled: true,
+      tariffName: tou.name || "3-Band Time-of-Use",
+      band,
+      label,
+      ratePence: Number(ratePence.toFixed(2)),
+      greenRatePence: greenRate,
+      amberRatePence: amberRate,
+      redRatePence: redRate,
+      standingChargePence: Number(tou.standingChargePence ?? 36.0),
+      nextLabel,
+    };
+  }
+
+  getActiveUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
+    if (eCfg.tariffMode === "tou_static") {
+      const b = this.getActiveElectricityBand(dateObj);
+      if (b) {
+        return {
+          unitRatePence: b.ratePence,
+          source: `${b.tariffName} (${b.band.toUpperCase()})`,
+          isDynamicElec: true,
+          touBand: b.band,
+          p30Pence: b.greenRatePence,
+          p80Pence: b.redRatePence,
+        };
+      }
+    }
     if (["octopus", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveTariff?.unitRatePence != null) {
       return {
         unitRatePence: this.liveTariff.unitRatePence,
@@ -155,15 +244,26 @@ export class EnergyCostService {
     };
   }
 
-  computeEnergySummary({ summary, readings, thermal }) {
+  computeEnergySummary({ summary, readings, thermal, hours = 24 }) {
     const eCfg = this.getConfig().energy || {};
     const { unitRatePence, source } = this.getActiveUnitRatePence();
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
     const currency = eCfg.currencySymbol || "£";
+    const standingPencePerDay = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
+    const days = Math.max(0.25, Number(hours || 24) / 24);
 
     const heatingHours = (summary?.heatingMinutes || 0) / 60;
     const estKwh = Number((heatingHours * boilerKw).toFixed(2));
     const estCost = Number(((estKwh * unitRatePence) / 100).toFixed(2));
+    const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
+    const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
+
+    // Estimate boiler auxiliary electricity (pump + fan ~40W heating, ~2W standby)
+    const elecBand = this.getActiveElectricityBand();
+    const avgElecPence = elecBand ? elecBand.amberRatePence : 25.0;
+    const standbyHours = Math.max(0, Number(hours || 24) - heatingHours);
+    const auxElecKwh = Number((heatingHours * 0.04 + standbyHours * 0.002).toFixed(3));
+    const auxElecCostGbp = Number(((auxElecKwh * avgElecPence) / 100).toFixed(2));
 
     // Condensing efficiency savings compared to 70°C non-condensing baseline (84% gross HHV, Salford Energy House)
     const effPct = thermal?.estimatedEfficiencyPct ?? 91;
@@ -197,6 +297,11 @@ export class EnergyCostService {
       heatingMinutes: summary?.heatingMinutes || 0,
       estKwh,
       estCost,
+      standingChargePence: standingPencePerDay,
+      standingChargeGbp,
+      totalWithStandingGbp,
+      auxElecKwh,
+      auxElecCostGbp,
       condensingSavedGbp,
       automationSavedGbp,
       totalSavedGbp,

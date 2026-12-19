@@ -1555,7 +1555,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id);
     const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 1000, id);
     const thermal = this.getEffectiveThermalRates();
-    return this.energy.computeEnergySummary({ summary, readings, thermal });
+    return this.energy.computeEnergySummary({ summary, readings, thermal, hours });
   }
 
   isHeatingInferred(mState, nodeId = null) {
@@ -1627,6 +1627,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }))
       : [];
     const grid = this.grid?.getData?.() || null;
+    const electricityBand = this.energy?.getActiveElectricityBand?.(new Date(now)) || null;
     const suggestions = this.getScheduleSuggestions();
     const maintenance = this.getMaintenanceStatus(now);
 
@@ -1679,6 +1680,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       presence: pState,
       weather: wData,
       grid,
+      electricityBand,
       thermal,
       airHealth,
       watchdog,

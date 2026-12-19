@@ -382,8 +382,11 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
   }
   if ($("energyWeekStrip") && energy7d) {
     const c7 = energy7d.currency || cur;
+    const standStr = energy.standingChargeGbp != null
+      ? ` · ${rangeLabel} standing ${cur}${energy.standingChargeGbp.toFixed(2)} (total ${cur}${energy.totalWithStandingGbp.toFixed(2)}, aux elec ~${cur}${(energy.auxElecCostGbp || 0).toFixed(2)})`
+      : "";
     $("energyWeekStrip").textContent =
-      `7-day rolling estimate: ${c7}${energy7d.estCost.toFixed(2)} (${energy7d.estKwh.toFixed(1)} kWh) · Est. saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}`;
+      `7-day est: ${c7}${energy7d.estCost.toFixed(2)} gas (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${standStr}`;
   }
 }
 
@@ -400,6 +403,18 @@ function renderGridAndMaintenance(s) {
     } else {
       badge.textContent = "LIVE";
       badge.className = "pill pill-away";
+    }
+  }
+  const eb = s.electricityBand;
+  const ebEl = $("elecBandStrip");
+  if (ebEl) {
+    if (eb?.enabled) {
+      const bandCol = eb.band === "green" ? "var(--green)" : eb.band === "red" ? "var(--red)" : "var(--amber)";
+      ebEl.style.borderLeft = `3px solid ${bandCol}`;
+      ebEl.textContent = `${eb.tariffName}: ${eb.label} (${eb.ratePence.toFixed(2)}p/kWh) · Next: ${eb.nextLabel}`;
+      ebEl.classList.remove("hidden");
+    } else {
+      ebEl.classList.add("hidden");
     }
   }
   const m = s.maintenance;
@@ -1263,8 +1278,21 @@ function populateForms() {
   const en = editConfig.energy || {};
   $("cfgTariffMode").value = en.tariffMode || "fixed";
   $("cfgUnitRate").value = en.unitRatePence ?? 6.24;
+  $("cfgGasStanding").value = en.standingChargePence ?? 31.6;
   $("cfgBoilerKw").value = en.boilerOutputKw ?? 5.5;
   $("cfgOctopusRegion").value = en.octopusRegion || "C";
+
+  const tou = en.tou || {};
+  $("cfgTouEnabled").checked = Boolean(tou.enabled);
+  $("cfgTouName").value = tou.name || "3-Band Time-of-Use";
+  $("cfgTouStanding").value = tou.standingChargePence ?? 36.0;
+  $("cfgTouGreenRate").value = tou.greenRatePence ?? 16.0;
+  $("cfgTouAmberRate").value = tou.amberRatePence ?? 25.0;
+  $("cfgTouRedRate").value = tou.redRatePence ?? 45.0;
+  $("cfgTouGreenStart").value = tou.greenStart || "23:00";
+  $("cfgTouGreenEnd").value = tou.greenEnd || "06:00";
+  $("cfgTouRedStart").value = tou.redStart || "16:00";
+  $("cfgTouRedEnd").value = tou.redEnd || "19:00";
 
   const mt = editConfig.maintenance || {};
   $("cfgLastServiceDate").value = mt.lastServiceDate || "";
@@ -1520,14 +1548,27 @@ function collectSettingsIntoEditConfig() {
     offlineAlertMinutes: numOr("cfgWdOffMin", editConfig.watchdog?.offlineAlertMinutes ?? 15),
   };
 
-  const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy"];
+  const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static"];
   const selTariff = $("cfgTariffMode").value;
   editConfig.energy = {
     ...(editConfig.energy || {}),
     tariffMode: validTariffs.includes(selTariff) ? selTariff : "fixed",
     unitRatePence: numOr("cfgUnitRate", editConfig.energy?.unitRatePence ?? 6.24),
+    standingChargePence: numOr("cfgGasStanding", editConfig.energy?.standingChargePence ?? 31.6),
     boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
     octopusRegion: ($("cfgOctopusRegion").value.trim().toUpperCase() || "C"),
+    tou: {
+      enabled: $("cfgTouEnabled").checked,
+      name: $("cfgTouName").value.trim() || "3-Band Time-of-Use",
+      standingChargePence: numOr("cfgTouStanding", editConfig.energy?.tou?.standingChargePence ?? 36.0),
+      greenRatePence: numOr("cfgTouGreenRate", editConfig.energy?.tou?.greenRatePence ?? 16.0),
+      amberRatePence: numOr("cfgTouAmberRate", editConfig.energy?.tou?.amberRatePence ?? 25.0),
+      redRatePence: numOr("cfgTouRedRate", editConfig.energy?.tou?.redRatePence ?? 45.0),
+      greenStart: $("cfgTouGreenStart").value || "23:00",
+      greenEnd: $("cfgTouGreenEnd").value || "06:00",
+      redStart: $("cfgTouRedStart").value || "16:00",
+      redEnd: $("cfgTouRedEnd").value || "19:00",
+    },
   };
 
   editConfig.notifications = {

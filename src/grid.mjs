@@ -15,21 +15,21 @@ export function computeGridShift({ gridData, gridCfg, energyTariff = null, local
   const boostC = Math.max(0.5, Math.min(1.5, Number(gridCfg.preheatBoostC ?? 0.5)));
   const trimC = Math.max(0.5, Math.min(1.5, Number(gridCfg.peakTrimC ?? 0.5)));
 
-  // 1. Dynamic half-hourly electricity tariff (Octopus Agile / Cosy) takes priority if active
+  // 1. Dynamic half-hourly or 3-band static Time-of-Use electricity tariff takes priority if active
   if (energyTariff?.isDynamicElec && Number.isFinite(energyTariff.unitRatePence)) {
     const rate = energyTariff.unitRatePence;
-    if (rate <= 14 || (energyTariff.p30Pence != null && rate <= energyTariff.p30Pence)) {
+    if (energyTariff.touBand === "green" || rate <= 14 || (energyTariff.p30Pence != null && rate <= energyTariff.p30Pence)) {
       return {
         deltaC: boostC,
         state: "preheat",
-        reason: `Cheap electricity window (${rate.toFixed(1)}p/kWh) · pre-warming +${boostC}°C`,
+        reason: `Off-peak electricity window (${rate.toFixed(1)}p/kWh) · pre-warming +${boostC}°C`,
       };
     }
-    if (rate >= 30 || (energyTariff.p80Pence != null && rate >= energyTariff.p80Pence && localHour >= 16 && localHour < 19)) {
+    if (energyTariff.touBand === "red" || rate >= 30 || (energyTariff.p80Pence != null && rate >= energyTariff.p80Pence && localHour >= 16 && localHour < 19)) {
       return {
         deltaC: -trimC,
         state: "coast",
-        reason: `Peak tariff window (${rate.toFixed(1)}p/kWh) · coasting -${trimC}°C`,
+        reason: `Peak electricity tariff (${rate.toFixed(1)}p/kWh) · coasting -${trimC}°C`,
       };
     }
   }
