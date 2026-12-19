@@ -119,10 +119,17 @@ Open the **Settings** tab in the PWA:
 
 ---
 
-## 6. Migrating to a Raspberry Pi / Always-On Box (Zero Re-Pairing)
+## 6. Migrating to a Raspberry Pi or Proxmox Server (Zero Lost Learning)
 
+You have two clean ways to move Unbound Heat to a Raspberry Pi or Proxmox VM/LXC without losing your settings, telemetry history, or learned thermal curves:
+
+### Option A: Zero Re-Pairing File Copy (Fastest)
 Because all Matter fabric keys live in `matter-data/` and all settings, schedules, telemetry, and learned thermal samples live in `data/thermostat.db`:
-
 1. Stop `unbound-heat` and `matter-server` on the original machine (only one controller should hold the Matter fabric session at a time).
-2. Copy the repository along with `matter-data/` and `data/` to the new Linux host.
-3. Run `./start.sh` or `docker compose up -d`. It will resume controlling the thermostat immediately with all history and learned parameters preserved.
+2. Copy the repository along with `matter-data/` and `data/` to the new Raspberry Pi or Proxmox host.
+3. Run `./start.sh` or `docker compose up -d`. It resumes controlling the thermostat immediately with zero re-pairing and all learned parameters preserved.
+
+### Option B: In-App 1-Click JSON Backup & Restore (Fresh Host)
+1. On the old machine, open **Settings → Data Backup & Migration → Export Full Backup** (downloads a single `unbound-heat-backup-YYYY-MM-DD.json` containing all settings, schedules, unlimited telemetry readings, events, and learned `thermal_samples`).
+2. Start Unbound Heat on your new Raspberry Pi or Proxmox server (either copying `matter-data/` to skip re-pairing, or pairing once via the in-app Setup Wizard).
+3. Open **Settings → Data Backup & Migration → Import Backup** and select the downloaded JSON file. Everything restores atomically in one transaction so the thermal learner picks up exactly where it left off.

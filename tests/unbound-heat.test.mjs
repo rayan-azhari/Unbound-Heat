@@ -752,4 +752,51 @@ describe("HTTP API Integration & Security", () => {
     });
     assert.equal(ack.status, 200);
   });
+
+  it("exports readings as CSV and round-trips full JSON backup & restore cleanly", async () => {
+    db.insertReading({ ts: Date.now() - 60000, node_id: 1, indoor_c: 20.6, target_c: 21.0, humidity_pct: 48, mode: "heat", heating_inferred: 1, outdoor_c: 7.2 });
+    db.addThermalSample("heatup", 1.75, 13.4, 15, 0, 58);
+
+    const csvRes = await fetch(`${baseUrl}/api/export/readings.csv`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.startsWith("timestamp_iso,ts_ms,node_id,indoor_c"));
+    assert.ok(csvText.includes("20.6,21,48,heat,1,7.2"));
+
+    const bakRes = await fetch(`${baseUrl}/api/backup`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(bakRes.status, 200);
+    const backup = await bakRes.json();
+    assert.equal(backup.format, "unbound-heat-backup");
+    assert.equal(backup.readings.length, 1);
+    assert.equal(backup.thermal_samples.length, 1);
+
+    // Missing confirmation header -> 400
+    const denied = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify(backup),
+    });
+    assert.equal(denied.status, 400);
+
+    // Mutate config then restore backup -> original config, readings & thermal samples restored
+    engine.updateConfig({ flatProfile: { boilerFlowTempC: 70 } });
+    const restRes = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-test-token",
+        "X-Confirm-Restore": "true",
+      },
+      body: JSON.stringify(backup),
+    });
+    assert.equal(restRes.status, 200);
+    const restJson = await restRes.json();
+    assert.equal(restJson.restored.readings, 1);
+    assert.equal(restJson.restored.thermalSamples, 1);
+    assert.equal(engine.getConfig().flatProfile.boilerFlowTempC, 58);
+  });
 });

@@ -307,6 +307,9 @@
             <canvas id="tempChart" height="220"></canvas>
             <div id="chartTooltip" class="chart-tooltip hidden"></div>
           </div>
+          <div class="btn-row" style="margin-top: 10px;">
+            <button class="btn-secondary" id="btnExportCsv">Export All Telemetry (CSV)</button>
+          </div>
         </div>
 
         <div class="card">
@@ -655,6 +658,21 @@
           <div class="btn-row" style="margin-top: 12px;">
             <button class="btn-secondary" id="btnTestNotif">Send Test Alert</button>
             <button class="btn-primary" id="btnSaveSettings">Save All Settings</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="head-with-help">Data Backup &amp; Migration <button type="button" class="help-btn" data-help="backupMigration" aria-label="About Data Backup and Migration">i</button></span>
+            <span class="muted">Unlimited retention</span>
+          </div>
+          <p class="tip-text" style="margin-bottom: 10px;">
+            Export a full JSON backup (all settings, schedules, learned thermal runs, and unlimited telemetry history) to migrate to a Raspberry Pi or Proxmox server without starting from scratch.
+          </p>
+          <div class="btn-row">
+            <button class="btn-secondary" id="btnExportBackup">Export Full Backup</button>
+            <button class="btn-secondary" id="btnImportBackup">Import Backup</button>
+            <input type="file" id="importBackupFile" accept=".json,application/json" class="hidden" />
           </div>
         </div>
 

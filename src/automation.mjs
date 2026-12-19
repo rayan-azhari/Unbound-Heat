@@ -288,7 +288,8 @@ export class HeatingAutomationEngine extends EventEmitter {
   start() {
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
-    this.pruneTimer = setInterval(() => this.db.pruneOldData(90), 24 * 60 * 60 * 1000);
+    // Unlimited data retention: checkpoint WAL daily without pruning historical readings/events
+    this.pruneTimer = setInterval(() => this.db.checkpoint?.(), 24 * 60 * 60 * 1000);
 
     this.startupTimer = setTimeout(() => {
       this.evaluateAndApply("startup");
@@ -316,6 +317,36 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.grid?.refresh?.();
     this.evaluateAndApply("config_update");
     return this.config;
+  }
+
+  async restoreBackup(payload) {
+    const counts = this.db.importBackup(payload);
+    this.config = this.db.getConfig();
+    const savedRuntime = this.db.getRuntimeState();
+    const now = Date.now();
+    this.roomOverrides = {};
+    this.lastDigestWeek = savedRuntime.lastDigestWeek || null;
+    this.preArrival = savedRuntime.preArrival && savedRuntime.preArrival.expiresAt > now ? savedRuntime.preArrival : null;
+    if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
+      for (const [idStr, ov] of Object.entries(savedRuntime.rooms)) {
+        this.roomOverrides[idStr] = {
+          boost: ov.boost && ov.boost.expiresAt > now ? ov.boost : null,
+          manualHold: ov.manualHold && ov.manualHold.expiresAt > now ? ov.manualHold : null,
+          openWindow: ov.openWindow && ov.openWindow.expiresAt > now ? ov.openWindow : null,
+        };
+      }
+    }
+    this.db.logEvent(
+      "config",
+      "Backup restored",
+      `Imported ${counts.readings} readings, ${counts.events} events, and ${counts.thermalSamples} thermal samples`
+    );
+    this.weather.refresh();
+    this.presence.poll();
+    this.energy?.refreshTariff?.();
+    this.grid?.refresh?.();
+    await this.evaluateAndApply("backup_restore");
+    return counts;
   }
 
   async updateRoomConfig(nodeId, { name, offsetC }) {

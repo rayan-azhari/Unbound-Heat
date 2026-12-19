@@ -59,7 +59,7 @@ All evaluations execute sequentially through `evalChain` so concurrent events (e
 
 ## 3. SQLite Schema (`src/db.mjs`)
 
-Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`), automatically pruned to 90 days:
+Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`) with **unlimited data retention** (daily passive WAL checkpoints with no automatic deletion of readings, events, or thermal samples):
 
 - **`config`**: Key-value JSON persistence:
   - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff settings, and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
@@ -89,6 +89,9 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
 | `GET` | `/api/history` | `?hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points, summary, and period `energy` estimate |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
+| `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Download complete telemetry history as RFC 4180 CSV |
+| `GET` | `/api/backup` | None | Download full JSON backup (config, runtime, readings, events, thermal samples) |
+| `POST` | `/api/backup/restore` | Full backup JSON | Atomically restore full database (`X-Confirm-Restore: true`) |
 | `POST` | `/api/notifications/test` | `{}` | Dispatch a test alert to all enabled notification channels |
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |

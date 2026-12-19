@@ -38,12 +38,12 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
-      if (raw.length > 512 * 1024) {
+      if (raw.length > maxBytes) {
         reject(new Error("Payload too large"));
         req.destroy();
       }
@@ -280,6 +280,61 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         const rawLimit = Number(url.searchParams.get("limit") || 40);
         const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(5, Math.floor(rawLimit))) : 40;
         return sendJson(res, 200, { events: db.getRecentEvents(limit) });
+      }
+
+      if (req.method === "GET" && pathname === "/api/export/readings.csv") {
+        const nodeParam = url.searchParams.get("nodeId");
+        const nodeId = nodeParam && Number.isFinite(Number(nodeParam)) ? Math.floor(Number(nodeParam)) : null;
+        const rows = db.getAllReadings(nodeId);
+        const cols = [
+          "timestamp_iso", "ts_ms", "node_id", "indoor_c", "target_c", "humidity_pct",
+          "mode", "heating_inferred", "outdoor_c", "apparent_c", "wind_kmh", "wind_dir",
+          "solar_wm2", "presence_home", "reason",
+        ];
+        const esc = (v) => {
+          if (v === null || v === undefined) return "";
+          const s = String(v);
+          return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
+        const lines = [cols.join(",")];
+        for (const r of rows) {
+          lines.push([
+            new Date(r.ts).toISOString(),
+            r.ts, r.node_id ?? 1, r.indoor_c, r.target_c, r.humidity_pct,
+            r.mode, r.heating_inferred, r.outdoor_c, r.apparent_c, r.wind_kmh, r.wind_dir,
+            r.solar_wm2, r.presence_home, r.reason,
+          ].map(esc).join(","));
+        }
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const csv = lines.join("\n") + "\n";
+        res.writeHead(200, {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="unbound-heat-readings-${dateTag}.csv"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        return res.end(csv);
+      }
+
+      if (req.method === "GET" && pathname === "/api/backup") {
+        const backup = db.exportBackup();
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.json"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        return res.end(JSON.stringify(backup));
+      }
+
+      if (req.method === "POST" && pathname === "/api/backup/restore") {
+        if (String(req.headers["x-confirm-restore"] || "").toLowerCase() !== "true") {
+          return sendJson(res, 400, { error: "Missing X-Confirm-Restore: true confirmation header" });
+        }
+        const body = await readJsonBody(req, 50 * 1024 * 1024);
+        const counts = await engine.restoreBackup(body);
+        return sendJson(res, 200, { ok: true, restored: counts, status: engine.getFullStatus() });
       }
 
       if (req.method === "POST" && pathname === "/api/target") {

@@ -1090,6 +1090,40 @@ document.querySelectorAll("#rangePills button").forEach((btn) => {
   });
 });
 $("btnRefreshActivity").addEventListener("click", loadActivity);
+$("btnExportCsv")?.addEventListener("click", () => {
+  const qNode = selectedNodeId ? `?nodeId=${selectedNodeId}` : "";
+  window.location.href = `/api/export/readings.csv${qNode}`;
+  showToast("Downloading CSV telemetry...");
+});
+
+$("btnExportBackup")?.addEventListener("click", () => {
+  window.location.href = "/api/backup";
+  showToast("Downloading full JSON backup...");
+});
+
+$("btnImportBackup")?.addEventListener("click", () => {
+  $("importBackupFile")?.click();
+});
+
+$("importBackupFile")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  if (!window.confirm(`Restore backup "${file.name}"? This replaces current settings, readings, events, and learned thermal samples.`)) {
+    return;
+  }
+  try {
+    const text = await file.text();
+    const payload = JSON.parse(text);
+    const res = await api("POST", "/api/backup/restore", payload, { "X-Confirm-Restore": "true" });
+    editConfig = structuredClone(res.status.config);
+    renderStatus(res.status);
+    populateForms();
+    showToast(`Restored ${res.restored.readings} readings & ${res.restored.thermalSamples} thermal runs`);
+  } catch (err) {
+    showToast(`Restore failed: ${err.message}`);
+  }
+});
 
 // --- Schedule & 24h Timeline ---
 function parseMin(hhmm) {
@@ -1643,7 +1677,7 @@ const HELP_TOPICS = {
   activityLog: {
     title: "Decision & Activity Log",
     body: "A chronological local audit trail of every automatic schedule change, Matter write, presence transition, open-window pause, boost, watchdog alert, and push notification.",
-    tip: "Everything is stored locally in SQLite and automatically pruned after 90 days.",
+    tip: "Everything is stored locally in SQLite with unlimited retention.",
   },
   suggestions: {
     title: "Smart Schedule Suggestions",
@@ -1694,6 +1728,11 @@ const HELP_TOPICS = {
     title: "Zero-Dependency Push Notifications",
     body: "Send instant alerts directly from your local host via ntfy.sh (free iOS/Android app), Telegram Bot, or Discord / generic JSON webhooks with built-in cooldown deduplication so you are never spammed.",
     tip: "Configure at least one channel, choose your alert categories (including Sunday evening Weekly Digests), and tap Send Test Alert to verify delivery immediately.",
+  },
+  backupMigration: {
+    title: "Data Backup & Server Migration",
+    body: "Exports a single JSON file containing all settings, schedules, learned heat-up/cool-down/overshoot samples, and your entire unlimited telemetry and event history. Importing it on a new Raspberry Pi or Proxmox server restores everything immediately so the thermal learner does not start from scratch.",
+    tip: "To avoid re-pairing your Matter thermostat on a new host, stop the old server and copy the matter-data/ folder alongside your backup (or re-pair once via the setup wizard and import your JSON backup).",
   },
 };
 

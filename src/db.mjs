@@ -327,4 +327,121 @@ export class ThermostatDB {
     this.db.prepare("DELETE FROM readings WHERE ts < ?").run(cutoff);
     this.db.prepare("DELETE FROM events WHERE ts < ?").run(cutoff);
   }
+
+  checkpoint() {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    } catch {}
+  }
+
+  getAllReadings(nodeId = null) {
+    if (nodeId != null) {
+      return this.db.prepare(`
+        SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+               outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+        FROM readings
+        WHERE node_id = ? OR (node_id IS NULL AND ? = 1)
+        ORDER BY ts ASC
+      `).all(nodeId, nodeId);
+    }
+    return this.db.prepare(`
+      SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+             outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+      FROM readings
+      ORDER BY ts ASC
+    `).all();
+  }
+
+  exportBackup() {
+    return {
+      format: "unbound-heat-backup",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      config: this.getConfig(),
+      runtime: this.getRuntimeState(),
+      readings: this.getAllReadings(),
+      events: this.db.prepare("SELECT ts, category, title, detail FROM events ORDER BY ts ASC").all(),
+      thermal_samples: this.db.prepare(
+        "SELECT ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c FROM thermal_samples ORDER BY ts ASC"
+      ).all(),
+    };
+  }
+
+  importBackup(payload) {
+    if (!payload || payload.format !== "unbound-heat-backup" || typeof payload.config !== "object") {
+      throw new Error("Invalid Unbound Heat backup file");
+    }
+    const readings = Array.isArray(payload.readings) ? payload.readings : [];
+    const events = Array.isArray(payload.events) ? payload.events : [];
+    const samples = Array.isArray(payload.thermal_samples) ? payload.thermal_samples : [];
+
+    this.db.exec("BEGIN");
+    try {
+      this.saveConfig(payload.config);
+      if (payload.runtime && typeof payload.runtime === "object") {
+        this.saveRuntimeState(payload.runtime);
+      }
+      this.db.exec("DELETE FROM readings; DELETE FROM events; DELETE FROM thermal_samples;");
+
+      const insR = this.db.prepare(`
+        INSERT INTO readings (
+          ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+          outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const r of readings) {
+        if (!Number.isFinite(Number(r.ts))) continue;
+        insR.run(
+          Number(r.ts),
+          r.node_id ?? 1,
+          r.indoor_c ?? null,
+          r.target_c ?? null,
+          r.humidity_pct ?? null,
+          r.mode ?? null,
+          r.heating_inferred ? 1 : 0,
+          r.outdoor_c ?? null,
+          r.apparent_c ?? null,
+          r.wind_kmh ?? null,
+          r.wind_dir ?? null,
+          r.solar_wm2 ?? null,
+          r.presence_home == null ? null : (r.presence_home ? 1 : 0),
+          r.reason ?? null
+        );
+      }
+
+      const insE = this.db.prepare("INSERT INTO events (ts, category, title, detail) VALUES (?, ?, ?, ?)");
+      for (const e of events) {
+        if (!Number.isFinite(Number(e.ts))) continue;
+        insE.run(Number(e.ts), String(e.category || "info"), String(e.title || ""), String(e.detail || ""));
+      }
+
+      const insS = this.db.prepare(`
+        INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of samples) {
+        if (!Number.isFinite(Number(s.ts)) || !Number.isFinite(Number(s.rate_c_per_hr))) continue;
+        insS.run(
+          Number(s.ts),
+          String(s.kind || "heatup"),
+          Number(s.rate_c_per_hr),
+          Number(s.delta_t_c ?? 0),
+          s.wind_kmh ?? null,
+          s.solar_wm2 ?? null,
+          s.boiler_flow_c ?? null
+        );
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+    this.checkpoint();
+    return {
+      readings: readings.length,
+      events: events.length,
+      thermalSamples: samples.length,
+    };
+  }
 }
