@@ -86,6 +86,14 @@ Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are inc
    ```
 3. Open `https://<your-host>.<your-tailnet>.ts.net` on your phone in Chrome/Safari and tap **Install Unbound Heat App** (in **Settings → Install as Standalone App** or Chrome's menu → **Install app**). It installs as a real standalone app in your app drawer with no address bar, dynamic Light/Dark theme, and a long-press **Boost +1°C** shortcut!
 
+#### Troubleshooting Tailscale HTTPS on Mobile (Wi-Fi & 5G)
+If the installed app stays stuck on `Connecting to Matter...` (because the offline Service Worker serves the cached UI when the server cannot be reached), open `https://<your-host>.<your-tailnet>.ts.net/api/status` directly in Chrome to bypass the Service Worker and view the raw browser error:
+- **`DNS_PROBE_FINISHED_NXDOMAIN` / `ERR_NAME_NOT_RESOLVED`:**
+  1. In the **Tailscale mobile app** → profile icon → **DNS settings**, make sure **Use Tailscale DNS** is **On**.
+  2. In **Chrome** → **Settings → Privacy and security → Use secure DNS**, set to **Off** or **With your current service provider** (a custom DoH provider bypasses Tailscale MagicDNS).
+  3. On Android, check **Settings → Connections → More connection settings → Private DNS** is set to **Automatic** or **Off** (not a custom hostname).
+- **Router VPN conflict:** If your home router runs a commercial VPN client, add your Unbound Heat host's LAN IP to the router's **VPN bypass / policy routing** list so Tailscale DERP tunnels and Open-Meteo weather calls are not interrupted or rate-limited by shared VPN exit IPs.
+
 ### Option B: Local Wi-Fi Only (Chrome Flag, Zero HTTPS Needed)
 1. On your Android phone, open `chrome://flags/#unsafely-treat-insecure-origin-as-secure` in Chrome.
 2. Enable the flag and add `http://<host-lan-ip>:8080`, then relaunch Chrome.
@@ -99,8 +107,9 @@ Android Chrome requires a **secure HTTPS origin** (plus PNG icons, which are inc
 
 Open the **Settings** tab in the PWA:
 
-1. **Gas Tariff & Boiler Watchdog:**
-   - Choose **Fixed p/kWh** (and enter your supplier's gas unit rate) or **Octopus Tracker (UK)** (with your UK GSP region letter, e.g. `C` for London) to pull live daily gas rates automatically.
+1. **Gas Tariff, 3-Band ToU Electricity & Boiler Watchdog:**
+   - Choose **Fixed p/kWh**, **Octopus Tracker (UK Gas)**, **Octopus Agile**, **Octopus Cosy**, or **Static 3-Band ToU (Elec)**, and enter your gas unit rate (`p/kWh`) plus daily **Gas Standing (p/day)** so Insights reflects both unit spend and standing charge alongside estimated boiler auxiliary electricity (`~40 W` heating / `2 W` standby).
+   - Enable the **3-Band Time-of-Use Electricity Tariff (Green / Amber / Red)** section to display a live colour-coded electricity band banner in **Insights** (showing active rate and next band transition, useful for shifting high-draw appliances out of peak hours; for flat-rate gas boilers, keep **UK Grid Carbon / Tariff Shifting** disabled).
    - Adjust **Modulated Output (kW)** to match your boiler's typical space-heating modulation (`4.5–6.5 kW` is typical for a 1 to 2 bedroom flat; `8–12 kW` for a larger house).
    - Set **Fault Watchdog (min)** (default `45`) and **Offline Alert (min)** (default `15`).
 2. **Push Notifications (Zero Dependencies):**

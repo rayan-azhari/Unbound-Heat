@@ -75,13 +75,14 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 ## 4. REST, SSE & Static PWA Server (`src/server.mjs`)
 
 - Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers and strict `path.relative` traversal containment.
+- Live SSE streams (`/api/events`) send 25-second keep-alive comments, paired with client-side `AbortController` fetch timeouts, `online` / `navigator.connection` listeners, and a stale-socket watchdog in `public/app.js` so mobile PWAs recover automatically across Wi-Fi to 5G/4G handoffs.
 - All mutating endpoints (`POST`, `PUT`, `DELETE`) enforce same-origin checks (`Sec-Fetch-Site` and `Origin` vs `Host`) to block cross-site CSRF requests.
 - Setting `UNBOUND_HEAT_TOKEN` (or Home Assistant add-on option `api_token`) enables constant-time Bearer token authentication across `/api/*` (`Authorization: Bearer <token>`, or `?token=` for SSE).
 - Destructive node unpairing (`DELETE /api/matter/nodes/:id`) requires `X-Confirm-Unpair: true`.
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `watchdog`, `energy24h`, `energy7d`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `watchdog`, `energy24h`, `energy7d`, `electricityBand`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
 | `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |

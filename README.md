@@ -26,13 +26,13 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 
 - **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X). No cloud API quotas and no extra hub purchase required.
 - **In-App Matter Pairing Wizard & Multi-Room / TRV Support:** Pair your first thermostat or add extra bedroom radiator valves (TRVs) directly from your phone browser with no terminal commands required. Supports per-room temperature offsets, independent boosts, manual holds, and per-room open-window detection.
-- **Interactive Mobile-First Standalone PWA:** Rotary touch thermostat dial with ambient state lighting, dynamic **System / Light / Dark** theme (tracks your device automatically with manual override), live Server-Sent Events (SSE), 24-hour visual schedule timeline, interactive crosshair history charts, humidity tracking, 12-hour outdoor forecast, and an Android long-press Boost shortcut. Installs as a full-screen standalone app over Tailscale HTTPS.
+- **Interactive Mobile-First Standalone PWA:** Rotary touch thermostat dial with ambient state lighting, dynamic **System / Light / Dark** theme (tracks your device automatically with manual override), live Server-Sent Events (SSE) with automatic Wi-Fi/5G handoff recovery, 24-hour visual schedule timeline, unified dual-axis **Climate & Boiler Activity** chart (temperature, humidity, outdoor weather, and heating overlays with persistent toggles), contextual `i` help guides across every card, 1-click CSV export and JSON backup/restore migration, and an Android long-press Boost shortcut. Installs as a full-screen standalone app over Tailscale HTTPS.
 - **Home Assistant Add-on & Pre-Built Multi-Arch Docker Images:** Install in two clicks from the Home Assistant Add-on Store or pull `ghcr.io/rayan-azhari/unbound-heat:latest` on `amd64` and `arm64` (Raspberry Pi).
 - **Wi-Fi Presence & Pre-Arrival GPS Webhook:** Three-layer household phone detection (UDP wake nudges, ICMP ping, kernel ARP, and mDNS) with a configurable away grace period, 1-click LAN scanner, and a scoped `POST /api/presence/arriving` webhook for iOS Shortcuts, Android Tasker, and OwnTracks.
 - **Follow-Me Active Sensor Steering & Dated Holiday Return:** Discovers both Matter thermostats/TRVs and passive Matter temperature sensors (`0x0402`), letting day/night room sensors or multi-room averages steer a single master boiler zone, alongside dated Holiday return pre-heating.
-- **Physics-Informed Thermal Model, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, West-wall solar anti-overshoot, thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite.
+- **Physics-Informed Thermal Model, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, West-wall solar anti-overshoot, thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite with unlimited data retention.
 - **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides to propose 1-tap schedule refinements (never silently rewriting your schedule), and tracks annual Gas Safe boiler service dates plus cumulative runtime radiator-bleed checks.
-- **UK Gas Cost, Octopus Agile/Cosy & Grid Carbon Shifting:** Tracks 24-hour and 7-day estimated spend (`£`) and `kWh` on Fixed, Octopus Tracker (Gas), Octopus Agile, or Octopus Cosy tariffs, with live UK National Grid ESO Carbon Intensity (`gCO₂/kWh`) and optional low-carbon thermal-mass shifting.
+- **UK Gas Cost, Standing Charges, 3-Band ToU & Grid Carbon Shifting:** Tracks 24-hour and 7-day estimated spend (`£`), `kWh`, gas standing charges (`p/day`), and boiler auxiliary electricity on Fixed, Octopus Tracker (Gas), Octopus Agile, Octopus Cosy, or Static 3-Band Time-of-Use (Green / Amber / Red) electricity tariffs, with a live tariff-band banner and UK National Grid ESO Carbon Intensity (`gCO₂/kWh`).
 - **Open Window Detection:** Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilises and warms back up.
 - **Boiler Fault Watchdog & Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), and calculates real-time indoor dew point (Alduchov & Eskridge 1996) and cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06).
 - **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
@@ -129,22 +129,22 @@ Unbound-Heat/
 │   ├── weather.mjs           # Open-Meteo client and directional wind / West-wall solar exposure model
 │   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker and live LAN scanner
 │   ├── notifications.mjs     # Push notification dispatcher (ntfy.sh, Telegram, Discord / JSON webhooks)
-│   ├── energy.mjs            # Dew-point / mould-risk physics and UK Fixed / Octopus Tracker, Agile & Cosy tariffs
+│   ├── energy.mjs            # Dew-point / mould-risk physics, gas/standing/aux cost, Octopus & 3-band ToU tariffs
 │   ├── grid.mjs              # UK National Grid ESO Carbon Intensity client and thermal-mass shifting
 │   ├── insights.mjs          # Transparent schedule suggestion learner and boiler maintenance tracker
 │   ├── automation.mjs        # Multi-room priority engine, Follow-Me, coast-in, holiday return, watchdogs, learner
-│   └── server.mjs            # Zero-dependency HTTP/SSE API server, HA options loader, PWA host
+│   └── server.mjs            # Zero-dependency HTTP/SSE API server, CSV/backup endpoints, HA options loader, PWA host
 ├── public/
-│   ├── index.html            # Mobile-first PWA shell (pairing wizard, room tabs, Control/Insights/Schedule/Settings)
+│   ├── index.html            # Mobile-first PWA shell (pairing wizard, room tabs, contextual help, 4 main views)
 │   ├── styles.css            # Dynamic System/Light/Dark adaptive UI
-│   ├── app.js                # Rotary SVG dial, multi-room switcher, theme manager, PWA installer, charts
+│   ├── app.js                # Rotary SVG dial, dual-axis chart toggles, resilient SSE handoff, theme & PWA installer
 │   ├── manifest.json         # Standalone WebAPK manifest and Boost shortcut
 │   ├── sw.js                 # Service worker
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (37 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (39 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -184,7 +184,7 @@ Every push and tag runs `.github/workflows/ci.yml`:
 - **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
 - **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, dew-point condensation physics, gas cost estimation, and rolling thermal rate learning.
 - **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, push notifications setup, and zero-re-pairing migration to a Raspberry Pi.
-- **[Product Roadmap](docs/ROADMAP.md):** Planned smart heating, calendar, GPS pre-arrival, and MQTT enhancements.
+- **[Product Roadmap](docs/ROADMAP.md):** Planned UK smart meters, outdoor dew-point ventilation, boiler pipe sensors / EMS-ESP, calendar automation, and MQTT enhancements.
 
 ---
 
