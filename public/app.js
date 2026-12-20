@@ -18,18 +18,26 @@ function showToast(msg) {
   showToast._t = setTimeout(() => t.classList.add("hidden"), 2600);
 }
 
-async function api(method, url, body, extraHeaders = {}) {
-  const res = await fetch(url, {
-    method,
-    headers: {
-      ...(body ? { "Content-Type": "application/json" } : {}),
-      ...extraHeaders,
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method,
+      cache: "no-store",
+      signal: ctrl.signal,
+      headers: {
+        ...(body ? { "Content-Type": "application/json" } : {}),
+        ...extraHeaders,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function escapeHtml(str) {
@@ -1656,14 +1664,31 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
   });
 });
 
-// --- Live SSE Connection (battery-friendly background pause) ---
+// --- Live SSE Connection (battery-friendly background pause + mobile handoff recovery) ---
 let activeEventSource = null;
 let sseReconnectTimer = null;
 let bgDisconnectTimer = null;
+let lastServerMessageAt = 0;
+let statusRefreshInFlight = false;
 
 function disconnectSSE() {
   if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
   if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
+}
+
+function refreshStatusNow() {
+  if (statusRefreshInFlight) return Promise.resolve(null);
+  statusRefreshInFlight = true;
+  return api("GET", "/api/status", undefined, {}, 8000)
+    .then((s) => {
+      lastServerMessageAt = Date.now();
+      renderStatus(s);
+      return s;
+    })
+    .catch(() => null)
+    .finally(() => {
+      statusRefreshInFlight = false;
+    });
 }
 
 function connectSSE() {
@@ -1673,15 +1698,29 @@ function connectSSE() {
   activeEventSource = es;
   es.onmessage = (evt) => {
     try {
+      lastServerMessageAt = Date.now();
       renderStatus(JSON.parse(evt.data));
     } catch {}
   };
   es.onerror = () => {
     disconnectSSE();
     if (!document.hidden) {
-      sseReconnectTimer = setTimeout(connectSSE, 4000);
+      sseReconnectTimer = setTimeout(() => {
+        refreshStatusNow();
+        connectSSE();
+      }, 3000);
     }
   };
+}
+
+function reconnectOnNetworkChange() {
+  if (document.hidden) return;
+  disconnectSSE();
+  // Brief delay lets Tailscale / Android finish rebinding Wi-Fi <-> 5G sockets
+  sseReconnectTimer = setTimeout(() => {
+    refreshStatusNow();
+    connectSSE();
+  }, 800);
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -1689,10 +1728,34 @@ document.addEventListener("visibilitychange", () => {
     bgDisconnectTimer = setTimeout(disconnectSSE, 15000);
   } else {
     if (bgDisconnectTimer) { clearTimeout(bgDisconnectTimer); bgDisconnectTimer = null; }
-    api("GET", "/api/status").then(renderStatus).catch(() => {});
-    if (!activeEventSource) connectSSE();
+    refreshStatusNow();
+    if (!activeEventSource || (Date.now() - lastServerMessageAt > 35000)) {
+      connectSSE();
+    }
   }
 });
+
+window.addEventListener("online", reconnectOnNetworkChange);
+window.addEventListener("focus", () => {
+  if (!document.hidden && (Date.now() - lastServerMessageAt > 15000)) {
+    refreshStatusNow();
+  }
+});
+if (navigator.connection?.addEventListener) {
+  navigator.connection.addEventListener("change", reconnectOnNetworkChange);
+}
+
+// Watchdog: recovers half-open mobile TCP sockets after silent Wi-Fi -> 5G handoffs
+setInterval(() => {
+  if (document.hidden) return;
+  const age = lastServerMessageAt ? Date.now() - lastServerMessageAt : Infinity;
+  if (!state || age > 45000) {
+    refreshStatusNow();
+    if (!activeEventSource || age > 60000) {
+      connectSSE();
+    }
+  }
+}, 10000);
 
 const HELP_TOPICS = {
   dial: {
@@ -1866,8 +1929,8 @@ initDialTicks();
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
-api("GET", "/api/status").then((s) => {
-  renderStatus(s);
+refreshStatusNow().then((s) => {
+  if (!s) return;
   // Support Android PWA app-icon shortcut (?action=boost)
   const params = new URLSearchParams(window.location.search);
   if (params.get("action") === "boost") {
@@ -1876,5 +1939,5 @@ api("GET", "/api/status").then((s) => {
       .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
       .catch(() => {});
   }
-}).catch(() => {});
+});
 connectSSE();
