@@ -262,6 +262,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 12px;
   font-size: 14px;
   font-weight: 600;
@@ -576,12 +578,12 @@ html, body {
 .phone-meta { font-size: 11px; color: var(--muted); }
 
 /* Charts & Forecast */
-.range-pills { display: flex; gap: 6px; }
+.range-pills { display: flex; gap: 5px; }
 .range-pills button {
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--muted);
-  padding: 4px 10px;
+  padding: 4px 8px;
   border-radius: 8px;
   font-size: 12px;
   font-weight: 600;

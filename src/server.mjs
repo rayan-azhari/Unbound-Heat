@@ -92,6 +92,42 @@ function finiteNumberOrNull(v) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
+  const tz = timeZone || "UTC";
+  const formatParts = (d) => {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).formatToParts(d);
+    } catch {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "UTC",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).formatToParts(d);
+    }
+  };
+  const p = formatParts(new Date(nowMs));
+  const val = (t) => Number(p.find((x) => x.type === t)?.value || 0);
+  const utcGuess = Date.UTC(val("year"), val("month") - 1, val("day"), 0, 0, 0);
+  const gp = formatParts(new Date(utcGuess));
+  const gVal = (t) => Number(gp.find((x) => x.type === t)?.value || 0);
+  const guessAsUtc = Date.UTC(gVal("year"), gVal("month") - 1, gVal("day"), gVal("hour") % 24, gVal("minute"), gVal("second"));
+  return utcGuess - (guessAsUtc - utcGuess);
+}
+
 export function createAppServer({ db, matter, weather, presence, engine, notifications = null, grid = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
   const notifService = notifications || engine.notifications || null;
   const gridService = grid || engine.grid || null;
@@ -246,17 +282,36 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       }
 
       if (req.method === "GET" && pathname === "/api/history") {
-        const rawHours = Number(url.searchParams.get("hours") || 24);
-        const hours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, rawHours)) : 24;
+        const rangeParam = String(url.searchParams.get("range") || "").toLowerCase();
+        const isToday = rangeParam === "today";
+        const nowMs = Date.now();
+        let sinceMs;
+        let hours;
+        if (isToday) {
+          const tz = engine.getConfig?.()?.location?.timezone || "Europe/London";
+          sinceMs = getLocalMidnightMs(tz, nowMs);
+          hours = Number(Math.max(0.25, (nowMs - sinceMs) / 3600000).toFixed(2));
+        } else {
+          const rawHours = Number(url.searchParams.get("hours") || 24);
+          hours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, rawHours)) : 24;
+          sinceMs = nowMs - hours * 3600 * 1000;
+        }
         const rawNode = Number(url.searchParams.get("nodeId") || engine.getPrimaryNodeId());
         const nodeId = Number.isFinite(rawNode) && rawNode > 0 ? Math.floor(rawNode) : engine.getPrimaryNodeId();
-        const sinceMs = Date.now() - hours * 3600 * 1000;
         const readings = db.getReadingsSince(sinceMs, 500, nodeId);
         const summary = db.getDailySummary(sinceMs, nodeId);
         const energy = typeof engine.getEnergySummary === "function"
           ? engine.getEnergySummary(hours, nodeId, { readings, summary })
           : null;
-        return sendJson(res, 200, { hours, nodeId, summary, energy, readings });
+        return sendJson(res, 200, {
+          range: isToday ? "today" : `${hours}h`,
+          hours,
+          sinceMs,
+          nodeId,
+          summary,
+          energy,
+          readings,
+        });
       }
 
       if (req.method === "POST" && pathname === "/api/notifications/test") {

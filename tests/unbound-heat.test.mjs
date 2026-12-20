@@ -842,5 +842,26 @@ describe("HTTP API Integration & Security", () => {
     assert.equal(restJson.restored.readings, 1);
     assert.equal(restJson.restored.thermalSamples, 1);
     assert.equal(engine.getConfig().flatProfile.boilerFlowTempC, 58);
+
+    // GET /api/history?range=today filters out yesterday's readings and keeps today's
+    db.logReading({
+      ts: Date.now() - 30 * 3600 * 1000,
+      nodeId: 1,
+      indoorC: 18.0,
+      targetC: 17.5,
+      humidityPct: 50,
+      mode: "heat",
+      heatingInferred: false,
+      outdoorC: 5.0,
+    });
+    const todayRes = await fetch(`${baseUrl}/api/history?range=today&nodeId=1`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(todayRes.status, 200);
+    const todayJson = await todayRes.json();
+    assert.equal(todayJson.range, "today");
+    assert.ok(todayJson.sinceMs <= Date.now());
+    assert.equal(todayJson.readings.length, 1);
+    assert.equal(todayJson.readings[0].indoor_c, 20.6);
   });
 });

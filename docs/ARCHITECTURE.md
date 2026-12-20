@@ -88,7 +88,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
-| `GET` | `/api/history` | `?hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points, summary, and period `energy` estimate |
+| `GET` | `/api/history` | `?range=today\|hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points (today since midnight or rolling hours), summary, and period `energy` estimate |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Download complete telemetry history as RFC 4180 CSV |
 | `GET` | `/api/backup` | None | Download full JSON backup (config, runtime, readings, events, thermal samples) |

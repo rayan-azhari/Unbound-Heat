@@ -2,7 +2,7 @@ let state = null;
 let editConfig = null;
 let selectedNodeId = null;
 let activeSchedKey = "weekday";
-let historyHours = 24;
+let historyRange = "24";
 let lastReadings = [];
 let pendingTarget = null;
 let targetDebounce = null;
@@ -584,7 +584,7 @@ function renderStatus(s) {
     if ($("heroCostSub")) {
       $("heroCostSub").textContent = `Est. ${cur}${s.energy24h.estCost.toFixed(2)} · ${s.energy24h.estKwh.toFixed(1)} kWh`;
     }
-    if (historyHours === 24) {
+    if (historyRange === "24") {
       renderEnergyCard(s.energy24h, s.energy7d, "24h");
     }
   }
@@ -911,14 +911,15 @@ $("btnCopyWebhook")?.addEventListener("click", async () => {
 async function loadHistory() {
   try {
     const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
-    const data = await api("GET", `/api/history?hours=${historyHours}${qNode}`);
+    const qRange = historyRange === "today" ? "range=today" : `hours=${Number(historyRange) || 24}`;
+    const data = await api("GET", `/api/history?${qRange}${qNode}`);
     lastReadings = data.readings || [];
     if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
     }
     drawTempChart(lastReadings);
     if (data.energy) {
-      const lbl = historyHours === 168 ? "7d" : `${historyHours}h`;
+      const lbl = historyRange === "today" ? "Today" : historyRange === "168" ? "7d" : `${historyRange}h`;
       renderEnergyCard(data.energy, state?.energy7d, lbl);
     }
   } catch {}
@@ -1158,7 +1159,7 @@ document.querySelectorAll("#rangePills button").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#rangePills button").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    historyHours = Number(btn.dataset.hours);
+    historyRange = btn.dataset.range || "24";
     loadHistory();
   });
 });
