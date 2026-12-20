@@ -4,6 +4,14 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ---
 
+## Shipped in v2.3.0
+
+- **Contextual In-App Help System:** 25 circular `i` help icons and an accessible bottom-sheet guide explaining every metric, physics model, and setting across all four tabs.
+- **Unlimited Telemetry Retention, CSV Export & Migration Backup:** Replaced 90-day pruning with daily WAL checkpoints, added 1-click **Export All Telemetry (CSV)** (`GET /api/export/readings.csv`), and full atomic **JSON Backup & Restore** (`GET /api/backup`, `POST /api/backup/restore`) for Raspberry Pi and Proxmox migrations.
+- **Unified Dual-Axis Climate & Boiler Activity Chart:** Combined indoor temperature, target setpoint, outdoor weather, relative humidity (`%`), and boiler firing overlays into one dual-axis chart with persistent series toggle pills.
+- **Gas Standing Charges, Boiler Auxiliary Electricity & 3-Band ToU Tariffs:** Added pro-rata gas standing charges (`p/day`), estimated boiler pump/fan electricity, and configurable Green / Amber / Red static Time-of-Use electricity bands (`tou_static`) with a live tariff-band banner in Insights.
+- **Mobile Wi-Fi to 5G Handoff Recovery:** Added `AbortController` request timeouts, `online` / `navigator.connection` listeners, and a stale-SSE watchdog for seamless Tailscale mobile network transitions.
+
 ## Shipped in v2.2.0
 
 - **Dated Holiday Return Pre-Heating:** Adaptive BS EN 442 + weather-compensated warm-up ahead of your scheduled return date/time, automatically returning to Auto mode on arrival.

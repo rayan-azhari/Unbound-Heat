@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.0
+- Added **Contextual Help Icons & Bottom-Sheet Info Modal** across all 25 cards and controls in the mobile PWA so every metric, physics calculation, and setting is explained in plain English.
+- Switched SQLite telemetry storage to **unlimited retention** (daily passive WAL checkpoints with no automatic pruning) and added **1-click CSV Telemetry Export** (`GET /api/export/readings.csv`) plus full atomic **JSON Backup & Restore Migration** (`GET /api/backup`, `POST /api/backup/restore` with `X-Confirm-Restore: true`) for zero-data-loss Raspberry Pi or Proxmox moves.
+- Combined indoor temperature, target setpoint, outdoor temperature, humidity, and boiler activity into a **Unified Dual-Axis Climate & Boiler Activity Chart** with 5 persistent tappable series toggle pills and dynamic Y-axis auto-scaling.
+- Added **Gas Standing Charge (`p/day`)**, **Boiler Auxiliary Electricity** estimation (`~40 W` heating pump/fan + `2 W` standby), and **3-Band Static Time-of-Use Electricity Tariffs (Green / Amber / Red)** (`tou_static`) with a live colour-coded electricity band banner in Insights.
+- Hardened mobile PWA reconnection across **Wi-Fi to 5G/4G handoffs** (`AbortController` fetch timeouts, `online` and `navigator.connection` listeners, and a stale-SSE watchdog) and expanded deployment documentation with Tailscale mobile DNS troubleshooting.
+
 ## 2.2.0
 - Added **Dated Holiday Return Pre-Heating** (`POST /api/holiday`): schedules automatic BS EN 442 + weather-compensated warm-up ahead of your return date/time and switches back to Auto mode upon arrival.
 - Added **Pre-Arrival GPS Geofence Webhook** (`POST /api/presence/arriving`) with scoped `X-Webhook-Secret` / `?secret=` authentication for iOS Shortcuts, Android Tasker, MacroDroid, and OwnTracks, plus a 1-tap **Heading Home** button in the UI.
