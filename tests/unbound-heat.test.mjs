@@ -844,15 +844,15 @@ describe("HTTP API Integration & Security", () => {
     assert.equal(engine.getConfig().flatProfile.boilerFlowTempC, 58);
 
     // GET /api/history?range=today filters out yesterday's readings and keeps today's
-    db.logReading({
+    db.insertReading({
       ts: Date.now() - 30 * 3600 * 1000,
-      nodeId: 1,
-      indoorC: 18.0,
-      targetC: 17.5,
-      humidityPct: 50,
+      node_id: 1,
+      indoor_c: 18.0,
+      target_c: 17.5,
+      humidity_pct: 50,
       mode: "heat",
-      heatingInferred: false,
-      outdoorC: 5.0,
+      heating_inferred: 0,
+      outdoor_c: 5.0,
     });
     const todayRes = await fetch(`${baseUrl}/api/history?range=today&nodeId=1`, {
       headers: { Authorization: "Bearer secret-test-token" },
