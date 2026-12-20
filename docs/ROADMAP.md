@@ -37,22 +37,28 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 - Pull `relative_humidity_2m` from Open-Meteo (free in the existing weather API request) strictly to compute **outdoor dew point** (`T_dew,out`).
 - Upgrade the **Air Health & Condensation Risk** card so it only recommends *"Open windows to purge moisture"* when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`), and advises *"Use extractor fan / dehumidifier (outdoor air is humid)"* on muggy shoulder-season days.
 
-### 3. Direct Boiler Modulation Bridge (EMS-ESP & OpenTherm Gateway)
-- Optional local HTTP/MQTT integration with **EMS-ESP** (for Worcester Bosch / Buderus boilers) and **OpenTherm Gateway (OTGW)** to read true return water temperatures, real burner modulation %, and exact boiler error codes, and dynamically modulate flow temperature automatically.
+### 3. Boiler Flow & Return Pipe Temperature Monitoring (Condensing & ΔT Diagnostics)
+- Support external **flow and return pipe temperature probes** (`DS18B20` stainless probes strapped to 22 mm copper central heating pipes with thermal paste, aluminium foil tape, and foam pipe lagging):
+  - **Option A (Native Matter-over-Wi-Fi):** `ESP32` dev board flashed with Tasmota (Matter enabled) + `2x DS18B20` probes paired straight into `matter-server` as `0x0402` temperature endpoints.
+  - **Option B (Local HTTP JSON-RPC):** **Shelly Plus Uni** + `2x DS18B20` probes polled locally via `GET http://<ip>/rpc/Shelly.GetStatus` (zero cloud, no flashing).
+- Unlock real-time **true condensing verification** (`%` of firing time with return temperature below the `~54 °C` flue dew point), live **`ΔT = T_flow - T_return`** radiator balancing diagnostics (target `10-20 °C`), short-cycling detection, and empirical flow-temperature coaching.
 
-### 4. Thermal Fingerprint & Insulation / Draft Analytics
+### 4. Direct Boiler Modulation Bridge (EMS-ESP & OpenTherm Gateway)
+- Optional local HTTP/MQTT integration with **EMS-ESP** (e.g. BBQKees Gateway for Worcester Bosch / Buderus EMS boilers) and **OpenTherm Gateway (OTGW)** to read internal flow/return water temperatures, real burner modulation `%`, and exact boiler error codes, and dynamically modulate flow temperature automatically.
+
+### 5. Thermal Fingerprint & Insulation / Draft Analytics
 - Plot learned heat-loss rate (`°C/hr`) against indoor-outdoor temperature difference (`ΔT`) and directional wind speed in the Insights tab, surfacing an estimated **Home Thermal Loss Coefficient (HTC)** in W/K.
 
-### 5. Private Calendar Automation (`.ics` Feed)
+### 6. Private Calendar Automation (`.ics` Feed)
 - Poll a private read-only iCalendar (`.ics`) URL (Google Calendar, iCloud, Fastmail, Nextcloud) to toggle **WFH Schedule** or schedule **Holiday Return** dates automatically from calendar events.
 
-### 6. Independent Per-Room 24-Hour Schedules & Heat-Demand Aggregation
+### 7. Independent Per-Room 24-Hour Schedules & Heat-Demand Aggregation
 - Extend multi-room support beyond global schedule + per-room `offsetC` so each room can maintain an independent 24-hour timetable, with optional boiler relay heat-demand aggregation.
 
-### 7. Local MQTT Broker & Home Assistant Auto-Discovery
+### 8. Local MQTT Broker & Home Assistant Auto-Discovery
 - Publish real-time room telemetry, dew point, estimated cost, grid carbon intensity, and watchdog alerts to a local MQTT broker with Home Assistant MQTT Discovery payloads.
 
-### 8. Domestic Hot Water (DHW) Cylinder Control
+### 9. Domestic Hot Water (DHW) Cylinder Control
 - Support Matter Water Heater clusters (`Matter 1.3+`) for UK system and regular boilers with hot water cylinders, including boost and anti-legionella pasteurisation schedules.
 
 ---
