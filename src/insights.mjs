@@ -142,7 +142,13 @@ export function applyScheduleSuggestion(schedules, suggestion, { frostMinC = 8 }
   const minC = Math.max(5, Number(frostMinC ?? 8));
   const clampedTarget = Math.max(minC, Math.min(26, roundHalf(Number(suggestion.suggestedTargetC))));
   const targetMins = parseHHMM(suggestion.startHHMM);
-  const existingIdx = next[key].findIndex((b) => Math.abs(parseHHMM(b.start) - targetMins) <= 30);
+  const existingIdx = next[key].findIndex((b) => {
+    if (Math.abs(parseHHMM(b.start) - targetMins) > 30) return false;
+    // Protect cooler Night setback blocks from being overwritten by a warmer late-evening boost suggestion
+    const isCoolSetback = Number(b.targetC) <= 18.5 && clampedTarget - Number(b.targetC) >= 2.0;
+    if (isCoolSetback) return false;
+    return true;
+  });
   if (existingIdx >= 0) {
     next[key][existingIdx] = {
       ...next[key][existingIdx],
@@ -167,13 +173,31 @@ export function applyScheduleSuggestion(schedules, suggestion, { frostMinC = 8 }
   return next;
 }
 
-export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHours = 0, now = Date.now() }) {
+export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHours = 0, lastHeatingTs = null, now = Date.now() }) {
   const enabled = maintenanceCfg.enabled !== false;
   const intervalMonths = Math.max(3, Math.min(36, Number(maintenanceCfg.serviceIntervalMonths ?? 12)));
   const bleedIntervalHours = Math.max(100, Math.min(3000, Number(maintenanceCfg.bleedCheckHours ?? 500)));
   const lastBleedHours = Number(maintenanceCfg.lastBleedHours ?? 0);
   const hoursSinceBleed = Math.max(0, Number((totalHeatingHours - lastBleedHours).toFixed(1)));
   const bleedCheckDue = enabled && hoursSinceBleed >= bleedIntervalHours;
+
+  const valveExerciseEnabled = Boolean(maintenanceCfg.valveExerciseEnabled);
+  const valveExerciseIntervalDays = Math.max(7, Math.min(90, Number(maintenanceCfg.valveExerciseIntervalDays ?? 30)));
+  const lastValveExerciseAt = Number.isFinite(Number(maintenanceCfg.lastValveExerciseAt))
+    ? Number(maintenanceCfg.lastValveExerciseAt)
+    : null;
+  const daysSinceLastHeating = Number.isFinite(Number(lastHeatingTs)) && Number(lastHeatingTs) > 0
+    ? Math.max(0, Math.floor((now - Number(lastHeatingTs)) / 86400000))
+    : null;
+  const daysSinceValveExercise = lastValveExerciseAt
+    ? Math.max(0, Math.floor((now - lastValveExerciseAt) / 86400000))
+    : null;
+  const valveExerciseDue = Boolean(
+    enabled &&
+    daysSinceLastHeating !== null &&
+    daysSinceLastHeating >= valveExerciseIntervalDays &&
+    (daysSinceValveExercise === null || daysSinceValveExercise >= valveExerciseIntervalDays)
+  );
 
   let daysUntilService = null;
   let serviceDue = false;
@@ -199,6 +223,10 @@ export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHour
     summary = `Annual boiler service due in ${daysUntilService} days (${nextServiceDate}).`;
   } else if (bleedCheckDue) {
     summary = `${hoursSinceBleed.toFixed(0)}h of heating logged since last check: inspect boiler pressure (1.0 to 1.5 bar) and bleed radiators.`;
+  } else if (valveExerciseDue) {
+    summary = valveExerciseEnabled
+      ? `${daysSinceLastHeating}d idle: running monthly 3-minute TRV anti-seize pin exercise.`
+      : `${daysSinceLastHeating}d without heating: exercise radiator valves briefly or enable monthly anti-seize in Settings.`;
   } else if (nextServiceDate) {
     summary = `Next boiler service due ${nextServiceDate} (${daysUntilService} days) · ${hoursSinceBleed.toFixed(0)}/${bleedIntervalHours}h until radiator check.`;
   }
@@ -214,6 +242,11 @@ export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHour
     daysUntilService,
     serviceDue,
     serviceOverdue,
+    valveExerciseEnabled,
+    valveExerciseIntervalDays,
+    lastValveExerciseAt,
+    daysSinceLastHeating,
+    valveExerciseDue,
     summary,
   };
 }

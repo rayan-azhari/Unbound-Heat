@@ -124,6 +124,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.coastInLatch = new Map();
     this.openWindowClearedAt = new Map();
     this.followMeLastComp = new Map();
+    this.valveExercise = new Map();
     this.thermalTracker = null;
     this.overshootTracker = null;
     this.lastHeatupInfo = null;
@@ -211,6 +212,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   bindEvents() {
     this.matter.on("ready", () => {
+      this.seedTempBuffersFromDb(Date.now(), { onlyEmpty: true });
       for (const id of this.getRoomIds()) {
         this.recordTempSample(this.getRoomState(id), id);
       }
@@ -238,6 +240,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     this.matter.on("nodes_changed", () => {
+      this.seedTempBuffersFromDb(Date.now(), { onlyEmpty: true });
       this.evaluateAndApply("nodes_changed");
     });
 
@@ -309,9 +312,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
   }
 
-  seedTempBuffersFromDb(now = Date.now()) {
+  seedTempBuffersFromDb(now = Date.now(), { onlyEmpty = false } = {}) {
     const sinceMs = now - 30 * 60 * 1000;
     for (const id of this.getRoomIds()) {
+      if (onlyEmpty && (this.tempBuffers.get(id)?.length || 0) > 0) continue;
       const rows = this.db.getReadingsSince(sinceMs, 100, id);
       if (!rows || rows.length === 0) continue;
       const seeded = rows
@@ -819,10 +823,15 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   getMaintenanceStatus(now = Date.now()) {
-    const totalHeatingHours = this.db.getTotalHeatingHours(this.getPrimaryNodeId());
+    const primaryId = this.getPrimaryNodeId();
+    const totalHeatingHours = this.db.getTotalHeatingHours(primaryId);
+    const lastHeatingTs = typeof this.db.getLastHeatingTs === "function"
+      ? this.db.getLastHeatingTs(primaryId)
+      : null;
     return computeMaintenanceStatus({
       maintenanceCfg: this.config.maintenance || {},
       totalHeatingHours,
+      lastHeatingTs,
       now,
     });
   }
@@ -1178,6 +1187,16 @@ export class HeatingAutomationEngine extends EventEmitter {
       ? priorCool * (1 - coolWeight) + stats.cooldownAvgRate * coolWeight
       : priorCool;
 
+    // Baseline outdoor ΔT and wind multiplier already baked into learned winter heat-up samples,
+    // preventing pre-heat from double-counting cold/wind penalties on learned rates.
+    const learnedDeltaT = stats.heatupAvgDeltaT != null ? Math.max(6, Math.min(22, stats.heatupAvgDeltaT)) : 13;
+    const heatupRefDeltaT = Number((13 * (1 - heatWeight) + learnedDeltaT * heatWeight).toFixed(1));
+    const learnedWindSens = fp.windLossSensitivity ?? 0.14;
+    const learnedWindMult = stats.heatupAvgWindKmh != null
+      ? Math.max(1.0, Math.min(1.4, 1 + (Math.max(0, stats.heatupAvgWindKmh) / 10) * learnedWindSens * 0.65))
+      : 1.0;
+    const heatupRefWindMult = Number((1.0 * (1 - heatWeight) + learnedWindMult * heatWeight).toFixed(2));
+
     const estReturnC = Math.round(flowC - 14);
     const condensingStatus =
       estReturnC <= 45 ? "High efficiency (deep condensing)" :
@@ -1209,6 +1228,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     return {
       heatUpRateCPerHour: Number(heatUpRate.toFixed(2)),
       coolDownRateCPerHour: Number(coolDownRate.toFixed(2)),
+      heatupRefDeltaT,
+      heatupRefWindMult,
       floorAreaM2: areaM2,
       boilerFlowTempC: flowC,
       estReturnC,
@@ -1547,6 +1568,47 @@ export class HeatingAutomationEngine extends EventEmitter {
     const outdoorC = wData?.current?.tempC ?? 10;
     const indoorC = followMe.controlTempC ?? mState.temperatureC ?? this.config.temperatures.dayC;
 
+    // 4b. Opt-in Summer TRV Valve Anti-Seize Exercise (3-minute stroke after N idle days)
+    const activeValveEx = this.valveExercise.get(id);
+    if (activeValveEx && now >= activeValveEx.expiresAt) {
+      this.valveExercise.delete(id);
+    } else if (activeValveEx && now < activeValveEx.expiresAt) {
+      const remMin = Math.max(1, Math.ceil((activeValveEx.expiresAt - now) / 60000));
+      return {
+        nodeId: id,
+        desiredMode: "heat",
+        desiredTargetC: activeValveEx.targetC,
+        reasonCode: "valve_exercise",
+        reasonText: `TRV anti-seize valve exercise (${remMin}m left)`,
+        details: { sched, thermal, followMe, valveExercise: activeValveEx },
+        evaluatedAt: now,
+      };
+    } else if (this.config.maintenance?.enabled !== false && this.config.maintenance?.valveExerciseEnabled) {
+      const maint = this.getMaintenanceStatus(now);
+      if (maint.valveExerciseDue) {
+        const exTargetC = Math.min(28, Math.max(24, roundHalf(indoorC + 3)));
+        const ex = { startedAt: now, expiresAt: now + 3 * 60 * 1000, targetC: exTargetC };
+        for (const rId of this.getRoomIds()) {
+          this.valveExercise.set(rId, ex);
+        }
+        this.config = this.db.saveConfig(deepMerge(this.config, { maintenance: { lastValveExerciseAt: now } }));
+        this.db.logEvent(
+          "maintenance",
+          "Summer TRV anti-seize valve exercise started",
+          `Exercising radiator valves for 3 min after ${maint.daysSinceLastHeating}d idle`
+        );
+        return {
+          nodeId: id,
+          desiredMode: "heat",
+          desiredTargetC: exTargetC,
+          reasonCode: "valve_exercise",
+          reasonText: "TRV anti-seize valve exercise (3m left)",
+          details: { sched, thermal, followMe, valveExercise: ex },
+          evaluatedAt: now,
+        };
+      }
+    }
+
     // 5. Holiday (with automatic dated return pre-heating)
     if (this.config.mode?.activeMode === "holiday") {
       const retRaw = this.config.mode?.holidayReturnAt;
@@ -1566,9 +1628,12 @@ export class HeatingAutomationEngine extends EventEmitter {
             windowMinutes: 180,
           });
           const deltaT = Math.max(4, returnTargetC - holWeather.tempC);
-          const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
+          const refDeltaT = Math.max(6, thermal.heatupRefDeltaT ?? 13);
+          const refWindMult = Math.max(1.0, thermal.heatupRefWindMult ?? 1.0);
+          const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / refDeltaT));
           const windMult = holWeather.windHeatLossMultiplier;
-          const effRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
+          const relWindPenalty = Math.max(0.85, Math.min(1.35, Math.sqrt(windMult / refWindMult)));
+          const effRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * relWindPenalty));
           const requiredLeadMin = Math.min(240, Math.ceil((neededRiseC / effRate) * 60 + 10));
 
           if (neededRiseC > 0.2 && minsUntilReturn <= requiredLeadMin) {
@@ -1680,9 +1745,12 @@ export class HeatingAutomationEngine extends EventEmitter {
         windowMinutes: maxLead,
       });
       const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
-      const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
+      const refDeltaT = Math.max(6, thermal.heatupRefDeltaT ?? 13);
+      const refWindMult = Math.max(1.0, thermal.heatupRefWindMult ?? 1.0);
+      const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / refDeltaT));
       const windMult = fcWeather.windHeatLossMultiplier;
-      const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
+      const relWindPenalty = Math.max(0.85, Math.min(1.35, Math.sqrt(windMult / refWindMult)));
+      const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * relWindPenalty));
       const neededRiseC = Math.max(0, nextBlockTargetC - indoorC);
       const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
 

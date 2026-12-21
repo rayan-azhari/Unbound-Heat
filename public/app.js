@@ -675,6 +675,35 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     }
   }
 
+  // Visual Green / Amber / Red ToU Electricity Stacked Bar
+  const touBox = $("touElecBox");
+  const touBar = $("touStackBar");
+  const touLegend = $("touStackLegend");
+  const touMeta = $("touElecMeta");
+  if (touBox && touBar && touLegend && touMeta) {
+    const b = sm.electricity?.bands;
+    const totalBand = b ? (Number(b.greenKwh || 0) + Number(b.amberKwh || 0) + Number(b.redKwh || 0)) : 0;
+    if (b && totalBand > 0 && (b.greenKwh > 0 || b.redKwh > 0)) {
+      touBox.classList.remove("hidden");
+      const gPct = Math.round((b.greenKwh / totalBand) * 100);
+      const rPct = Math.round((b.redKwh / totalBand) * 100);
+      const aPct = Math.max(0, 100 - gPct - rPct);
+      touMeta.textContent = `${totalBand.toFixed(1)} kWh (${sm.electricity.avgRatePence.toFixed(1)}p avg)`;
+      const segs = [];
+      if (b.greenKwh > 0) segs.push(`<div class="tou-seg green" style="width:${((b.greenKwh / totalBand) * 100).toFixed(1)}%" title="Off-Peak Green: ${b.greenKwh} kWh (${gPct}%)"></div>`);
+      if (b.amberKwh > 0) segs.push(`<div class="tou-seg amber" style="width:${((b.amberKwh / totalBand) * 100).toFixed(1)}%" title="Standard Amber: ${b.amberKwh} kWh (${aPct}%)"></div>`);
+      if (b.redKwh > 0) segs.push(`<div class="tou-seg red" style="width:${((b.redKwh / totalBand) * 100).toFixed(1)}%" title="Peak Red: ${b.redKwh} kWh (${rPct}%)"></div>`);
+      touBar.innerHTML = segs.join("");
+      touLegend.innerHTML = [
+        `<span class="rec-leg-item"><i class="rec-swatch tou-green"></i>Green ${b.greenKwh} kWh (${gPct}%)</span>`,
+        `<span class="rec-leg-item"><i class="rec-swatch tou-amber"></i>Amber ${b.amberKwh} kWh (${aPct}%)</span>`,
+        `<span class="rec-leg-item"><i class="rec-swatch tou-red"></i>Red ${b.redKwh} kWh (${rPct}%)</span>`,
+      ].join("");
+    } else {
+      touBox.classList.add("hidden");
+    }
+  }
+
   // Aligned Est vs Metered Reconciliation Bars
   const recBox = $("reconcileBox");
   const recBars = $("reconcileBars");
@@ -1801,7 +1830,6 @@ function renderScheduleTimeline() {
 function populateForms() {
   if (!editConfig) return;
   $("cfgDayC").value = editConfig.temperatures.dayC;
-  $("cfgNightC").value = editConfig.temperatures.nightC;
   $("cfgAwayC").value = editConfig.temperatures.awayC;
   $("cfgEcoC").value = editConfig.temperatures.ecoC;
   $("cfgHolidayC").value = editConfig.temperatures.holidayC;
@@ -1873,6 +1901,7 @@ function populateForms() {
   const mt = editConfig.maintenance || {};
   $("cfgLastServiceDate").value = mt.lastServiceDate || "";
   $("cfgBleedHours").value = mt.bleedCheckHours ?? 500;
+  if ($("cfgValveExerciseEnabled")) $("cfgValveExerciseEnabled").checked = Boolean(mt.valveExerciseEnabled);
 
   const sm = editConfig.smartMeter || {};
   if ($("cfgSmEnabled")) $("cfgSmEnabled").checked = Boolean(sm.enabled);
@@ -1966,7 +1995,6 @@ function numOr(id, fallback) {
 
 $("btnSaveSchedule").addEventListener("click", async () => {
   editConfig.temperatures.dayC = numOr("cfgDayC", editConfig.temperatures.dayC);
-  editConfig.temperatures.nightC = numOr("cfgNightC", editConfig.temperatures.nightC);
   editConfig.temperatures.awayC = numOr("cfgAwayC", editConfig.temperatures.awayC);
   editConfig.temperatures.ecoC = numOr("cfgEcoC", editConfig.temperatures.ecoC);
   editConfig.temperatures.holidayC = numOr("cfgHolidayC", editConfig.temperatures.holidayC);
@@ -2130,6 +2158,7 @@ function collectSettingsIntoEditConfig() {
     ...(editConfig.maintenance || {}),
     lastServiceDate: $("cfgLastServiceDate").value.trim(),
     bleedCheckHours: numOr("cfgBleedHours", editConfig.maintenance?.bleedCheckHours ?? 500),
+    valveExerciseEnabled: Boolean($("cfgValveExerciseEnabled")?.checked),
   };
 
   editConfig.watchdog = {
@@ -2514,7 +2543,7 @@ const HELP_TOPICS = {
   },
   presets: {
     title: "Temperature Presets",
-    body: "Defines your core comfort and setback targets: Day (occupied), Night (sleeping), Away (nobody on Wi-Fi), Eco (reduced comfort), and Holiday (frost-guard while travelling).",
+    body: "Defines your core mode targets: Day / Return (fallback and Holiday return target), Away (nobody on Wi-Fi), Eco (reduced comfort), and Holiday (frost-guard while travelling). Daytime and Night setback targets are configured directly in the 24-hour schedule blocks below.",
     tip: "Tap Save Schedules below after editing any preset.",
   },
   schedule24h: {

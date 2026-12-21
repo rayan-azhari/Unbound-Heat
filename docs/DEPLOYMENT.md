@@ -41,8 +41,9 @@ Environment=PORT=8080
 WantedBy=default.target
 ```
 
-Enable and start:
+Enable and start (including `loginctl enable-linger` so the user service starts on boot on headless hosts and Raspberry Pis without requiring an interactive login):
 ```bash
+sudo loginctl enable-linger "$USER"
 systemctl --user daemon-reload
 systemctl --user enable --now unbound-heat.service
 journalctl --user -u unbound-heat.service -f
@@ -58,12 +59,12 @@ docker compose up -d
 docker compose logs -f unbound-heat
 ```
 
-> Both containers use `network_mode: host`, run as non-root `USER node` with `cap_drop: [ALL]`, `cap_add: [NET_RAW]`, and `no-new-privileges:true`, and mount `/run/dbus` and `/var/run/avahi-daemon` (read-only) so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
+> Both containers use `network_mode: host`, while `matter-server` binds its WebSocket API strictly to `127.0.0.1:5580` (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's auth. `unbound-heat` runs as non-root `USER node` with `cap_drop: [ALL]`, `cap_add: [NET_RAW]`, and `no-new-privileges:true`, mounting `/var/run/avahi-daemon` (read-only; `/run/dbus` is opt-in and commented out by default). Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
 
 ### Home Assistant Add-on Store
 1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
 2. Paste `https://github.com/rayan-azhari/Unbound-Heat` and click **Add**.
-3. Install **Unbound Heat** (ensure the official **Matter Server** add-on is running) and start it.
+3. Install **Unbound Heat** (ensure the official **Matter Server** add-on is running) and start it. Keep the default `port: 8080` when using Home Assistant Ingress (`ingress_port: 8080`).
 4. Click **Open Web UI** and pair additional Matter thermostats or TRVs directly in the browser.
 
 ---

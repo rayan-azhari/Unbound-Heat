@@ -184,6 +184,9 @@ export const DEFAULT_CONFIG = {
     serviceIntervalMonths: 12,
     bleedCheckHours: 500,         // Remind to check pressure / bleed radiators every N heating hours
     lastBleedHours: 0,
+    valveExerciseEnabled: false,  // Optional monthly summer TRV pin anti-seize exercise (3 min pulse)
+    valveExerciseIntervalDays: 30,
+    lastValveExerciseAt: null,
   },
   dismissedSuggestions: [],
   matter: {
@@ -390,6 +393,17 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       outRooms[k] = next;
     }
     clean.rooms = outRooms;
+  }
+
+  if (isPlainObject(clean.maintenance)) {
+    if ("valveExerciseIntervalDays" in clean.maintenance) {
+      clean.maintenance.valveExerciseIntervalDays = Math.round(
+        clampFinite(clean.maintenance.valveExerciseIntervalDays, 7, 90, "maintenance.valveExerciseIntervalDays")
+      );
+    }
+    if ("valveExerciseEnabled" in clean.maintenance) {
+      clean.maintenance.valveExerciseEnabled = Boolean(clean.maintenance.valveExerciseEnabled);
+    }
   }
 
   return clean;

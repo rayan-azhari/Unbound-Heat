@@ -16,7 +16,8 @@ if ! docker ps --format '{{.Names}}' | grep -qx 'matter-server'; then
       -v /run/dbus:/run/dbus:ro \
       ghcr.io/home-assistant-libs/python-matter-server:stable \
       --storage-path /data \
-      --paa-root-cert-dir /data/credentials
+      --paa-root-cert-dir /data/credentials \
+      --listen-address 127.0.0.1
   fi
 fi
 

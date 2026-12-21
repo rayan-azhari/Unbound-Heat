@@ -366,6 +366,18 @@ export class ThermostatDB {
     return Number(((row?.heating_ms || 0) / 3600000).toFixed(2));
   }
 
+  getLastHeatingTs(nodeId = 1) {
+    const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
+    const row = this.db.prepare(`
+      SELECT ts
+      FROM readings
+      WHERE node_id = ? AND heating_inferred = 1
+      ORDER BY ts DESC
+      LIMIT 1
+    `).get(nid);
+    return row?.ts ?? null;
+  }
+
   addThermalSample(kind, rateCPerHr, deltaTC, windKmh, solarWm2, boilerFlowC = null) {
     this.db.prepare(`
       INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c)
@@ -377,13 +389,15 @@ export class ThermostatDB {
     const since = Date.now() - 30 * 86400 * 1000;
     const heatup = currentFlowC != null
       ? this.db.prepare(`
-          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
+          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate,
+                 AVG(delta_t_c) as avg_delta_t, AVG(wind_kmh) as avg_wind_kmh
           FROM thermal_samples
           WHERE kind = 'heatup' AND ts >= ?
             AND (boiler_flow_c IS NULL OR ABS(boiler_flow_c - ?) <= 5)
         `).get(since, currentFlowC)
       : this.db.prepare(`
-          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate
+          SELECT COUNT(*) as n, AVG(rate_c_per_hr) as avg_rate,
+                 AVG(delta_t_c) as avg_delta_t, AVG(wind_kmh) as avg_wind_kmh
           FROM thermal_samples
           WHERE kind = 'heatup' AND ts >= ?
         `).get(since);
@@ -403,6 +417,8 @@ export class ThermostatDB {
     return {
       heatupSamples: heatup?.n || 0,
       heatupAvgRate: heatup?.avg_rate || null,
+      heatupAvgDeltaT: heatup?.avg_delta_t != null ? Number(heatup.avg_delta_t.toFixed(1)) : null,
+      heatupAvgWindKmh: heatup?.avg_wind_kmh != null ? Number(heatup.avg_wind_kmh.toFixed(1)) : null,
       cooldownSamples: cooldown?.n || 0,
       cooldownAvgRate: cooldown?.avg_rate || null,
       overshootSamples: overshoot?.n || 0,

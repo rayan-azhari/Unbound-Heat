@@ -64,11 +64,33 @@ async function readArpTable(execFn = execAsync) {
   return entries;
 }
 
+function unescapeAvahi(str) {
+  // Avahi -p escapes spaces and special bytes as 3-digit decimal sequences (e.g. \032 -> space)
+  return String(str || "").replace(/\\(\d{3})/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)));
+}
+
 async function scanMdnsNames(execFn = execAsync) {
-  const res = await execFn("avahi-browse", ["-a", "-t", "-r"], 4500);
+  const res = await execFn("avahi-browse", ["-a", "-t", "-r", "-p"], 4500);
   const items = [];
   let current = null;
   for (const line of res.stdout.split("\n")) {
+    // Parseable (-p) semicolon-delimited resolved record:
+    // =;iface;IPv4;serviceName;type;domain;hostname;address;port;txt
+    if (line.startsWith("=;") || line.startsWith("+;")) {
+      const cols = line.split(";");
+      if (cols.length >= 8) {
+        const ip = /^\d+\.\d+\.\d+\.\d+$/.test(cols[7]) ? cols[7] : null;
+        items.push({
+          raw: line,
+          serviceName: unescapeAvahi(cols[3]),
+          hostname: cols[6] || null,
+          ip,
+          txt: cols.slice(9).join(";"),
+        });
+      }
+      continue;
+    }
+    // Fallback for legacy multi-line output
     if (line.startsWith("+") || line.startsWith("=")) {
       if (current) items.push(current);
       const parts = line.split(/\s+/);

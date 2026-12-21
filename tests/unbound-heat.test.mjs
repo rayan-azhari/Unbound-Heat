@@ -8,7 +8,7 @@ import { EventEmitter } from "node:events";
 import http from "node:http";
 import { DEFAULT_CONFIG, deepMerge, validateConfigPatch, redactConfigSecrets } from "../src/config.mjs";
 import { ThermostatDB, encryptBackupPayload, decryptBackupPayload } from "../src/db.mjs";
-import { computeFlatExposure, computeForecastWindowWeather } from "../src/weather.mjs";
+import { computeFlatExposure, computeForecastWindowWeather, computeSolarFacadeAzimuth } from "../src/weather.mjs";
 import { isMdnsMatchEligible, PresenceService } from "../src/presence.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
@@ -477,11 +477,13 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
   });
 
   it("overrides Away with Pre-Arrival GPS warm-up and clears when Wi-Fi phone joins", async () => {
+    const fixedAfternoon = Date.parse("2026-12-16T14:00:00Z");
     presence.state.isHome = false;
-    assert.equal(engine.computeDecision().reasonCode, "away");
+    assert.equal(engine.computeDecision(1, fixedAfternoon).reasonCode, "away");
 
     await engine.triggerPreArrival({ minutesAway: 20, holdMinutes: 45, person: "Commuter" });
-    const dec = engine.computeDecision();
+    engine.preArrival.expiresAt = fixedAfternoon + 45 * 60 * 1000;
+    const dec = engine.computeDecision(1, fixedAfternoon);
     assert.equal(dec.reasonCode, "pre_arrival");
     assert.ok(dec.desiredTargetC >= 17.5);
 
@@ -1130,8 +1132,9 @@ describe("HTTP API Integration & Security", () => {
     assert.equal(engine.getConfig().flatProfile.boilerFlowTempC, 58);
 
     // GET /api/history?range=today filters out yesterday's readings and keeps today's
+    const histNow = Date.now();
     db.insertReading({
-      ts: Date.now() - 30 * 3600 * 1000,
+      ts: histNow - 30 * 3600 * 1000,
       node_id: 1,
       indoor_c: 18.0,
       target_c: 17.5,
@@ -1147,8 +1150,8 @@ describe("HTTP API Integration & Security", () => {
     const todayJson = await todayRes.json();
     assert.equal(todayJson.range, "today");
     assert.ok(todayJson.sinceMs <= Date.now());
-    assert.equal(todayJson.readings.length, 1);
-    assert.equal(todayJson.readings[0].indoor_c, 20.6);
+    assert.ok(todayJson.readings.every((r) => r.ts >= todayJson.sinceMs && r.indoor_c === 20.6));
+    assert.ok(todayJson.readings.length >= 1);
   });
 
   it("handles malformed Host header, /healthz, /metrics, /api/diagnostics, and session cookie auth", async () => {
@@ -2188,6 +2191,128 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
       svc.stop();
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("applies tilted solar irradiance, de-double-counted learned pre-heat, Night setback guard, avahi -p, secondary buffer seeding, and summer valve exercise", async () => {
+    // 1. Tilted solar facade azimuth & global_tilted_irradiance preference
+    assert.equal(computeSolarFacadeAzimuth({ exposedWalls: ["West (long)", "North (narrow)"] }), 90);
+    assert.equal(computeSolarFacadeAzimuth({ exposedWalls: ["South (long)"] }), 0);
+    assert.equal(computeSolarFacadeAzimuth({ exposedWalls: ["East (long)"] }), -90);
+
+    const tiltedExp = computeFlatExposure(
+      { wind_speed_10m: 5, wind_direction_10m: 180, direct_radiation: 120, global_tilted_irradiance: 340, shortwave_radiation: 200 },
+      [],
+      { exposedWalls: ["West (long)"], westSolarGainEnabled: true, westSolarThresholdWm2: 260 },
+      15.5
+    );
+    assert.equal(tiltedExp.currentTiltedWm2, 340);
+    assert.equal(tiltedExp.currentDirectWm2, 340);
+    assert.equal(tiltedExp.solarGainActive, true);
+
+    // 2. Schedule suggestion protects cooler Night setback block from being overwritten
+    const guarded = applyScheduleSuggestion(
+      {
+        weekday: [
+          { start: "07:00", targetC: 21.0, label: "Day" },
+          { start: "22:30", targetC: 17.5, label: "Night" },
+        ],
+      },
+      { scheduleKey: "weekday", startHHMM: "22:10", suggestedTargetC: 21.5, label: "Evening" }
+    );
+    const nightBlock = guarded.weekday.find((b) => b.start === "22:30");
+    assert.ok(nightBlock && nightBlock.targetC === 17.5, "Night setback block must remain intact");
+    assert.ok(guarded.weekday.some((b) => b.start === "22:10" && b.targetC === 21.5));
+
+    // 3. avahi-browse -p semicolon-delimited parsing with octal space unescaping
+    const pCfg = deepMerge(DEFAULT_CONFIG, {
+      presence: {
+        enabled: true,
+        devices: [{ id: "p1", name: "Phone One", enabled: true, mdnsMatch: "Galaxy S25" }],
+      },
+    });
+    const pSvc = new PresenceService(() => pCfg, {
+      udpNudgeImpl: async () => {},
+      execAsyncImpl: async (cmd, args) => {
+        if (cmd === "ip") return { ok: true, stdout: "192.168.1.44 dev wlan0 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n" };
+        if (cmd === "avahi-browse") {
+          assert.ok(args.includes("-p"));
+          return {
+            ok: true,
+            stdout: '=;wlan0;IPv4;Galaxy\\032S25;_airplay._tcp;local;galaxy-s25.local;192.168.1.44;7000;"model=S25"\n',
+          };
+        }
+        if (cmd === "ping") return { ok: true, stdout: "" };
+        return { ok: false, stdout: "" };
+      },
+    });
+    const pState = await pSvc.poll();
+    assert.equal(pState.isHome, true);
+    assert.equal(pState.devices[0].online, true);
+    assert.ok(String(pState.devices[0].method || "").includes("mdns"));
+    pSvc.stop();
+
+    // 4. Learned heat-up baseline + secondary-room buffer seeding + summer TRV valve anti-seize exercise
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-finish-"));
+    const db = new ThermostatDB(path.join(tmpDir, "finish.db"));
+    try {
+      const now = Date.parse("2026-07-15T12:00:00Z");
+      // Insert 10 winter-learned heatup samples at ΔT=16°C, wind=18 km/h
+      for (let i = 0; i < 10; i++) {
+        db.addThermalSample("heatup", 1.2, 16.0, 18.0, 0, 58);
+      }
+      // Insert a reading for room 2 and a 35-day-old heating reading for room 1
+      db.insertReading({ ts: now - 35 * 86400 * 1000, node_id: 1, indoor_c: 20.0, target_c: 21.0, humidity_pct: 50, mode: "heat", heating_inferred: 1, outdoor_c: 12 });
+      db.insertReading({ ts: now - 5 * 60000, node_id: 2, indoor_c: 19.5, target_c: 19.5, humidity_pct: 52, mode: "heat", heating_inferred: 0, outdoor_c: 22 });
+
+      const matter = new EventEmitter();
+      matter.nodeId = 1;
+      matter.connected = true;
+      matter.nodes = new Map([
+        [1, { nodeId: 1, available: true, temperatureC: 22.0, humidityPct: 50, targetC: 17.5, mode: "heat" }],
+      ]);
+      matter.getState = (id = 1) => matter.nodes.get(id) || { available: false };
+      matter.getAllNodes = () => Array.from(matter.nodes.values());
+      matter.getAllSensors = () => [];
+      matter.setHeatTarget = async () => {};
+      matter.setSystemMode = async () => {};
+
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 22.0, windKmh: 8 }, exposure: { windHeatLossMultiplier: 1.05 }, upcoming: [] });
+      weather.refresh = async () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, mode: "auto", devices: [] });
+      presence.poll = async () => presence.getState();
+
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      const thermal = engine.getEffectiveThermalRates();
+      assert.ok(thermal.heatupRefDeltaT > 14.5, `Expected learned refDeltaT > 14.5, got ${thermal.heatupRefDeltaT}`);
+      assert.ok(thermal.heatupRefWindMult > 1.05, `Expected learned refWindMult > 1.05, got ${thermal.heatupRefWindMult}`);
+
+      // Secondary room connects after startup -> nodes_changed seeds its empty buffer from SQLite
+      matter.nodes.set(2, { nodeId: 2, available: true, temperatureC: 19.5, humidityPct: 52, targetC: 19.5, mode: "heat" });
+      engine.seedTempBuffersFromDb(now, { onlyEmpty: true });
+      assert.equal(engine.getTempBuffer(2).length, 1);
+
+      // Summer TRV anti-seize exercise: due after 35 idle days; fires 3m pulse when enabled
+      const maintOff = engine.getMaintenanceStatus(now);
+      assert.equal(maintOff.valveExerciseDue, true);
+      assert.equal(maintOff.valveExerciseEnabled, false);
+      assert.ok(maintOff.summary.includes("exercise radiator valves"));
+
+      engine.updateConfig({ maintenance: { valveExerciseEnabled: true, valveExerciseIntervalDays: 30 } });
+      const exDec = engine.computeDecision(1, now);
+      assert.equal(exDec.reasonCode, "valve_exercise");
+      assert.ok(exDec.desiredTargetC >= 24);
+      assert.equal(engine.getConfig().maintenance.lastValveExerciseAt, now);
+
+      // After 4 minutes, valve exercise expires cleanly back to schedule
+      const postDec = engine.computeDecision(1, now + 4 * 60000);
+      assert.notEqual(postDec.reasonCode, "valve_exercise");
+      engine.stop();
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

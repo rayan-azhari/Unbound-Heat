@@ -9,7 +9,7 @@ services:
     volumes:
       - ./matter-data:/data
       - /run/dbus:/run/dbus:ro
-    command: --storage-path /data --paa-root-cert-dir /data/credentials
+    command: --storage-path /data --paa-root-cert-dir /data/credentials --listen-address 127.0.0.1
 
   unbound-heat:
     image: ghcr.io/rayan-azhari/unbound-heat:latest
@@ -33,5 +33,6 @@ services:
       # - UNBOUND_HEAT_TOKEN=your-secret-token
     volumes:
       - ./data:/app/data
-      - /run/dbus:/run/dbus:ro
       - /var/run/avahi-daemon:/var/run/avahi-daemon:ro
+      # Opt-in: uncomment only if your host avahi-browse requires the system D-Bus socket:
+      # - /run/dbus:/run/dbus:ro

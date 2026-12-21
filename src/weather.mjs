@@ -165,6 +165,17 @@ export function computeForecastWindowWeather(wData, flatProfile, { minutesUntilT
   };
 }
 
+// Convert primary sunlit wall bearing (0=N, 90=E, 180=S, 270=W) into Open-Meteo azimuth (0=S, -90=E, 90=W)
+export function computeSolarFacadeAzimuth(flatProfile = {}) {
+  const walls = parseExposedWalls(flatProfile?.exposedWalls);
+  const sunlit = walls
+    .filter((w) => w.bearing >= 45 && w.bearing <= 315)
+    .sort((a, b) => b.weight - a.weight);
+  const primary = sunlit[0] || walls[0] || { bearing: 270 };
+  const az = ((primary.bearing - 180 + 540) % 360) - 180;
+  return az;
+}
+
 // Compute wind exposure and solar gain dynamically from flatProfile.exposedWalls and isTopFloor
 export function computeFlatExposure(current, hourly, flatProfile, localHour) {
   const windKmh = current?.wind_speed_10m ?? 0;
@@ -180,10 +191,17 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     (hasSouth && localHour >= 10.0 && localHour <= 16.5) ||
     (hasEast && localHour >= 7.0 && localHour <= 12.0);
 
-  const currentDirect = current?.direct_radiation ?? 0;
+  const curTilted = finiteOrNull(current?.global_tilted_irradiance);
+  const currentDirect = curTilted !== null ? curTilted : (current?.direct_radiation ?? 0);
   const currentShortwave = current?.shortwave_radiation ?? 0;
   const next2hMaxDirect = Array.isArray(hourly)
-    ? Math.max(currentDirect, ...hourly.slice(0, 2).map((h) => h.direct_radiation ?? 0))
+    ? Math.max(
+        currentDirect,
+        ...hourly.slice(0, 2).map((h) => {
+          const t = finiteOrNull(h?.tilted_irradiance ?? h?.global_tilted_irradiance);
+          return t !== null ? t : (h?.direct_radiation ?? 0);
+        })
+      )
     : currentDirect;
 
   const threshold = flatProfile?.westSolarThresholdWm2 ?? 260;
@@ -204,6 +222,7 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     windHeatLossMultiplier,
     windExposureLabel,
     currentDirectWm2: currentDirect,
+    currentTiltedWm2: curTilted,
     currentShortwaveWm2: currentShortwave,
     next2hMaxDirectWm2: next2hMaxDirect,
     solarGainActive,
@@ -231,12 +250,14 @@ export class WeatherService extends EventEmitter {
   async refresh() {
     const cfg = this.getConfig();
     const { latitude, longitude, timezone } = cfg.location;
+    const facadeAzimuth = computeSolarFacadeAzimuth(cfg.flatProfile);
     const url =
       `https://api.open-meteo.com/v1/forecast` +
       `?latitude=${encodeURIComponent(latitude)}` +
       `&longitude=${encodeURIComponent(longitude)}` +
-      `&current=temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,wind_direction_10m,cloud_cover,shortwave_radiation,direct_radiation,weather_code` +
-      `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation,direct_radiation,cloud_cover` +
+      `&current=temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,wind_direction_10m,cloud_cover,shortwave_radiation,direct_radiation,global_tilted_irradiance,weather_code` +
+      `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation,direct_radiation,global_tilted_irradiance,cloud_cover` +
+      `&tilt=90&azimuth=${encodeURIComponent(facadeAzimuth)}` +
       `&timeformat=unixtime` +
       `&forecast_days=2` +
       `&timezone=${encodeURIComponent(timezone || "Europe/London")}`;
@@ -277,6 +298,7 @@ export class WeatherService extends EventEmitter {
           wind_dir: finiteOrNull(h.wind_direction_10m?.[i]),
           shortwave_radiation: finiteOrNull(h.shortwave_radiation?.[i]) ?? 0,
           direct_radiation: finiteOrNull(h.direct_radiation?.[i]) ?? 0,
+          tilted_irradiance: finiteOrNull(h.global_tilted_irradiance?.[i]),
           cloud_cover: finiteOrNull(h.cloud_cover?.[i]),
         });
       }
@@ -297,6 +319,7 @@ export class WeatherService extends EventEmitter {
           cloudCoverPct: cur.cloud_cover ?? null,
           shortwaveWm2: cur.shortwave_radiation ?? 0,
           directWm2: cur.direct_radiation ?? 0,
+          tiltedWm2: finiteOrNull(cur.global_tilted_irradiance),
           weatherCode: cur.weather_code ?? 0,
           condition: wmo.text,
           icon: wmo.icon,
@@ -345,6 +368,7 @@ export class WeatherService extends EventEmitter {
         wind_speed_10m: this.data.current.windKmh,
         wind_direction_10m: this.data.current.windDir,
         direct_radiation: this.data.current.directWm2,
+        global_tilted_irradiance: this.data.current.tiltedWm2,
         shortwave_radiation: this.data.current.shortwaveWm2,
       },
       this.data.upcoming,
