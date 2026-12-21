@@ -377,7 +377,7 @@
               </div>
               <div class="muted" id="empcPresetHint" style="font-size:11.5px;margin-top:2px;">Balanced: keeps within 0.3°C of schedule while smoothing burner cycles.</div>
             </div>
-            <div class="flow-sim-slider-row" style="margin-top:8px;">
+            <div class="flow-sim-slider-row" id="empcCarbonRow" style="margin-top:8px;">
               <span class="muted" style="font-size:12px;">Carbon Weight</span>
               <input type="range" id="empcCarbonSlider" min="0" max="100" step="5" value="15" aria-label="eMPC carbon intensity weight percentage" />
               <span class="flow-sim-badge" id="empcCarbonVal" style="font-size:13px;">15%</span>
@@ -1029,6 +1029,116 @@
           </div>
           <div class="info-strip" id="smSettingsStatus" style="margin-top:8px;">Sign up in the free Bright app, verify your meters, then enter your login and tap Sync Now.</div>
           <button type="button" class="btn-secondary full" id="btnSyncSmartMeter" style="margin-top:10px;">Save Smart Meter &amp; Sync Now</button>
+          </div>
+        </details>
+
+        <details class="card settings-section">
+          <summary class="card-head">
+            <span class="head-with-help">Local Hardware &amp; Ecosystem Bridges <button type="button" class="help-btn" data-help="localBridges" aria-label="About Local Hardware and Ecosystem Bridges">i</button></span>
+            <span class="muted" id="bridgesSummaryBadge">Optional</span>
+          </summary>
+          <div class="settings-body">
+            <p class="muted" style="margin:0 0 10px;">All bridges are optional, zero-dependency, and restricted to local LAN/loopback hosts by default. Tap <strong>Save All Settings</strong> after editing.</p>
+            <div class="info-strip" id="bridgesSettingsStatus" style="margin-top:0;margin-bottom:10px;">No optional bridges enabled.</div>
+
+            <div class="pair-box">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Local MQTT 3.1.1 Broker (Glow CAD / EMS-ESP / Solar PV)</span>
+                <input type="checkbox" id="cfgMqttEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Broker Host<input type="text" id="cfgMqttHost" placeholder="127.0.0.1" /></label>
+                <label>Port<input type="number" min="1" max="65535" id="cfgMqttPort" placeholder="1883" /></label>
+                <label>Username<input type="text" id="cfgMqttUser" placeholder="optional" autocomplete="off" /></label>
+                <label>Password
+                  <div class="secret-row">
+                    <input type="password" id="cfgMqttPass" placeholder="optional" autocomplete="new-password" />
+                    <button type="button" class="btn-clear-secret hidden" id="btnClearMqttPass" title="Clear MQTT password">Clear</button>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="pair-box">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Direct Boiler Bus (EMS-ESP / OpenTherm)</span>
+                <input type="checkbox" id="cfgBoilerBusEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Protocol
+                  <select id="cfgBoilerBusProto">
+                    <option value="ems_esp">EMS-ESP (Worcester Bosch)</option>
+                    <option value="opentherm">OpenTherm Gateway</option>
+                  </select>
+                </label>
+                <label>Transport
+                  <select id="cfgBoilerBusTransport">
+                    <option value="http">Local HTTP</option>
+                    <option value="mqtt">Local MQTT</option>
+                  </select>
+                </label>
+                <label>Bridge Base URL<input type="url" id="cfgBoilerBusUrl" placeholder="http://192.168.1.50" /></label>
+                <label>API Token (optional)
+                  <div class="secret-row">
+                    <input type="password" id="cfgBoilerBusToken" placeholder="optional" autocomplete="new-password" />
+                    <button type="button" class="btn-clear-secret hidden" id="btnClearBoilerToken" title="Clear boiler API token">Clear</button>
+                  </div>
+                </label>
+              </div>
+              <label class="toggle-row" style="margin-top:6px;">
+                <span>Auto-Modulate Condensing Flow Temp (Inverse-EN442)</span>
+                <input type="checkbox" id="cfgBoilerAutoMod" />
+              </label>
+            </div>
+
+            <div class="pair-box">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Glow CAD 10s Local MQTT Smart Meter</span>
+                <input type="checkbox" id="cfgGlowCadEnabled" />
+              </label>
+              <div class="form-grid single">
+                <label>MQTT Topic Prefix<input type="text" id="cfgGlowCadPrefix" placeholder="glow/CAD/SENSOR" /></label>
+              </div>
+              <label class="toggle-row" style="margin-top:8px;margin-bottom:6px;">
+                <span>Octopus Account GraphQL Auto-Tariff Sync</span>
+                <input type="checkbox" id="cfgOctopusEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Account Number<input type="text" id="cfgOctopusAcct" placeholder="A-1234ABCD" /></label>
+                <label>API Key
+                  <div class="secret-row">
+                    <input type="password" id="cfgOctopusKey" placeholder="sk_live_..." autocomplete="new-password" />
+                    <button type="button" class="btn-clear-secret hidden" id="btnClearOctopusKey" title="Clear Octopus API key">Clear</button>
+                  </div>
+                </label>
+              </div>
+              <label class="toggle-row" style="margin-top:8px;margin-bottom:6px;">
+                <span>Solar PV Excess Export Thermal-Mass Dump (Heat Pump / Elec)</span>
+                <input type="checkbox" id="cfgSolarPvEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Export Watts MQTT Topic<input type="text" id="cfgSolarPvTopic" placeholder="solar/grid/export_w" /></label>
+                <label>Min Export (W)<input type="number" min="400" max="10000" step="100" id="cfgSolarPvMinW" /></label>
+              </div>
+            </div>
+
+            <div class="pair-box">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Home Assistant Bridge (0s Window Contacts &amp; Presence)</span>
+                <input type="checkbox" id="cfgHaEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>HA URL (blank in Add-on)<input type="url" id="cfgHaUrl" placeholder="http://homeassistant.local:8123" /></label>
+                <label>Long-Lived Token
+                  <div class="secret-row">
+                    <input type="password" id="cfgHaToken" placeholder="Auto in HA Add-on" autocomplete="new-password" />
+                    <button type="button" class="btn-clear-secret hidden" id="btnClearHaToken" title="Clear HA token">Clear</button>
+                  </div>
+                </label>
+                <label>Window Contact Entities<input type="text" id="cfgHaWindows" placeholder="binary_sensor.living_window" /></label>
+                <label>Person / BLE Entities<input type="text" id="cfgHaPersons" placeholder="person.rayan" /></label>
+              </div>
+            </div>
           </div>
         </details>
 

@@ -1372,7 +1372,32 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
+    // Preserve or explicitly clear v3.0.0 bridge secrets when redacted UI echoes empty string
+    let bridgesChanged = false;
+    if (cleanPatch.bridges && typeof cleanPatch.bridges === "object") {
+      bridgesChanged = true;
+      const prevB = this.config.bridges || {};
+      const preserveBridgeSecret = (sectionName, field, clearFlag) => {
+        const sec = cleanPatch.bridges[sectionName];
+        if (!sec || typeof sec !== "object") return;
+        const clr = Boolean(sec[clearFlag]);
+        delete sec[clearFlag];
+        if (clr) {
+          sec[field] = "";
+        } else if (field in sec && (sec[field] === "" || sec[field] == null)) {
+          sec[field] = prevB[sectionName]?.[field] || "";
+        }
+      };
+      preserveBridgeSecret("mqtt", "password", "clearPassword");
+      preserveBridgeSecret("boilerBus", "apiToken", "clearApiToken");
+      preserveBridgeSecret("octopus", "apiKey", "clearApiKey");
+      preserveBridgeSecret("ha", "token", "clearToken");
+    }
+
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
+    if (bridgesChanged && this.timer) {
+      this.startBridges();
+    }
     this.configRevision++;
     this._invalidateAnalyticsCache();
     this.db.logEvent("config", "Settings updated", "Configuration saved from dashboard");

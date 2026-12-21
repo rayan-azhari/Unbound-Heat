@@ -71,6 +71,10 @@ const clearSecretFlags = {
   ntfyToken: false,
   tgToken: false,
   whUrl: false,
+  mqttPassword: false,
+  boilerToken: false,
+  octopusApiKey: false,
+  haToken: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2063,6 +2067,48 @@ function populateForms() {
   $("cfgEvtArrival").checked = nf.events?.arrival !== false;
   $("cfgEvtMaint").checked = nf.events?.maintenance !== false;
 
+  // v3.0.0 Local Hardware & Ecosystem Bridges
+  const br = editConfig.bridges || {};
+  if ($("cfgMqttEnabled")) {
+    $("cfgMqttEnabled").checked = Boolean(br.mqtt?.enabled);
+    $("cfgMqttHost").value = br.mqtt?.host || "127.0.0.1";
+    $("cfgMqttPort").value = br.mqtt?.port ?? 1883;
+    $("cfgMqttUser").value = br.mqtt?.username || "";
+    $("cfgMqttPass").value = "";
+    $("cfgMqttPass").placeholder = br.mqtt?.hasPassword ? "Saved locally (leave blank to keep)" : "optional";
+    toggleClearButton("btnClearMqttPass", Boolean(br.mqtt?.hasPassword));
+
+    $("cfgBoilerBusEnabled").checked = Boolean(br.boilerBus?.enabled);
+    $("cfgBoilerBusProto").value = br.boilerBus?.protocol || "ems_esp";
+    $("cfgBoilerBusTransport").value = br.boilerBus?.transport || "http";
+    $("cfgBoilerBusUrl").value = br.boilerBus?.baseUrl || "";
+    $("cfgBoilerBusToken").value = "";
+    $("cfgBoilerBusToken").placeholder = br.boilerBus?.hasApiToken ? "Saved locally (leave blank to keep)" : "optional";
+    toggleClearButton("btnClearBoilerToken", Boolean(br.boilerBus?.hasApiToken));
+    $("cfgBoilerAutoMod").checked = Boolean(br.boilerBus?.autoModulateFlow);
+
+    $("cfgGlowCadEnabled").checked = Boolean(br.glowCad?.enabled);
+    $("cfgGlowCadPrefix").value = br.glowCad?.topicPrefix || "glow/CAD/SENSOR";
+
+    $("cfgOctopusEnabled").checked = Boolean(br.octopus?.enabled);
+    $("cfgOctopusAcct").value = br.octopus?.accountNumber || "";
+    $("cfgOctopusKey").value = "";
+    $("cfgOctopusKey").placeholder = br.octopus?.hasApiKey ? "Saved locally (leave blank to keep)" : "sk_live_...";
+    toggleClearButton("btnClearOctopusKey", Boolean(br.octopus?.hasApiKey));
+
+    $("cfgSolarPvEnabled").checked = Boolean(br.solarPv?.enabled);
+    $("cfgSolarPvTopic").value = br.solarPv?.exportTopic || "";
+    $("cfgSolarPvMinW").value = br.solarPv?.minExportWatts ?? 1200;
+
+    $("cfgHaEnabled").checked = Boolean(br.ha?.enabled);
+    $("cfgHaUrl").value = br.ha?.baseUrl || "";
+    $("cfgHaToken").value = "";
+    $("cfgHaToken").placeholder = br.ha?.hasToken ? "Saved locally (leave blank to keep)" : "Auto in HA Add-on";
+    toggleClearButton("btnClearHaToken", Boolean(br.ha?.hasToken));
+    $("cfgHaWindows").value = (br.ha?.windowContactEntities || []).join(", ");
+    $("cfgHaPersons").value = (br.ha?.personEntities || []).join(", ");
+  }
+
   renderScheduleEditor();
   renderPhonesEditor();
 }
@@ -2085,6 +2131,10 @@ bindClearSecretButton("btnClearSmPassword", "cfgSmPassword", "smPassword", "Brig
 bindClearSecretButton("btnClearNtfyToken", "cfgNtfyToken", "ntfyToken", "ntfy token");
 bindClearSecretButton("btnClearTgToken", "cfgTgToken", "tgToken", "Telegram token");
 bindClearSecretButton("btnClearWhUrl", "cfgWhUrl", "whUrl", "Webhook URL");
+bindClearSecretButton("btnClearMqttPass", "cfgMqttPass", "mqttPassword", "MQTT password");
+bindClearSecretButton("btnClearBoilerToken", "cfgBoilerBusToken", "boilerToken", "Boiler API token");
+bindClearSecretButton("btnClearOctopusKey", "cfgOctopusKey", "octopusApiKey", "Octopus API key");
+bindClearSecretButton("btnClearHaToken", "cfgHaToken", "haToken", "Home Assistant token");
 
 function renderScheduleEditor() {
   const blocks = editConfig.schedules[activeSchedKey] || [];
@@ -2453,6 +2503,55 @@ function collectSettingsIntoEditConfig() {
 
   editConfig.smartMeter = collectSmartMeterPatch();
   editConfig.notifications = collectNotificationsPatch();
+  if ($("cfgMqttEnabled")) {
+    const parseCsv = (id) => String($(id)?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const mqttPw = $("cfgMqttPass")?.value || "";
+    const boilerTok = $("cfgBoilerBusToken")?.value || "";
+    const octKey = $("cfgOctopusKey")?.value.trim() || "";
+    const haTok = $("cfgHaToken")?.value.trim() || "";
+    editConfig.bridges = {
+      mqtt: {
+        enabled: Boolean($("cfgMqttEnabled").checked),
+        host: $("cfgMqttHost").value.trim() || "127.0.0.1",
+        port: numOr("cfgMqttPort", 1883),
+        username: $("cfgMqttUser").value.trim(),
+        ...(mqttPw ? { password: mqttPw } : {}),
+        ...(clearSecretFlags.mqttPassword ? { clearPassword: true } : {}),
+      },
+      boilerBus: {
+        enabled: Boolean($("cfgBoilerBusEnabled").checked),
+        protocol: $("cfgBoilerBusProto").value || "ems_esp",
+        transport: $("cfgBoilerBusTransport").value || "http",
+        baseUrl: $("cfgBoilerBusUrl").value.trim(),
+        autoModulateFlow: Boolean($("cfgBoilerAutoMod").checked),
+        ...(boilerTok ? { apiToken: boilerTok } : {}),
+        ...(clearSecretFlags.boilerToken ? { clearApiToken: true } : {}),
+      },
+      glowCad: {
+        enabled: Boolean($("cfgGlowCadEnabled").checked),
+        topicPrefix: $("cfgGlowCadPrefix").value.trim() || "glow/CAD/SENSOR",
+      },
+      octopus: {
+        enabled: Boolean($("cfgOctopusEnabled").checked),
+        accountNumber: $("cfgOctopusAcct").value.trim(),
+        ...(octKey ? { apiKey: octKey } : {}),
+        ...(clearSecretFlags.octopusApiKey ? { clearApiKey: true } : {}),
+      },
+      solarPv: {
+        enabled: Boolean($("cfgSolarPvEnabled").checked),
+        exportTopic: $("cfgSolarPvTopic").value.trim(),
+        minExportWatts: numOr("cfgSolarPvMinW", 1200),
+      },
+      ha: {
+        enabled: Boolean($("cfgHaEnabled").checked),
+        baseUrl: $("cfgHaUrl").value.trim(),
+        windowContactEntities: parseCsv("cfgHaWindows"),
+        personEntities: parseCsv("cfgHaPersons"),
+        ...(haTok ? { token: haTok } : {}),
+        ...(clearSecretFlags.haToken ? { clearToken: true } : {}),
+      },
+    };
+  }
 }
 
 // Never sends stale mode.activeMode / wfhToday / holidayReturnAt / tomorrowSchedule — ONLY manualHoldMinutes!
@@ -2472,6 +2571,7 @@ async function persistAllSettings({ silent = false, includeScheduleIfDirty = tru
     energy: editConfig.energy,
     smartMeter: editConfig.smartMeter,
     notifications: editConfig.notifications,
+    ...(editConfig.bridges ? { bridges: editConfig.bridges } : {}),
   };
   if (includeScheduleIfDirty && dirtySections.has("schedule")) {
     collectScheduleIntoEditConfig();
@@ -2917,6 +3017,11 @@ const HELP_TOPICS = {
     body: "Replays up to 30 days of your actual indoor/outdoor temperature history and learned home heat loss (HTC) under different schedule offsets, boiler flow temperatures, and away setbacks — showing the realistic monthly £ impact before you touch a single setting.",
     tip: "Try lowering Boiler Flow Temp to 50–55°C alongside a -0.5°C schedule trim to see the combined condensing + fabric-loss savings.",
   },
+  localBridges: {
+    title: "Local Hardware & Ecosystem Bridges",
+    body: "Optional zero-dependency bridges for local MQTT 3.1.1 brokers, EMS-ESP (Worcester Bosch) or OpenTherm direct boiler flow modulation, Hildebrand Glow CAD 10-second live smart-meter MQTT, Octopus Account GraphQL tariff sync, Solar PV excess export thermal-mass dumping, and Home Assistant 0-second binary window contact sensors.",
+    tip: "All bridge hosts are restricted to RFC 1918 private LAN / loopback addresses by default, secrets are redacted from the UI after saving, and boiler bus modulation automatically reverts to local relay / built-in curve if telemetry disconnects.",
+  },
 };
 
 function openHelpModal(topicKey) {
@@ -3158,10 +3263,15 @@ function renderV3Panels(s) {
       $("empcPresetHint").textContent = EMPC_PRESET_HINTS[presetKey] || EMPC_PRESET_HINTS.balanced;
     }
     const cwPct = Math.round(Number(empc.carbonWeight ?? 0.15) * 100);
+    const isGasBoiler = (s.config?.energy?.heatingSource || "gas_boiler") === "gas_boiler";
     if ($("empcCarbonSlider") && document.activeElement !== $("empcCarbonSlider")) {
       $("empcCarbonSlider").value = String(cwPct);
     }
-    if ($("empcCarbonVal")) $("empcCarbonVal").textContent = `${cwPct}%`;
+    if ($("empcCarbonSlider")) $("empcCarbonSlider").disabled = isGasBoiler;
+    if ($("empcCarbonRow")) $("empcCarbonRow").style.opacity = isGasBoiler ? "0.55" : "1";
+    if ($("empcCarbonVal")) {
+      $("empcCarbonVal").textContent = isGasBoiler ? "Gas — N/A" : `${cwPct}%`;
+    }
     if ($("btnEmpcPromote")) {
       $("btnEmpcPromote").textContent = strat === "empc_active" ? "Revert to Rules" : "Promote Active eMPC";
     }
@@ -3212,6 +3322,21 @@ function renderV3Panels(s) {
       $("fddHealthBadge").textContent = fdd.healthy ? "Healthy" : `${fdd.incidentCount} Notice${fdd.incidentCount === 1 ? "" : "s"}`;
       $("fddHealthBadge").className = `pill ${fdd.healthy ? "pill-home" : "pill-warn"}`;
     }
+  }
+
+  // 6. Local Bridges live status strip in Settings
+  if (s.bridges && $("bridgesSettingsStatus")) {
+    const active = [];
+    if (s.bridges.mqtt?.connected) active.push("MQTT connected");
+    else if (s.config?.bridges?.mqtt?.enabled) active.push("MQTT connecting");
+    if (s.bridges.boilerBus?.enabled) {
+      active.push(s.bridges.boilerBus.healthy ? `Boiler Bus (${s.bridges.boilerBus.latest?.flowTempC ?? "--"}°C)` : "Boiler Bus fail-safe");
+    }
+    if (s.bridges.localMeter?.glowCadEnabled) active.push("Glow CAD");
+    if (s.bridges.localMeter?.solarPvEnabled) active.push(`Solar PV (${s.bridges.localMeter.latestExportWatts || 0}W)`);
+    if (s.bridges.ha?.enabled) active.push(s.bridges.ha.connected ? "Home Assistant live" : "HA connecting");
+    $("bridgesSettingsStatus").textContent = active.length > 0 ? active.join(" · ") : "No optional bridges enabled.";
+    if ($("bridgesSummaryBadge")) $("bridgesSummaryBadge").textContent = active.length > 0 ? `${active.length} active` : "Optional";
   }
 
   // Redraw predictive canvas if Insights tab is visible
