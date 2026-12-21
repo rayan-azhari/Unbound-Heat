@@ -1,5 +1,5 @@
 /**
- * Unbound Heat: Default Configuration
+ * Unbound Heat: Default Configuration & Strict Schema Validation
  *
  * Privacy-safe defaults committed to source control.
  * Your live personal settings (exact postcode, phone IPs/MACs, custom schedules,
@@ -124,6 +124,31 @@ export const BOILER_PRESETS = {
   },
 };
 
+export const CURRENT_PHYSICS_MODEL_VERSION = 2;
+
+export const DEFAULT_LEARNED_PHYSICS = {
+  physicsModelVersion: CURRENT_PHYSICS_MODEL_VERSION,
+  rampMultiplier: null,                  // Learned cold-start water-loop multiplier (prior 1.42, [1.05, 1.85])
+  tpiBandwidthC: null,                   // Learned TPI proportional band (°C, prior 1.15, [0.60, 1.85])
+  nonHeatingWeekdayKwhPerDay: null,      // Learned weekday DHW + Gas Hob/Oven baseline (kWh/day)
+  nonHeatingWeekendKwhPerDay: null,      // Learned weekend DHW + Gas Hob/Oven baseline (kWh/day)
+  nonHeatingKwhPerDay: null,             // Combined fallback non-heating baseline (kWh/day)
+  standbyTrickleKwhPerDay: null,         // Learned overnight combi keep-warm / pilot trickle (kWh/day)
+  windSensitivity: null,                 // Learned wind-infiltration sensitivity from 2-node cooldown MAP regression
+  residualGain: 1.0,                     // Bounded closed-loop residual correction gain [0.85, 1.15]
+  accuracyPct: null,                     // Out-of-sample (prequential) space-heating accuracy (0-100%)
+  outOfSampleAccuracyPct: null,          // Explicit out-of-sample accuracy mirror for v3.0 contract
+  maeKwhPerSlot: null,                   // True 30-min slot Mean Absolute Error (kWh/30m)
+  maeKwhPerHour: null,                   // 1-hour aggregated Mean Absolute Error (kWh/1h)
+  biasPct: null,                         // Signed out-of-sample space-heating bias (%)
+  evaluatedSlots: 0,                     // Clean 30-min slots evaluated in last calibration pass
+  calibrationCount: 0,                   // Distinct new-data calibration batches applied
+  confidence: "prior",                   // "prior" | "learning" | "calibrating" | "calibrated"
+  lastCalibratedAt: null,                // Epoch ms of last update
+  calibrationWatermarkTs: null,          // Latest gas meter timestamp already assimilated (prevents static re-batch drift)
+  lastCooldownCalibratedAt: null,        // Epoch ms of last Stage 1 cooldown-only update
+};
+
 export const DEFAULT_CONFIG = {
   location: {
     city: "London",
@@ -134,6 +159,7 @@ export const DEFAULT_CONFIG = {
   },
   flatProfile: {
     roomName: "Living Room",
+    homeType: "flat",             // "flat" | "house" | "bungalow" | "studio"
     floor: 1,
     isTopFloor: false,
     floorAreaM2: 60,
@@ -143,10 +169,10 @@ export const DEFAULT_CONFIG = {
     // Base physics priors at 60°C reference flow (auto-scaled by boilerFlowTempC & refined from SQLite)
     heatUpRateCPerHour: 1.8,      // °C/hr baseline for 60m² at 60°C flow & ΔT=13°C
     coolDownRateCPerHour: 0.48,   // °C/hr passive cooling at ΔT=13°C
-    windLossSensitivity: 0.14,    // Heuristic wind-infiltration sensitivity per 10 km/h of windward speed
-    westSolarGainEnabled: true,   // Trim heating slightly ahead of strong afternoon West sun
-    westSolarThresholdWm2: 260,   // Direct solar radiation threshold (W/m²) for afternoon solar gain
-    westSolarTrimC: 0.5,          // Max °C trim when strong afternoon sun hits West facade
+    windLossSensitivity: 0.14,    // Wind-infiltration sensitivity per 10 km/h of windward speed
+    westSolarGainEnabled: true,   // Trim heating slightly ahead of strong direct facade sun
+    westSolarThresholdWm2: 260,   // Vertical facade irradiance threshold (W/m²) for solar gain
+    westSolarTrimC: 0.5,          // Max °C trim when strong sun hits exposed facade
     weatherCompEnabled: true,     // Enable adaptive pre-heat & weather compensation
     maxPreheatMinutes: 90,        // Cap adaptive pre-heating lead time
     optimalStopEnabled: true,     // Coast slightly early ahead of downward setbacks
@@ -169,7 +195,7 @@ export const DEFAULT_CONFIG = {
     wfhDate: null,                // YYYY-MM-DD local date for automatic midnight reset
     tomorrowSchedule: null,       // Optional one-day override for tomorrow: null | "weekday" | "weekend" | "wfh"
     tomorrowDate: null,           // YYYY-MM-DD local date when tomorrowSchedule applies
-    manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or tado app
+    manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or vendor app
     holidayReturnAt: null,        // Optional ISO datetime for automatic Holiday return pre-heating
   },
   schedules: {
@@ -195,6 +221,10 @@ export const DEFAULT_CONFIG = {
     enabled: true,
     awayGraceMinutes: 15,         // Wait 15m after last phone disappears before switching to Away
     pollIntervalSeconds: 45,
+    sleepLockEnabled: true,       // Protect against 3 AM iOS/Android Wi-Fi deep-sleep false Away
+    sleepLockStart: "23:00",
+    sleepLockEnd: "07:00",
+    strictMacBinding: false,      // Keep false so iOS 18 rotating Private Wi-Fi MACs can still match mDNS
     // Configure your household phones via Settings -> Scan Wi-Fi Devices
     devices: [
       {
@@ -216,14 +246,14 @@ export const DEFAULT_CONFIG = {
     ],
     // Optional override: null | "home" | "away"
     forceState: null,
-    arrivalWebhookSecret: "",     // Optional secret for POST /api/presence/arriving (iOS Shortcuts / Tasker)
+    arrivalWebhookSecret: "",     // Optional secret for POST /api/presence/arriving (X-Webhook-Secret header)
     arrivalHoldMinutes: 45,       // Pre-arrival warm-up window before falling back to Away
   },
   openWindow: {
     enabled: true,
     dropThresholdC: 0.6,          // Pure-temp trigger if temp drops >= 0.6°C within windowMinutes
     humidityDropTempC: 0.35,      // Sensor-fusion trigger: temp drop >= 0.35°C...
-    humidityShiftPct: 2.5,        // ...paired with simultaneous |ΔRH| >= 2.5% within windowMinutes
+    humidityShiftPct: 2.5,        // ...paired with dew-point / humidity drop within windowMinutes
     windowMinutes: 6,             // Lookback window in minutes
     pauseMinutes: 20,             // Pause heating for 20 min (or until temp starts rising)
     minResumeRiseC: 0.15,         // Early resume if temp climbs back by >= 0.15°C after 5 min
@@ -235,13 +265,16 @@ export const DEFAULT_CONFIG = {
     offlineAlertMinutes: 15,      // Alert if thermostat stays unavailable on Thread >= 15m
   },
   energy: {
+    heatingSource: "gas_boiler",  // "gas_boiler" | "heat_pump" | "electric_direct"
     tariffMode: "fixed",          // "fixed" | "octopus" | "octopus_agile" | "octopus_cosy" | "tou_static"
-    unitRatePence: 6.24,          // UK gas unit rate (p/kWh)
-    standingChargePence: 31.6,    // Daily gas standing charge (p/day)
+    unitRatePence: 6.24,          // Primary heating fuel unit rate (p/kWh)
+    standingChargePence: 31.6,    // Daily gas/fuel standing charge (p/day)
     boilerOutputKw: 5.5,          // Active warm-up modulated gas input (kW, auto-calibrated from DCC meter)
     currencySymbol: "£",
     octopusRegion: "C",           // UK GSP region (C = London)
     octopusProduct: "SILVER-24-12-31",
+    octopusAgileProduct: "",      // Optional override (blank = auto-discover / latest Agile)
+    octopusCosyProduct: "",       // Optional override (blank = auto-discover / latest Cosy)
     boiler: {
       preset: "worcester_greenstar_4000_25", // Key in BOILER_PRESETS or "custom"
       controlType: "relay_tpi",              // "relay_tpi" (230V Switched Live TPI) | "modulating" (OpenTherm / EMS)
@@ -253,22 +286,7 @@ export const DEFAULT_CONFIG = {
       dhwBaselineKwhPerDay: 3.2,             // Typical daily combi hot-water gas baseline (kWh/day)
       calibratedHtcWPerK: null,              // Auto-calibrated empirical flat Heat Transfer Coefficient (W/K)
     },
-    learned: {
-      rampMultiplier: null,                  // Learned cold-start water-loop multiplier (prior 1.42, [1.05, 1.85])
-      tpiBandwidthC: null,                   // Learned TPI proportional band (°C, prior 1.15, [0.60, 1.85])
-      nonHeatingWeekdayKwhPerDay: null,      // Learned weekday DHW + Gas Hob/Oven baseline (kWh/day)
-      nonHeatingWeekendKwhPerDay: null,      // Learned weekend DHW + Gas Hob/Oven baseline (kWh/day)
-      nonHeatingKwhPerDay: null,             // Combined fallback non-heating baseline (kWh/day)
-      windSensitivity: null,                 // Learned wind-infiltration sensitivity from 2-node cooldown MAP regression
-      residualGain: 1.0,                     // Bounded closed-loop residual correction gain [0.85, 1.15]
-      accuracyPct: null,                     // Rolling space-heating slot accuracy (0-100%)
-      maeKwhPerSlot: null,                   // Mean Absolute Error per 30-min clean slot (kWh)
-      biasPct: null,                         // Signed space-heating bias (%)
-      evaluatedSlots: 0,                     // Clean 30-min slots evaluated in last calibration pass
-      calibrationCount: 0,                   // Total adaptive calibration updates applied
-      confidence: "prior",                   // "prior" | "learning" | "calibrating" | "calibrated"
-      lastCalibratedAt: null,                // Epoch ms of last recursive update
-    },
+    learned: { ...DEFAULT_LEARNED_PHYSICS },
     tou: {
       enabled: false,             // 3-band Time-of-Use electricity tariff (e.g. EDF Freephase / Economy 7)
       name: "3-Band Time-of-Use",
@@ -289,6 +307,13 @@ export const DEFAULT_CONFIG = {
     password: "",                 // Bright account password (stored locally in SQLite, redacted in API status)
     gasResourceId: "",            // Auto-discovered from /virtualentity (gas.consumption)
     elecResourceId: "",           // Auto-discovered from /virtualentity (electricity.consumption)
+    gasUnitMultiplier: 1.0,       // Automatic baseUnit -> kWh conversion multiplier
+    elecUnitMultiplier: 1.0,
+    gasFirstPublishedTs: null,    // Per-fuel first published timestamp from Bright
+    gasLastPublishedTs: null,     // Per-fuel last published timestamp from Bright
+    elecFirstPublishedTs: null,
+    elecLastPublishedTs: null,
+    resourcesDiscoveredAt: null,  // Avoids re-fetching /virtualentity forever on single-fuel homes
     autoCalibrateBoilerKw: true,  // Auto-calibrate boilerOutputKw from metered gas vs firing time
     pollIntervalMinutes: 30,
   },
@@ -299,6 +324,7 @@ export const DEFAULT_CONFIG = {
     webhook: { enabled: false, url: "" },
     events: {
       boilerFault: true,
+      frostGuard: true,
       openWindow: true,
       awayHome: false,
       condensationRisk: true,
@@ -315,6 +341,16 @@ export const DEFAULT_CONFIG = {
     nightEnd: "07:00",
     daySensorIds: [],
     nightSensorIds: [],
+  },
+  multiRoom: {
+    // "independent" (tado° X receiver binds TRVs natively) | "aggregated" (coordinate primary relay from TRV demand)
+    masterBoilerRelayMode: "independent",
+  },
+  control: {
+    // v3.0 strategy seam: "priority_rules" | "empc_shadow" | "empc_active"
+    strategy: "priority_rules",
+    minOnMinutes: 6,
+    minOffMinutes: 5,
   },
   gridOpt: {
     enabled: false,               // Optional thermal-mass shifting for heat pumps / Agile / low-carbon grid
@@ -347,14 +383,19 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const OBJECT_SECTIONS = new Set([
   "location", "flatProfile", "temperatures", "mode", "schedules",
   "presence", "openWindow", "watchdog", "energy", "smartMeter",
-  "notifications", "sensorControl", "gridOpt", "maintenance", "matter", "rooms",
+  "notifications", "sensorControl", "multiRoom", "control",
+  "gridOpt", "maintenance", "matter", "rooms",
 ]);
+
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
 }
 
-function cloneClean(val) {
+export function cloneClean(val) {
   if (Array.isArray(val)) return val.map((item) => cloneClean(item));
   if (!isPlainObject(val)) return val;
   const out = {};
@@ -363,6 +404,20 @@ function cloneClean(val) {
     out[k] = cloneClean(v);
   }
   return out;
+}
+
+export function isValidTimeZone(tz) {
+  if (typeof tz !== "string" || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: tz.trim() }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isHhMm(v) {
+  return HHMM_RE.test(String(v || "").trim());
 }
 
 function isRfc1918Ipv4(ip) {
@@ -378,9 +433,18 @@ function isRfc1918Ipv4(ip) {
 }
 
 function clampFinite(v, min, max, label) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") {
+    throw new Error(`Invalid config: ${label} must be a finite number`);
+  }
   const n = Number(v);
   if (!Number.isFinite(n)) throw new Error(`Invalid config: ${label} must be a finite number`);
   return Math.max(min, Math.min(max, n));
+}
+
+function validateHhMm(v, label) {
+  const s = String(v || "").trim();
+  if (!HHMM_RE.test(s)) throw new Error(`Invalid config: ${label} must be HH:MM`);
+  return s;
 }
 
 export function deepMerge(base, patch) {
@@ -414,8 +478,11 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
   }
 
   // Prevent hijacking matter.wsUrl via HTTP config updates or restored backups
-  if (isPlainObject(clean.matter) && !allowWsUrl) {
-    delete clean.matter.wsUrl;
+  if (isPlainObject(clean.matter)) {
+    if (!allowWsUrl) delete clean.matter.wsUrl;
+    if ("nodeId" in clean.matter) {
+      clean.matter.nodeId = Math.round(clampFinite(clean.matter.nodeId, 1, 65535, "matter.nodeId"));
+    }
   }
 
   // Remove helper redaction flags if echoed back from the UI
@@ -431,99 +498,266 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if (isPlainObject(clean.notifications.webhook)) delete clean.notifications.webhook.hasUrl;
   }
 
-  if (isPlainObject(clean.presence) && "devices" in clean.presence) {
-    if (!Array.isArray(clean.presence.devices)) {
-      throw new Error("Invalid config: presence.devices must be an array");
+  if (isPlainObject(clean.location)) {
+    const loc = clean.location;
+    if ("city" in loc) loc.city = String(loc.city || "").trim().slice(0, 80);
+    if ("postcode" in loc) loc.postcode = String(loc.postcode || "").trim().slice(0, 24);
+    if ("latitude" in loc) loc.latitude = clampFinite(loc.latitude, -90, 90, "location.latitude");
+    if ("longitude" in loc) loc.longitude = clampFinite(loc.longitude, -180, 180, "location.longitude");
+    if ("timezone" in loc) {
+      const tz = String(loc.timezone || "").trim();
+      if (!isValidTimeZone(tz)) {
+        throw new Error(`Invalid config: location.timezone "${tz}" is not a valid IANA timezone`);
+      }
+      loc.timezone = tz;
     }
-    clean.presence.devices = clean.presence.devices.map((d, idx) => {
-      if (!isPlainObject(d)) {
-        throw new Error(`Invalid config: presence.devices[${idx}] must be an object`);
-      }
-      const ip = String(d.ip || "").trim();
-      if (ip && !isRfc1918Ipv4(ip)) {
-        throw new Error(`Invalid config: presence.devices[${idx}].ip must be a private LAN IPv4 address`);
-      }
-      return {
-        ...d,
-        id: String(d.id || `phone-${idx + 1}`).slice(0, 48),
-        name: String(d.name || `Phone ${idx + 1}`).slice(0, 64),
-        ip,
-        mac: String(d.mac || "").trim().toLowerCase().slice(0, 24),
-        mdnsMatch: String(d.mdnsMatch || "").trim().slice(0, 64),
-        enabled: Boolean(d.enabled !== false),
-      };
-    });
   }
+
+  if (isPlainObject(clean.presence)) {
+    const p = clean.presence;
+    if ("enabled" in p) p.enabled = Boolean(p.enabled);
+    if ("awayGraceMinutes" in p) {
+      p.awayGraceMinutes = Math.round(clampFinite(p.awayGraceMinutes, 1, 180, "presence.awayGraceMinutes"));
+    }
+    if ("pollIntervalSeconds" in p) {
+      p.pollIntervalSeconds = Math.round(clampFinite(p.pollIntervalSeconds, 10, 300, "presence.pollIntervalSeconds"));
+    }
+    if ("arrivalHoldMinutes" in p) {
+      p.arrivalHoldMinutes = Math.round(clampFinite(p.arrivalHoldMinutes, 5, 240, "presence.arrivalHoldMinutes"));
+    }
+    if ("forceState" in p) {
+      if (p.forceState !== null && !["home", "away"].includes(p.forceState)) {
+        throw new Error("Invalid config: presence.forceState must be null, home, or away");
+      }
+    }
+    if ("arrivalWebhookSecret" in p) {
+      p.arrivalWebhookSecret = String(p.arrivalWebhookSecret || "").trim().slice(0, 128);
+    }
+    if ("sleepLockEnabled" in p) p.sleepLockEnabled = Boolean(p.sleepLockEnabled);
+    if ("sleepLockStart" in p) p.sleepLockStart = validateHhMm(p.sleepLockStart, "presence.sleepLockStart");
+    if ("sleepLockEnd" in p) p.sleepLockEnd = validateHhMm(p.sleepLockEnd, "presence.sleepLockEnd");
+    if ("strictMacBinding" in p) p.strictMacBinding = Boolean(p.strictMacBinding);
+    if ("devices" in p) {
+      if (!Array.isArray(p.devices)) {
+        throw new Error("Invalid config: presence.devices must be an array");
+      }
+      p.devices = p.devices.slice(0, 32).map((d, idx) => {
+        if (!isPlainObject(d)) {
+          throw new Error(`Invalid config: presence.devices[${idx}] must be an object`);
+        }
+        const ip = String(d.ip || "").trim();
+        if (ip && !isRfc1918Ipv4(ip)) {
+          throw new Error(`Invalid config: presence.devices[${idx}].ip must be a private LAN IPv4 address`);
+        }
+        const mac = String(d.mac || "").trim().toLowerCase().slice(0, 24);
+        if (mac && !MAC_RE.test(mac)) {
+          throw new Error(`Invalid config: presence.devices[${idx}].mac must be XX:XX:XX:XX:XX:XX`);
+        }
+        return {
+          ...d,
+          id: String(d.id || `phone-${idx + 1}`).slice(0, 48),
+          name: String(d.name || `Phone ${idx + 1}`).slice(0, 64),
+          ip,
+          mac,
+          mdnsMatch: String(d.mdnsMatch || "").trim().slice(0, 64),
+          enabled: Boolean(d.enabled !== false),
+        };
+      });
+    }
+  }
+
+  // Compute effective frost floor first so temperatures and schedules honor it consistently
+  const baseFrost = Math.max(5, Math.min(12, Number(currentConfig?.temperatures?.frostMinC ?? 8) || 8));
+  let effectiveFrostMinC = baseFrost;
 
   if (isPlainObject(clean.temperatures)) {
     const t = clean.temperatures;
-    const baseFrost = currentConfig?.temperatures?.frostMinC ?? 8;
-    const frostMinC = "frostMinC" in t
+    effectiveFrostMinC = "frostMinC" in t
       ? clampFinite(t.frostMinC, 5, 12, "temperatures.frostMinC")
-      : Math.max(5, Math.min(12, Number(baseFrost) || 8));
-    t.frostMinC = frostMinC;
+      : baseFrost;
+    t.frostMinC = effectiveFrostMinC;
     for (const k of ["awayC", "holidayC", "ecoC", "dayC", "nightC"]) {
       if (k in t) {
-        t[k] = clampFinite(t[k], frostMinC, 28, `temperatures.${k}`);
+        t[k] = clampFinite(t[k], effectiveFrostMinC, 28, `temperatures.${k}`);
+      } else if ("frostMinC" in t && currentConfig?.temperatures?.[k] != null) {
+        const curVal = Number(currentConfig.temperatures[k]);
+        if (Number.isFinite(curVal) && curVal < effectiveFrostMinC) {
+          t[k] = effectiveFrostMinC;
+        }
       }
     }
   }
 
   if (isPlainObject(clean.mode)) {
-    if ("manualHoldMinutes" in clean.mode) {
-      clean.mode.manualHoldMinutes = Math.round(clampFinite(clean.mode.manualHoldMinutes, 5, 1440, "mode.manualHoldMinutes"));
+    const m = clean.mode;
+    if ("activeMode" in m) {
+      if (!["auto", "eco", "holiday", "off"].includes(m.activeMode)) {
+        throw new Error("Invalid config: mode.activeMode must be auto, eco, holiday, or off");
+      }
     }
-    if ("tomorrowSchedule" in clean.mode) {
-      const ts = clean.mode.tomorrowSchedule;
+    if ("wfhToday" in m) m.wfhToday = Boolean(m.wfhToday);
+    if ("wfhDate" in m) {
+      if (m.wfhDate !== null && !DATE_RE.test(String(m.wfhDate))) {
+        throw new Error("Invalid config: mode.wfhDate must be null or YYYY-MM-DD");
+      }
+    }
+    if (m.wfhToday === true && !m.wfhDate && !currentConfig?.mode?.wfhDate) {
+      m.wfhDate = new Date().toISOString().slice(0, 10);
+    }
+    if ("manualHoldMinutes" in m) {
+      m.manualHoldMinutes = Math.round(clampFinite(m.manualHoldMinutes, 5, 1440, "mode.manualHoldMinutes"));
+    }
+    if ("tomorrowSchedule" in m) {
+      const ts = m.tomorrowSchedule;
       if (ts !== null && !["weekday", "weekend", "wfh"].includes(ts)) {
         throw new Error("Invalid config: mode.tomorrowSchedule must be null, weekday, weekend, or wfh");
       }
     }
-    if ("tomorrowDate" in clean.mode) {
-      const td = clean.mode.tomorrowDate;
-      if (td !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(td))) {
+    if ("tomorrowDate" in m) {
+      const td = m.tomorrowDate;
+      if (td !== null && !DATE_RE.test(String(td))) {
         throw new Error("Invalid config: mode.tomorrowDate must be null or YYYY-MM-DD");
+      }
+    }
+    if ("holidayReturnAt" in m) {
+      if (m.holidayReturnAt !== null && m.holidayReturnAt !== "") {
+        const s = String(m.holidayReturnAt).trim();
+        if (!Number.isFinite(Date.parse(s))) {
+          throw new Error("Invalid config: mode.holidayReturnAt must be null or a valid ISO datetime");
+        }
+        m.holidayReturnAt = s;
+      } else {
+        m.holidayReturnAt = null;
       }
     }
   }
 
   if (isPlainObject(clean.flatProfile)) {
-    if ("boilerFlowTempC" in clean.flatProfile) {
-      clean.flatProfile.boilerFlowTempC = clampFinite(clean.flatProfile.boilerFlowTempC, 30, 80, "flatProfile.boilerFlowTempC");
+    const fp = clean.flatProfile;
+    if ("boilerFlowTempC" in fp) {
+      fp.boilerFlowTempC = clampFinite(fp.boilerFlowTempC, 30, 80, "flatProfile.boilerFlowTempC");
     }
-    if ("floor" in clean.flatProfile) {
-      clean.flatProfile.floor = Math.round(clampFinite(clean.flatProfile.floor, 0, 80, "flatProfile.floor"));
+    if ("floor" in fp) {
+      fp.floor = Math.round(clampFinite(fp.floor, 0, 80, "flatProfile.floor"));
     }
-    if ("floorAreaM2" in clean.flatProfile) {
-      clean.flatProfile.floorAreaM2 = clampFinite(clean.flatProfile.floorAreaM2, 15, 500, "flatProfile.floorAreaM2");
+    if ("isTopFloor" in fp) fp.isTopFloor = Boolean(fp.isTopFloor);
+    if ("floorAreaM2" in fp) {
+      fp.floorAreaM2 = clampFinite(fp.floorAreaM2, 15, 500, "flatProfile.floorAreaM2");
     }
-    if ("wallConstruction" in clean.flatProfile) {
-      const wc = String(clean.flatProfile.wallConstruction || "insulated").trim();
+    if ("homeType" in fp) {
+      const ht = String(fp.homeType || "flat").trim();
+      if (!["flat", "house", "bungalow", "studio"].includes(ht)) {
+        throw new Error("Invalid config: flatProfile.homeType must be flat, house, bungalow, or studio");
+      }
+      fp.homeType = ht;
+    }
+    if ("wallConstruction" in fp) {
+      const wc = String(fp.wallConstruction || "insulated").trim();
       if (!(wc in WALL_CONSTRUCTION_PRESETS)) {
         throw new Error("Invalid config: flatProfile.wallConstruction must be insulated, solid_brick, or uninsulated_concrete");
       }
-      clean.flatProfile.wallConstruction = wc;
+      fp.wallConstruction = wc;
     }
-    if ("maxPreheatMinutes" in clean.flatProfile) {
-      clean.flatProfile.maxPreheatMinutes = Math.round(clampFinite(clean.flatProfile.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));
+    if ("exposedWalls" in fp) {
+      if (!Array.isArray(fp.exposedWalls)) {
+        throw new Error("Invalid config: flatProfile.exposedWalls must be an array");
+      }
+      fp.exposedWalls = fp.exposedWalls
+        .slice(0, 8)
+        .map((w) => String(w || "").trim().slice(0, 48))
+        .filter(Boolean);
     }
-    if ("maxOptimalStopMinutes" in clean.flatProfile) {
-      clean.flatProfile.maxOptimalStopMinutes = Math.round(clampFinite(clean.flatProfile.maxOptimalStopMinutes, 5, 90, "flatProfile.maxOptimalStopMinutes"));
+    if ("heatUpRateCPerHour" in fp) {
+      fp.heatUpRateCPerHour = clampFinite(fp.heatUpRateCPerHour, 0.2, 6.0, "flatProfile.heatUpRateCPerHour");
     }
-    if ("roomName" in clean.flatProfile) {
-      clean.flatProfile.roomName = String(clean.flatProfile.roomName || "Living Room").trim().slice(0, 64);
+    if ("coolDownRateCPerHour" in fp) {
+      fp.coolDownRateCPerHour = clampFinite(fp.coolDownRateCPerHour, 0.05, 3.0, "flatProfile.coolDownRateCPerHour");
+    }
+    if ("windLossSensitivity" in fp) {
+      fp.windLossSensitivity = clampFinite(fp.windLossSensitivity, 0.01, 0.5, "flatProfile.windLossSensitivity");
+    }
+    if ("westSolarGainEnabled" in fp) fp.westSolarGainEnabled = Boolean(fp.westSolarGainEnabled);
+    if ("westSolarThresholdWm2" in fp) {
+      fp.westSolarThresholdWm2 = Math.round(clampFinite(fp.westSolarThresholdWm2, 50, 1200, "flatProfile.westSolarThresholdWm2"));
+    }
+    if ("westSolarTrimC" in fp) {
+      fp.westSolarTrimC = clampFinite(fp.westSolarTrimC, 0, 3.0, "flatProfile.westSolarTrimC");
+    }
+    if ("weatherCompEnabled" in fp) fp.weatherCompEnabled = Boolean(fp.weatherCompEnabled);
+    if ("maxPreheatMinutes" in fp) {
+      fp.maxPreheatMinutes = Math.round(clampFinite(fp.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));
+    }
+    if ("optimalStopEnabled" in fp) fp.optimalStopEnabled = Boolean(fp.optimalStopEnabled);
+    if ("maxOptimalStopMinutes" in fp) {
+      fp.maxOptimalStopMinutes = Math.round(clampFinite(fp.maxOptimalStopMinutes, 5, 90, "flatProfile.maxOptimalStopMinutes"));
+    }
+    if ("antiOvershootEnabled" in fp) fp.antiOvershootEnabled = Boolean(fp.antiOvershootEnabled);
+    if ("coastMarginC" in fp) {
+      fp.coastMarginC = clampFinite(fp.coastMarginC, 0, 1.5, "flatProfile.coastMarginC");
+    }
+    if ("roomName" in fp) {
+      fp.roomName = String(fp.roomName || "Living Room").trim().slice(0, 64);
     }
   }
 
+  if (isPlainObject(clean.openWindow)) {
+    const ow = clean.openWindow;
+    if ("enabled" in ow) ow.enabled = Boolean(ow.enabled);
+    if ("dropThresholdC" in ow) ow.dropThresholdC = clampFinite(ow.dropThresholdC, 0.2, 3.0, "openWindow.dropThresholdC");
+    if ("humidityDropTempC" in ow) ow.humidityDropTempC = clampFinite(ow.humidityDropTempC, 0.15, 2.0, "openWindow.humidityDropTempC");
+    if ("humidityShiftPct" in ow) ow.humidityShiftPct = clampFinite(ow.humidityShiftPct, 0.5, 20, "openWindow.humidityShiftPct");
+    if ("windowMinutes" in ow) ow.windowMinutes = Math.round(clampFinite(ow.windowMinutes, 2, 30, "openWindow.windowMinutes"));
+    if ("pauseMinutes" in ow) ow.pauseMinutes = Math.round(clampFinite(ow.pauseMinutes, 5, 120, "openWindow.pauseMinutes"));
+    if ("minResumeRiseC" in ow) ow.minResumeRiseC = clampFinite(ow.minResumeRiseC, 0.05, 1.5, "openWindow.minResumeRiseC");
+  }
+
+  if (isPlainObject(clean.watchdog)) {
+    const wd = clean.watchdog;
+    if ("enabled" in wd) wd.enabled = Boolean(wd.enabled);
+    if ("heatingCheckMinutes" in wd) wd.heatingCheckMinutes = Math.round(clampFinite(wd.heatingCheckMinutes, 10, 240, "watchdog.heatingCheckMinutes"));
+    if ("minExpectedRiseC" in wd) wd.minExpectedRiseC = clampFinite(wd.minExpectedRiseC, 0.05, 2.0, "watchdog.minExpectedRiseC");
+    if ("offlineAlertMinutes" in wd) wd.offlineAlertMinutes = Math.round(clampFinite(wd.offlineAlertMinutes, 5, 240, "watchdog.offlineAlertMinutes"));
+  }
+
   if (isPlainObject(clean.energy)) {
-    if ("boilerOutputKw" in clean.energy) {
-      clean.energy.boilerOutputKw = clampFinite(clean.energy.boilerOutputKw, 1.5, 35, "energy.boilerOutputKw");
+    const e = clean.energy;
+    if ("heatingSource" in e) {
+      const hs = String(e.heatingSource || "gas_boiler").trim();
+      if (!["gas_boiler", "heat_pump", "electric_direct"].includes(hs)) {
+        throw new Error("Invalid config: energy.heatingSource must be gas_boiler, heat_pump, or electric_direct");
+      }
+      e.heatingSource = hs;
     }
-    if ("boiler" in clean.energy) {
-      if (!isPlainObject(clean.energy.boiler)) {
+    if ("tariffMode" in e) {
+      const tm = String(e.tariffMode || "fixed").trim();
+      if (!["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static"].includes(tm)) {
+        throw new Error("Invalid config: energy.tariffMode must be fixed, octopus, octopus_agile, octopus_cosy, or tou_static");
+      }
+      e.tariffMode = tm;
+    }
+    if ("unitRatePence" in e) e.unitRatePence = clampFinite(e.unitRatePence, 0, 200, "energy.unitRatePence");
+    if ("standingChargePence" in e) e.standingChargePence = clampFinite(e.standingChargePence, 0, 300, "energy.standingChargePence");
+    if ("boilerOutputKw" in e) e.boilerOutputKw = clampFinite(e.boilerOutputKw, 1.5, 35, "energy.boilerOutputKw");
+    if ("currencySymbol" in e) {
+      const sym = String(e.currencySymbol || "£").trim().slice(0, 4);
+      e.currencySymbol = sym || "£";
+    }
+    if ("octopusRegion" in e) {
+      const reg = String(e.octopusRegion || "C").trim().toUpperCase();
+      if (!/^[A-P]$/.test(reg)) {
+        throw new Error("Invalid config: energy.octopusRegion must be a UK GSP region letter A-P");
+      }
+      e.octopusRegion = reg;
+    }
+    for (const pk of ["octopusProduct", "octopusAgileProduct", "octopusCosyProduct"]) {
+      if (pk in e) e[pk] = String(e[pk] || "").trim().slice(0, 64);
+    }
+
+    if ("boiler" in e) {
+      if (!isPlainObject(e.boiler)) {
         throw new Error('Invalid config: "energy.boiler" must be an object');
       }
-      const b = clean.energy.boiler;
+      const b = e.boiler;
       if ("preset" in b) {
         const key = String(b.preset || "custom").trim();
         b.preset = key in BOILER_PRESETS ? key : "custom";
@@ -555,30 +789,40 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
         b.dhwBaselineKwhPerDay = clampFinite(b.dhwBaselineKwhPerDay, 0, 25, "energy.boiler.dhwBaselineKwhPerDay");
       }
       if ("calibratedHtcWPerK" in b) {
+        // Scale ceiling smoothly up to 1500 W/K so large 500 m² homes never fail validation
+        const area = clean.flatProfile?.floorAreaM2 ?? currentConfig?.flatProfile?.floorAreaM2 ?? 60;
+        const maxHtc = Math.max(600, Math.min(2000, Math.round(area * 4.5)));
         b.calibratedHtcWPerK = b.calibratedHtcWPerK === null || b.calibratedHtcWPerK === ""
           ? null
-          : Math.round(clampFinite(b.calibratedHtcWPerK, 20, 600, "energy.boiler.calibratedHtcWPerK"));
+          : Math.round(clampFinite(b.calibratedHtcWPerK, 20, maxHtc, "energy.boiler.calibratedHtcWPerK"));
       }
     }
-    if ("learned" in clean.energy) {
-      if (!isPlainObject(clean.energy.learned)) {
+
+    if ("learned" in e) {
+      if (!isPlainObject(e.learned)) {
         throw new Error('Invalid config: "energy.learned" must be an object');
       }
-      const l = clean.energy.learned;
+      const l = e.learned;
       const nullableClamp = (key, min, max, decimals = 2) => {
         if (!(key in l)) return;
         l[key] = l[key] === null || l[key] === ""
           ? null
           : Number(clampFinite(l[key], min, max, `energy.learned.${key}`).toFixed(decimals));
       };
+      if ("physicsModelVersion" in l) {
+        l.physicsModelVersion = Math.round(clampFinite(l.physicsModelVersion, 1, 100, "energy.learned.physicsModelVersion"));
+      }
       nullableClamp("rampMultiplier", 1.05, 1.85, 2);
       nullableClamp("tpiBandwidthC", 0.6, 1.85, 2);
-      nullableClamp("nonHeatingWeekdayKwhPerDay", 0.5, 25, 2);
-      nullableClamp("nonHeatingWeekendKwhPerDay", 0.5, 25, 2);
-      nullableClamp("nonHeatingKwhPerDay", 0.5, 25, 2);
+      nullableClamp("nonHeatingWeekdayKwhPerDay", 0, 25, 2);
+      nullableClamp("nonHeatingWeekendKwhPerDay", 0, 25, 2);
+      nullableClamp("nonHeatingKwhPerDay", 0, 25, 2);
+      nullableClamp("standbyTrickleKwhPerDay", 0, 5, 2);
       nullableClamp("windSensitivity", 0.02, 0.35, 3);
       nullableClamp("accuracyPct", 0, 100, 1);
+      nullableClamp("outOfSampleAccuracyPct", 0, 100, 1);
       nullableClamp("maeKwhPerSlot", 0, 10, 3);
+      nullableClamp("maeKwhPerHour", 0, 20, 3);
       nullableClamp("biasPct", -100, 100, 1);
       if ("residualGain" in l) {
         l.residualGain = Number(clampFinite(l.residualGain, 0.85, 1.15, "energy.learned.residualGain").toFixed(3));
@@ -596,11 +840,139 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
         }
         l.confidence = conf;
       }
-      if ("lastCalibratedAt" in l) {
-        l.lastCalibratedAt = l.lastCalibratedAt === null || l.lastCalibratedAt === ""
-          ? null
-          : Math.round(clampFinite(l.lastCalibratedAt, 0, 9e15, "energy.learned.lastCalibratedAt"));
+      for (const tsKey of ["lastCalibratedAt", "calibrationWatermarkTs", "lastCooldownCalibratedAt"]) {
+        if (tsKey in l) {
+          l[tsKey] = l[tsKey] === null || l[tsKey] === ""
+            ? null
+            : Math.round(clampFinite(l[tsKey], 0, 8.64e15, `energy.learned.${tsKey}`));
+        }
       }
+    }
+
+    if ("tou" in e) {
+      if (!isPlainObject(e.tou)) {
+        throw new Error('Invalid config: "energy.tou" must be an object');
+      }
+      const tou = e.tou;
+      if ("enabled" in tou) tou.enabled = Boolean(tou.enabled);
+      if ("name" in tou) tou.name = String(tou.name || "3-Band Time-of-Use").trim().slice(0, 64);
+      if ("standingChargePence" in tou) tou.standingChargePence = clampFinite(tou.standingChargePence, 0, 300, "energy.tou.standingChargePence");
+      if ("greenStart" in tou) tou.greenStart = validateHhMm(tou.greenStart, "energy.tou.greenStart");
+      if ("greenEnd" in tou) tou.greenEnd = validateHhMm(tou.greenEnd, "energy.tou.greenEnd");
+      if ("redStart" in tou) tou.redStart = validateHhMm(tou.redStart, "energy.tou.redStart");
+      if ("redEnd" in tou) tou.redEnd = validateHhMm(tou.redEnd, "energy.tou.redEnd");
+      if ("greenRatePence" in tou) tou.greenRatePence = clampFinite(tou.greenRatePence, -100, 200, "energy.tou.greenRatePence");
+      if ("amberRatePence" in tou) tou.amberRatePence = clampFinite(tou.amberRatePence, -100, 200, "energy.tou.amberRatePence");
+      if ("redRatePence" in tou) tou.redRatePence = clampFinite(tou.redRatePence, -100, 200, "energy.tou.redRatePence");
+    }
+  }
+
+  if (isPlainObject(clean.smartMeter)) {
+    const sm = clean.smartMeter;
+    if ("enabled" in sm) sm.enabled = Boolean(sm.enabled);
+    if ("provider" in sm) sm.provider = String(sm.provider || "glowmarkt").trim().slice(0, 32);
+    if ("username" in sm) sm.username = String(sm.username || "").trim().slice(0, 128);
+    if ("password" in sm) sm.password = String(sm.password || "").slice(0, 256);
+    if ("gasResourceId" in sm) sm.gasResourceId = String(sm.gasResourceId || "").trim().slice(0, 128);
+    if ("elecResourceId" in sm) sm.elecResourceId = String(sm.elecResourceId || "").trim().slice(0, 128);
+    if ("autoCalibrateBoilerKw" in sm) sm.autoCalibrateBoilerKw = Boolean(sm.autoCalibrateBoilerKw);
+    if ("pollIntervalMinutes" in sm) {
+      sm.pollIntervalMinutes = Math.round(clampFinite(sm.pollIntervalMinutes, 5, 360, "smartMeter.pollIntervalMinutes"));
+    }
+    if ("gasUnitMultiplier" in sm) sm.gasUnitMultiplier = clampFinite(sm.gasUnitMultiplier, 0.0001, 100, "smartMeter.gasUnitMultiplier");
+    if ("elecUnitMultiplier" in sm) sm.elecUnitMultiplier = clampFinite(sm.elecUnitMultiplier, 0.0001, 100, "smartMeter.elecUnitMultiplier");
+    for (const tsKey of ["gasFirstPublishedTs", "gasLastPublishedTs", "elecFirstPublishedTs", "elecLastPublishedTs", "resourcesDiscoveredAt"]) {
+      if (tsKey in sm) {
+        sm[tsKey] = sm[tsKey] === null || sm[tsKey] === ""
+          ? null
+          : Math.round(clampFinite(sm[tsKey], 0, 8.64e15, `smartMeter.${tsKey}`));
+      }
+    }
+  }
+
+  if (isPlainObject(clean.notifications)) {
+    const n = clean.notifications;
+    if ("enabled" in n) n.enabled = Boolean(n.enabled);
+    if ("ntfy" in n) {
+      if (!isPlainObject(n.ntfy)) throw new Error('Invalid config: "notifications.ntfy" must be an object');
+      if ("enabled" in n.ntfy) n.ntfy.enabled = Boolean(n.ntfy.enabled);
+      if ("topicUrl" in n.ntfy) n.ntfy.topicUrl = String(n.ntfy.topicUrl || "").trim().slice(0, 512);
+      if ("token" in n.ntfy) n.ntfy.token = String(n.ntfy.token || "").trim().slice(0, 512);
+    }
+    if ("telegram" in n) {
+      if (!isPlainObject(n.telegram)) throw new Error('Invalid config: "notifications.telegram" must be an object');
+      if ("enabled" in n.telegram) n.telegram.enabled = Boolean(n.telegram.enabled);
+      if ("botToken" in n.telegram) n.telegram.botToken = String(n.telegram.botToken || "").trim().slice(0, 256);
+      if ("chatId" in n.telegram) n.telegram.chatId = String(n.telegram.chatId || "").trim().slice(0, 64);
+    }
+    if ("webhook" in n) {
+      if (!isPlainObject(n.webhook)) throw new Error('Invalid config: "notifications.webhook" must be an object');
+      if ("enabled" in n.webhook) n.webhook.enabled = Boolean(n.webhook.enabled);
+      if ("url" in n.webhook) n.webhook.url = String(n.webhook.url || "").trim().slice(0, 512);
+    }
+    if ("events" in n) {
+      if (!isPlainObject(n.events)) throw new Error('Invalid config: "notifications.events" must be an object');
+      for (const k of Object.keys(n.events)) {
+        n.events[k] = Boolean(n.events[k]);
+      }
+    }
+  }
+
+  if (isPlainObject(clean.sensorControl)) {
+    const sc = clean.sensorControl;
+    if ("mode" in sc) {
+      if (!["primary", "average", "schedule"].includes(sc.mode)) {
+        throw new Error("Invalid config: sensorControl.mode must be primary, average, or schedule");
+      }
+    }
+    if ("nightStart" in sc) sc.nightStart = validateHhMm(sc.nightStart, "sensorControl.nightStart");
+    if ("nightEnd" in sc) sc.nightEnd = validateHhMm(sc.nightEnd, "sensorControl.nightEnd");
+    for (const k of ["daySensorIds", "nightSensorIds"]) {
+      if (k in sc) {
+        if (!Array.isArray(sc[k])) throw new Error(`Invalid config: sensorControl.${k} must be an array`);
+        sc[k] = [...new Set(sc[k].map((x) => Math.round(clampFinite(x, 1, 65535, `sensorControl.${k}[]`))))];
+      }
+    }
+  }
+
+  if (isPlainObject(clean.multiRoom)) {
+    if ("masterBoilerRelayMode" in clean.multiRoom) {
+      const mrm = String(clean.multiRoom.masterBoilerRelayMode || "independent").trim();
+      if (!["independent", "aggregated"].includes(mrm)) {
+        throw new Error("Invalid config: multiRoom.masterBoilerRelayMode must be independent or aggregated");
+      }
+      clean.multiRoom.masterBoilerRelayMode = mrm;
+    }
+  }
+
+  if (isPlainObject(clean.control)) {
+    const ctrl = clean.control;
+    if ("strategy" in ctrl) {
+      const s = String(ctrl.strategy || "priority_rules").trim();
+      if (!["priority_rules", "empc_shadow", "empc_active"].includes(s)) {
+        throw new Error("Invalid config: control.strategy must be priority_rules, empc_shadow, or empc_active");
+      }
+      ctrl.strategy = s;
+    }
+    if ("minOnMinutes" in ctrl) ctrl.minOnMinutes = Math.round(clampFinite(ctrl.minOnMinutes, 0, 30, "control.minOnMinutes"));
+    if ("minOffMinutes" in ctrl) ctrl.minOffMinutes = Math.round(clampFinite(ctrl.minOffMinutes, 0, 30, "control.minOffMinutes"));
+  }
+
+  if (isPlainObject(clean.gridOpt)) {
+    const g = clean.gridOpt;
+    if ("enabled" in g) g.enabled = Boolean(g.enabled);
+    if ("preheatBoostC" in g) g.preheatBoostC = clampFinite(g.preheatBoostC, 0, 2.0, "gridOpt.preheatBoostC");
+    if ("peakTrimC" in g) g.peakTrimC = clampFinite(g.peakTrimC, 0, 2.0, "gridOpt.peakTrimC");
+    if ("lowCarbonThresholdGco2" in g) {
+      g.lowCarbonThresholdGco2 = Math.round(clampFinite(g.lowCarbonThresholdGco2, 0, 500, "gridOpt.lowCarbonThresholdGco2"));
+    }
+    if ("highCarbonThresholdGco2" in g) {
+      g.highCarbonThresholdGco2 = Math.round(clampFinite(g.highCarbonThresholdGco2, 0, 800, "gridOpt.highCarbonThresholdGco2"));
+    }
+    const effLow = g.lowCarbonThresholdGco2 ?? currentConfig?.gridOpt?.lowCarbonThresholdGco2 ?? 140;
+    const effHigh = g.highCarbonThresholdGco2 ?? currentConfig?.gridOpt?.highCarbonThresholdGco2 ?? 240;
+    if (effLow >= effHigh) {
+      throw new Error("Invalid config: gridOpt.lowCarbonThresholdGco2 must be less than highCarbonThresholdGco2");
     }
   }
 
@@ -614,11 +986,8 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
         if (!isPlainObject(blk)) {
           throw new Error(`Invalid config: schedules.${key}[${idx}] must be an object`);
         }
-        const start = String(blk.start || "").trim();
-        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)) {
-          throw new Error(`Invalid config: schedules.${key}[${idx}].start must be HH:MM`);
-        }
-        const targetC = clampFinite(blk.targetC, 5, 28, `schedules.${key}[${idx}].targetC`);
+        const start = validateHhMm(blk.start, `schedules.${key}[${idx}].start`);
+        const targetC = clampFinite(blk.targetC, effectiveFrostMinC, 28, `schedules.${key}[${idx}].targetC`);
         const label = String(blk.label || "").trim().slice(0, 48);
         return { start, targetC, label };
       });
@@ -628,7 +997,7 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
   if (isPlainObject(clean.rooms)) {
     const outRooms = {};
     for (const [k, r] of Object.entries(clean.rooms)) {
-      if (!/^\d+$/.test(k)) {
+      if (!/^[1-9]\d*$/.test(k)) {
         throw new Error(`Invalid config: rooms key "${k}" must be a positive integer`);
       }
       if (!isPlainObject(r)) {
@@ -643,14 +1012,47 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
   }
 
   if (isPlainObject(clean.maintenance)) {
-    if ("valveExerciseIntervalDays" in clean.maintenance) {
-      clean.maintenance.valveExerciseIntervalDays = Math.round(
-        clampFinite(clean.maintenance.valveExerciseIntervalDays, 7, 90, "maintenance.valveExerciseIntervalDays")
+    const m = clean.maintenance;
+    if ("enabled" in m) m.enabled = Boolean(m.enabled);
+    if ("lastServiceDate" in m) {
+      const d = String(m.lastServiceDate || "").trim();
+      if (d && !DATE_RE.test(d)) {
+        throw new Error("Invalid config: maintenance.lastServiceDate must be empty or YYYY-MM-DD");
+      }
+      m.lastServiceDate = d;
+    }
+    if ("serviceIntervalMonths" in m) {
+      m.serviceIntervalMonths = Math.round(clampFinite(m.serviceIntervalMonths, 1, 60, "maintenance.serviceIntervalMonths"));
+    }
+    if ("bleedCheckHours" in m) {
+      m.bleedCheckHours = Math.round(clampFinite(m.bleedCheckHours, 50, 5000, "maintenance.bleedCheckHours"));
+    }
+    if ("lastBleedHours" in m) {
+      m.lastBleedHours = clampFinite(m.lastBleedHours, 0, 1e6, "maintenance.lastBleedHours");
+    }
+    if ("valveExerciseIntervalDays" in m) {
+      m.valveExerciseIntervalDays = Math.round(
+        clampFinite(m.valveExerciseIntervalDays, 7, 90, "maintenance.valveExerciseIntervalDays")
       );
     }
-    if ("valveExerciseEnabled" in clean.maintenance) {
-      clean.maintenance.valveExerciseEnabled = Boolean(clean.maintenance.valveExerciseEnabled);
+    if ("valveExerciseEnabled" in m) {
+      m.valveExerciseEnabled = Boolean(m.valveExerciseEnabled);
     }
+    if ("lastValveExerciseAt" in m) {
+      m.lastValveExerciseAt = m.lastValveExerciseAt === null || m.lastValveExerciseAt === ""
+        ? null
+        : Math.round(clampFinite(m.lastValveExerciseAt, 0, 8.64e15, "maintenance.lastValveExerciseAt"));
+    }
+  }
+
+  if ("dismissedSuggestions" in clean) {
+    if (!Array.isArray(clean.dismissedSuggestions)) {
+      throw new Error("Invalid config: dismissedSuggestions must be an array");
+    }
+    clean.dismissedSuggestions = clean.dismissedSuggestions
+      .slice(0, 100)
+      .map((s) => String(s || "").trim().slice(0, 64))
+      .filter(Boolean);
   }
 
   return clean;

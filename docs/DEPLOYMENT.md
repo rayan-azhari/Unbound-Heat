@@ -59,7 +59,7 @@ docker compose up -d
 docker compose logs -f unbound-heat
 ```
 
-> Both containers use `network_mode: host`, while `matter-server` binds its WebSocket API strictly to `127.0.0.1:5580` (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's auth. `unbound-heat` runs as non-root `USER node` with `cap_drop: [ALL]`, `cap_add: [NET_RAW]`, and `no-new-privileges:true`, mounting `/var/run/avahi-daemon` (read-only; `/run/dbus` is opt-in and commented out by default). Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
+> Both containers use `network_mode: host`, while `matter-server` binds its WebSocket API strictly to `127.0.0.1:5580` (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's auth. `unbound-heat` starts via `docker-entrypoint.sh` to ensure `./data` (or HA `/data`) permissions are writable before permanently dropping privileges to non-root `node` (`setpriv`), running with `cap_drop: [ALL]`, `cap_add: [CHOWN, SETUID, SETGID]`, and `no-new-privileges:true` — with zero host `avahi-daemon` or D-Bus socket mounts needed thanks to pure-JS multicast mDNS + TCP/62078 probes + kernel ARP/NDP. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
 
 ### Home Assistant Add-on Store
 1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
@@ -124,9 +124,9 @@ Open the **Settings** tab in the PWA:
      - **Telegram Bot:** Create a bot via `@BotFather`, enter the Bot Token and your numeric Chat ID.
      - **Discord / Generic Webhook:** Paste a Discord webhook URL (auto-formatted) or any JSON webhook endpoint.
    - Select your preferred alert categories (Boiler fault, Open window, Condensation risk, Offline / Battery, Home / Away, Sunday evening Weekly digest, Pre-arrival, Maintenance) and tap **Send Test Alert** to verify delivery immediately.
-4. **Pre-Arrival GPS Webhook (iOS Shortcuts / Android Tasker / OwnTracks):**
-   - In **Settings → Wi-Fi Presence Phones**, enter an optional **Webhook Secret**, save settings, and tap **Copy** to grab your `/api/presence/arriving` endpoint URL (the secret is never printed in cleartext; send it via `X-Webhook-Secret: <secret>` header or append `?secret=<secret>` in your automation tool).
-   - Configure a geofence automation in **iOS Shortcuts** (*Arrive / Leave radius*) or **Android Tasker / MacroDroid** to send a `POST` request with JSON body `{"minutesAway": 20, "person": "YourName"}` when approaching home. Unbound Heat warms the flat immediately and hands over seamlessly once your phone joins home Wi-Fi (or falls back to Away if nobody arrives before the hold expires).
+4. **Pre-Arrival & Geofence Webhooks (iOS Shortcuts / Android Tasker / OwnTracks):**
+   - In **Settings → Wi-Fi Presence Phones**, enter an optional **Webhook Secret**, save settings, and tap **Copy** to grab your `/api/presence/arriving` or `/api/presence/geofence` endpoint URL (the secret is never printed in cleartext; always pass it via the `X-Webhook-Secret: <secret>` request header — query-string `?secret=` is disabled for security).
+   - Configure geofence automations in **iOS Shortcuts** (*Arrive / Leave radius*) or **Android Tasker / MacroDroid** to send a `POST` request to `/api/presence/arriving` (`{"minutesAway": 20, "person": "YourName"}`) when approaching home, or `/api/presence/geofence` (`{"action": "enter" | "exit", "person": "YourName"}`). Explicit `"exit"` overrides Overnight Sleep Lock immediately when leaving early in the morning.
 5. **Dated Holiday Return, Follow-Me Sensors & Boiler / TRV Care:**
    - Switch to **Holiday** mode on the Control tab to reveal the **Return Date & Time** picker for automatic adaptive return pre-heating.
    - Pair additional passive Matter temperature sensors (`0x0402`) in **Settings → Rooms & Matter Thermostats** and select **Time-of-day Follow-Me** to track e.g. the Bedroom at night and Living Room by day.
@@ -144,7 +144,7 @@ Because all Matter fabric keys live in `matter-data/` and all settings, schedule
 2. Copy the repository along with `matter-data/` and `data/` to the new Raspberry Pi or Proxmox host.
 3. Run `./start.sh` or `docker compose up -d`. It resumes controlling the thermostat immediately with zero re-pairing and all learned parameters preserved.
 
-### Option B: In-App 1-Click JSON Backup & Restore (Optional AES-256-GCM Encryption)
-1. On the old machine, open **Settings → Data Backup & Migration → Export Full Backup** (optionally entering a passphrase to encrypt the archive with `scryptSync` + **AES-256-GCM**). This downloads a single backup file containing all settings, schedules, unlimited telemetry readings, smart-meter readings, events, and learned `thermal_samples`.
+### Option B: In-App 1-Click Backup & Restore (AES-256-GCM Encrypted / Streaming NDJSON)
+1. On the old machine, open **Settings → Data Backup & Migration → Export Full Backup** (passphrase-encrypted with async `scrypt` + **AES-256-GCM** is required whenever including secrets; streaming gzipped NDJSON supports multi-year unlimited databases without memory limits). This downloads a single backup file containing all settings, schedules, unlimited telemetry readings, smart-meter readings, tariff rates, events, and learned `thermal_samples`.
 2. Start Unbound Heat on your new Raspberry Pi or Proxmox server (either copying `matter-data/` to skip re-pairing, or pairing once via the in-app Setup Wizard).
 3. Open **Settings → Data Backup & Migration → Import Backup**, enter your passphrase if encrypted, and select the downloaded file. Everything restores atomically in one transaction so the thermal learner picks up exactly where it left off.

@@ -1,5 +1,5 @@
 name: "Unbound Heat"
-version: "2.5.0"
+version: "2.6.0"
 slug: "unbound_heat"
 description: "Local Matter-over-Thread smart heating controller, adaptive thermal learner, and mobile PWA"
 url: "https://github.com/rayan-azhari/Unbound-Heat"
@@ -10,7 +10,6 @@ arch:
 startup: application
 boot: auto
 host_network: true
-dbus: true
 ingress: true
 ingress_port: 8080
 panel_icon: "mdi:fire"
@@ -19,7 +18,9 @@ options:
   port: 8080
   matter_ws_url: "ws://127.0.0.1:5580/ws"
   api_token: ""
+  allowed_hosts: ""
 schema:
   port: port
   matter_ws_url: str
   api_token: password?
+  allowed_hosts: str?

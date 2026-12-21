@@ -1,11 +1,11 @@
 /**
- * Unbound Heat: UK Gas & Electricity Cost/Savings Estimator, 3-Regime Boiler Modulation
- * & RC Thermal-Balance Engine, and Dew-Point / Condensation Physics.
- * Supports fixed p/kWh tariffs, 3-band static Time-of-Use electricity tariffs,
- * live Octopus Energy UK Tracker gas, and cached half-hourly Agile / Cosy electricity slots.
+ * Unbound Heat: Heating Cost/Savings Estimator, 3-Regime Condensing Boiler &
+ * Heat-Pump COP Engine, EN 442 Gross-Output Flow Simulator, and Dew-Point Physics.
  */
 import { BOILER_PRESETS, WALL_CONSTRUCTION_PRESETS } from "./config.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
+
+export const INTERNAL_GAIN_W_PER_M2 = 3.5;
 
 export function resolveWallConstruction(wallConstruction = "insulated") {
   const key = wallConstruction && wallConstruction in WALL_CONSTRUCTION_PRESETS
@@ -17,10 +17,12 @@ export function resolveWallConstruction(wallConstruction = "insulated") {
 const MAGNUS_A = 17.625;
 const MAGNUS_B = 243.04;
 
-function calcDewPointC(tempC, humidityPct) {
-  const rh = Math.max(1, Math.min(100, humidityPct));
-  const gamma = (MAGNUS_A * tempC) / (MAGNUS_B + tempC) + Math.log(rh / 100);
-  return Number(((MAGNUS_B * gamma) / (MAGNUS_A - gamma)).toFixed(1));
+export function calcDewPointC(tempC, humidityPct) {
+  if (!Number.isFinite(Number(tempC)) || !Number.isFinite(Number(humidityPct))) return null;
+  const t = Number(tempC);
+  const rh = Math.max(1, Math.min(100, Number(humidityPct)));
+  const gamma = (MAGNUS_A * t) / (MAGNUS_B + t) + Math.log(rh / 100);
+  return Number(((MAGNUS_B * gamma) / (MAGNUS_A - gamma)).toFixed(2));
 }
 
 // Alduchov & Eskridge (1996) Magnus saturation vapour pressure & dew-point calculation
@@ -28,6 +30,7 @@ export function computeAirHealth({
   indoorC,
   humidityPct,
   outdoorC,
+  laggedOutdoorC = null,
   outdoorHumidityPct = null,
   isTopFloor = true,
   wallConstruction = "insulated",
@@ -36,19 +39,21 @@ export function computeAirHealth({
     return null;
   }
   const rh = Math.max(1, Math.min(100, humidityPct));
-  const dewPointC = calcDewPointC(indoorC, rh);
+  const dewPointC = Number(calcDewPointC(indoorC, rh).toFixed(1));
 
   // Outdoor dew point determines whether opening windows actually purges moisture in absolute terms
   const outdoorDewPointC = Number.isFinite(outdoorC) && Number.isFinite(outdoorHumidityPct)
-    ? calcDewPointC(outdoorC, outdoorHumidityPct)
+    ? Number(calcDewPointC(outdoorC, outdoorHumidityPct).toFixed(1))
     : null;
   const outdoorDrier = outdoorDewPointC != null
     ? outdoorDewPointC < dewPointC - 1.5
     : null;
 
-  // Estimate cold external corner surface temperature via BS EN ISO 13788 / BRE IP 1/06 temperature factor (fRsi).
-  // Adjusts for wall construction & thermal bridging (0.72/0.78 insulated -> 0.66/0.71 solid brick -> 0.62/0.66 bare concrete).
-  const outC = Number.isFinite(outdoorC) ? outdoorC : indoorC - 12;
+  // Use thermally lagged outdoor temperature for external wall corners when available (avoids instantaneous spike alerts)
+  const hasRealOutdoor = Number.isFinite(laggedOutdoorC) || Number.isFinite(outdoorC);
+  const outC = Number.isFinite(laggedOutdoorC)
+    ? laggedOutdoorC
+    : (Number.isFinite(outdoorC) ? outdoorC : indoorC - 8);
   const wall = resolveWallConstruction(wallConstruction);
   const fRsi = isTopFloor ? wall.fRsiTopFloor : wall.fRsiMidFloor;
   const estWallTempC = Number((outC + fRsi * (indoorC - outC)).toFixed(1));
@@ -64,25 +69,36 @@ export function computeAirHealth({
   let riskLabel = "Healthy air";
   let advice = "Indoor humidity and cold-wall margin are in a healthy comfort zone.";
 
-  if (wallRhPct >= 80 || marginToDewC <= 1.5 || rh >= 70) {
+  const coldWallCritical = hasRealOutdoor && (wallRhPct >= 80 || marginToDewC <= 1.5);
+  const highRoomRh = rh >= 70;
+  const coldWallElevated = hasRealOutdoor && (wallRhPct >= 68 || marginToDewC <= 3.5);
+  const moderateRoomRh = rh >= 62;
+
+  if (coldWallCritical || highRoomRh) {
     riskLevel = "high";
-    riskLabel = "Condensation / mould risk";
+    riskLabel = coldWallCritical ? "Condensation / mould risk" : "High indoor humidity";
+    const lead = coldWallCritical
+      ? "Cold external corners are near dew point (sustained >=80% surface RH risks mould)."
+      : `Indoor relative humidity is high (${Math.round(rh)}% RH).`;
     if (outdoorDrier === false) {
-      advice = `Cold external corners are near dew point (sustained >=80% surface RH risks mould). Use extractor / dehumidifier (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Use extractor / dehumidifier (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
     } else if (outdoorDrier === true) {
-      advice = `Cold external corners are near dew point (sustained >=80% surface RH risks mould). Open windows for 5 minutes to purge moisture (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Open windows for 5 minutes to purge moisture (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
     } else {
-      advice = "Cold external corners are near dew point (sustained >=80% surface RH risks mould). Ventilate for 5 minutes to purge moisture.";
+      advice = `${lead} Ventilate for 5 minutes to purge moisture.`;
     }
-  } else if (wallRhPct >= 68 || marginToDewC <= 3.5 || rh >= 62) {
+  } else if (coldWallElevated || moderateRoomRh) {
     riskLevel = "moderate";
     riskLabel = "Elevated moisture";
+    const lead = coldWallElevated
+      ? "Humidity is climbing near colder external walls."
+      : `Indoor humidity is elevated (${Math.round(rh)}% RH).`;
     if (outdoorDrier === false) {
-      advice = `Humidity is climbing near colder external walls. Use extractor / dehumidifier after cooking or showering (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Use extractor / dehumidifier after cooking or showering (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
     } else if (outdoorDrier === true) {
-      advice = `Humidity is climbing near colder external walls. Brief ventilation will help (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Brief ventilation will help (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
     } else {
-      advice = "Humidity is climbing near colder external walls. Consider brief ventilation after cooking or showering.";
+      advice = `${lead} Consider brief ventilation after cooking or showering.`;
     }
   }
 
@@ -90,6 +106,7 @@ export function computeAirHealth({
     dewPointC,
     outdoorDewPointC,
     outdoorDrier,
+    outdoorEstimated: !hasRealOutdoor,
     estWallTempC,
     fRsi,
     wallConstruction: wall.key,
@@ -139,14 +156,17 @@ export function resolveBoilerSpecs(energyCfg = {}) {
   const hobAllowanceKwhPerDay = hasGasHobOrOven ? 1.8 : 0;
   const priorNonHeatingKwhPerDay = Number((dhwBaselineKwhPerDay + hobAllowanceKwhPerDay).toFixed(2));
   const nonHeatingBaseKwhPerDay = learned.nonHeatingKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingKwhPerDay))
-    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingKwhPerDay)))
+    ? Math.max(0, Math.min(25, Number(learned.nonHeatingKwhPerDay)))
     : priorNonHeatingKwhPerDay;
   const nonHeatingWeekdayKwhPerDay = learned.nonHeatingWeekdayKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingWeekdayKwhPerDay))
-    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingWeekdayKwhPerDay)))
+    ? Math.max(0, Math.min(25, Number(learned.nonHeatingWeekdayKwhPerDay)))
     : nonHeatingBaseKwhPerDay;
   const nonHeatingWeekendKwhPerDay = learned.nonHeatingWeekendKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingWeekendKwhPerDay))
-    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingWeekendKwhPerDay)))
+    ? Math.max(0, Math.min(25, Number(learned.nonHeatingWeekendKwhPerDay)))
     : nonHeatingBaseKwhPerDay;
+  const standbyTrickleKwhPerDay = learned.standbyTrickleKwhPerDay != null && Number.isFinite(Number(learned.standbyTrickleKwhPerDay))
+    ? Math.max(0, Math.min(5, Number(learned.standbyTrickleKwhPerDay)))
+    : 0;
   const learnedWindSensitivity = learned.windSensitivity != null && Number.isFinite(Number(learned.windSensitivity))
     ? Math.max(0.02, Math.min(0.35, Number(learned.windSensitivity)))
     : null;
@@ -162,6 +182,9 @@ export function resolveBoilerSpecs(energyCfg = {}) {
     preset: presetKey,
     label: preset.label,
     controlType,
+    heatingSource: ["gas_boiler", "heat_pump", "electric_direct"].includes(energyCfg?.heatingSource)
+      ? energyCfg.heatingSource
+      : "gas_boiler",
     minChKw: Number(minChKw.toFixed(1)),
     maxChKw: Number(maxChKw.toFixed(1)),
     maxDhwKw: Number(maxDhwKw.toFixed(1)),
@@ -177,26 +200,56 @@ export function resolveBoilerSpecs(energyCfg = {}) {
     nonHeatingBaseKwhPerDay: Number(nonHeatingBaseKwhPerDay.toFixed(2)),
     nonHeatingWeekdayKwhPerDay: Number(nonHeatingWeekdayKwhPerDay.toFixed(2)),
     nonHeatingWeekendKwhPerDay: Number(nonHeatingWeekendKwhPerDay.toFixed(2)),
+    standbyTrickleKwhPerDay: Number(standbyTrickleKwhPerDay.toFixed(2)),
     learnedWindSensitivity: learnedWindSensitivity != null ? Number(learnedWindSensitivity.toFixed(3)) : null,
     calibratedHtcWPerK,
     warmupGasKw: Number(warmupGasKw.toFixed(2)),
   };
 }
 
-// Piecewise-linear Gross (HHV) condensing efficiency curve calibrated to Nesta / Salford Energy House (2022)
-// Hits exact reference anchors (70°C->84%, 60°C->88%, 58°C->91%, 55°C->92%, <=49°C->94%) with regime modulation
+/**
+ * Air-Source Heat Pump Carnot-scaled COP(T_out, T_flow) model for heatingSource === "heat_pump".
+ */
+export function computeHeatPumpCop(outdoorC = 7, flowTempC = 45) {
+  const tOut = Number.isFinite(Number(outdoorC)) ? Number(outdoorC) : 7;
+  const tFlow = Math.max(25, Math.min(65, Number(flowTempC ?? 45)));
+  const liftK = Math.max(12, tFlow - tOut + 5); // include evaporator + condenser pinch (~5 K)
+  const carnot = (tFlow + 273.15) / liftK;
+  // Modern R290/R32 ASHP seasonal Carnot quality factor ~0.44, with defrost penalty near 0–4°C
+  const defrostFactor = tOut >= -2 && tOut <= 4 ? 0.92 : 1.0;
+  return Number(Math.max(1.5, Math.min(5.2, carnot * 0.44 * defrostFactor)).toFixed(2));
+}
+
+/**
+ * Physically accurate Gross (HHV) condensing boiler efficiency curve (natural gas CH4 flue
+ * dew point ~55.7°C -> condensing knee at 48-55°C return water) with load-dependent loop ΔT
+ * and realistic relay TPI short-cycling purge loss.
+ */
 export function computeBoilerCondensingEfficiency(
   flowTempC = 58,
-  { controlType = "relay_tpi", regime = "nominal", loadRatio = 1.0 } = {}
+  { controlType = "relay_tpi", regime = "nominal", loadRatio = 1.0, designDeltaTC = 14 } = {}
 ) {
-  const estReturnC = Number(flowTempC ?? 58) - 14;
+  const clampedLoad = Math.max(0.1, Math.min(1, Number(loadRatio ?? 1)));
+  // Under part-load maintenance on a fixed-flow boiler, hydronic ΔT_loop drops (raising T_return),
+  // whereas a digital modulating controller lowers flow temperature automatically.
+  let effDeltaT = designDeltaTC;
+  if (regime === "tpi_maintenance") {
+    effDeltaT = controlType === "modulating"
+      ? designDeltaTC * Math.max(0.75, Math.pow(clampedLoad, 0.25))
+      : designDeltaTC * Math.max(0.45, Math.pow(clampedLoad, 0.55));
+  } else if (regime === "cold_start") {
+    effDeltaT = Math.max(designDeltaTC, 20);
+  }
+  const estReturnC = Number(flowTempC ?? 58) - effDeltaT;
+
+  // Smooth Clausius-Clapeyron latent-condensation anchors (Gross HHV %, dew point ~55.7°C)
   const anchors = [
-    [30, 94.5],
+    [25, 95.0],
     [35, 94.0],
-    [41, 92.0],
+    [41, 92.2],
     [44, 91.0],
-    [46, 88.0],
-    [52, 86.0],
+    [48, 89.2],
+    [52, 86.8],
     [56, 84.0],
     [66, 82.5],
   ];
@@ -216,21 +269,89 @@ export function computeBoilerCondensingEfficiency(
     }
   }
 
-  if (regime === "cold_start") {
-    // Cold system return water (~20-35°C) increases early latent heat recovery during initial loop warm-up
-    eff = Math.min(95.0, eff + 1.0);
-  } else if (regime === "tpi_maintenance") {
-    // Below minimum burner output (e.g. <3.0 kW), 230V relay TPI cycles on/off (purge loss),
-    // whereas digital OpenTherm/EMS modulation lowers return water temperature for deeper condensing
-    const clampedLoad = Math.max(0, Math.min(1, Number(loadRatio ?? 1)));
+  if (regime === "tpi_maintenance") {
     if (controlType === "relay_tpi") {
-      eff = Math.max(78.0, eff - 2.0 * (1 - clampedLoad));
+      // Short-cycling purge & standby loss below minChKw (PLF degradation up to ~5% at very low load)
+      eff = Math.max(76.0, eff - 5.0 * (1 - clampedLoad));
     } else {
-      eff = Math.min(95.0, eff + 1.0 * (1 - clampedLoad));
+      // Modulating boilers avoid on/off purge cycling and lower flow temp smoothly at part-load
+      eff = Math.min(95.0, eff + 0.5 * (1 - clampedLoad));
     }
   }
 
   return Number(eff.toFixed(2));
+}
+
+/**
+ * Shared BS EN 442 Gross-Output Boiler Flow Temperature Simulator (used by both backend API & frontend UI).
+ * Scales GROSS radiator heat output (R_heat + R_cool) by (ΔT_ln_sim / ΔT_ln_cur)^1.3, then subtracts R_cool
+ * so lowering flow temperature below building heat loss honestly flags underpowered / cooling conditions.
+ */
+export function simulateFlowTemperature({
+  currentFlowC = 58,
+  simFlowC = 55,
+  currentHeatUpRate = 1.5,
+  coolDownRate = 0.45,
+  weeklyGasKwh = 100,
+  gasRatePence = 6.24,
+  controlType = "relay_tpi",
+  roomTempC = 20,
+} = {}) {
+  const curFlow = Math.max(30, Math.min(80, Number(currentFlowC) || 58));
+  const simFlow = Math.max(30, Math.min(80, Number(simFlowC) || 55));
+  const rHeatCur = Math.max(0.1, Number(currentHeatUpRate) || 1.5);
+  const rCool = Math.max(0.05, Number(coolDownRate) || 0.45);
+
+  const lmtd = (flowC) => {
+    const dt1 = Math.max(2, flowC - roomTempC);
+    const dt2 = Math.max(1, (flowC - 14) - roomTempC);
+    if (Math.abs(dt1 - dt2) < 0.01) return dt1;
+    return (dt1 - dt2) / Math.log(dt1 / dt2);
+  };
+
+  const curLmtd = lmtd(curFlow);
+  const simLmtd = lmtd(simFlow);
+  const emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
+
+  // Gross radiator heat-up capability scales with EN 442 emissionRatio; net rise subtracts envelope loss R_cool
+  const grossCur = rHeatCur + rCool;
+  const simNetHeatUpRate = Number((grossCur * emissionRatio - rCool).toFixed(2));
+  const underpowered = simNetHeatUpRate <= 0.05;
+
+  const curEffPct = computeBoilerCondensingEfficiency(curFlow, { controlType });
+  const simEffPct = computeBoilerCondensingEfficiency(simFlow, { controlType });
+  const pctGasDelta = Number((((curEffPct / simEffPct) - 1) * 100).toFixed(1));
+  const weeklyCostGbp = (Math.max(0, Number(weeklyGasKwh) || 0) * Math.max(0, Number(gasRatePence) || 6.24)) / 100;
+  // Cap seasonal projection realistically (~30 heating weeks/year, not 52!)
+  const heatingSeasonSavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 30).toFixed(0));
+  const monthlySavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 4.33).toFixed(2));
+
+  const estReturnC = Number((simFlow - 14).toFixed(1));
+  const condensingStatus = estReturnC <= 46
+    ? "Deep Condensing"
+    : estReturnC <= 54
+      ? "Condensing"
+      : estReturnC <= 60
+        ? "Partial Condensing"
+        : "Non-Condensing";
+
+  return {
+    currentFlowC: curFlow,
+    simFlowC: simFlow,
+    estReturnC,
+    condensingStatus,
+    currentEffPct: curEffPct,
+    efficiencyPct: simEffPct,
+    emissionRatio: Number(emissionRatio.toFixed(3)),
+    heatUpRateCPerHr: simNetHeatUpRate,
+    underpowered,
+    pctGasDelta,
+    monthlySavingsGbp,
+    heatingSeasonSavingsGbp,
+    warning: underpowered
+      ? `At ${simFlow}°C flow, radiator output drops below heat loss (${simNetHeatUpRate}°C/h) — room may fail to reach target in winter.`
+      : null,
+  };
 }
 
 // Closed-form first-order RC building thermal parameters (H in W/K and C_th in kWh/K)
@@ -239,22 +360,31 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
   const wall = resolveWallConstruction(flatProfile?.wallConstruction);
   const flowC = Number(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? thermal?.floorAreaM2 ?? 60));
-  const nominalEffPct = computeBoilerCondensingEfficiency(flowC);
+  const nominalEffPct = computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType });
   const nomEff = nominalEffPct / 100;
 
-  // Warm-up net thermal output delivered into radiators during full active firing
+  // Do NOT artificially force warmupNetKw up to specs.minChKw (small cycling flats emit < minChKw on average)
   const warmupNetKw = Math.min(
     specs.maxChKw,
-    Math.max(specs.minChKw, Number((specs.warmupGasKw * nomEff).toFixed(2)))
+    Math.max(1.2, Number((specs.warmupGasKw * nomEff).toFixed(2)))
   );
 
+  const hasLearned = (Number(thermal?.heatupSamples || 0) + Number(thermal?.cooldownSamples || 0)) >= 4;
   const rHeat = Math.max(0.35, Number(thermal?.heatUpRateCPerHour ?? flatProfile?.heatUpRateCPerHour ?? 1.5));
-  const rCool = Math.max(0.12, Number(thermal?.coolDownRateCPerHour ?? flatProfile?.coolDownRateCPerHour ?? 0.42));
+  const rawRCool = Math.max(0.10, Number(thermal?.coolDownRateCPerHour ?? flatProfile?.coolDownRateCPerHour ?? 0.42));
   const refDeltaT = Math.max(6, Number(thermal?.heatupRefDeltaT ?? 13));
 
-  // C_th * (R_heat + R_cool) = P_warmup,net  =>  C_th [kWh/K], H = C_th * R_cool / ΔT_ref [kW/K]
-  // Scaled by wall construction thermal mass (bare concrete / solid masonry store significantly more heat per K)
-  const rawCTh = (warmupNetKw / (rHeat + rCool)) * wall.cThScale;
+  // Normalize empirical rCool to refDeltaT when cooldown average ΔT is known
+  const coolRefDt = Number(thermal?.cooldownAvgDeltaT);
+  const rCool = Number.isFinite(coolRefDt) && coolRefDt >= 4
+    ? Math.max(0.08, rawRCool * (refDeltaT / coolRefDt))
+    : rawRCool;
+
+  // C_th * (R_heat + R_cool) = P_warmup,net  =>  exact energy conservation!
+  // Only apply wall.cThScale to uncalibrated priors (measured R_heat/R_cool already reflect true wall mass).
+  const rawCTh = hasLearned
+    ? warmupNetKw / (rHeat + rCool)
+    : (warmupNetKw / (rHeat + rCool)) * wall.cThScale;
   const minCTh = Math.max(0.8, areaM2 * wall.minCThPerM2);
   const maxCTh = Math.max(2.5, areaM2 * wall.maxCThPerM2);
   const thermalCapKwhPerK = Number(Math.max(minCTh, Math.min(maxCTh, rawCTh)).toFixed(2));
@@ -266,11 +396,10 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
     htcSource = "smart_meter_calibrated";
   } else {
     const rawRcHtc = (thermalCapKwhPerK * rCool * 1000) / refDeltaT;
-    const hasLearned = (Number(thermal?.heatupSamples || 0) + Number(thermal?.cooldownSamples || 0)) >= 4;
     const blendedHtc = !hasLearned && wall.key !== "insulated"
       ? rawRcHtc * 0.45 + (areaM2 * wall.priorHtcPerM2) * 0.55
       : rawRcHtc;
-    const minHtc = Math.round(areaM2 * Math.max(0.9, wall.minHtcPerM2));
+    const minHtc = Math.round(areaM2 * Math.max(0.75, wall.minHtcPerM2));
     const maxHtc = Math.round(areaM2 * Math.min(4.5, wall.maxHtcPerM2));
     htcWPerK = Math.round(Math.max(minHtc, Math.min(maxHtc, blendedHtc)));
     htcSource = hasLearned ? "rc_learned" : "physics_prior";
@@ -289,12 +418,19 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
 }
 
 /**
- * Simulates 3-regime modulating condensing boiler gas input across thermostat telemetry:
- *  1. Cold-Start Primary Loop Ramp (initial ~14m water/steel warm-up toward flow setpoint)
- *  2. TPI / Modulated Active Warm-Up (proportional band tapering from warmupNetKw toward maintenance load)
- *  3. Steady-State TPI / Minimum-Modulation Maintenance (offsets real-time RC building heat loss Q_loss + C_th*dT/dt)
+ * Simulates 3-regime modulating heating energy input across thermostat telemetry:
+ *  1. Cold-Start Primary Loop Ramp (exponentially scaled by actual idle duration >= 45m)
+ *  2. TPI / Modulated Active Warm-Up (monotonic blend bounded below by qReqKw)
+ *  3. Steady-State TPI / Minimum-Modulation Maintenance (RC building heat loss + symmetric storage - solar - Q_int)
  */
-export function simulateModulatingBoiler({ readings = [], flatProfile = {}, energyCfg = {}, thermal = null, timezone = "Europe/London" } = {}) {
+export function simulateModulatingBoiler({
+  readings = [],
+  flatProfile = {},
+  energyCfg = {},
+  thermal = null,
+  timezone = "Europe/London",
+  priorIdleMinutes = null,
+} = {}) {
   if (!Array.isArray(readings) || readings.length < 2) {
     return { available: false };
   }
@@ -314,6 +450,7 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
   const effectiveFlatProfile = specs.learnedWindSensitivity != null
     ? { ...flatProfile, windLossSensitivity: specs.learnedWindSensitivity }
     : flatProfile;
+  const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? 60));
   const flowC = Number(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const maxGapMin = estimateAdaptiveMaxGapMin(readings);
   const slotMs = 30 * 60 * 1000;
@@ -333,8 +470,16 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
     return val;
   };
 
+  // Scale solar aperture & internal heat gains with floor area
+  const solarApertureM2 = (areaM2 / 60) * 1.2;
+  const qInternalKw = (INTERNAL_GAIN_W_PER_M2 * areaM2) / 1000;
+
   let lastActiveTs = 0;
+  let idleSinceTs = priorIdleMinutes != null && priorIdleMinutes >= 20
+    ? readings[0].ts - priorIdleMinutes * 60000
+    : null;
   let rampStartTs = 0;
+  let rampIdleScale = 0;
   let rampKwh = 0;
   let heatupKwh = 0;
   let maintenanceKwh = 0;
@@ -346,6 +491,9 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
   let coveredMinutes = 0;
   let weekdayMinutes = 0;
   let weekendMinutes = 0;
+
+  const isHeatPump = specs.heatingSource === "heat_pump";
+  const isElectricDirect = specs.heatingSource === "electric_direct";
 
   for (let i = 1; i < readings.length; i++) {
     const prev = readings[i - 1];
@@ -359,10 +507,10 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
     else weekdayMinutes += dtMin;
     const dtHr = dtMin / 60;
 
-    // 10-minute lookback temperature derivative dT_in/dt (°C/h) to capture thermal-mass storage release/charge
+    // 16-minute smoothed lookback temperature derivative dT_in/dt (°C/h) to reduce 0.1°C quantization noise
     let back = prev;
     for (let j = i - 1; j >= 0; j--) {
-      if (cur.ts - readings[j].ts >= 10 * 60 * 1000) {
+      if (cur.ts - readings[j].ts >= 16 * 60 * 1000) {
         back = readings[j];
         break;
       }
@@ -375,92 +523,105 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
     const isOff = cur.mode === "off" || cur.reason === "open_window" || cur.reason === "system_off";
     const gap = cur.target_c - cur.indoor_c;
     if (isOff || gap <= -0.35) {
+      if (idleSinceTs === null) idleSinceTs = prev.ts;
       continue;
     }
 
     const outC = Number.isFinite(cur.outdoor_c) ? cur.outdoor_c : cur.indoor_c - 12;
     const windMult = Number.isFinite(cur.wind_kmh)
-      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? 270, effectiveFlatProfile).windHeatLossMultiplier
+      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? null, effectiveFlatProfile).windHeatLossMultiplier
       : 1.08;
-    const solarKw = Math.max(0, Number(cur.solar_wm2 || 0) * 0.0012);
-    const qLossKw = Math.max(0, (params.htcWPerK / 1000) * Math.max(0, cur.indoor_c - outC) * windMult - solarKw);
-    const qStorageKw = params.thermalCapKwhPerK * Math.max(-0.65, Math.min(0.35, slopeCPerHr));
+    const solarKw = Math.max(0, (Number(cur.solar_wm2 || 0) * solarApertureM2) / 1000);
+    const qLossKw = Math.max(
+      0,
+      (params.htcWPerK / 1000) * Math.max(0, cur.indoor_c - outC) * windMult - solarKw - qInternalKw
+    );
+    // Symmetric slope bounds preserve conservation of energy across zero-mean TPI/quantization oscillations
+    const qStorageKw = params.thermalCapKwhPerK * Math.max(-0.8, Math.min(0.8, slopeCPerHr));
     const qReqKw = Math.max(0, qLossKw + qStorageKw);
 
-    const wasIdle = lastActiveTs === 0 || (cur.ts - lastActiveTs) > 20 * 60 * 1000;
-    if (wasIdle && gap >= 0.65) {
+    // Cold-start ramp fires ONLY after verified >= 20m idle (scaled smoothly by 1 - exp(-idle/45m)),
+    // never spuriously at the first reading of a rolling 24h slice.
+    const idleRefTs = lastActiveTs > 0 ? lastActiveTs : idleSinceTs;
+    const idleMin = idleRefTs != null ? Math.max(0, (cur.ts - idleRefTs) / 60000) : 0;
+    if (!isElectricDirect && idleMin >= 20 && gap >= 0.65 && (rampStartTs === 0 || (cur.ts - rampStartTs) > 30 * 60 * 1000)) {
       rampStartTs = cur.ts;
+      rampIdleScale = 1 - Math.exp(-idleMin / 45);
     }
-    const inColdRamp = rampStartTs > 0 && (cur.ts - rampStartTs) <= 14 * 60 * 1000 && gap >= 0.5;
+    const inColdRamp = !isElectricDirect && rampStartTs > 0 && (cur.ts - rampStartTs) <= 14 * 60 * 1000 && gap >= 0.5;
 
     let netKw = 0;
-    let gasKw = 0;
+    let fuelKw = 0;
     let duty = 0;
     let regime = "off";
 
-    if (inColdRamp) {
-      // Cold-start ramp: boiler fires above steady radiator rejection to heat cold water loop
-      netKw = Math.min(specs.maxChKw, Math.max(specs.minChKw, params.warmupNetKw * specs.rampMultiplier));
+    const convertNetToFuel = (nKw, reg, loadR) => {
+      if (isHeatPump) return nKw / computeHeatPumpCop(outC, flowC);
+      if (isElectricDirect) return nKw;
       const eff = computeBoilerCondensingEfficiency(flowC, {
         controlType: specs.controlType,
-        regime: "cold_start",
+        regime: reg,
+        loadRatio: loadR,
       }) / 100;
-      gasKw = netKw / eff;
+      return nKw / eff;
+    };
+
+    if (inColdRamp) {
+      const effRampMult = 1 + (specs.rampMultiplier - 1) * rampIdleScale;
+      netKw = Math.min(specs.maxChKw, Math.max(qReqKw, params.warmupNetKw * effRampMult));
+      fuelKw = convertNetToFuel(netKw, "cold_start", 1.0);
       duty = 1.0;
       regime = "ramp";
       lastActiveTs = cur.ts;
+      idleSinceTs = null;
     } else if (gap > 0.15) {
-      // TPI / Modulating proportional band between maintenance demand (gap=0.15°C) and full warm-up (gap>=Bp)
       const bp = Math.max(0.5, specs.tpiBandwidthC);
       const alpha = Math.max(0, Math.min(1, (gap - 0.15) / Math.max(0.25, bp - 0.15)));
-      netKw = Math.min(specs.maxChKw, (1 - alpha) * qReqKw + alpha * params.warmupNetKw);
+      // Monotonic blend bounded below by qReqKw so extreme cold never inverts power downward
+      const blended = (1 - alpha) * qReqKw + alpha * params.warmupNetKw;
+      netKw = Math.min(specs.maxChKw, Math.max(qReqKw, blended));
       if (netKw > 0.05) {
         const loadRatio = Math.min(1, netKw / specs.minChKw);
-        const eff = computeBoilerCondensingEfficiency(flowC, {
-          controlType: specs.controlType,
-          regime: netKw < specs.minChKw ? "tpi_maintenance" : "nominal",
-          loadRatio,
-        }) / 100;
-        gasKw = netKw / eff;
+        fuelKw = convertNetToFuel(netKw, netKw < specs.minChKw ? "tpi_maintenance" : "nominal", loadRatio);
         duty = netKw >= specs.minChKw ? 1.0 : netKw / specs.minChKw;
         regime = alpha >= 0.35 ? "heatup" : "maintenance";
-        if (netKw >= 0.4) lastActiveTs = cur.ts;
+        if (netKw >= 0.3) {
+          lastActiveTs = cur.ts;
+          idleSinceTs = null;
+        }
       }
     } else if (qReqKw > 0.05) {
-      // Steady-state maintenance near target (-0.35°C < gap <= 0.15°C): TPI cycles at minChKw to match Q_req
       netKw = Math.min(specs.maxChKw, qReqKw);
       const loadRatio = Math.min(1, netKw / specs.minChKw);
-      const eff = computeBoilerCondensingEfficiency(flowC, {
-        controlType: specs.controlType,
-        regime: "tpi_maintenance",
-        loadRatio,
-      }) / 100;
-      gasKw = netKw / eff;
+      fuelKw = convertNetToFuel(netKw, "tpi_maintenance", loadRatio);
       duty = Math.min(1.0, netKw / specs.minChKw);
       regime = "maintenance";
-      if (netKw >= 0.4) lastActiveTs = cur.ts;
+      if (netKw >= 0.3) {
+        lastActiveTs = cur.ts;
+        idleSinceTs = null;
+      }
     }
 
-    if (gasKw <= 0) continue;
+    if (fuelKw <= 0) continue;
 
-    const stepGasKwh = gasKw * dtHr * specs.residualGain;
+    const stepFuelKwh = fuelKw * dtHr * specs.residualGain;
     const stepNetKwh = netKw * dtHr * specs.residualGain;
     netThermalKwh += stepNetKwh;
     effectiveBurnerMinutes += dtMin * duty;
 
     if (regime === "ramp") {
-      rampKwh += stepGasKwh;
+      rampKwh += stepFuelKwh;
       rampMinutes += dtMin;
     } else if (regime === "heatup") {
-      heatupKwh += stepGasKwh;
+      heatupKwh += stepFuelKwh;
       heatupMinutes += dtMin;
     } else {
-      maintenanceKwh += stepGasKwh;
+      maintenanceKwh += stepFuelKwh;
       maintenanceMinutes += dtMin;
     }
 
     const slot = Math.floor(cur.ts / slotMs) * slotMs;
-    estBySlot.set(slot, (estBySlot.get(slot) || 0) + stepGasKwh);
+    estBySlot.set(slot, (estBySlot.get(slot) || 0) + stepFuelKwh);
   }
 
   const totalGasKwh = rampKwh + heatupKwh + maintenanceKwh;
@@ -473,6 +634,7 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 
   return {
     available: true,
+    heatingSource: specs.heatingSource,
     totalGasKwh: Number(totalGasKwh.toFixed(2)),
     netThermalKwh: Number(netThermalKwh.toFixed(2)),
     rampKwh: Number(rampKwh.toFixed(2)),
@@ -500,21 +662,39 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 }
 
 export class EnergyCostService {
-  constructor(getConfig) {
+  constructor(getConfig, db = null) {
     this.getConfig = getConfig;
+    this.db = db;
     this.timer = null;
     this.liveTariff = null;
-    this.liveGasTariff = null;  // { unitRatePence, source, fetchedAt, validFromMs, validToMs }
-    this.liveElecTariff = null; // { unitRatePence, source, isDynamicElec, slots, p30Pence, p80Pence, fetchedAt }
+    this.liveGasTariff = null;
+    this.liveElecTariff = null;
   }
 
   start() {
-    this.refreshTariff();
-    this.timer = setInterval(() => this.refreshTariff(), 3 * 60 * 60 * 1000);
+    this.refreshTariff().catch(() => {});
+    this.timer = setInterval(() => {
+      this.refreshTariff().catch(() => {});
+    }, 3 * 60 * 60 * 1000);
+    this.timer.unref?.();
   }
 
   stop() {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+
+  async _resolveOctopusProduct(prefix, fallbackCode) {
+    try {
+      const res = await fetch("https://api.octopus.energy/v1/products/?is_variable=true&is_green=false&is_business=false&page_size=50", {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return fallbackCode;
+      const json = await res.json();
+      const match = (json.results || []).find((p) => String(p?.code || "").toUpperCase().startsWith(prefix));
+      return match?.code || fallbackCode;
+    } catch {
+      return fallbackCode;
+    }
   }
 
   async refreshTariff() {
@@ -529,13 +709,22 @@ export class EnergyCostService {
 
     const region = String(eCfg.octopusRegion || "C").toUpperCase().replace(/[^A-Z]/g, "") || "C";
 
-    // Octopus Agile / Cosy half-hourly electricity tariffs (cache all slots for exact time lookup)
     if (mode === "octopus_agile" || mode === "octopus_cosy") {
-      const product = mode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
-      const tariffCode = `E-1R-${product}-${region}`;
-      const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/electricity-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=48`;
-      try {
+      const configured = mode === "octopus_cosy" ? eCfg.octopusCosyProduct : eCfg.octopusAgileProduct;
+      const defaultCode = mode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
+      let product = String(configured || defaultCode).replace(/[^A-Za-z0-9-]/g, "") || defaultCode;
+      const fetchSlots = async (prod) => {
+        const tariffCode = `E-1R-${prod}-${region}`;
+        const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(prod)}/electricity-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=250`;
         const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+        return { res, prod };
+      };
+      try {
+        let { res, prod } = await fetchSlots(product);
+        if (res.status === 404 && !configured) {
+          product = await this._resolveOctopusProduct(mode === "octopus_cosy" ? "COSY-" : "AGILE-", defaultCode);
+          ({ res, prod } = await fetchSlots(product));
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const nowMs = Date.now();
@@ -550,15 +739,21 @@ export class EnergyCostService {
           .sort((a, b) => a.fromMs - b.fromMs);
 
         if (slots.length > 0) {
-          const active = slots.find((s) => nowMs >= s.fromMs && nowMs < s.toMs) || slots[0];
-          const rates = slots.map((s) => s.ratePence).sort((a, b) => a - b);
+          this.db?.upsertTariffRates?.(
+            prod,
+            "electricity",
+            slots.filter((s) => Number.isFinite(s.toMs)).map((s) => ({ validFrom: s.fromMs, validTo: s.toMs, ratePence: s.ratePence }))
+          );
+          const active = slots.find((s) => nowMs >= s.fromMs && nowMs < s.toMs) || slots[slots.length - 1];
+          const recent48 = slots.slice(-48).map((s) => s.ratePence).sort((a, b) => a - b);
           this.liveElecTariff = {
+            product: prod,
             unitRatePence: active.ratePence,
             source: `Octopus ${mode === "octopus_cosy" ? "Cosy" : "Agile"} (${region})`,
             isDynamicElec: true,
             slots,
-            p30Pence: rates.length ? rates[Math.floor(rates.length * 0.3)] : null,
-            p80Pence: rates.length ? rates[Math.floor(rates.length * 0.8)] : null,
+            p30Pence: recent48.length ? recent48[Math.floor(recent48.length * 0.3)] : null,
+            p80Pence: recent48.length ? recent48[Math.floor(recent48.length * 0.8)] : null,
             fetchedAt: nowMs,
           };
           this.liveTariff = this.liveElecTariff;
@@ -568,38 +763,47 @@ export class EnergyCostService {
       return this.liveElecTariff;
     }
 
-    // Fetch Octopus Tracker Gas unit rates and select the slot valid right now
+    // Fetch Octopus Tracker Gas unit rates (last 30 days so historical meter billing uses exact day rates)
     const product = String(eCfg.octopusProduct || "SILVER-24-12-31").replace(/[^A-Za-z0-9-]/g, "");
     const tariffCode = `G-1R-${product}-${region}`;
-    const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/gas-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=4`;
+    const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/gas-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=35`;
 
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       const nowMs = Date.now();
-      const items = (json.results || []).filter((r) => Number.isFinite(Number(r.value_inc_vat)));
-      const matched = items.find((r) => {
-        const from = r.valid_from ? Date.parse(r.valid_from) : -Infinity;
-        const to = r.valid_to ? Date.parse(r.valid_to) : Infinity;
-        return Number.isFinite(from) && nowMs >= from && nowMs < to;
-      }) || items[0];
+      const slots = (json.results || [])
+        .filter((r) => Number.isFinite(Number(r.value_inc_vat)))
+        .map((r) => ({
+          fromMs: r.valid_from ? Date.parse(r.valid_from) : -Infinity,
+          toMs: r.valid_to ? Date.parse(r.valid_to) : Infinity,
+          ratePence: Number(Number(r.value_inc_vat).toFixed(2)),
+        }))
+        .filter((s) => Number.isFinite(s.fromMs))
+        .sort((a, b) => a.fromMs - b.fromMs);
 
-      if (matched) {
+      if (slots.length > 0) {
+        this.db?.upsertTariffRates?.(
+          product,
+          "gas",
+          slots.filter((s) => Number.isFinite(s.toMs)).map((s) => ({ validFrom: s.fromMs, validTo: s.toMs, ratePence: s.ratePence }))
+        );
+        const matched = slots.find((s) => nowMs >= s.fromMs && nowMs < s.toMs) || slots[slots.length - 1];
         this.liveGasTariff = {
-          unitRatePence: Number(Number(matched.value_inc_vat).toFixed(2)),
+          product,
+          unitRatePence: matched.ratePence,
           source: `Octopus ${product} (Region ${region})`,
           isDynamicElec: false,
-          validFromMs: matched.valid_from ? Date.parse(matched.valid_from) : null,
-          validToMs: matched.valid_to ? Date.parse(matched.valid_to) : null,
+          slots,
+          validFromMs: Number.isFinite(matched.fromMs) ? matched.fromMs : null,
+          validToMs: Number.isFinite(matched.toMs) ? matched.toMs : null,
           fetchedAt: nowMs,
         };
         this.liveTariff = this.liveGasTariff;
         return this.liveGasTariff;
       }
-    } catch {
-      // Fall back gracefully to configured manual unitRatePence
-    }
+    } catch {}
     return this.liveGasTariff;
   }
 
@@ -615,14 +819,14 @@ export class EnergyCostService {
         timeZone: tz,
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }).formatToParts(dateObj);
     } catch {
       parts = new Intl.DateTimeFormat("en-GB", {
         timeZone: "UTC",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }).formatToParts(dateObj);
     }
     const hh = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
@@ -679,12 +883,26 @@ export class EnergyCostService {
     };
   }
 
-  // Strictly returns the gas unit rate (never Agile/Cosy/ToU electricity rates)
-  getActiveGasUnitRatePence(_dateObj = new Date()) {
+  _lookupPersistedSlot(product, fuel, atMs) {
+    if (!this.db?.getTariffRatesSince || !product || !Number.isFinite(atMs)) return null;
+    const rows = this.db.getTariffRatesSince(product, fuel, atMs - 86400 * 1000);
+    const hit = rows.find((s) => atMs >= s.validFrom && atMs < s.validTo);
+    return hit ? hit.ratePence : null;
+  }
+
+  // Strictly returns the gas unit rate for any historical or current timestamp
+  getActiveGasUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
+    const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
     if (eCfg.tariffMode === "octopus" && this.liveGasTariff?.unitRatePence != null) {
+      const slots = Array.isArray(this.liveGasTariff.slots) ? this.liveGasTariff.slots : [];
+      const hit = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
+      const persisted = !hit && this.liveGasTariff.product
+        ? this._lookupPersistedSlot(this.liveGasTariff.product, "gas", atMs)
+        : null;
+      const rate = hit?.ratePence ?? persisted ?? this.liveGasTariff.unitRatePence;
       return {
-        unitRatePence: this.liveGasTariff.unitRatePence,
+        unitRatePence: rate,
         source: this.liveGasTariff.source,
         isDynamicElec: false,
         p30Pence: null,
@@ -700,19 +918,23 @@ export class EnergyCostService {
     };
   }
 
-  // Resolves the electricity unit rate at any timestamp from cached Agile/Cosy slots or ToU bands
+  // Resolves the electricity unit rate at any timestamp from live/SQLite Agile/Cosy slots or ToU bands
   getActiveElectricityUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
     const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
     if (["octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveElecTariff) {
       const slots = Array.isArray(this.liveElecTariff.slots) ? this.liveElecTariff.slots : [];
-      const slot = slots.find((s) => atMs >= s.fromMs && atMs < s.toMs);
-      const rate = slot ? slot.ratePence : this.liveElecTariff.unitRatePence;
+      const slot = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
+      const persisted = !slot && this.liveElecTariff.product
+        ? this._lookupPersistedSlot(this.liveElecTariff.product, "electricity", atMs)
+        : null;
+      const rate = slot?.ratePence ?? persisted ?? this.liveElecTariff.unitRatePence;
       if (rate != null) {
         return {
           unitRatePence: rate,
           source: this.liveElecTariff.source,
           isDynamicElec: true,
+          slots,
           p30Pence: this.liveElecTariff.p30Pence ?? null,
           p80Pence: this.liveElecTariff.p80Pence ?? null,
         };
@@ -742,7 +964,11 @@ export class EnergyCostService {
 
   getActiveUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
-    if (["tou_static", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)) {
+    if (
+      eCfg.heatingSource === "heat_pump" ||
+      eCfg.heatingSource === "electric_direct" ||
+      ["tou_static", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)
+    ) {
       return this.getActiveElectricityUnitRatePence(dateObj);
     }
     return this.getActiveGasUnitRatePence(dateObj);
@@ -752,11 +978,18 @@ export class EnergyCostService {
     const fullCfg = this.getConfig();
     const eCfg = fullCfg.energy || {};
     const flatProfile = fullCfg.flatProfile || {};
-    const { unitRatePence, source } = this.getActiveGasUnitRatePence();
-    const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
     const specs = resolveBoilerSpecs(eCfg);
+    const isElectricHeating = specs.heatingSource === "heat_pump" || specs.heatingSource === "electric_direct";
+    const activeFuelTariff = isElectricHeating
+      ? this.getActiveElectricityUnitRatePence()
+      : this.getActiveGasUnitRatePence();
+    const { unitRatePence, source } = activeFuelTariff;
+    const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
     const currency = eCfg.currencySymbol || "£";
-    const standingPencePerDay = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
+    const standingPencePerDay = Math.max(
+      0,
+      Number(isElectricHeating ? (eCfg.tou?.standingChargePence ?? 36.0) : (eCfg.standingChargePence ?? 31.6))
+    );
     const days = Math.max(0.25, Number(hours || 24) / 24);
 
     const sim = simulateModulatingBoiler({
@@ -769,7 +1002,7 @@ export class EnergyCostService {
 
     const inferredMinutes = summary?.heatingMinutes || 0;
     const effectiveBurnerMinutes = sim.available
-      ? Math.max(inferredMinutes, sim.effectiveBurnerMinutes)
+      ? sim.effectiveBurnerMinutes
       : inferredMinutes;
     const burnerHours = effectiveBurnerMinutes / 60;
 
@@ -780,61 +1013,97 @@ export class EnergyCostService {
     const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
     const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
 
-    // Baseline non-space-heating gas estimate (Combi DHW + optional Gas Hob / Oven) scaled to weekday/weekend covered span
     const coveredDays = sim.available && sim.coveredHours > 0
       ? Math.max(0.1, sim.coveredHours / 24)
       : days;
-    const nonHeatingEstKwh = sim.available && (sim.weekdayHours + sim.weekendHours) > 0
-      ? Number(((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay).toFixed(2))
-      : Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
+    const nonHeatingEstKwh = isElectricHeating
+      ? 0
+      : sim.available && (sim.weekdayHours + sim.weekendHours) > 0
+        ? Number(((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay).toFixed(2))
+        : Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
     const estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
     const estTotalHouseholdGasCostGbp = Number(((estTotalHouseholdGasKwh * unitRatePence) / 100).toFixed(2));
 
-    // Estimate boiler auxiliary electricity using boiler spec pump/fan & standby wattage
-    const elecBand = this.getActiveElectricityBand();
-    const avgElecPence = elecBand ? elecBand.amberRatePence : 25.0;
+    const activeElec = this.getActiveElectricityUnitRatePence();
+    const avgElecPence = activeElec?.unitRatePence ?? 25.0;
     const standbyHours = Math.max(0, Number(hours || 24) - burnerHours);
     const pumpKw = (specs.pumpWatts || 40) / 1000;
     const standbyKw = (specs.standbyWatts || 2) / 1000;
-    const auxElecKwh = Number((burnerHours * pumpKw + standbyHours * standbyKw).toFixed(3));
+    const auxElecKwh = isElectricHeating ? 0 : Number((burnerHours * pumpKw + standbyHours * standbyKw).toFixed(3));
     const auxElecCostGbp = Number(((auxElecKwh * avgElecPence) / 100).toFixed(2));
 
-    // Condensing efficiency savings compared to 70°C non-condensing baseline (84% gross HHV, Salford Energy House)
     const effPct = sim.available
       ? sim.effectiveEfficiencyPct
       : (thermal?.estimatedEfficiencyPct ?? 91);
-    const baselineEffPct = 84;
-    const condensingFraction = Math.max(0, (effPct - baselineEffPct) / effPct);
+    const baselineEffPct = isElectricHeating ? 100 : 84;
+    const condensingFraction = !isElectricHeating && effPct > baselineEffPct
+      ? Math.max(0, (effPct - baselineEffPct) / effPct)
+      : 0;
     const baselineKwhIf70C = condensingFraction > 0 ? estKwh / (1 - condensingFraction) : estKwh;
     const condensingSavedKwh = Math.max(0, baselineKwhIf70C - estKwh);
     const condensingSavedGbp = Number(((condensingSavedKwh * unitRatePence) / 100).toFixed(2));
 
-    // Prefer exact raw-row durations from summary to avoid down-sampling truncation on 7-day windows
+    // Compute physics-grounded automation savings (only when outdoor air is actually cold enough to require heat!)
     let savedAwayMin = 0;
     let savedWindowMin = 0;
-    let savedOptimalStopMin = Number.isFinite(summary?.optimalStopMinutes) ? summary.optimalStopMinutes : 0;
+    let savedOptimalStopMin = 0;
+    let automationSavedKwh = 0;
+    const htcKwPerK = (sim.available ? sim.derivedHtcWPerK : 90) / 1000;
+    const nomEff = Math.max(0.75, effPct / 100);
+    const schedDayC = Number(fullCfg.temperatures?.dayC ?? 21);
 
-    if (Number.isFinite(summary?.awayMinutes) && Number.isFinite(summary?.windowPausedMinutes)) {
-      savedAwayMin = summary.awayMinutes;
-      savedWindowMin = summary.windowPausedMinutes;
-    } else if (Array.isArray(readings)) {
+    if (Array.isArray(readings) && readings.length > 1) {
       const maxGapMin = estimateAdaptiveMaxGapMin(readings);
       for (let i = 1; i < readings.length; i++) {
-        const dtMin = Math.min((readings[i].ts - readings[i - 1].ts) / 60000, maxGapMin);
+        const r = readings[i];
+        const dtMin = Math.min((r.ts - readings[i - 1].ts) / 60000, maxGapMin);
         if (dtMin <= 0) continue;
-        if (readings[i].reason === "away") savedAwayMin += dtMin;
-        else if (readings[i].reason === "open_window") savedWindowMin += dtMin;
-        else if (readings[i].reason === "optimal_stop") savedOptimalStopMin += dtMin;
+        const dtHr = dtMin / 60;
+        const outC = Number.isFinite(r.outdoor_c) ? r.outdoor_c : null;
+        const inC = Number.isFinite(r.indoor_c) ? r.indoor_c : schedDayC;
+        const needsHeatOutside = outC === null || outC < schedDayC - 2.0;
+
+        if (r.reason === "away") {
+          savedAwayMin += dtMin;
+          if (needsHeatOutside) {
+            const avoidedDt = Math.max(0, schedDayC - inC);
+            automationSavedKwh += (htcKwPerK * Math.max(1.0, avoidedDt) * dtHr) / nomEff;
+          }
+        } else if (r.reason === "open_window") {
+          savedWindowMin += dtMin;
+          if (needsHeatOutside) {
+            // Open window avoids full-blast boiler firing into an open draught (~60% of warmup power)
+            automationSavedKwh += (boilerKw * 0.6) * dtHr;
+          }
+        } else if (r.reason === "optimal_stop") {
+          savedOptimalStopMin += dtMin;
+          if (needsHeatOutside) {
+            const deltaT = outC != null ? Math.max(0, inC - outC) : 10;
+            automationSavedKwh += (htcKwPerK * deltaT * dtHr) / nomEff;
+          }
+        }
+      }
+    } else if (summary) {
+      savedAwayMin = summary.awayMinutes || 0;
+      savedWindowMin = summary.windowPausedMinutes || 0;
+      savedOptimalStopMin = summary.optimalStopMinutes || 0;
+      const avgOut = summary.avgOutdoorC;
+      if (avgOut == null || avgOut < schedDayC - 2.0) {
+        const deltaT = avgOut != null ? Math.max(2, schedDayC - avgOut) : 10;
+        const maintKw = (htcKwPerK * deltaT) / nomEff;
+        automationSavedKwh =
+          (savedAwayMin / 60) * maintKw * 0.35 +
+          (savedWindowMin / 60) * boilerKw * 0.6 +
+          (savedOptimalStopMin / 60) * maintKw;
       }
     }
 
-    // Conservative duty-cycle equivalent: Away saves ~25%, Open Window ~70%, Optimal Stop ~45%
-    const automationSavedKwh = ((savedAwayMin * 0.25 + savedWindowMin * 0.7 + savedOptimalStopMin * 0.45) / 60) * boilerKw;
     const automationSavedGbp = Number(((automationSavedKwh * unitRatePence) / 100).toFixed(2));
     const totalSavedGbp = Number((condensingSavedGbp + automationSavedGbp).toFixed(2));
 
     return {
       currency,
+      heatingSource: specs.heatingSource,
       unitRatePence,
       tariffSource: source,
       boilerOutputKw: boilerKw,
@@ -843,6 +1112,7 @@ export class EnergyCostService {
         preset: specs.preset,
         label: specs.label,
         controlType: specs.controlType,
+        heatingSource: specs.heatingSource,
         minChKw: specs.minChKw,
         maxChKw: specs.maxChKw,
         maxDhwKw: specs.maxDhwKw,

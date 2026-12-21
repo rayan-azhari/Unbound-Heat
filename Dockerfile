@@ -1,7 +1,7 @@
 FROM node:22-slim
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends iputils-ping iproute2 avahi-utils \
+  && apt-get install -y --no-install-recommends iproute2 iputils-ping \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /app/data /data \
   && chown -R node:node /app /data
@@ -11,14 +11,14 @@ COPY --chown=node:node package.json ./
 COPY --chown=node:node src ./src
 COPY --chown=node:node public ./public
 COPY --chown=node:node matter_cli.mjs ./
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-ENV PORT=8080
 ENV HOST=0.0.0.0
 EXPOSE 8080
 
-USER node
-
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8080) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD sh -c 'JS="const fs=require(\"node:fs\");let p=process.env.PORT||8080;try{if(fs.existsSync(\"/data/options.json\")){const o=JSON.parse(fs.readFileSync(\"/data/options.json\",\"utf8\"));if(o.port)p=o.port;}}catch{}fetch(\"http://127.0.0.1:\"+p+\"/healthz\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"; if [ "$(id -u)" = "0" ]; then exec setpriv --reuid=node --regid=node --init-groups -- node -e "$JS"; else exec node -e "$JS"; fi'
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "--no-warnings=ExperimentalWarning", "src/server.mjs"]

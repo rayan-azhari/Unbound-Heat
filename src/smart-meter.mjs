@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { simulateModulatingBoiler, resolveBoilerSpecs } from "./energy.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
@@ -5,59 +6,108 @@ import { runRecursiveCalibration } from "./physics-learner.mjs";
 
 export const GLOWMARKT_BASE_URL = "https://api.glowmarkt.com/api/v0-1";
 export const BRIGHT_APPLICATION_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d";
+const SLOT_MS = 30 * 60 * 1000;
 
 function formatGlowmarktUtc(ms) {
   return new Date(ms).toISOString().slice(0, 19);
 }
 
+function unitMultiplierForBaseUnit(baseUnit) {
+  const u = String(baseUnit || "").trim().toLowerCase();
+  if (!u || u === "kwh") return 1.0;
+  if (u === "wh") return 0.001;
+  // Standard UK SMETS gas volume -> kWh (1.02264 volume correction * 39.4 MJ/m³ / 3.6)
+  if (u === "m3" || u === "m³" || u === "cubic_meters" || u === "cubic metres") return 11.1868;
+  return 1.0;
+}
+
 export function extractGlowmarktResources(virtualEntities) {
   const list = Array.isArray(virtualEntities) ? virtualEntities : [];
-  let gasResourceId = "";
-  let elecResourceId = "";
-  let gasName = "";
-  let elecName = "";
+  const gasCandidates = [];
+  const elecCandidates = [];
 
   for (const ve of list) {
+    if (ve?.active === false) continue;
     const resources = Array.isArray(ve?.resources) ? ve.resources : [];
     for (const r of resources) {
+      if (r?.active === false) continue;
       const id = String(r?.resourceId || "").trim();
       if (!id) continue;
       const classifier = String(r?.classifier || "").toLowerCase();
       const name = String(r?.name || "").toLowerCase();
+      const baseUnit = String(r?.baseUnit || "").toLowerCase();
+      const dataSource = String(r?.dataSourceType || "").toLowerCase();
 
-      // Skip monetary cost resources (gas.consumption.cost, electricity.consumption.cost, etc.)
-      if (classifier.includes("cost") || name.includes("cost")) continue;
-
-      if (!gasResourceId && (classifier === "gas.consumption" || (classifier.includes("gas") && classifier.includes("consumption")) || name === "gas consumption")) {
-        gasResourceId = id;
-        gasName = r?.name || "Gas consumption";
+      // Reject monetary cost resources, solar export resources, and pence units
+      if (
+        classifier.includes("cost") ||
+        name.includes("cost") ||
+        classifier.includes("export") ||
+        name.includes("export") ||
+        baseUnit === "pence" ||
+        baseUnit === "gbp"
+      ) {
+        continue;
       }
-      if (!elecResourceId && (classifier === "electricity.consumption" || (classifier.includes("elec") && classifier.includes("consumption")) || name === "electricity consumption")) {
-        elecResourceId = id;
-        elecName = r?.name || "Electricity consumption";
+
+      const priority = (dataSource === "zigbee" || dataSource === "cad" ? 10 : 0) + (baseUnit === "kwh" || !baseUnit ? 5 : 0);
+      const mult = unitMultiplierForBaseUnit(baseUnit);
+
+      if (classifier === "gas.consumption" || (classifier.includes("gas") && classifier.includes("consumption")) || name === "gas consumption") {
+        gasCandidates.push({
+          id,
+          name: r?.name || "Gas consumption",
+          unitMultiplier: mult,
+          score: priority + (classifier === "gas.consumption" ? 20 : 0),
+        });
+      }
+      if (classifier === "electricity.consumption" || (classifier.includes("elec") && classifier.includes("consumption")) || name === "electricity consumption") {
+        elecCandidates.push({
+          id,
+          name: r?.name || "Electricity consumption",
+          unitMultiplier: mult,
+          score: priority + (classifier === "electricity.consumption" ? 20 : 0),
+        });
       }
     }
   }
 
-  return { gasResourceId, elecResourceId, gasName, elecName };
+  gasCandidates.sort((a, b) => b.score - a.score);
+  elecCandidates.sort((a, b) => b.score - a.score);
+
+  const bestGas = gasCandidates[0];
+  const bestElec = elecCandidates[0];
+
+  return {
+    gasResourceId: bestGas?.id || "",
+    elecResourceId: bestElec?.id || "",
+    gasName: bestGas?.name || "",
+    elecName: bestElec?.name || "",
+    gasUnitMultiplier: bestGas?.unitMultiplier ?? 1.0,
+    elecUnitMultiplier: bestElec?.unitMultiplier ?? 1.0,
+  };
 }
 
-export function parseGlowmarktReadings(payload) {
+export function parseGlowmarktReadings(payload, unitMultiplier = 1.0) {
   const rows = Array.isArray(payload?.data) ? payload.data : [];
+  const mult = Number.isFinite(Number(unitMultiplier)) && Number(unitMultiplier) > 0 ? Number(unitMultiplier) : 1.0;
   const parsed = [];
   for (const tuple of rows) {
     if (!Array.isArray(tuple) || tuple.length < 2) continue;
     const rawTs = tuple[0];
     const rawVal = tuple[1];
+    // With &nulls=1, missing/unpublished DCC slots return null and are cleanly skipped
     if (rawVal === null || rawVal === undefined) continue;
-    const kwh = Number(rawVal);
+    const kwh = Number(rawVal) * mult;
     if (!Number.isFinite(kwh) || kwh < 0) continue;
 
     let ts;
     if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
       ts = rawTs < 1e12 ? rawTs * 1000 : rawTs;
     } else {
-      ts = Date.parse(String(rawTs));
+      const s = String(rawTs).trim();
+      const iso = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s.replace(" ", "T")}Z`;
+      ts = Date.parse(iso);
     }
     if (!Number.isFinite(ts)) continue;
     parsed.push({ ts: Math.round(ts), kwh: Number(kwh.toFixed(4)) });
@@ -65,7 +115,16 @@ export function parseGlowmarktReadings(payload) {
   return parsed;
 }
 
-export function trimTrailingUnpublishedSlots(gasItems = [], elecItems = []) {
+/**
+ * Per-fuel trailing zero trimming (never uses electricity watermark to validate gas!).
+ * If explicit per-fuel published watermarks from Glowmarkt /last-time are provided, preserves
+ * genuine zero-usage days (holidays/summer/solar+battery).
+ */
+export function trimTrailingUnpublishedSlots(
+  gasItems = [],
+  elecItems = [],
+  { gasLastPublishedTs = null, elecLastPublishedTs = null } = {}
+) {
   const maxNonZero = (arr) => {
     let maxTs = null;
     for (const r of arr) {
@@ -76,15 +135,15 @@ export function trimTrailingUnpublishedSlots(gasItems = [], elecItems = []) {
     }
     return maxTs;
   };
-  const latestGas = maxNonZero(gasItems);
-  const latestElec = maxNonZero(elecItems);
-  const watermarkTs = Math.max(latestGas || 0, latestElec || 0) || null;
-  if (watermarkTs === null) {
-    return { gas: [], electricity: [], watermarkTs: null };
-  }
+  const gasWatermark = gasLastPublishedTs ?? maxNonZero(gasItems);
+  const elecWatermark = elecLastPublishedTs ?? maxNonZero(elecItems);
+  const watermarkTs = Math.max(gasWatermark || 0, elecWatermark || 0) || null;
+
   return {
-    gas: gasItems.filter((r) => Number(r?.ts) <= watermarkTs),
-    electricity: elecItems.filter((r) => Number(r?.ts) <= watermarkTs),
+    gas: gasWatermark != null ? gasItems.filter((r) => Number(r?.ts) <= gasWatermark) : [],
+    electricity: elecWatermark != null ? elecItems.filter((r) => Number(r?.ts) <= elecWatermark) : [],
+    gasWatermarkTs: gasWatermark,
+    elecWatermarkTs: elecWatermark,
     watermarkTs,
   };
 }
@@ -93,6 +152,7 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
   const tou = energyCfg?.tou || {};
   const fallbackRatePence = Number(tou.amberRatePence ?? 25.0);
   const standingPencePerDay = Math.max(0, Number(tou.standingChargePence ?? 36.0));
+  const isDynamicMode = ["octopus_agile", "octopus_cosy"].includes(energyCfg?.tariffMode);
 
   let totalKwh = 0;
   let greenKwh = 0;
@@ -104,15 +164,26 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
     const kwh = Number(r?.kwh || 0);
     if (!Number.isFinite(kwh) || kwh <= 0) continue;
     totalKwh += kwh;
-    const bandInfo = tou.enabled && energyService?.getActiveElectricityBand
-      ? energyService.getActiveElectricityBand(new Date(r.ts))
-      : null;
+    const dt = new Date(r.ts);
 
-    if (bandInfo) {
-      unitCostPence += kwh * bandInfo.ratePence;
-      if (bandInfo.band === "green") greenKwh += kwh;
-      else if (bandInfo.band === "red") redKwh += kwh;
+    if (isDynamicMode && energyService?.getActiveElectricityUnitRatePence) {
+      const dyn = energyService.getActiveElectricityUnitRatePence(dt);
+      const rate = Number.isFinite(dyn?.unitRatePence) ? dyn.unitRatePence : fallbackRatePence;
+      unitCostPence += kwh * rate;
+      if (dyn?.p30Pence != null && rate <= dyn.p30Pence) greenKwh += kwh;
+      else if (dyn?.p80Pence != null && rate >= dyn.p80Pence) redKwh += kwh;
       else amberKwh += kwh;
+    } else if (tou.enabled && energyService?.getActiveElectricityBand) {
+      const bandInfo = energyService.getActiveElectricityBand(dt);
+      if (bandInfo) {
+        unitCostPence += kwh * bandInfo.ratePence;
+        if (bandInfo.band === "green") greenKwh += kwh;
+        else if (bandInfo.band === "red") redKwh += kwh;
+        else amberKwh += kwh;
+      } else {
+        unitCostPence += kwh * fallbackRatePence;
+        amberKwh += kwh;
+      }
     } else {
       unitCostPence += kwh * fallbackRatePence;
       amberKwh += kwh;
@@ -139,31 +210,68 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
   };
 }
 
+/**
+ * Merges secondary room firing state into primary telemetry rows for whole-home gas reconciliation
+ * so secondary TRV calls don't masquerade as DHW/showers when the primary room is satisfied.
+ */
+function mergeMultiRoomTelemetry(allNodeReadings = [], primaryNodeId = 1) {
+  if (!Array.isArray(allNodeReadings) || allNodeReadings.length === 0) return [];
+  const primary = [];
+  const secondaryHeatBuckets = new Set();
+  for (const r of allNodeReadings) {
+    const nid = Number(r?.node_id ?? 1);
+    if (nid === Number(primaryNodeId)) {
+      primary.push(r);
+    } else if (r?.heating_inferred) {
+      secondaryHeatBuckets.add(Math.floor(r.ts / (2 * 60 * 1000)));
+    }
+  }
+  if (primary.length === 0) return allNodeReadings;
+  if (secondaryHeatBuckets.size === 0) return primary;
+  return primary.map((r) => {
+    const b = Math.floor(r.ts / (2 * 60 * 1000));
+    if (!r.heating_inferred && (secondaryHeatBuckets.has(b) || secondaryHeatBuckets.has(b - 1))) {
+      const boostedTarget = Number.isFinite(r.indoor_c) ? Math.max(r.target_c ?? r.indoor_c, r.indoor_c + 0.5) : r.target_c;
+      return { ...r, heating_inferred: 1, target_c: boostedTarget };
+    }
+    return r;
+  });
+}
+
 // Calibrate boiler modulated output (kW) using median of clean 30-min heating intervals
-// Median automatically rejects isolated hot-water (shower/tap) spikes during a heating window
 export function calibrateBoilerOutputKw({ gasMeterReadings = [], thermostatReadings = [] }) {
   if (gasMeterReadings.length === 0 || thermostatReadings.length < 10) {
     return { calibratedKw: null, sampleIntervals: 0 };
   }
 
-  // Bucket thermostat heating duration into 30-minute slots aligned to epoch half-hours
+  // Adaptive gap cap so downsampled arrays never lose elapsed heating time
+  const gaps = [];
+  for (let i = 1; i < thermostatReadings.length; i++) {
+    const g = (thermostatReadings[i].ts - thermostatReadings[i - 1].ts) / 60000;
+    if (g > 0 && g <= 60) gaps.push(g);
+  }
+  gaps.sort((a, b) => a - b);
+  const maxGapMs = gaps.length
+    ? Math.max(5, Math.min(30, gaps[Math.floor(gaps.length / 2)] * 1.5)) * 60000
+    : 5 * 60000;
+
   const slotHeatMs = new Map();
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
     const cur = thermostatReadings[i];
     if (!cur?.heating_inferred) continue;
-    const dt = Math.min(cur.ts - prev.ts, 5 * 60 * 1000);
+    const dt = Math.min(cur.ts - prev.ts, maxGapMs);
     if (dt <= 0) continue;
-    const slot = Math.floor(cur.ts / (30 * 60 * 1000)) * (30 * 60 * 1000);
+    const slot = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
     slotHeatMs.set(slot, (slotHeatMs.get(slot) || 0) + dt);
   }
 
   const impliedKws = [];
   for (const m of gasMeterReadings) {
-    const slot = Math.floor(m.ts / (30 * 60 * 1000)) * (30 * 60 * 1000);
+    const slot = Math.floor(m.ts / SLOT_MS) * SLOT_MS;
     const heatMs = slotHeatMs.get(slot) || 0;
     const heatHours = heatMs / 3600000;
-    if (heatHours < 0.25) continue; // Need >= 15 min firing in this 30-min slot
+    if (heatHours < 0.25) continue;
     if (m.kwh < 0.4) continue;
     const kw = m.kwh / heatHours;
     if (kw >= 2.5 && kw <= 24.0) {
@@ -182,13 +290,13 @@ export function calibrateBoilerOutputKw({ gasMeterReadings = [], thermostatReadi
     : impliedKws[mid];
 
   return {
-    calibratedKw: Number((Math.round(medianKw * 2) / 2).toFixed(1)), // Rounded to nearest 0.5 kW
+    calibratedKw: Number((Math.round(medianKw * 2) / 2).toFixed(1)),
     rawMedianKw: Number(medianKw.toFixed(2)),
     sampleIntervals: impliedKws.length,
   };
 }
 
-// Disaggregate half-hourly gas meter readings into space heating vs DHW & gas hob/oven
+// Disaggregate gas meter readings into space heating vs DHW & gas hob/oven using 1-hour anti-aliased windows
 export function disaggregateGasUsage({
   gasMeterReadings = [],
   thermostatReadings = [],
@@ -196,14 +304,13 @@ export function disaggregateGasUsage({
   energyCfg = {},
   thermal = null,
 }) {
-  const slotMs = 30 * 60 * 1000;
   const slots = new Map();
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
     const cur = thermostatReadings[i];
     const dt = Math.min(cur.ts - prev.ts, 10 * 60 * 1000);
     if (dt <= 0) continue;
-    const slot = Math.floor(cur.ts / slotMs) * slotMs;
+    const slot = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
     let entry = slots.get(slot);
     if (!entry) {
       entry = { coveredMs: 0, heatMs: 0 };
@@ -228,51 +335,74 @@ export function disaggregateGasUsage({
   let unclassifiedKwh = 0;
   let coveredSlots = 0;
 
+  // Group covered slots into 1-hour anti-aliased windows so TPI/SMETS2 half-hour boundary jitter doesn't fake DHW
+  const hoursMap = new Map();
   for (const m of gasMeterReadings) {
     const kwh = Number(m?.kwh || 0);
     if (!Number.isFinite(kwh) || kwh < 0) continue;
     totalGasKwh += kwh;
-    const slot = Math.floor(m.ts / slotMs) * slotMs;
+    const slot = Math.floor(m.ts / SLOT_MS) * SLOT_MS;
     const info = slots.get(slot);
     if (!info || info.coveredMs < 5 * 60 * 1000) {
       unclassifiedKwh += kwh;
       continue;
     }
     coveredSlots++;
-    const duty = info.heatMs / info.coveredMs;
-
+    const slotDuty = info.coveredMs > 0 ? info.heatMs / info.coveredMs : 0;
+    let slotExpectedSpace = 0;
     if (sim.available) {
-      const coverageScale = info.coveredMs < slotMs * 0.85
-        ? Math.min(2.5, slotMs / Math.max(5 * 60 * 1000, info.coveredMs))
+      const coverageScale = info.coveredMs < SLOT_MS * 0.85
+        ? Math.min(2.5, SLOT_MS / Math.max(5 * 60 * 1000, info.coveredMs))
         : 1.0;
-      const expectedSpace = (sim.estBySlot.get(slot) || 0) * coverageScale;
-      if (expectedSpace < 0.08 && duty < 0.1) {
-        dhwKwh += kwh;
+      slotExpectedSpace = (sim.estBySlot.get(slot) || 0) * coverageScale;
+    }
+    // Pure idle 30-min slot (no heating demand & no simulated space load) is directly DHW / hob;
+    // do not merge it into an adjacent active heating half-hour within the same clock hour.
+    if (slotDuty < 0.08 && slotExpectedSpace < 0.06) {
+      dhwKwh += kwh;
+      continue;
+    }
+    const hrKey = Math.floor(slot / 3600000) * 3600000;
+    let h = hoursMap.get(hrKey);
+    if (!h) {
+      h = { kwh: 0, expectedSpace: 0, heatMs: 0, coveredMs: 0 };
+      hoursMap.set(hrKey, h);
+    }
+    h.kwh += kwh;
+    h.heatMs += info.heatMs;
+    h.coveredMs += info.coveredMs;
+    h.expectedSpace += slotExpectedSpace;
+  }
+
+  for (const h of hoursMap.values()) {
+    const duty = h.coveredMs > 0 ? h.heatMs / h.coveredMs : 0;
+    if (sim.available) {
+      if (h.expectedSpace < 0.12 && duty < 0.1) {
+        dhwKwh += h.kwh;
       } else {
         const refSpace = Math.max(
-          expectedSpace,
-          medianKw != null ? (info.heatMs / 3600000) * medianKw : 0
+          h.expectedSpace,
+          medianKw != null ? (h.heatMs / 3600000) * medianKw : 0
         );
-        if (refSpace > 0 && kwh > refSpace * 1.45 + 0.35) {
+        if (refSpace > 0 && h.kwh > refSpace * 1.25 + 0.35) {
           spaceHeatingKwh += refSpace;
-          dhwKwh += Math.max(0, kwh - refSpace);
+          dhwKwh += Math.max(0, h.kwh - refSpace);
         } else {
-          spaceHeatingKwh += kwh;
+          spaceHeatingKwh += h.kwh;
         }
       }
     } else if (duty < 0.1) {
-      dhwKwh += kwh;
+      dhwKwh += h.kwh;
     } else if (medianKw != null) {
-      const heatHours = info.heatMs / 3600000;
-      const expectedSpace = heatHours * medianKw;
-      if (kwh > expectedSpace * 2.0 + 0.5) {
+      const expectedSpace = (h.heatMs / 3600000) * medianKw;
+      if (h.kwh > expectedSpace * 1.8 + 0.5) {
         spaceHeatingKwh += expectedSpace;
-        dhwKwh += kwh - expectedSpace;
+        dhwKwh += h.kwh - expectedSpace;
       } else {
-        spaceHeatingKwh += kwh;
+        spaceHeatingKwh += h.kwh;
       }
     } else {
-      spaceHeatingKwh += kwh;
+      spaceHeatingKwh += h.kwh;
     }
   }
 
@@ -293,7 +423,7 @@ export function disaggregateGasUsage({
   };
 }
 
-// Compute empirical Home Heat Transfer Coefficient (HTC, W/K) from metered gas and indoor-outdoor delta-T
+// Compute empirical Home Heat Transfer Coefficient (HTC, W/K) strictly over overlapping metered slots
 export function computeEmpiricalHTC({
   gasMeterReadings = [],
   thermostatReadings = [],
@@ -307,29 +437,28 @@ export function computeEmpiricalHTC({
     return { htcWPerK: null, avgDeltaTC: null, hoursAnalysed: 0 };
   }
 
-  const minTs = gasMeterReadings[0].ts;
-  const maxTs = gasMeterReadings[gasMeterReadings.length - 1].ts + 30 * 60 * 1000;
+  const gasSlotSet = new Set(gasMeterReadings.map((r) => Math.floor(r.ts / SLOT_MS) * SLOT_MS));
   const totalGasKwh = gasMeterReadings.reduce((acc, r) => acc + (Number(r.kwh) || 0), 0);
   const spanHours = (gasMeterReadings.length * 30) / 60;
   if (spanHours < 12 || totalGasKwh <= 1.0) {
     return { htcWPerK: null, avgDeltaTC: null, hoursAnalysed: Number(spanHours.toFixed(1)) };
   }
 
-  // Integrate indoor-outdoor degree-hours (and wind-weighted degree-hours) across overlapping thermostat readings
   let degreeHours = 0;
   let windDegreeHours = 0;
   let coveredHours = 0;
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
     const cur = thermostatReadings[i];
-    if (cur.ts < minTs || cur.ts > maxTs) continue;
+    const slotKey = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
+    if (!gasSlotSet.has(slotKey)) continue;
     if (cur.indoor_c == null || cur.outdoor_c == null) continue;
     const dtHours = Math.min(cur.ts - prev.ts, 10 * 60 * 1000) / 3600000;
     if (dtHours <= 0) continue;
     const dT = cur.indoor_c - cur.outdoor_c;
     if (dT <= 0) continue;
     const wMult = Number.isFinite(cur.wind_kmh)
-      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? 270, flatProfile).windHeatLossMultiplier
+      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? null, flatProfile).windHeatLossMultiplier
       : 1.08;
     degreeHours += dT * dtHours;
     windDegreeHours += dT * wMult * dtHours;
@@ -345,7 +474,6 @@ export function computeEmpiricalHTC({
     return { htcWPerK: null, avgDeltaTC: Number(avgDeltaTC.toFixed(1)), hoursAnalysed: Number(coveredHours.toFixed(1)) };
   }
 
-  // Use measured DHW vs space-heating disaggregation when coverage is strong; otherwise fall back to 2.2 kWh/day
   const disagg = disaggregation || disaggregateGasUsage({
     gasMeterReadings,
     thermostatReadings,
@@ -362,10 +490,12 @@ export function computeEmpiricalHTC({
     spaceHeatGasKwh = Math.max(0.5, totalGasKwh * coverageRatio - dhwAllowanceKwh);
   }
   const eff = Math.max(0.75, Math.min(0.98, Number(boilerEfficiencyPct || 91) / 100));
+  const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? 60));
+  const maxAllowedHtc = Math.max(600, Math.round(areaM2 * 4.5));
   const deliveredHeatWh = spaceHeatGasKwh * eff * 1000;
   const rawHtc = deliveredHeatWh / degreeHours;
 
-  if (!Number.isFinite(rawHtc) || rawHtc < 20 || rawHtc > 600) {
+  if (!Number.isFinite(rawHtc) || rawHtc < 20 || rawHtc > maxAllowedHtc) {
     return { htcWPerK: null, avgDeltaTC: Number(avgDeltaTC.toFixed(1)), hoursAnalysed: Number(coveredHours.toFixed(1)) };
   }
 
@@ -389,33 +519,55 @@ export class SmartMeterService extends EventEmitter {
     this.timer = null;
     this.token = null;
     this.tokenExpMs = 0;
+    this.tokenCredHash = null;
+    this.lastCatchupByRes = new Map();
     this.lastSyncAt = null;
     this.lastError = null;
     this.syncPromise = null;
+    this.activeSyncDays = 0;
+    this.pendingBackfillDays = null;
   }
 
-  start() {
-    this.db.pruneTrailingZeroMeterReadings?.();
-    const cfg = this.getConfig().smartMeter || {};
-    if (cfg.enabled && cfg.username && cfg.password) {
-      this.syncNow().catch(() => {});
+  _scheduleNextPoll() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
     }
-    const mins = Math.max(15, Math.min(180, Number(cfg.pollIntervalMinutes ?? 30)));
-    this.timer = setInterval(() => {
+    const cfg = this.getConfig().smartMeter || {};
+    const mins = Math.max(5, Math.min(360, Number(cfg.pollIntervalMinutes ?? 30)));
+    this.timer = setTimeout(() => {
       const latest = this.getConfig().smartMeter || {};
       if (latest.enabled && latest.username && latest.password) {
         this.syncNow().catch(() => {});
       }
+      this._scheduleNextPoll();
     }, mins * 60 * 1000);
+    this.timer.unref?.();
+  }
+
+  start() {
+    const cfg = this.getConfig().smartMeter || {};
+    if (cfg.enabled && cfg.username && cfg.password) {
+      this.syncNow().catch(() => {});
+    }
+    this._scheduleNextPoll();
   }
 
   stop() {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
   invalidateToken() {
     this.token = null;
     this.tokenExpMs = 0;
+    this.tokenCredHash = null;
+  }
+
+  _credHash(username, password) {
+    return crypto.createHash("sha256").update(`${username || ""}\0${password || ""}`).digest("hex");
   }
 
   async authenticate(username, password) {
@@ -430,10 +582,11 @@ export class SmartMeterService extends EventEmitter {
     });
 
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.token) {
+    if (!res.ok || data?.valid === false || !data?.token) {
       throw new Error(data?.error || data?.message || `Glowmarkt auth failed (HTTP ${res.status})`);
     }
     this.token = String(data.token);
+    this.tokenCredHash = this._credHash(username, password);
     const expSec = Number(data.exp);
     this.tokenExpMs = Number.isFinite(expSec) && expSec > 0
       ? (expSec < 1e12 ? expSec * 1000 : expSec) - 60000
@@ -442,13 +595,14 @@ export class SmartMeterService extends EventEmitter {
   }
 
   async getValidToken(cfg) {
-    if (this.token && Date.now() < this.tokenExpMs) {
+    const hash = this._credHash(cfg.username, cfg.password);
+    if (this.token && this.tokenCredHash === hash && Date.now() < this.tokenExpMs) {
       return this.token;
     }
     return this.authenticate(cfg.username, cfg.password);
   }
 
-  async glowGet(endpointPath, cfg, retried = false) {
+  async glowGet(endpointPath, cfg, attempt = 0) {
     const token = await this.getValidToken(cfg);
     const res = await this.fetchImpl(`${GLOWMARKT_BASE_URL}${endpointPath}`, {
       headers: {
@@ -458,23 +612,66 @@ export class SmartMeterService extends EventEmitter {
       },
       signal: AbortSignal.timeout(15000),
     });
-    if (res.status === 401 && !retried) {
+    if ((res.status === 401 || res.status === 403) && attempt === 0) {
       this.invalidateToken();
-      return this.glowGet(endpointPath, cfg, true);
+      return this.glowGet(endpointPath, cfg, 1);
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      const retryAfterSec = Number(res.headers?.get?.("retry-after"));
+      const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(10000, retryAfterSec * 1000)
+        : 500 * Math.pow(2, attempt);
+      await new Promise((r) => setTimeout(r, delayMs));
+      return this.glowGet(endpointPath, cfg, attempt + 1);
     }
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(json?.error || json?.message || `Glowmarkt API HTTP ${res.status}`);
+      const err = new Error(json?.error || json?.message || `Glowmarkt API HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return json;
   }
 
+  async _fetchResourceTimestamp(resourceId, edge, sm) {
+    try {
+      const json = await this.glowGet(`/resource/${encodeURIComponent(resourceId)}/${edge}`, sm);
+      const raw = json?.data?.[edge === "first-time" ? "firstTs" : "lastTs"] ?? json?.data?.[0]?.[0];
+      if (raw == null) return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+    } catch {
+      return null;
+    }
+  }
+
+  async _triggerCatchup(resourceId, sm, nowMs) {
+    const last = this.lastCatchupByRes.get(resourceId) || 0;
+    if (nowMs - last < 30 * 60 * 1000) return;
+    this.lastCatchupByRes.set(resourceId, nowMs);
+    try {
+      await this.glowGet(`/resource/${encodeURIComponent(resourceId)}/catchup`, sm);
+    } catch {}
+  }
+
   async syncNow({ days = null } = {}) {
     if (this.syncPromise) {
+      // Honor a larger explicit backfill request instead of silently dropping it
+      if (days != null && days > (this.activeSyncDays || 0)) {
+        this.pendingBackfillDays = Math.max(this.pendingBackfillDays || 0, Number(days));
+      }
       return this.syncPromise;
     }
+    this.activeSyncDays = days || 2;
     this.syncPromise = this._runSync({ days }).finally(() => {
       this.syncPromise = null;
+      this.activeSyncDays = 0;
+      if (this.pendingBackfillDays != null) {
+        const queuedDays = this.pendingBackfillDays;
+        this.pendingBackfillDays = null;
+        this.syncNow({ days: queuedDays }).catch(() => {});
+      }
     });
     return this.syncPromise;
   }
@@ -490,20 +687,22 @@ export class SmartMeterService extends EventEmitter {
     try {
       let gasId = String(sm.gasResourceId || "").trim();
       let elecId = String(sm.elecResourceId || "").trim();
+      let gasMult = Number(sm.gasUnitMultiplier || 1.0);
+      let elecMult = Number(sm.elecUnitMultiplier || 1.0);
+      const nowMs = Date.now();
 
-      if (!gasId || !elecId) {
+      // Only query /virtualentity if neither resource is discovered yet, or discovery hasn't run recently
+      const needsDiscovery = (!gasId && !elecId) || ((!gasId || !elecId) && !sm.resourcesDiscoveredAt);
+      if (needsDiscovery) {
         const ves = await this.glowGet("/virtualentity", sm);
         const found = extractGlowmarktResources(ves);
-        let changed = false;
-        if (!gasId && found.gasResourceId) { gasId = found.gasResourceId; changed = true; }
-        if (!elecId && found.elecResourceId) { elecId = found.elecResourceId; changed = true; }
-        if (changed && typeof this.saveConfig === "function") {
-          this.saveConfig({
-            smartMeter: {
-              gasResourceId: gasId,
-              elecResourceId: elecId,
-            },
-          });
+        const patch = { resourcesDiscoveredAt: nowMs };
+        if (!gasId && found.gasResourceId) { gasId = found.gasResourceId; patch.gasResourceId = gasId; }
+        if (!elecId && found.elecResourceId) { elecId = found.elecResourceId; patch.elecResourceId = elecId; }
+        if (found.gasResourceId) { gasMult = found.gasUnitMultiplier; patch.gasUnitMultiplier = gasMult; }
+        if (found.elecResourceId) { elecMult = found.elecUnitMultiplier; patch.elecUnitMultiplier = elecMult; }
+        if (typeof this.saveConfig === "function") {
+          this.saveConfig({ smartMeter: patch });
         }
       }
 
@@ -513,44 +712,93 @@ export class SmartMeterService extends EventEmitter {
         return { ok: false, error: this.lastError, gasResourceId: "", elecResourceId: "" };
       }
 
-      // First sync pulls 7 days of half-hourly readings; routine syncs backfill the last 48 hours.
-      // Chunk requests into windows of at most 7 days to respect Glowmarkt PT30M query caps.
+      // Best-effort /catchup & per-fuel published watermarks (independent per fuel!)
+      let gasLastPub = sm.gasLastPublishedTs ?? null;
+      let gasFirstPub = sm.gasFirstPublishedTs ?? null;
+      let elecLastPub = sm.elecLastPublishedTs ?? null;
+      let elecFirstPub = sm.elecFirstPublishedTs ?? null;
+
+      if (gasId) {
+        await this._triggerCatchup(gasId, sm, nowMs);
+        const [fTs, lTs] = await Promise.all([
+          this._fetchResourceTimestamp(gasId, "first-time", sm),
+          this._fetchResourceTimestamp(gasId, "last-time", sm),
+        ]);
+        if (fTs != null) gasFirstPub = fTs;
+        if (lTs != null) gasLastPub = lTs;
+      }
+      if (elecId) {
+        await this._triggerCatchup(elecId, sm, nowMs);
+        const [fTs, lTs] = await Promise.all([
+          this._fetchResourceTimestamp(elecId, "first-time", sm),
+          this._fetchResourceTimestamp(elecId, "last-time", sm),
+        ]);
+        if (fTs != null) elecFirstPub = fTs;
+        if (lTs != null) elecLastPub = lTs;
+      }
+
+      // Align 7-day chunks strictly to UTC half-hour boundaries (:00:00 / :29:59) so chunk edges never clip/overwrite buckets
       const existing = this.db.getMeterSummary(0);
       const lookbackDays = days != null ? days : (existing.gasIntervals === 0 && existing.elecIntervals === 0 ? 7 : 2);
-      const nowMs = Date.now();
-      const totalStartMs = nowMs - lookbackDays * 86400 * 1000;
+      const alignedEndMs = Math.floor(nowMs / SLOT_MS) * SLOT_MS;
+      const alignedStartMs = alignedEndMs - lookbackDays * 86400 * 1000;
       const CHUNK_MS = 7 * 86400 * 1000;
 
       const windows = [];
-      for (let wStart = totalStartMs; wStart < nowMs; wStart += CHUNK_MS) {
-        windows.push({ fromMs: wStart, toMs: Math.min(nowMs, wStart + CHUNK_MS) });
+      for (let wStart = alignedStartMs; wStart < alignedEndMs; wStart += CHUNK_MS) {
+        const wEnd = Math.min(alignedEndMs, wStart + CHUNK_MS) - 1000;
+        if (wEnd > wStart) windows.push({ fromMs: wStart, toMs: wEnd });
       }
 
-      const rawGas = [];
-      const rawElec = [];
+      let totalGasCount = 0;
+      let totalElecCount = 0;
+
+      // Upsert per chunk so partial backfills survive transient API failures
       for (const win of windows) {
         const fromStr = formatGlowmarktUtc(win.fromMs);
         const toStr = formatGlowmarktUtc(win.toMs);
-        const qs = `from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}&period=PT30M&offset=0&function=sum`;
+        const qs = `from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}&period=PT30M&offset=0&function=sum&nulls=1`;
+        let chunkGas = [];
+        let chunkElec = [];
         if (gasId) {
           const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm);
-          rawGas.push(...parseGlowmarktReadings(gasJson));
+          chunkGas = parseGlowmarktReadings(gasJson, gasMult);
         }
         if (elecId) {
           const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm);
-          rawElec.push(...parseGlowmarktReadings(elecJson));
+          chunkElec = parseGlowmarktReadings(elecJson, elecMult);
+        }
+        const trimmed = trimTrailingUnpublishedSlots(chunkGas, chunkElec, {
+          gasLastPublishedTs: gasLastPub,
+          elecLastPublishedTs: elecLastPub,
+        });
+        if (gasId && trimmed.gas.length > 0) {
+          totalGasCount += this.db.upsertMeterReadings("gas", trimmed.gas, "glowmarkt");
+          const maxG = trimmed.gas[trimmed.gas.length - 1].ts;
+          if (gasLastPub == null || maxG > gasLastPub) gasLastPub = maxG;
+        }
+        if (elecId && trimmed.electricity.length > 0) {
+          totalElecCount += this.db.upsertMeterReadings("electricity", trimmed.electricity, "glowmarkt");
+          const maxE = trimmed.electricity[trimmed.electricity.length - 1].ts;
+          if (elecLastPub == null || maxE > elecLastPub) elecLastPub = maxE;
         }
       }
 
-      const trimmed = trimTrailingUnpublishedSlots(rawGas, rawElec);
-      const gasCount = gasId ? this.db.upsertMeterReadings("gas", trimmed.gas, "glowmarkt") : 0;
-      const elecCount = elecId ? this.db.upsertMeterReadings("electricity", trimmed.electricity, "glowmarkt") : 0;
-      this.db.pruneTrailingZeroMeterReadings?.();
+      if (typeof this.saveConfig === "function") {
+        this.saveConfig({
+          smartMeter: {
+            gasFirstPublishedTs: gasFirstPub,
+            gasLastPublishedTs: gasLastPub,
+            elecFirstPublishedTs: elecFirstPub,
+            elecLastPublishedTs: elecLastPub,
+          },
+        });
+      }
 
-      // Closed-loop recursive physics calibration over rolling 14d smart-meter + telemetry + 60d cooldown history
+      // Event-driven watermark-gated physics calibration (only updates when >=6h of NEW gas data arrived!)
       let calibratedKw = null;
       if (sm.autoCalibrateBoilerKw !== false && gasId) {
-        const calRes = this.runPhysicsCalibration({ nowMs });
+        const calRes = this.runPhysicsCalibration({ nowMs, force: false });
         calibratedKw = calRes.calibratedKw;
       }
 
@@ -560,8 +808,8 @@ export class SmartMeterService extends EventEmitter {
       return {
         ok: true,
         syncedAt: nowMs,
-        gasIntervals: gasCount,
-        elecIntervals: elecCount,
+        gasIntervals: totalGasCount,
+        elecIntervals: totalElecCount,
         gasResourceId: gasId,
         elecResourceId: elecId,
         calibratedKw,
@@ -574,19 +822,25 @@ export class SmartMeterService extends EventEmitter {
     }
   }
 
-  runPhysicsCalibration({ nowMs = Date.now(), nodeId = null, thermal = null } = {}) {
+  runPhysicsCalibration({ nowMs = Date.now(), nodeId = null, thermal = null, force = false } = {}) {
     const fullCfg = this.getConfig();
+    const sm = fullCfg.smartMeter || {};
     const nid = Number(nodeId ?? fullCfg.matter?.nodeId ?? 1);
     const since14d = nowMs - 14 * 86400 * 1000;
-    const since60d = nowMs - 60 * 86400 * 1000;
-    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
+    const since365d = nowMs - 365 * 86400 * 1000;
+    const latestGasPublishedTs = sm.gasLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
 
     const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
-    const gas14d = latestPublishedTs != null
-      ? rawGas14d.filter((r) => r.ts <= latestPublishedTs)
+    const gas14d = latestGasPublishedTs != null
+      ? rawGas14d.filter((r) => r.ts <= latestGasPublishedTs)
       : rawGas14d;
-    const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
-    const thermalSamples = this.db.getThermalSamplesSince?.(since60d) || [];
+
+    // Never downsample telemetry fed to physics calibration, and aggregate across all Matter rooms!
+    const allNodes14d = typeof this.db.getAllNodesReadingsSince === "function"
+      ? this.db.getAllNodesReadingsSince(since14d)
+      : (this.db.getReadingsSince?.(since14d, null, nid) || []);
+    const th14d = mergeMultiRoomTelemetry(allNodes14d, nid);
+    const thermalSamples = this.db.getThermalSamplesSince?.(since365d, "cooldown", 200) || [];
 
     const calRes = runRecursiveCalibration({
       gasMeterReadings: gas14d,
@@ -597,15 +851,16 @@ export class SmartMeterService extends EventEmitter {
       thermal,
       timezone: fullCfg.location?.timezone || "Europe/London",
       now: nowMs,
+      force,
     });
 
-    const hasEvidence = calRes.diagnostics.evaluatedSlots >= 6 || calRes.diagnostics.envelope.settledSamples >= 6;
+    const hasEvidence = !calRes.skippedStaticBatch && (calRes.diagnostics.evaluatedSlots >= 6 || calRes.diagnostics.envelope.settledSamples >= 6);
     if ((calRes.changed || hasEvidence) && typeof this.saveConfig === "function") {
       this.saveConfig({ energy: calRes.energyPatch });
     }
     if (calRes.changed && calRes.summaryNotes.length > 0 && typeof this.db.logEvent === "function") {
       const accTag = calRes.diagnostics.accuracyPct != null
-        ? ` · slot accuracy ${calRes.diagnostics.accuracyPct}% (MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
+        ? ` · OOS accuracy ${calRes.diagnostics.accuracyPct}% (30m MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
         : "";
       this.db.logEvent(
         "system",
@@ -617,6 +872,7 @@ export class SmartMeterService extends EventEmitter {
     return {
       ok: true,
       changed: calRes.changed,
+      skippedStaticBatch: Boolean(calRes.skippedStaticBatch),
       calibratedKw: calRes.energyPatch.boilerOutputKw ?? null,
       learned: calRes.energyPatch.learned,
       diagnostics: calRes.diagnostics,
@@ -628,40 +884,51 @@ export class SmartMeterService extends EventEmitter {
     const cfg = this.getConfig();
     const sm = cfg.smartMeter || {};
     const eCfg = cfg.energy || {};
+    const tz = cfg.location?.timezone || "Europe/London";
     const currency = eCfg.currencySymbol || "£";
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
 
-    const firstPublishedTs = this.db.getFirstNonZeroMeterTs?.() ?? null;
-    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
-    const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + 30 * 60 * 1000 : null;
-    const windowEndMs = untilMs != null && publishedEndMs != null
-      ? Math.min(publishedEndMs, untilMs)
-      : (untilMs ?? publishedEndMs);
+    // Per-fuel watermarks prevent electricity ahead-of-gas lag from contaminating gas data
+    const gasFirstPub = sm.gasFirstPublishedTs ?? this.db.getFirstNonZeroMeterTs?.("gas") ?? null;
+    const gasLatestPub = sm.gasLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
+    const elecFirstPub = sm.elecFirstPublishedTs ?? this.db.getFirstNonZeroMeterTs?.("electricity") ?? null;
+    const elecLatestPub = sm.elecLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("electricity") ?? null;
+
+    const latestPublishedTs = Math.max(gasLatestPub || 0, elecLatestPub || 0) || null;
+    const gasPublishedEndMs = gasLatestPub != null ? gasLatestPub + SLOT_MS : null;
+    const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + SLOT_MS : null;
+    const windowEndMs = untilMs != null && gasPublishedEndMs != null
+      ? Math.min(gasPublishedEndMs, untilMs)
+      : (untilMs ?? gasPublishedEndMs ?? publishedEndMs);
     const dccLagHours = publishedEndMs != null
       ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
       : null;
 
-    const filterPublished = (rows) => rows.filter((r) => {
-      if (latestPublishedTs == null) return Number(r.kwh) > 0;
-      if (r.ts > latestPublishedTs) return false;
-      if (firstPublishedTs != null && r.ts < firstPublishedTs) return false;
+    const filterFuel = (rows, firstPub, lastPub) => rows.filter((r) => {
+      if (lastPub == null) return Number(r.kwh) > 0;
+      if (r.ts > lastPub) return false;
+      if (firstPub != null && r.ts < firstPub) return false;
       return true;
     });
-    const gasReadings = filterPublished(this.db.getMeterReadingsSince("gas", sinceMs, untilMs));
-    const elecReadings = filterPublished(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs));
+    const gasReadings = filterFuel(this.db.getMeterReadingsSince("gas", sinceMs, untilMs), gasFirstPub, gasLatestPub);
+    const elecReadings = filterFuel(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs), elecFirstPub, elecLatestPub);
 
     const awaitingDcc = gasReadings.length === 0 && elecReadings.length === 0;
     const gasCoveredHours = Number((gasReadings.length * 0.5).toFixed(1));
     const elecCoveredHours = Number((elecReadings.length * 0.5).toFixed(1));
 
     const gasKwh = Number(gasReadings.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
-    const { unitRatePence } = this.energyService?.getActiveGasUnitRatePence
-      ? this.energyService.getActiveGasUnitRatePence()
-      : this.energyService?.getActiveUnitRatePence
-        ? this.energyService.getActiveUnitRatePence()
-        : { unitRatePence: Number(eCfg.unitRatePence ?? 6.24) };
+    let gasUnitCostPence = 0;
+    if (this.energyService?.getActiveGasUnitRatePence) {
+      for (const r of gasReadings) {
+        const k = Number(r.kwh) || 0;
+        if (k > 0) gasUnitCostPence += k * this.energyService.getActiveGasUnitRatePence(new Date(r.ts)).unitRatePence;
+      }
+    } else {
+      gasUnitCostPence = gasKwh * Number(eCfg.unitRatePence ?? 6.24);
+    }
     const gasStandingPence = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
-    const gasUnitCostGbp = Number(((gasKwh * unitRatePence) / 100).toFixed(2));
+    const gasUnitCostGbp = Number((gasUnitCostPence / 100).toFixed(2));
     const gasStandingGbp = gasReadings.length > 0 ? Number(((gasStandingPence * (gasCoveredHours / 24)) / 100).toFixed(2)) : 0;
     const gasTotalGbp = Number((gasUnitCostGbp + gasStandingGbp).toFixed(2));
 
@@ -672,7 +939,13 @@ export class SmartMeterService extends EventEmitter {
       days: elecReadings.length > 0 ? elecCoveredHours / 24 : 0,
     });
 
-    const rawThWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId, untilMs) : [];
+    // Un-downsampled multi-room telemetry for accurate reconciliation & disaggregation
+    const rawAllWindow = gasReadings.length > 0
+      ? (typeof this.db.getAllNodesReadingsSince === "function"
+          ? this.db.getAllNodesReadingsSince(sinceMs, untilMs)
+          : this.db.getReadingsSince(sinceMs, null, nodeId, untilMs))
+      : [];
+    const rawThWindow = mergeMultiRoomTelemetry(rawAllWindow, nodeId);
     const thWindow = windowEndMs != null ? rawThWindow.filter((r) => r.ts <= windowEndMs) : rawThWindow;
     const disaggregation = gasReadings.length > 0
       ? disaggregateGasUsage({
@@ -684,15 +957,13 @@ export class SmartMeterService extends EventEmitter {
         })
       : null;
 
-    // Build exact overlapping Est vs Metered reconciliation (up to 8 time buckets)
     let reconciliation = null;
     if (gasReadings.length > 0 && windowEndMs != null) {
-      const slotMs = 30 * 60 * 1000;
       const firstThSlotMs = thWindow.length > 0
-        ? Math.floor(thWindow[0].ts / slotMs) * slotMs
+        ? Math.floor(thWindow[0].ts / SLOT_MS) * SLOT_MS
         : sinceMs;
       const alignedStartMs = Math.max(sinceMs, gasReadings[0].ts, firstThSlotMs);
-      const alignedEndMs = Math.min(windowEndMs, gasReadings.at(-1).ts + slotMs);
+      const alignedEndMs = Math.min(windowEndMs, gasReadings.at(-1).ts + SLOT_MS);
       const alignedGas = gasReadings.filter((r) => r.ts >= alignedStartMs && r.ts < alignedEndMs);
 
       if (alignedGas.length > 0 && alignedEndMs > alignedStartMs) {
@@ -703,7 +974,7 @@ export class SmartMeterService extends EventEmitter {
           flatProfile: cfg.flatProfile,
           energyCfg: eCfg,
           thermal,
-          timezone: cfg.location?.timezone || "Europe/London",
+          timezone: tz,
         });
 
         let estSpaceGasKwh = 0;
@@ -722,7 +993,7 @@ export class SmartMeterService extends EventEmitter {
             if (dtHr <= 0) continue;
             const k = dtHr * boilerKw;
             estSpaceGasKwh += k;
-            const sKey = Math.floor(cur.ts / slotMs) * slotMs;
+            const sKey = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
             estBySlot.set(sKey, (estBySlot.get(sKey) || 0) + k);
           }
           estSpaceGasKwh = Number(estSpaceGasKwh.toFixed(2));
@@ -754,14 +1025,24 @@ export class SmartMeterService extends EventEmitter {
           for (const r of alignedGas) {
             if (r.ts >= bStart && r.ts < bEnd) {
               mKwh += Number(r.kwh) || 0;
-              const sKey = Math.floor(r.ts / slotMs) * slotMs;
-              eSpaceKwh += estBySlot.get(sKey) || 0;
+            }
+          }
+          for (const [sKey, val] of estBySlot.entries()) {
+            if (sKey >= bStart && sKey < bEnd) {
+              eSpaceKwh += val;
             }
           }
           const d = new Date(bStart);
-          const label = hours > 36
-            ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })
-            : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+          let label;
+          try {
+            label = hours > 36
+              ? d.toLocaleDateString("en-GB", { timeZone: tz, day: "numeric", month: "short" })
+              : d.toLocaleTimeString("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+          } catch {
+            label = hours > 36
+              ? d.toLocaleDateString("en-GB", { timeZone: "UTC", day: "numeric", month: "short" })
+              : d.toLocaleTimeString("en-GB", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+          }
           buckets.push({
             ts: Math.round(bStart),
             label,
@@ -793,11 +1074,15 @@ export class SmartMeterService extends EventEmitter {
       }
     }
 
-    // 7-day rolling calibration & empirical HTC aligned to published DCC watermark
     const since7d = Date.now() - 7 * 86400 * 1000;
-    const gas7d = filterPublished(this.db.getMeterReadingsSince("gas", since7d));
-    const rawTh7d = gas7d.length >= 3 ? this.db.getReadingsSince(since7d, 5000, nodeId) : [];
-    const th7d = publishedEndMs != null ? rawTh7d.filter((r) => r.ts <= publishedEndMs) : rawTh7d;
+    const gas7d = filterFuel(this.db.getMeterReadingsSince("gas", since7d), gasFirstPub, gasLatestPub);
+    const rawAll7d = gas7d.length >= 3
+      ? (typeof this.db.getAllNodesReadingsSince === "function"
+          ? this.db.getAllNodesReadingsSince(since7d)
+          : this.db.getReadingsSince(since7d, null, nodeId))
+      : [];
+    const rawTh7d = mergeMultiRoomTelemetry(rawAll7d, nodeId);
+    const th7d = gasPublishedEndMs != null ? rawTh7d.filter((r) => r.ts <= gasPublishedEndMs) : rawTh7d;
     const calibration = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
     const disagg7d = gas7d.length >= 24
       ? disaggregateGasUsage({
@@ -828,6 +1113,8 @@ export class SmartMeterService extends EventEmitter {
       lastError: this.lastError,
       awaitingDcc,
       latestPublishedTs,
+      gasLatestPublishedTs: gasLatestPub,
+      elecLatestPublishedTs: elecLatestPub,
       publishedEndMs,
       dccLagHours,
       currency,
@@ -839,10 +1126,12 @@ export class SmartMeterService extends EventEmitter {
         unitCostGbp: gasUnitCostGbp,
         standingGbp: gasStandingGbp,
         totalGbp: gasTotalGbp,
+        readings: gasReadings,
       },
       electricity: {
         ...elec,
         coveredHours: elecCoveredHours,
+        readings: elecReadings,
       },
       disaggregation,
       reconciliation,

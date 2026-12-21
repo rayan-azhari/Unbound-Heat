@@ -1,3 +1,28 @@
+import { safeGetStorage, safeSetStorage, safeGetJsonStorage } from "./js/storage.mjs";
+import {
+  normalizeApiUrl,
+  getHomeTodayDateStr,
+  shiftDateStr,
+  formatDayNavLabel,
+  formatDayCardLabel,
+  formatHomeTime,
+  formatHomeDateTime,
+  getHomeMinutesOfDay,
+  toHomeDateTimeInputValue,
+  timeAgo,
+} from "./js/time.mjs";
+import { tempColor, buildTimelineSegments } from "./js/timeline.mjs";
+import { polarPoint, pointerToDialTemp, createDialRequestGuard } from "./js/dial.mjs";
+import { findNearestReadingIndex, renderTempChartCanvas } from "./js/chart.mjs";
+import {
+  trapFocusInModal,
+  openModalElement,
+  closeModalElement,
+  getTopModal,
+  openConfirmModal,
+  openPassphraseModal,
+} from "./js/modal.mjs";
+
 let state = null;
 let lastServerConfig = null;
 let editConfig = null;
@@ -9,50 +34,41 @@ let historyRange = "today";
 let selectedDayDate = null;
 let lastReadings = [];
 
+let pendingTarget = null;
+let targetDebounce = null;
+let draggingDial = false;
+let dialPointerStart = null;
+const dialReqGuard = createDialRequestGuard();
+let serverReachable = true;
+let sseRetryAttempt = 0;
+let authBlocked = false;
+let flowSimDebounce = null;
+
+// Explicit clear-secret flags (so blank input keeps secret unless user clicks Clear)
+const clearSecretFlags = {
+  arrivalSecret: false,
+  smPassword: false,
+  ntfyToken: false,
+  tgToken: false,
+  whUrl: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function getHomeTz() {
+  return state?.config?.location?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/London";
+}
+
 function getLocalTodayDateStr() {
-  const tz = state?.config?.location?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/London";
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
-    const v = (t) => parts.find((p) => p.type === t)?.value || "01";
-    return `${v("year")}-${v("month")}-${v("day")}`;
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
+  return getHomeTodayDateStr(getHomeTz());
 }
 
-function shiftDateStr(dateStr, deltaDays) {
-  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return getLocalTodayDateStr();
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
-  return d.toISOString().slice(0, 10);
+function apiUrl(p) {
+  return normalizeApiUrl(p, window.location.href);
 }
 
-function formatDayShort(dateStr) {
-  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return dateStr;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
-  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-}
-
-function formatDayNavLabel(dateStr) {
-  const today = getLocalTodayDateStr();
-  const yesterday = shiftDateStr(today, -1);
-  const short = formatDayShort(dateStr);
-  if (dateStr === today) return `Today · ${short}`;
-  if (dateStr === yesterday) return `Yesterday · ${short}`;
-  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return dateStr;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
-  const wd = d.toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
-  return `${wd} · ${short}`;
-}
-
-function formatDayCardLabel(dateStr) {
-  const today = getLocalTodayDateStr();
-  const yesterday = shiftDateStr(today, -1);
-  if (dateStr === today) return "Today";
-  if (dateStr === yesterday) return "Yesterday";
-  return formatDayShort(dateStr);
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 function syncDayNavBar() {
@@ -63,26 +79,8 @@ function syncDayNavBar() {
   if (!show) return;
   const today = getLocalTodayDateStr();
   if (!selectedDayDate || selectedDayDate > today) selectedDayDate = today;
-  if ($("dayNavLabel")) $("dayNavLabel").textContent = formatDayNavLabel(selectedDayDate);
+  if ($("dayNavLabel")) $("dayNavLabel").textContent = formatDayNavLabel(selectedDayDate, today);
   if ($("btnNextDay")) $("btnNextDay").disabled = selectedDayDate >= today;
-}
-let pendingTarget = null;
-let targetDebounce = null;
-let draggingDial = false;
-let dialPointerStart = null;
-let serverReachable = true;
-let sseRetryAttempt = 0;
-
-function apiUrl(p) {
-  return new URL(String(p || "").replace(/^\/+/, ""), window.location.href).toString();
-}
-
-function toLocalDateTimeInputValue(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function updateStickySaveBar() {
@@ -103,42 +101,46 @@ function markSectionDirty(sec) {
 
 function clearDirtySections() {
   dirtySections.clear();
+  for (const k of Object.keys(clearSecretFlags)) clearSecretFlags[k] = false;
   updateStickySaveBar();
 }
 
-const $ = (id) => document.getElementById(id);
-
 function showToast(msg) {
   const t = $("toast");
+  if (!t) return;
   t.textContent = msg;
   t.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => t.classList.add("hidden"), 2600);
 }
 
-let authBlocked = false;
-
 function openAuthModal(errMsg = "") {
   const modal = $("authModal");
   if (!modal) return;
-  modal.classList.remove("hidden");
   const errEl = $("authError");
   if (errEl) {
     errEl.textContent = errMsg;
     errEl.classList.toggle("hidden", !errMsg);
   }
-  setTimeout(() => $("authTokenInput")?.focus(), 50);
+  if (modal.classList.contains("hidden")) {
+    openModalElement(modal, $("authTokenInput"));
+  } else {
+    setTimeout(() => $("authTokenInput")?.focus(), 40);
+  }
 }
 
 function closeAuthModal() {
-  $("authModal")?.classList.add("hidden");
+  const modal = $("authModal");
+  if (modal && !modal.classList.contains("hidden")) {
+    closeModalElement(modal);
+  }
   const errEl = $("authError");
   if (errEl) errEl.classList.add("hidden");
 }
 
 function handleAuthRequired() {
   authBlocked = true;
-  if (typeof disconnectSSE === "function") disconnectSSE();
+  disconnectSSE();
   openAuthModal();
 }
 
@@ -152,10 +154,10 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
       credentials: "same-origin",
       signal: ctrl.signal,
       headers: {
-        ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...extraHeaders,
       },
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     serverReachable = true;
     const text = await res.text();
@@ -228,30 +230,9 @@ async function downloadFileFromApi(url, fallbackName, { method = "GET", body = n
   }
 }
 
-function escapeHtml(str) {
-  return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-
-function timeAgo(ts) {
-  if (!ts) return "never";
-  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (sec < 60) return "just now";
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ${min % 60}m ago`;
-  return `${Math.floor(hr / 24)}d ago`;
-}
-
 const SERIES_STORAGE_KEY = "unbound-heat-chart-series";
 const DEFAULT_CHART_SERIES = { indoor: true, target: true, outdoor: true, humidity: true, heating: true };
-let chartSeries = { ...DEFAULT_CHART_SERIES };
-try {
-  const savedSeries = JSON.parse(localStorage.getItem(SERIES_STORAGE_KEY) || "null");
-  if (savedSeries && typeof savedSeries === "object") {
-    chartSeries = { ...DEFAULT_CHART_SERIES, ...savedSeries };
-  }
-} catch {}
+let chartSeries = { ...DEFAULT_CHART_SERIES, ...(safeGetJsonStorage(SERIES_STORAGE_KEY, {}) || {}) };
 
 function syncSeriesToggleButtons() {
   document.querySelectorAll("#chartSeriesToggles .series-btn").forEach((btn) => {
@@ -262,18 +243,28 @@ function syncSeriesToggleButtons() {
   });
 }
 
+function drawTempChart(readings, hoverIdx = -1) {
+  renderTempChartCanvas($("tempChart"), readings, {
+    chartSeries,
+    hoverIdx,
+    isLight: document.documentElement.dataset.theme === "light",
+    timezone: getHomeTz(),
+  });
+}
+
 function initChartSeriesToggles() {
   syncSeriesToggleButtons();
   document.querySelectorAll("#chartSeriesToggles .series-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.series;
       chartSeries[key] = !chartSeries[key];
-      try { localStorage.setItem(SERIES_STORAGE_KEY, JSON.stringify(chartSeries)); } catch {}
+      safeSetStorage(SERIES_STORAGE_KEY, JSON.stringify(chartSeries));
       syncSeriesToggleButtons();
       drawTempChart(lastReadings);
     });
   });
 }
+
 let deferredInstallPrompt = null;
 const THEME_STORAGE_KEY = "unbound-heat-theme";
 const colorSchemeMedia = window.matchMedia("(prefers-color-scheme: light)");
@@ -286,7 +277,7 @@ function resolveTheme(pref) {
 
 function applyTheme(pref, { toast = false } = {}) {
   const valid = ["system", "light", "dark"].includes(pref) ? pref : "system";
-  localStorage.setItem(THEME_STORAGE_KEY, valid);
+  safeSetStorage(THEME_STORAGE_KEY, valid);
   const resolved = resolveTheme(valid);
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.themePref = valid;
@@ -303,7 +294,9 @@ function applyTheme(pref, { toast = false } = {}) {
   if ($("themeQuickIcon")) $("themeQuickIcon").textContent = icons[valid];
   if ($("themeStatusLabel")) $("themeStatusLabel").textContent = labels[valid];
   document.querySelectorAll("#themeSegmented button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.themePref === valid);
+    const active = b.dataset.themePref === valid;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-checked", String(active));
   });
 
   if (lastReadings.length) {
@@ -313,9 +306,9 @@ function applyTheme(pref, { toast = false } = {}) {
 }
 
 function initTheme() {
-  applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "system");
+  applyTheme(safeGetStorage(THEME_STORAGE_KEY, "system"));
   colorSchemeMedia.addEventListener("change", () => {
-    if ((localStorage.getItem(THEME_STORAGE_KEY) || "system") === "system") {
+    if (safeGetStorage(THEME_STORAGE_KEY, "system") === "system") {
       applyTheme("system");
     }
   });
@@ -326,7 +319,7 @@ function initTheme() {
 
   $("btnThemeQuick")?.addEventListener("click", () => {
     const order = ["system", "light", "dark"];
-    const cur = localStorage.getItem(THEME_STORAGE_KEY) || "system";
+    const cur = safeGetStorage(THEME_STORAGE_KEY, "system");
     const next = order[(order.indexOf(cur) + 1) % order.length];
     applyTheme(next, { toast: true });
   });
@@ -378,9 +371,9 @@ function initPwaInstall() {
   });
 }
 
-// Build 37 subtle tick marks around the 270° thermostat dial bezel
 function initDialTicks() {
   const g = $("dialTicks");
+  if (!g) return;
   const lines = [];
   for (let i = 0; i <= 36; i++) {
     const angle = 135 + (i / 36) * 270;
@@ -395,17 +388,6 @@ function initDialTicks() {
     lines.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ${major ? 'class="major"' : ""}/>`);
   }
   g.innerHTML = lines.join("");
-}
-
-function polarPoint(tempC, radius = 112) {
-  const pct = Math.max(0, Math.min(1, (tempC - 5) / 25));
-  const angleDeg = 135 + pct * 270;
-  const rad = (angleDeg * Math.PI) / 180;
-  return {
-    pct,
-    x: 140 + radius * Math.cos(rad),
-    y: 140 + radius * Math.sin(rad),
-  };
 }
 
 function getActiveRoom(s) {
@@ -438,9 +420,10 @@ function renderRoomTabs(s) {
   }
   bar.classList.remove("hidden");
   bar.innerHTML = rooms.map((r) => {
-    const t = r.thermostat?.temperatureC != null ? `${r.thermostat.temperatureC.toFixed(1)}°` : "--°";
-    return `<button class="room-pill ${r.nodeId === selectedNodeId ? "active" : ""}" data-room-id="${r.nodeId}">
-      <span>${escapeHtml(r.name)}</span><small>${t}</small>
+    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
+    const active = r.nodeId === selectedNodeId;
+    return `<button type="button" role="tab" aria-selected="${active}" class="room-pill ${active ? "active" : ""}" data-room-id="${Number(r.nodeId)}">
+      <span>${escapeHtml(r.name)}</span><small>${escapeHtml(t)}</small>
     </button>`;
   }).join("");
 
@@ -470,19 +453,21 @@ function renderRoomsEditor(s) {
   }
 
   container.innerHTML = rooms.map((r) => {
-    const t = r.thermostat?.temperatureC != null ? `${r.thermostat.temperatureC.toFixed(1)}°C` : "Offline";
+    const nid = Number(r.nodeId);
+    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°C` : "Offline";
+    const offVal = Number.isFinite(Number(r.offsetC)) ? Number(r.offsetC) : 0;
     return `
-      <div class="phone-edit-card" data-rnode="${r.nodeId}">
+      <div class="phone-edit-card" data-rnode="${nid}">
         <div class="phone-edit-top">
-          <strong>Node ${r.nodeId} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${t})</strong>
+          <strong>Node ${nid} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${escapeHtml(t)})</strong>
           <div style="display:flex;gap:10px;align-items:center;">
-            <button class="link-btn" data-save-room="${r.nodeId}">Save</button>
-            <button class="link-btn" style="color:var(--red);" data-remove-room="${r.nodeId}" data-rname="${escapeHtml(r.name)}">Unpair</button>
+            <button type="button" class="link-btn" data-save-room="${nid}">Save</button>
+            <button type="button" class="link-btn" style="color:var(--red);" data-remove-room="${nid}" data-rname="${escapeHtml(r.name)}">Unpair</button>
           </div>
         </div>
         <div class="form-grid">
           <label>Room Name<input type="text" value="${escapeHtml(r.name)}" data-rfield="name" /></label>
-          <label>Schedule Offset (°C)<input type="number" step="0.5" min="-5" max="5" value="${r.offsetC ?? 0}" data-rfield="offsetC" /></label>
+          <label>Schedule Offset (°C)<input type="number" step="0.5" min="-5" max="5" value="${offVal}" data-rfield="offsetC" /></label>
         </div>
       </div>`;
   }).join("");
@@ -505,7 +490,13 @@ function renderRoomsEditor(s) {
     btn.addEventListener("click", async () => {
       const nodeId = Number(btn.dataset.removeRoom);
       const rname = btn.dataset.rname || `Node ${nodeId}`;
-      if (!window.confirm(`Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`)) return;
+      const confirmed = await openConfirmModal({
+        title: "Unpair Matter Device",
+        body: `Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`,
+        confirmLabel: "Unpair",
+        danger: true,
+      });
+      if (!confirmed) return;
       try {
         const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000);
         if (selectedNodeId === nodeId) selectedNodeId = null;
@@ -528,18 +519,34 @@ function renderWatchdogBanner(s) {
 
   const items = [];
   for (const f of wd.boilerFaults || []) {
+    const riseStr = f.riseC != null && Number.isFinite(Number(f.riseC))
+      ? `${Number(f.riseC) >= 0 ? "+" : ""}${Number(f.riseC).toFixed(2)}°C`
+      : "--";
+    const curStr = f.currentTempC != null ? Number(f.currentTempC).toFixed(1) : "--";
+    const tgtStr = f.targetC != null ? Number(f.targetC).toFixed(1) : "--";
     items.push(
-      `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${f.elapsedMinutes}m (${f.currentTempC?.toFixed(1) ?? "--"}°C toward ${f.targetC?.toFixed(1) ?? "--"}°C) with ${f.riseC >= 0 ? "+" : ""}${f.riseC.toFixed(2)}°C change. Check boiler pressure or pilot.</div>`
+      `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${Number(f.elapsedMinutes) || 0}m (${escapeHtml(curStr)}°C toward ${escapeHtml(tgtStr)}°C) with ${escapeHtml(riseStr)} change. Check boiler pressure or pilot.</div>`
     );
   }
   for (const n of wd.offlineNodes || []) {
     items.push(
-      `<div class="watchdog-item warn"><strong>Thermostat Offline (${escapeHtml(n.roomName)}):</strong> Unreachable over Matter/Thread for ${n.offlineMinutes}m.</div>`
+      `<div class="watchdog-item warn"><strong>Thermostat Offline (${escapeHtml(n.roomName)}):</strong> Unreachable over Matter/Thread for ${Number(n.offlineMinutes) || 0}m.</div>`
+    );
+  }
+  for (const st of wd.staleNodes || []) {
+    items.push(
+      `<div class="watchdog-item warn"><strong>Stale Sensor (${escapeHtml(st.roomName)}):</strong> No fresh temperature report in over 90 minutes.</div>`
     );
   }
   for (const b of wd.lowBatteryNodes || []) {
+    const pct = b.batteryPct != null ? ` (${Number(b.batteryPct)}%)` : "";
     items.push(
-      `<div class="watchdog-item warn"><strong>Low Battery (${escapeHtml(b.roomName)}):</strong> Matter reports ${escapeHtml(b.batteryLevel)} battery level.</div>`
+      `<div class="watchdog-item warn"><strong>Low Battery (${escapeHtml(b.roomName)}):</strong> Matter reports ${escapeHtml(b.batteryLevel)} battery level${escapeHtml(pct)}.</div>`
+    );
+  }
+  if (wd.dbIntegrity && wd.dbIntegrity.ok === false) {
+    items.push(
+      `<div class="watchdog-item"><strong>Database Integrity Warning:</strong> ${escapeHtml(wd.dbIntegrity.detail || "quick_check failed")}. Export a backup immediately.</div>`
     );
   }
 
@@ -557,14 +564,16 @@ function renderAirHealth(air) {
   }
   badge.textContent = air.riskLabel;
   badge.className = `pill ${air.riskLevel === "high" ? "pill-danger" : air.riskLevel === "moderate" ? "pill-warn" : "pill-home"}`;
-  $("airDewPoint").textContent = `${air.dewPointC.toFixed(1)}°C`;
-  $("airMargin").textContent = `Margin +${air.marginToDewC.toFixed(1)}°`;
-  $("airWallTemp").textContent = `${air.estWallTempC.toFixed(1)}°C`;
+  $("airDewPoint").textContent = `${Number(air.dewPointC).toFixed(1)}°C`;
+  const m = Number(air.marginToDewC);
+  $("airMargin").textContent = `Margin ${m >= 0 ? "+" : ""}${m.toFixed(1)}°`;
+  $("airWallTemp").textContent = `${Number(air.estWallTempC).toFixed(1)}°C`;
   if ($("airWallSub")) {
     const lbl = air.wallLabel || "North / external";
-    $("airWallSub").textContent = air.fRsi != null ? `${lbl} (fRsi ${air.fRsi})` : lbl;
+    const estTag = air.outdoorEstimated ? " · est. out" : "";
+    $("airWallSub").textContent = air.fRsi != null ? `${lbl} (fRsi ${air.fRsi})${estTag}` : `${lbl}${estTag}`;
   }
-  $("airWallRh").textContent = `${air.wallRhPct}%`;
+  $("airWallRh").textContent = `${Math.round(air.wallRhPct)}%`;
   $("airAdviceStrip").textContent = air.advice;
 }
 
@@ -580,21 +589,21 @@ const UI_BOILER_PRESETS = {
 
 function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
   if (!energy) return;
-  const cur = energy.currency || "£";
+  const cur = energy.currency || state?.config?.energy?.currencySymbol || "£";
   if ($("energyTariffBadge")) {
     $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}`;
   }
   if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Space Heat`;
-  if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${energy.estCost.toFixed(2)}`;
+  if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${Number(energy.estCost || 0).toFixed(2)}`;
   const avgKwLabel = energy.regimes?.avgModulatedGasKw != null
-    ? `~${energy.regimes.avgModulatedGasKw.toFixed(1)} kW mod`
+    ? `~${Number(energy.regimes.avgModulatedGasKw).toFixed(1)} kW mod`
     : `${energy.boilerOutputKw} kW`;
-  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${energy.estKwh.toFixed(1)} kWh (${avgKwLabel})`;
-  if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${energy.condensingSavedGbp.toFixed(2)}`;
-  if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${energy.totalSavedGbp.toFixed(2)}`;
+  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${avgKwLabel})`;
+  if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${Number(energy.condensingSavedGbp || 0).toFixed(2)}`;
+  if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${Number(energy.totalSavedGbp || 0).toFixed(2)}`;
   if ($("kpiAutoSaved")) {
     $("kpiAutoSaved").textContent = energy.automationSavedGbp > 0
-      ? `incl. ${cur}${energy.automationSavedGbp.toFixed(2)} Auto`
+      ? `incl. ${cur}${Number(energy.automationSavedGbp).toFixed(2)} Auto`
       : "Condensing + Auto";
   }
   const regStrip = $("energyRegimeStrip");
@@ -605,10 +614,10 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       const ctrlTag = bs.controlType === "modulating" ? "Modulating" : "Relay TPI";
       const nonHeatLbl = bs.hasGasHobOrOven ? "DHW/Hob" : "DHW";
       const totHouseStr = energy.estTotalHouseholdGasKwh != null
-        ? ` · Est. incl. ${nonHeatLbl}: ${energy.estTotalHouseholdGasKwh.toFixed(1)} kWh (${cur}${(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
+        ? ` · Est. incl. ${nonHeatLbl}: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${cur}${Number(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
         : "";
       regStrip.textContent =
-        `${bs.label} (${bs.minChKw}–${bs.maxChKw} kW · ${ctrlTag}): Ramp ${reg.rampKwh.toFixed(1)} · Warm-up ${reg.heatupKwh.toFixed(1)} · Maint ${reg.maintenanceKwh.toFixed(1)} kWh (HTC ${reg.derivedHtcWPerK} W/K)${totHouseStr}`;
+        `${bs.label} (${bs.minChKw}–${bs.maxChKw} kW · ${ctrlTag}): Ramp ${Number(reg.rampKwh).toFixed(1)} · Warm-up ${Number(reg.heatupKwh).toFixed(1)} · Maint ${Number(reg.maintenanceKwh).toFixed(1)} kWh (HTC ${reg.derivedHtcWPerK} W/K)${totHouseStr}`;
       regStrip.classList.remove("hidden");
     } else {
       regStrip.classList.add("hidden");
@@ -617,13 +626,13 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
   if ($("energyWeekStrip") && energy7d) {
     const c7 = energy7d.currency || cur;
     const standStr = energy.standingChargeGbp != null
-      ? ` · ${rangeLabel} standing ${cur}${energy.standingChargeGbp.toFixed(2)} (total ${cur}${energy.totalWithStandingGbp.toFixed(2)}, aux elec ~${cur}${(energy.auxElecCostGbp || 0).toFixed(2)})`
+      ? ` · ${rangeLabel} standing ${cur}${Number(energy.standingChargeGbp).toFixed(2)} (total ${cur}${Number(energy.totalWithStandingGbp).toFixed(2)}, aux elec ~${cur}${Number(energy.auxElecCostGbp || 0).toFixed(2)})`
       : "";
     const hddStr = hddPerf?.available && hddPerf.kwhPerHdd != null
-      ? ` · ${hddPerf.kwhPerHdd.toFixed(2)} kWh/HDD (${hddPerf.rating})`
+      ? ` · ${Number(hddPerf.kwhPerHdd).toFixed(2)} kWh/HDD (${hddPerf.rating})`
       : "";
     $("energyWeekStrip").textContent =
-      `7-day space heat est: ${c7}${energy7d.estCost.toFixed(2)} (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${hddStr}${standStr}`;
+      `7-day space heat est: ${c7}${Number(energy7d.estCost || 0).toFixed(2)} (${Number(energy7d.estKwh || 0).toFixed(1)} kWh) + ${c7}${Number(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${Number(energy7d.totalSavedGbp || 0).toFixed(2)}${hddStr}${standStr}`;
   }
 }
 
@@ -637,7 +646,8 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     return;
   }
   card.classList.remove("hidden");
-  const cur = sm.currency || "£";
+  const cur = sm.currency || state?.config?.energy?.currencySymbol || "£";
+  const tz = getHomeTz();
   const badge = $("smSyncBadge");
   if (badge) {
     if (sm.lastError) {
@@ -659,17 +669,17 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   if ($("smElecLabel")) $("smElecLabel").textContent = `${rangeLabel} Metered Elec`;
 
   if (sm.gas?.intervals > 0) {
-    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = `${cur}${sm.gas.unitCostGbp.toFixed(2)}`;
+    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = `${cur}${Number(sm.gas.unitCostGbp).toFixed(2)}`;
     const hrsTag = sm.gas.coveredHours != null ? `${sm.gas.coveredHours}h · ` : "";
-    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${hrsTag}${sm.gas.kwh.toFixed(1)} kWh (+${cur}${sm.gas.standingGbp.toFixed(2)} stand)`;
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${hrsTag}${Number(sm.gas.kwh).toFixed(1)} kWh (+${cur}${Number(sm.gas.standingGbp).toFixed(2)} stand)`;
   } else {
     if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
     if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasGasResource ? "0 intervals" : "No gas meter");
   }
 
   if (sm.electricity?.intervals > 0) {
-    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = `${cur}${sm.electricity.unitCostGbp.toFixed(2)}`;
-    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${sm.electricity.kwh.toFixed(1)} kWh (${sm.electricity.avgRatePence.toFixed(1)}p avg)`;
+    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = `${cur}${Number(sm.electricity.unitCostGbp).toFixed(2)}`;
+    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${Number(sm.electricity.kwh).toFixed(1)} kWh (${Number(sm.electricity.avgRatePence).toFixed(1)}p avg)`;
   } else {
     if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
     if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasElecResource ? "0 intervals" : "No elec meter");
@@ -687,7 +697,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   const strip = $("smSummaryStrip");
   if (strip) {
     const wmText = sm.publishedEndMs
-      ? `Data through ${new Date(sm.publishedEndMs).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}${sm.dccLagHours != null ? ` (DCC ~${Math.round(sm.dccLagHours)}h lag)` : ""}`
+      ? `Data through ${formatHomeDateTime(sm.publishedEndMs, tz)}${sm.dccLagHours != null ? ` (DCC ~${Math.round(sm.dccLagHours)}h lag)` : ""}`
       : "";
     if (sm.lastError) {
       strip.textContent = `Sync notice: ${sm.lastError}`;
@@ -695,14 +705,14 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
     } else if (hasData) {
       const b = sm.electricity?.bands;
-      const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0)
-        ? `Elec bands: Green ${b.greenKwh} · Amber ${b.amberKwh} · Red ${b.redKwh} kWh`
+      const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0 || (state?.config?.energy?.tou?.enabled && b.amberKwh > 0))
+        ? `Elec bands: Off-Peak ${b.greenKwh} · Std ${b.amberKwh} · Peak ${b.redKwh} kWh`
         : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
-      const combined = (sm.gas.totalGbp + sm.electricity.totalGbp).toFixed(2);
+      const combined = (Number(sm.gas.totalGbp || 0) + Number(sm.electricity.totalGbp || 0)).toFixed(2);
       const disagg = sm.disaggregation;
       const nonHeatTag = disagg?.includesGasHob ? "DHW/Hob" : "DHW";
       const dhwPart = disagg && disagg.coveredSlots >= 4
-        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} heat / ${disagg.dhwKwh.toFixed(1)} ${nonHeatTag} kWh (${disagg.dhwPct}%)`
+        ? ` · Gas: ${Number(disagg.spaceHeatingKwh).toFixed(1)} heat / ${Number(disagg.dhwKwh).toFixed(1)} ${nonHeatTag} kWh (${disagg.dhwPct}%)`
         : "";
       strip.textContent = `${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
     } else {
@@ -710,29 +720,33 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     }
   }
 
-  // Visual Green / Amber / Red ToU Electricity Stacked Bar
+  // Visual Off-Peak / Standard / Peak ToU Electricity Stacked Bar (works even for 100%-Amber windows!)
   const touBox = $("touElecBox");
   const touBar = $("touStackBar");
   const touLegend = $("touStackLegend");
   const touMeta = $("touElecMeta");
   if (touBox && touBar && touLegend && touMeta) {
     const b = sm.electricity?.bands;
-    const totalBand = b ? (Number(b.greenKwh || 0) + Number(b.amberKwh || 0) + Number(b.redKwh || 0)) : 0;
-    if (b && totalBand > 0 && (b.greenKwh > 0 || b.redKwh > 0)) {
+    const gKwh = Number(b?.greenKwh || 0);
+    const aKwh = Number(b?.amberKwh || 0);
+    const rKwh = Number(b?.redKwh || 0);
+    const totalBand = gKwh + aKwh + rKwh;
+    const touOn = Boolean(state?.config?.energy?.tou?.enabled || gKwh > 0 || rKwh > 0);
+    if (b && totalBand > 0 && touOn) {
       touBox.classList.remove("hidden");
-      const gPct = Math.round((b.greenKwh / totalBand) * 100);
-      const rPct = Math.round((b.redKwh / totalBand) * 100);
+      const gPct = Math.round((gKwh / totalBand) * 100);
+      const rPct = Math.round((rKwh / totalBand) * 100);
       const aPct = Math.max(0, 100 - gPct - rPct);
-      touMeta.textContent = `${totalBand.toFixed(1)} kWh (${sm.electricity.avgRatePence.toFixed(1)}p avg)`;
+      touMeta.textContent = `${totalBand.toFixed(1)} kWh (${Number(sm.electricity.avgRatePence || 0).toFixed(1)}p avg)`;
       const segs = [];
-      if (b.greenKwh > 0) segs.push(`<div class="tou-seg green" style="width:${((b.greenKwh / totalBand) * 100).toFixed(1)}%" title="Off-Peak Green: ${b.greenKwh} kWh (${gPct}%)"></div>`);
-      if (b.amberKwh > 0) segs.push(`<div class="tou-seg amber" style="width:${((b.amberKwh / totalBand) * 100).toFixed(1)}%" title="Standard Amber: ${b.amberKwh} kWh (${aPct}%)"></div>`);
-      if (b.redKwh > 0) segs.push(`<div class="tou-seg red" style="width:${((b.redKwh / totalBand) * 100).toFixed(1)}%" title="Peak Red: ${b.redKwh} kWh (${rPct}%)"></div>`);
+      if (gKwh > 0) segs.push(`<div class="tou-seg green" style="width:${((gKwh / totalBand) * 100).toFixed(1)}%" title="Off-Peak (Green): ${gKwh} kWh (${gPct}%)"></div>`);
+      if (aKwh > 0) segs.push(`<div class="tou-seg amber" style="width:${((aKwh / totalBand) * 100).toFixed(1)}%" title="Standard (Amber): ${aKwh} kWh (${aPct}%)"></div>`);
+      if (rKwh > 0) segs.push(`<div class="tou-seg red" style="width:${((rKwh / totalBand) * 100).toFixed(1)}%" title="Peak (Red): ${rKwh} kWh (${rPct}%)"></div>`);
       touBar.innerHTML = segs.join("");
       touLegend.innerHTML = [
-        `<span class="rec-leg-item"><i class="rec-swatch tou-green"></i>Green ${b.greenKwh} kWh (${gPct}%)</span>`,
-        `<span class="rec-leg-item"><i class="rec-swatch tou-amber"></i>Amber ${b.amberKwh} kWh (${aPct}%)</span>`,
-        `<span class="rec-leg-item"><i class="rec-swatch tou-red"></i>Red ${b.redKwh} kWh (${rPct}%)</span>`,
+        `<span class="rec-leg-item"><i class="rec-swatch tou-green"></i>Off-Peak ${gKwh} kWh (${gPct}%)</span>`,
+        `<span class="rec-leg-item"><i class="rec-swatch tou-amber"></i>Standard ${aKwh} kWh (${aPct}%)</span>`,
+        `<span class="rec-leg-item"><i class="rec-swatch tou-red"></i>Peak ${rKwh} kWh (${rPct}%)</span>`,
       ].join("");
     } else {
       touBox.classList.add("hidden");
@@ -758,17 +772,20 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
         const pct = rec.deltaPct != null ? ` (${sign}${rec.deltaPct}%)` : "";
         recMeta.textContent = `${rec.alignedHours}h overlap · Metered ${rec.meteredGasKwh} vs Est ${rec.estGasKwh} kWh${pct}`;
       }
-      const maxVal = Math.max(0.5, ...rec.buckets.map((b) => Math.max(b.meteredKwh, b.estKwh)));
-      recBars.innerHTML = rec.buckets.map((b) => `
-        <div class="rec-row">
-          <span>${escapeHtml(b.label)}</span>
-          <div class="rec-track">
-            <div class="rec-bar metered" style="width:${Math.max(2, (b.meteredKwh / maxVal) * 100).toFixed(1)}%" title="Metered ${b.meteredKwh} kWh"></div>
-            <div class="rec-bar est" style="width:${Math.max(2, (b.estKwh / maxVal) * 100).toFixed(1)}%" title="Estimated ${b.estKwh} kWh"></div>
-          </div>
-          <span class="rec-vals"><span class="rec-val-act">${b.meteredKwh.toFixed(1)}</span> / ${b.estKwh.toFixed(1)}</span>
-        </div>
-      `).join("");
+      const maxVal = Math.max(0.5, ...rec.buckets.map((b) => Math.max(Number(b.meteredKwh || 0), Number(b.estKwh || 0))));
+      recBars.innerHTML = rec.buckets.map((b) => {
+        const mk = Number(b.meteredKwh || 0);
+        const ek = Number(b.estKwh || 0);
+        return `
+          <div class="rec-row">
+            <span>${escapeHtml(b.label)}</span>
+            <div class="rec-track">
+              <div class="rec-bar metered" style="width:${Math.max(2, (mk / maxVal) * 100).toFixed(1)}%" title="Metered ${mk.toFixed(2)} kWh"></div>
+              <div class="rec-bar est" style="width:${Math.max(2, (ek / maxVal) * 100).toFixed(1)}%" title="Estimated ${ek.toFixed(2)} kWh"></div>
+            </div>
+            <span class="rec-vals"><span class="rec-val-act">${mk.toFixed(1)}</span> / ${ek.toFixed(1)}</span>
+          </div>`;
+      }).join("");
     } else {
       recBox.classList.add("hidden");
     }
@@ -781,7 +798,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     } else if (sm.lastSyncAt) {
       setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${sm.gas.intervals} gas / ${sm.electricity.intervals} elec published slots in view).`;
     } else if (sm.configured) {
-      setStrip.textContent = "Credentials saved locally. Tap Save & Sync Smart Meters Now once Bright verification finishes.";
+      setStrip.textContent = "Credentials saved locally. Tap Save Smart Meter & Sync Now once Bright verification finishes.";
     }
   }
 }
@@ -809,7 +826,7 @@ function renderAdaptivePhysics(thermal) {
   box.classList.remove("hidden");
   if (meta) {
     const parts = [];
-    if (am.accuracyPct != null) parts.push(`${am.accuracyPct}% accuracy`);
+    if (am.accuracyPct != null) parts.push(`${am.accuracyPct}% OOS accuracy`);
     if (am.evaluatedSlots > 0) parts.push(`${am.evaluatedSlots} slots`);
     if (am.lastCalibratedAt) parts.push(`updated ${timeAgo(am.lastCalibratedAt)}`);
     else if (thermal.settledCooldownSamples > 0) parts.push(`${thermal.settledCooldownSamples} settled cooldowns`);
@@ -818,7 +835,9 @@ function renderAdaptivePhysics(thermal) {
 
   const biasStr = am.biasPct != null ? `${am.biasPct > 0 ? "+" : ""}${am.biasPct}% bias` : "awaiting meter";
   const accVal = am.accuracyPct != null ? `${am.accuracyPct}%` : "Learning";
-  const accSub = am.maeKwhPerSlot != null ? `MAE ${am.maeKwhPerSlot} kWh · ${biasStr}` : biasStr;
+  const accSub = am.maeKwhPerSlot != null
+    ? `30m MAE ${am.maeKwhPerSlot} kWh · ${biasStr}`
+    : biasStr;
 
   const tauStr = thermal.tauEnvelopeHours != null ? `τ ${thermal.tauEnvelopeHours}h` : `C ${thermal.thermalCapKwhPerK} kWh/K`;
   const htcSrc = thermal.htcSource === "smart_meter_calibrated" ? "smart-meter calm" : thermal.htcSource === "rc_learned" ? "RC learned" : "prior";
@@ -843,7 +862,7 @@ function renderAdaptivePhysics(thermal) {
     : `${am.nonHeatingLearned ? "Learned" : "Prior"} DHW / hob`;
 
   const chips = [
-    { label: "Model Fidelity", val: accVal, sub: accSub, cls: am.accuracyPct >= 75 ? "accent-green" : "accent-amber" },
+    { label: "Out-of-Sample Fidelity", val: accVal, sub: accSub, cls: am.accuracyPct >= 75 ? "accent-green" : "accent-amber" },
     { label: "Envelope Mass & HTC", val: `${thermal.derivedHtcWPerK} W/K`, sub: `${tauStr} · ${htcSrc}`, cls: "accent-blue" },
     { label: "2-Node Coast (Opt Stop)", val: coastVal, sub: coastSub, cls: "" },
     { label: "Cold Ramp & TPI Band", val: `${am.rampMultiplier}× · ${am.tpiBandwidthC}°C`, sub: `${rampSub}${gainTag}`, cls: "" },
@@ -860,49 +879,72 @@ function renderAdaptivePhysics(thermal) {
   `).join("");
 }
 
-function updateFlowSimulator(thermal = state?.thermal) {
-  const slider = $("flowSimSlider");
-  if (!slider || !thermal) return;
-  const simFlow = Number(slider.value || 58);
-  const curFlow = Number(thermal.boilerFlowTempC || 58);
+// Authoritative Backend Flow Temperature Simulator (zero duplicated client physics!)
+async function requestFlowSimulation(simFlow) {
+  const curFlow = Number(state?.thermal?.boilerFlowTempC || 58);
   if ($("flowSimVal")) $("flowSimVal").textContent = `${simFlow}°C`;
   if ($("flowSimCurrentBadge")) $("flowSimCurrentBadge").textContent = `Current: ${curFlow}°C`;
+  try {
+    const sim = await api("POST", "/api/simulate/flow", { flowTempC: simFlow }, {}, 8000);
+    if ($("simReturnC")) $("simReturnC").textContent = `~${sim.estReturnC}°C`;
+    if ($("simCondenseStatus")) $("simCondenseStatus").textContent = sim.condensingStatus || "Condensing";
+    if ($("simEffPct")) $("simEffPct").textContent = `${sim.efficiencyPct}%`;
+    const sign = sim.pctGasDelta > 0 ? "+" : "";
+    if ($("simGasDelta")) {
+      $("simGasDelta").textContent = sim.simFlowC === sim.currentFlowC
+        ? "Current setting"
+        : `${sign}${sim.pctGasDelta}% gas`;
+    }
+    if ($("simHeatRate")) {
+      $("simHeatRate").textContent = sim.heatUpRateCPerHr > 0
+        ? `+${sim.heatUpRateCPerHr}°/h`
+        : `${sim.heatUpRateCPerHr}°/h`;
+    }
+    const cur = state?.energy7d?.currency || state?.config?.energy?.currencySymbol || "£";
+    if ($("simMonthlyDelta")) {
+      if (Number.isFinite(sim.monthlySavingsGbp) && sim.simFlowC !== sim.currentFlowC) {
+        const monthlyDelta = Number((-sim.monthlySavingsGbp).toFixed(2));
+        const mSign = monthlyDelta > 0 ? "+" : (monthlyDelta < 0 ? "-" : "");
+        $("simMonthlyDelta").textContent = `${mSign}${cur}${Math.abs(monthlyDelta).toFixed(2)}/mo`;
+      } else {
+        $("simMonthlyDelta").textContent = sim.simFlowC === sim.currentFlowC ? "Current setting" : "Est. / mo";
+      }
+    }
+    const warnStrip = $("simUnderpoweredStrip");
+    if (warnStrip) {
+      if (sim.underpowered) {
+        warnStrip.textContent = sim.warning || "At this flow temperature, radiator output may fall below winter heat loss.";
+        warnStrip.classList.remove("hidden");
+      } else {
+        warnStrip.classList.add("hidden");
+      }
+    }
+  } catch {}
+}
 
-  const estRet = Math.round(simFlow - 14);
-  const effFromRet = (r) => (r <= 35 ? 94 : r <= 42 ? 92 : r <= 45 ? 91 : r <= 50 ? 88 : r <= 54 ? 86 : 84);
-  const simEff = effFromRet(estRet);
-  const curEff = effFromRet(Math.round(curFlow - 14));
-  const status = estRet <= 45 ? "Deep condensing" : estRet <= 53 ? "Condensing" : "Non-condensing";
-
-  const en442 = (tf) => {
-    const tr = Math.max(24, tf - 14);
-    const df = Math.max(2, tf - 20);
-    const dr = Math.max(1, tr - 20);
-    return Math.abs(df - dr) < 0.2 ? (df + dr) / 2 : (df - dr) / Math.log(df / dr);
-  };
-  const ratio = Math.pow(Math.max(0.3, en442(simFlow) / en442(curFlow)), 1.3);
-  const simRate = Number(((thermal.heatUpRateCPerHour || 1.8) * ratio).toFixed(2));
-  const fuelDeltaPct = Number((((curEff / simEff) - 1) * 100).toFixed(1));
-  const sign = fuelDeltaPct > 0 ? "+" : "";
-
-  const wkCost = state?.energy7d?.estCost || 0;
-  const monthlyDeltaGbp = wkCost > 0 ? Number((((wkCost * 4.33) * (curEff / simEff - 1))).toFixed(2)) : 0;
-  const mSign = monthlyDeltaGbp > 0 ? "+" : "";
-  const cur = state?.energy7d?.currency || "£";
-
-  if ($("simReturnC")) $("simReturnC").textContent = `~${estRet}°C`;
-  if ($("simCondenseStatus")) $("simCondenseStatus").textContent = status;
-  if ($("simEffPct")) $("simEffPct").textContent = `${simEff}%`;
-  if ($("simGasDelta")) $("simGasDelta").textContent = simFlow === curFlow ? "Current setting" : `${sign}${fuelDeltaPct}% gas`;
-  if ($("simHeatRate")) $("simHeatRate").textContent = `+${simRate}°/h`;
-  if ($("simMonthlyDelta")) $("simMonthlyDelta").textContent = wkCost > 0 ? `${mSign}${cur}${monthlyDeltaGbp.toFixed(2)}/mo` : "Est. / mo";
+function scheduleFlowSimulation(immediate = false) {
+  const slider = $("flowSimSlider");
+  if (!slider || !state?.thermal) return;
+  const simFlow = Number(slider.value || state.thermal.boilerFlowTempC || 58);
+  if ($("flowSimVal")) $("flowSimVal").textContent = `${simFlow}°C`;
+  clearTimeout(flowSimDebounce);
+  if (immediate) {
+    requestFlowSimulation(simFlow);
+  } else {
+    flowSimDebounce = setTimeout(() => requestFlowSimulation(simFlow), 140);
+  }
 }
 
 function renderGridAndMaintenance(s) {
   const g = s.grid;
   const badge = $("gridIndexBadge");
   if (badge) {
-    if (g && g.currentGco2 != null) {
+    if (g && g.supported === false) {
+      badge.textContent = "GB ONLY";
+      badge.className = "pill pill-away";
+      $("kpiGridGco2").textContent = "--";
+      $("kpiGridRegion").textContent = g.regionName || "Outside GB";
+    } else if (g && g.currentGco2 != null) {
       const idx = String(g.index || "moderate");
       badge.textContent = idx.toUpperCase();
       badge.className = `pill ${idx.includes("low") ? "pill-home" : idx.includes("high") ? "pill-danger" : "pill-warn"}`;
@@ -919,7 +961,7 @@ function renderGridAndMaintenance(s) {
     if (eb?.enabled) {
       const bandCol = eb.band === "green" ? "var(--green)" : eb.band === "red" ? "var(--red)" : "var(--amber)";
       ebEl.style.borderLeft = `3px solid ${bandCol}`;
-      ebEl.textContent = `${eb.tariffName}: ${eb.label} (${eb.ratePence.toFixed(2)}p/kWh) · Next: ${eb.nextLabel}`;
+      ebEl.textContent = `${eb.tariffName}: ${eb.label} (${Number(eb.ratePence).toFixed(2)}p/kWh) · Next: ${eb.nextLabel}`;
       ebEl.classList.remove("hidden");
     } else {
       ebEl.classList.add("hidden");
@@ -927,7 +969,7 @@ function renderGridAndMaintenance(s) {
   }
   const m = s.maintenance;
   if (m) {
-    if ($("kpiMaintHours")) $("kpiMaintHours").textContent = `${m.totalHeatingHours.toFixed(1)}h`;
+    if ($("kpiMaintHours")) $("kpiMaintHours").textContent = `${Number(m.totalHeatingHours || 0).toFixed(1)}h`;
     if ($("kpiMaintBleed")) $("kpiMaintBleed").textContent = `Check @ ${m.bleedIntervalHours}h`;
     if ($("kpiServiceDays")) {
       $("kpiServiceDays").textContent = m.daysUntilService != null
@@ -952,8 +994,8 @@ function renderSuggestions(s) {
     <div class="suggestion-item">
       <div>${escapeHtml(sg.reason)}</div>
       <div class="btn-row" style="margin-top:0;">
-        <button class="btn-primary" data-apply-sug="${escapeHtml(sg.id)}">Apply (${sg.suggestedTargetC.toFixed(1)}°C)</button>
-        <button class="btn-secondary" data-dismiss-sug="${escapeHtml(sg.id)}">Dismiss</button>
+        <button type="button" class="btn-primary" data-apply-sug="${escapeHtml(sg.id)}">Apply (${Number(sg.suggestedTargetC).toFixed(1)}°C)</button>
+        <button type="button" class="btn-secondary" data-dismiss-sug="${escapeHtml(sg.id)}">Dismiss</button>
       </div>
     </div>
   `).join("");
@@ -982,6 +1024,8 @@ function renderSuggestions(s) {
 }
 
 // --- Render Live Status ---
+let lastFlowSimKey = "";
+
 function renderStatus(s) {
   state = s;
   const activeRoom = getActiveRoom(s);
@@ -991,13 +1035,13 @@ function renderStatus(s) {
   const p = s.presence || {};
   const loc = s.config?.location || {};
   const fp = s.config?.flatProfile || {};
+  const tz = getHomeTz();
+  const cur = s.config?.energy?.currencySymbol || s.energy24h?.currency || "£";
 
-  // First-run pairing wizard & watchdog visibility
   $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
   renderWatchdogBanner(s);
   renderRoomTabs(s);
 
-  // Header & Connection
   const isOnline = Boolean(serverReachable && th.connected && th.available);
   $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
   const offBanner = $("offlineBanner");
@@ -1013,7 +1057,6 @@ function renderStatus(s) {
     }
   }
 
-  // Summer Overheating / Night-Purge Advisor Banner
   const ohCard = $("overheatingBanner");
   if (ohCard) {
     const oh = s.overheatingAdvisor;
@@ -1030,14 +1073,20 @@ function renderStatus(s) {
     }
   }
   $("topbarTitle").textContent = activeRoom.name || fp.roomName || "Unbound Heat";
-  const floorLabel = fp.floor ? `${fp.floor}F${fp.isTopFloor ? " Top" : ""} · ` : "";
+  const floorLabel = fp.floor != null
+    ? `${fp.floor === 0 ? "GF" : `${fp.floor}F`}${fp.isTopFloor ? " Top" : ""} · `
+    : "";
   $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || "Local Matter"} · Unbound Heat`;
 
   const pBadge = $("presenceBadge");
-  pBadge.textContent = p.isHome ? (p.forced ? "Home · Forced" : "Home") : (p.forced ? "Away · Forced" : "Away");
+  pBadge.textContent = p.isHome
+    ? (p.forced ? "Home · Forced" : p.sleepLocked ? "Home · Sleep Lock" : "Home")
+    : (p.forced ? "Away · Forced" : "Away");
   pBadge.className = `pill ${p.isHome ? "pill-home" : "pill-away"}`;
+  if ($("presenceSummaryBadge")) {
+    $("presenceSummaryBadge").textContent = s.config?.presence?.enabled ? (p.sleepLocked ? "Sleep Lock" : "Enabled") : "Disabled";
+  }
 
-  // Dial state & ambient theme
   const displayTarget = pendingTarget ?? th.targetC ?? 21.0;
   const indoor = th.temperatureC;
   const isOff = th.mode === "off";
@@ -1049,15 +1098,21 @@ function renderStatus(s) {
   else if (th.heatingInferred || activeRoom.boost) dialCard.classList.add("state-heating");
   else dialCard.classList.add("state-idle");
 
-  $("modeBadge").textContent = (activeRoom.boost ? "BOOST" : activeRoom.openWindow ? "WINDOW PAUSE" : activeRoom.manualHold ? "MANUAL HOLD" : (s.config?.mode?.activeMode || "auto").toUpperCase());
-  $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${th.humidityPct.toFixed(0)}%` : "Humidity --%";
+  $("modeBadge").textContent = activeRoom.boost
+    ? "BOOST"
+    : activeRoom.openWindow
+      ? "WINDOW PAUSE"
+      : activeRoom.manualHold
+        ? "MANUAL HOLD"
+        : (s.config?.mode?.activeMode || "auto").toUpperCase();
+  $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${Number(th.humidityPct).toFixed(0)}%` : "Humidity --%";
 
   $("dialState").textContent = isOff
     ? (activeRoom.openWindow ? "WINDOW PAUSE" : "HEATING OFF")
     : th.heatingInferred
       ? "HEATING"
       : "AT TARGET";
-  $("indoorTemp").textContent = indoor != null ? indoor.toFixed(1) : "--.-";
+  $("indoorTemp").textContent = indoor != null ? Number(indoor).toFixed(1) : "--.-";
   $("targetTemp").textContent = isOff ? "Off" : `${Number(displayTarget).toFixed(1)}°C`;
 
   const dialWrap = $("dialInteract");
@@ -1066,7 +1121,6 @@ function renderStatus(s) {
     dialWrap.setAttribute("aria-valuetext", isOff ? "Off" : `${Number(displayTarget).toFixed(1)} degrees Celsius`);
   }
 
-  // SVG Arc & Thumb
   const targetPt = polarPoint(displayTarget, 112);
   const arcLen = isOff ? 0 : targetPt.pct * 527.8;
   const prog = $("dialProgress");
@@ -1088,7 +1142,6 @@ function renderStatus(s) {
   const hasOverride = Boolean(activeRoom.boost || activeRoom.manualHold || activeRoom.openWindow);
   $("btnResume").classList.toggle("hidden", !hasOverride);
 
-  // Efficiency & Comfort Hero Strip
   if (s.thermal) {
     $("heroEff").textContent = `${s.thermal.estimatedEfficiencyPct ?? "--"}%`;
     $("heroSavings").textContent = s.thermal.estimatedSavingsPct > 0
@@ -1102,7 +1155,7 @@ function renderStatus(s) {
     const mod = th.modulation;
     const specPart = bs ? ` · ${bs.minChKw}–${bs.maxChKw} kW ${bs.controlType === "modulating" ? "Modulating" : "Relay TPI"}` : "";
     const modPart = mod && mod.regime !== "off"
-      ? ` · Live: ${mod.regimeLabel} (~${mod.estimatedGasKw.toFixed(1)} kW gas)`
+      ? ` · Live: ${mod.regimeLabel} (~${Number(mod.estimatedGasKw).toFixed(1)} kW gas)`
       : "";
     $("boilerStrip").textContent =
       `Boiler ${s.thermal.boilerFlowTempC}°C (return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}${specPart})${modPart} · Suggested: ${s.thermal.recommendedFlowC}°C`;
@@ -1110,40 +1163,39 @@ function renderStatus(s) {
   }
   if (s.summary24h) {
     $("heroComfort").textContent = s.summary24h.comfortScore != null ? `${s.summary24h.comfortScore}/100` : "--";
-    const hm = s.energy24h?.effectiveBurnerMinutes ?? s.summary24h.heatingMinutes ?? 0;
+    const hm = Math.round(s.energy24h?.effectiveBurnerMinutes ?? s.summary24h.heatingMinutes ?? 0);
     $("heroRuntime").textContent = hm >= 60 ? `${Math.floor(hm / 60)}h ${hm % 60}m` : `${hm}m`;
     if (s.summary24h.minIndoorC != null) {
-      $("kpiRange").textContent = `${s.summary24h.minIndoorC.toFixed(1)}–${s.summary24h.maxIndoorC.toFixed(1)}°`;
-      $("kpiAvg").textContent = `Avg ${s.summary24h.avgIndoorC.toFixed(1)}°`;
+      $("kpiRange").textContent = `${Number(s.summary24h.minIndoorC).toFixed(1)}–${Number(s.summary24h.maxIndoorC).toFixed(1)}°`;
+      $("kpiAvg").textContent = `Avg ${Number(s.summary24h.avgIndoorC).toFixed(1)}°`;
     }
     if (s.summary24h.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(s.summary24h.avgHumidityPct)}%`;
     }
   }
   if (s.energy24h) {
-    const cur = s.energy24h.currency || "£";
     if ($("heroCostSub")) {
-      $("heroCostSub").textContent = `Est. ${cur}${s.energy24h.estCost.toFixed(2)} · ${s.energy24h.estKwh.toFixed(1)} kWh`;
+      $("heroCostSub").textContent = `Est. ${cur}${Number(s.energy24h.estCost).toFixed(2)} · ${Number(s.energy24h.estKwh).toFixed(1)} kWh`;
     }
     if (historyRange === "24") {
       renderEnergyCard(s.energy24h, s.energy7d, "24h", s.hddPerformance);
       if (s.smartMeter24h) renderSmartMeterCard(s.smartMeter24h, "24h");
     }
-  }
-  if (s.smartMeter24h && historyRange === "24") {
+  } else if (s.smartMeter24h && historyRange === "24") {
     renderSmartMeterCard(s.smartMeter24h, "24h");
   }
-  // Tariff Replay & Hydraulic Balance & Flow Simulator
+
   const trStrip = $("tariffReplayStrip");
   if (trStrip) {
     const tr = s.tariffReplay;
+    const tCur = tr?.electricity?.currency || tr?.gas?.currency || cur;
     const parts = [];
     if (tr?.electricity?.available) {
-      parts.push(`Elec best: ${tr.electricity.bestOption}${tr.electricity.potentialAnnualSavingGbp > 0 ? ` (save ~£${tr.electricity.potentialAnnualSavingGbp}/yr)` : ""}`);
+      parts.push(`Elec best: ${tr.electricity.bestOption}${tr.electricity.potentialAnnualSavingGbp > 0 ? ` (save ~${tCur}${tr.electricity.potentialAnnualSavingGbp}/yr)` : ""}`);
     }
     if (tr?.gas?.available) {
-      const diff = tr.gas.diffGbp;
-      parts.push(`Gas vs Price Cap: ${diff <= 0 ? `£${Math.abs(diff).toFixed(2)} below` : `£${diff.toFixed(2)} above`} (7d)`);
+      const diff = Number(tr.gas.diffGbp || 0);
+      parts.push(`Gas vs Price Cap: ${diff <= 0 ? `${tCur}${Math.abs(diff).toFixed(2)} below` : `${tCur}${diff.toFixed(2)} above`} (7d)`);
     }
     if (parts.length > 0) {
       trStrip.textContent = `Tariff replay: ${parts.join(" · ")}`;
@@ -1163,20 +1215,25 @@ function renderStatus(s) {
     }
   }
   const simSlider = $("flowSimSlider");
-  if (simSlider && document.activeElement !== simSlider && s.thermal?.boilerFlowTempC && !simSlider.dataset.touched) {
-    simSlider.value = String(Math.round(s.thermal.boilerFlowTempC));
+  if (simSlider && s.thermal) {
+    if (document.activeElement !== simSlider && s.thermal.boilerFlowTempC && !simSlider.dataset.touched) {
+      simSlider.value = String(Math.round(s.thermal.boilerFlowTempC));
+    }
+    const simKey = `${simSlider.value}:${s.thermal.boilerFlowTempC}:${s.thermal.derivedHtcWPerK}`;
+    if (simKey !== lastFlowSimKey && $("tab-history")?.classList.contains("active")) {
+      lastFlowSimKey = simKey;
+      scheduleFlowSimulation(true);
+    }
   }
-  if (s.thermal) updateFlowSimulator(s.thermal);
 
   renderAirHealth(activeRoom.airHealth || s.airHealth);
-
-  // Boost meta
   $("boostMeta").textContent = activeRoom.boost ? `Active: ${activeRoom.boost.label}` : "Timed warm-up";
 
-  // Mode segmented + WFH + Holiday return box
   const activeMode = s.config?.mode?.activeMode || "auto";
   document.querySelectorAll("#modeSegmented button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === activeMode);
+    const active = b.dataset.mode === activeMode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-checked", String(active));
   });
   $("wfhToggle").checked = Boolean(s.config?.mode?.wfhToday);
   const tomSel = $("tomorrowSelect");
@@ -1189,11 +1246,10 @@ function renderStatus(s) {
     const retIso = s.config?.mode?.holidayReturnAt;
     const inp = $("holidayReturnInput");
     if (inp && document.activeElement !== inp) {
-      inp.value = toLocalDateTimeInputValue(retIso);
+      inp.value = toHomeDateTimeInputValue(retIso, tz);
     }
   }
 
-  // Pre-arrival warm-up status & quick button when Away
   const preStrip = $("preArrivalStrip");
   if (preStrip) {
     if (s.preArrival) {
@@ -1209,32 +1265,32 @@ function renderStatus(s) {
   renderGridAndMaintenance(s);
   renderSuggestions(s);
 
-  // Discovered Matter sensors inventory for Follow-Me
   if ($("sensorsInventoryStrip")) {
     const sens = s.sensors || [];
     $("sensorsInventoryStrip").textContent = sens.length
-      ? `Discovered sensors: ${sens.map((x) => `Node ${x.nodeId} ${x.name} (${x.temperatureC != null ? `${x.temperatureC.toFixed(1)}°C` : "offline"}${x.isPassiveSensor ? ", sensor" : ""})`).join(" · ")}`
+      ? `Discovered sensors: ${sens.map((x) => `Node ${x.nodeId} ${x.name} (${x.temperatureC != null ? `${Number(x.temperatureC).toFixed(1)}°C` : "offline"}${x.stale ? ", stale" : ""}${x.isPassiveSensor ? ", sensor" : ""})`).join(" · ")}`
       : "Discovered sensors: none paired yet";
   }
 
-  // Weather & Forecast
   $("weatherCardTitle").textContent = `${loc.postcode || loc.city || "Local"} Weather · Thermal Model`;
   if (w?.current) {
     $("weatherCond").textContent = `${w.current.icon} ${w.current.condition}`;
-    $("outTemp").textContent = `${w.current.tempC?.toFixed(1) ?? "--"}°C`;
-    $("outFeels").textContent = `Feels ${w.current.apparentC?.toFixed(1) ?? "--"}°`;
-    $("outWind").textContent = `${Math.round(w.current.windKmh || 0)} km/h ${w.current.windCompass}`;
+    $("outTemp").textContent = `${w.current.tempC != null ? Number(w.current.tempC).toFixed(1) : "--"}°C`;
+    $("outFeels").textContent = `Feels ${w.current.apparentC != null ? Number(w.current.apparentC).toFixed(1) : "--"}°`;
+    $("outWind").textContent = `${Math.round(w.current.windKmh || 0)} km/h ${w.current.windCompass || ""}`;
     $("windLoss").textContent = `Loss ×${w.exposure?.windHeatLossMultiplier ?? 1}`;
-    $("outSolar").textContent = `${Math.round(w.current.directWm2 || 0)} W/m²`;
-    $("solarStatus").textContent = w.exposure?.solarGainActive ? "West gain active" : "No solar trim";
+    const solVal = w.exposure?.currentTiltedWm2 ?? w.current.directWm2 ?? 0;
+    $("outSolar").textContent = `${Math.round(solVal)} W/m²`;
+    $("solarStatus").textContent = w.exposure?.solarGainActive ? "Facade solar active" : "No solar trim";
 
     if (Array.isArray(w.upcoming)) {
       $("forecastStrip").innerHTML = w.upcoming.slice(0, 12).map((u) => {
-        const hh = (u.time || "").slice(11, 16);
+        const hh = u.ts ? formatHomeTime(u.ts, tz) : (u.time || "").slice(11, 16);
+        const tOut = u.temp_c != null ? `${Math.round(u.temp_c)}°` : "--°";
         return `
           <div class="fc-item">
             <div class="fc-time">${escapeHtml(hh)}</div>
-            <div class="fc-temp">${u.temp_c != null ? Math.round(u.temp_c) : "--"}°</div>
+            <div class="fc-temp">${escapeHtml(tOut)}</div>
             <div class="fc-meta">${Math.round(u.wind_kmh || 0)} km/h</div>
             <div class="fc-meta">${Math.round(u.direct_radiation || 0)} W</div>
           </div>`;
@@ -1246,7 +1302,7 @@ function renderStatus(s) {
   const preheat = dec.details?.preheatInfo;
   if (preheat) {
     const fcNote = preheat.weatherSource === "forecast" && preheat.forecastTempC != null
-      ? ` · fcst ${preheat.forecastTempC.toFixed(1)}°C`
+      ? ` · fcst ${Number(preheat.forecastTempC).toFixed(1)}°C`
       : "";
     $("preheatStrip").textContent =
       `Next: ${preheat.nextLabel} (${preheat.nextTargetC}°C at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${preheat.effectiveRateCPerHr}°C/h${fcNote})`;
@@ -1255,7 +1311,6 @@ function renderStatus(s) {
       `Next: ${sched.nextBlock.label} (${sched.nextBlock.targetC}°C at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;
   }
 
-  // Presence list
   $("presenceList").innerHTML = (p.devices || []).map((d) => {
     const dotClass = (d.online || d.withinGrace) ? "online" : "offline";
     const statusLabel = d.online
@@ -1266,7 +1321,7 @@ function renderStatus(s) {
     return `
       <div class="phone-row">
         <div class="phone-left">
-          <span class="status-dot ${dotClass}"></span>
+          <span class="status-dot ${dotClass}" aria-hidden="true"></span>
           <div>
             <div><strong>${escapeHtml(d.name)}</strong></div>
             <div class="phone-meta">${escapeHtml(statusLabel)}</div>
@@ -1278,10 +1333,11 @@ function renderStatus(s) {
 
   const forceVal = p.forced || "auto";
   document.querySelectorAll("#presenceSegmented button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.presence === forceVal);
+    const active = b.dataset.presence === forceVal;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-checked", String(active));
   });
 
-  // Non-clobbering config sync: never overwrite dirty Schedule or Settings sections
   const activeInput = document.activeElement;
   if (s.config) {
     lastServerConfig = structuredClone(s.config);
@@ -1330,24 +1386,28 @@ $("btnPairDevice")?.addEventListener("click", () =>
   handleMatterCommission("addMatterCode", "addRoomName", "pairStatusMsg", "btnPairDevice")
 );
 
-// --- Interactive Rotary Dial & Step Buttons ---
+// --- Interactive Rotary Dial & Step Buttons (Monotonic Seq + PointerId + Ring Tap-to-Set) ---
 function commitTargetDebounced(val) {
   const targetNodeId = selectedNodeId;
   pendingTarget = val;
   if (state) renderStatus(state);
   clearTimeout(targetDebounce);
+  const reqToken = dialReqGuard.next();
   targetDebounce = setTimeout(async () => {
     const sendVal = pendingTarget;
     try {
       const updated = await api("POST", "/api/target", { targetC: sendVal, nodeId: targetNodeId });
+      if (!dialReqGuard.isLatest(reqToken)) return;
       pendingTarget = null;
       renderStatus(updated);
-      showToast(`Target set to ${sendVal.toFixed(1)}°C`);
+      showToast(`Target set to ${Number(sendVal).toFixed(1)}°C`);
     } catch (err) {
+      if (!dialReqGuard.isLatest(reqToken)) return;
       pendingTarget = null;
+      if (state) renderStatus(state);
       showToast(`Error: ${err.message}`);
     }
-  }, 550);
+  }, 500);
 }
 
 function adjustTarget(delta) {
@@ -1360,81 +1420,83 @@ function adjustTarget(delta) {
 
 function updateDialFromPointer(evt) {
   const wrap = $("dialInteract");
-  const rect = wrap.getBoundingClientRect();
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
-  const dx = evt.clientX - cx;
-  const dy = evt.clientY - cy;
-  const dist = Math.hypot(dx, dy);
-  if (dist < 42) return; // Ignore center taps
-
-  let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
-  if (deg < 0) deg += 360;
-  // Convert to offset from 135° start (clockwise 270° sweep)
-  let rel = (deg - 135 + 360) % 360;
-  if (rel > 270) {
-    rel = rel > 315 ? 0 : 270;
-  }
-  const rawC = 5 + (rel / 270) * 25;
-  const snapped = Math.max(5, Math.min(30, Math.round(rawC * 2) / 2));
-  if (snapped !== pendingTarget) {
+  if (!wrap) return null;
+  const snapped = pointerToDialTemp({
+    clientX: evt.clientX,
+    clientY: evt.clientY,
+    rect: wrap.getBoundingClientRect(),
+    minC: 5,
+    maxC: 30,
+    innerDeadRadius: 42,
+  });
+  if (snapped != null && snapped !== pendingTarget) {
     pendingTarget = snapped;
     if (state) renderStatus(state);
   }
+  return snapped;
 }
 
 const dialEl = $("dialInteract");
-dialEl.addEventListener("pointerdown", (e) => {
-  dialPointerStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
-  draggingDial = false;
-  dialEl.setPointerCapture(e.pointerId);
-});
-dialEl.addEventListener("pointermove", (e) => {
-  if (!dialPointerStart) return;
-  if (!draggingDial) {
-    if (Math.hypot(e.clientX - dialPointerStart.x, e.clientY - dialPointerStart.y) < 6) return;
-    draggingDial = true;
-  }
-  updateDialFromPointer(e);
-});
-dialEl.addEventListener("pointerup", () => {
-  if (draggingDial && pendingTarget != null) {
-    commitTargetDebounced(pendingTarget);
-  }
-  draggingDial = false;
-  dialPointerStart = null;
-});
-dialEl.addEventListener("pointercancel", () => {
-  draggingDial = false;
-  dialPointerStart = null;
-  pendingTarget = null;
-  if (state) renderStatus(state);
-});
-dialEl.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowUp" || e.key === "ArrowRight") {
-    e.preventDefault();
-    adjustTarget(0.5);
-  } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
-    e.preventDefault();
-    adjustTarget(-0.5);
-  } else if (e.key === "PageUp") {
-    e.preventDefault();
-    adjustTarget(2.0);
-  } else if (e.key === "PageDown") {
-    e.preventDefault();
-    adjustTarget(-2.0);
-  } else if (e.key === "Home") {
-    e.preventDefault();
-    commitTargetDebounced(5.0);
-  } else if (e.key === "End") {
-    e.preventDefault();
-    commitTargetDebounced(30.0);
-  }
-});
+if (dialEl) {
+  dialEl.addEventListener("pointerdown", (e) => {
+    if (dialPointerStart) return;
+    dialPointerStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    draggingDial = false;
+    try { dialEl.setPointerCapture(e.pointerId); } catch {}
+  });
+  dialEl.addEventListener("pointermove", (e) => {
+    if (!dialPointerStart || e.pointerId !== dialPointerStart.pointerId) return;
+    if (!draggingDial) {
+      if (Math.hypot(e.clientX - dialPointerStart.x, e.clientY - dialPointerStart.y) < 6) return;
+      draggingDial = true;
+    }
+    updateDialFromPointer(e);
+  });
+  dialEl.addEventListener("pointerup", (e) => {
+    if (!dialPointerStart || e.pointerId !== dialPointerStart.pointerId) return;
+    // Support BOTH ring drag AND direct ring tap-to-set (ignoring central readout < 42px)
+    if (!draggingDial) {
+      const tapped = updateDialFromPointer(e);
+      if (tapped != null) commitTargetDebounced(tapped);
+    } else if (pendingTarget != null) {
+      commitTargetDebounced(pendingTarget);
+    }
+    draggingDial = false;
+    dialPointerStart = null;
+  });
+  dialEl.addEventListener("pointercancel", (e) => {
+    if (dialPointerStart && e.pointerId !== dialPointerStart.pointerId) return;
+    draggingDial = false;
+    dialPointerStart = null;
+    pendingTarget = null;
+    if (state) renderStatus(state);
+  });
+  dialEl.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+      e.preventDefault();
+      adjustTarget(0.5);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      adjustTarget(-0.5);
+    } else if (e.key === "PageUp") {
+      e.preventDefault();
+      adjustTarget(2.0);
+    } else if (e.key === "PageDown") {
+      e.preventDefault();
+      adjustTarget(-2.0);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      commitTargetDebounced(5.0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      commitTargetDebounced(30.0);
+    }
+  });
+}
 
-$("btnMinus").addEventListener("click", () => adjustTarget(-0.5));
-$("btnPlus").addEventListener("click", () => adjustTarget(+0.5));
-$("btnResume").addEventListener("click", async () => {
+$("btnMinus")?.addEventListener("click", () => adjustTarget(-0.5));
+$("btnPlus")?.addEventListener("click", () => adjustTarget(+0.5));
+$("btnResume")?.addEventListener("click", async () => {
   try {
     renderStatus(await api("POST", "/api/resume", { nodeId: selectedNodeId }));
     showToast("Resumed automatic schedule");
@@ -1462,7 +1524,7 @@ document.querySelectorAll("#modeSegmented button").forEach((btn) => {
   });
 });
 
-$("wfhToggle").addEventListener("change", async (e) => {
+$("wfhToggle")?.addEventListener("change", async (e) => {
   try {
     renderStatus(await api("POST", "/api/wfh", { enabled: e.target.checked }));
     showToast(e.target.checked ? "WFH schedule active" : "Normal schedule active");
@@ -1479,7 +1541,7 @@ $("tomorrowSelect")?.addEventListener("change", async (e) => {
 
 $("flowSimSlider")?.addEventListener("input", () => {
   $("flowSimSlider").dataset.touched = "1";
-  updateFlowSimulator(state?.thermal);
+  scheduleFlowSimulation(false);
 });
 
 document.querySelectorAll("#presenceSegmented button").forEach((btn) => {
@@ -1492,7 +1554,7 @@ document.querySelectorAll("#presenceSegmented button").forEach((btn) => {
   });
 });
 
-$("btnPollPresence").addEventListener("click", async () => {
+$("btnPollPresence")?.addEventListener("click", async () => {
   try {
     await api("POST", "/api/presence/poll");
     showToast("Wi-Fi presence scanned");
@@ -1501,8 +1563,8 @@ $("btnPollPresence").addEventListener("click", async () => {
 
 $("btnHeadingHome")?.addEventListener("click", async () => {
   try {
-    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" }, { "X-Dashboard-Request": "1" });
-    renderStatus(res.status);
+    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" });
+    if (res.status) renderStatus(res.status);
     showToast("Pre-arrival warm-up started");
   } catch (e) { showToast(e.message); }
 });
@@ -1511,8 +1573,8 @@ $("btnSetHolidayReturn")?.addEventListener("click", async () => {
   const val = $("holidayReturnInput")?.value;
   if (!val) return showToast("Pick a return date and time first");
   try {
-    const iso = new Date(val).toISOString();
-    renderStatus(await api("POST", "/api/holiday", { returnAt: iso }));
+    // Send home-TZ wall clock YYYY-MM-DDTHH:MM directly; backend interprets in configured home timezone!
+    renderStatus(await api("POST", "/api/holiday", { returnAt: val }));
     showToast("Holiday return pre-heating scheduled");
   } catch (e) { showToast(e.message); }
 });
@@ -1536,10 +1598,10 @@ $("btnRecalibratePhysics")?.addEventListener("click", async () => {
   const btn = $("btnRecalibratePhysics");
   if (btn) btn.disabled = true;
   try {
-    const res = await api("POST", "/api/physics/calibrate", {});
+    const res = await api("POST", "/api/physics/calibrate", { force: true });
     if (res.status) renderStatus(res.status);
     if ($("tab-history")?.classList.contains("active")) loadHistory();
-    const acc = res.diagnostics?.accuracyPct != null ? ` (${res.diagnostics.accuracyPct}% accuracy)` : "";
+    const acc = res.diagnostics?.accuracyPct != null ? ` (${res.diagnostics.accuracyPct}% OOS accuracy)` : "";
     showToast(res.changed ? `Physics model adapted${acc}` : `Physics model up to date${acc}`);
   } catch (e) {
     showToast(e.message);
@@ -1560,8 +1622,9 @@ $("btnCopyWebhook")?.addEventListener("click", async () => {
   }
 });
 
-// --- Charts & Tooltips ---
+// --- Charts, History & Tooltips ---
 async function loadHistory() {
+  if (authBlocked) return;
   try {
     const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
     const today = getLocalTodayDateStr();
@@ -1571,7 +1634,7 @@ async function loadHistory() {
       if (!selectedDayDate || selectedDayDate > today) selectedDayDate = today;
       syncDayNavBar();
       qRange = selectedDayDate === today ? "range=today" : `date=${encodeURIComponent(selectedDayDate)}`;
-      lbl = formatDayCardLabel(selectedDayDate);
+      lbl = formatDayCardLabel(selectedDayDate, today);
     } else {
       qRange = `hours=${Number(historyRange) || 24}`;
       lbl = historyRange === "168" ? "7d" : `${historyRange}h`;
@@ -1595,236 +1658,64 @@ async function loadHistory() {
 }
 
 async function loadActivity() {
+  if (authBlocked) return;
   try {
     const { events } = await api("GET", "/api/activity?limit=40");
+    const tz = getHomeTz();
     $("activityFeed").innerHTML = (events || []).map((ev) => {
-      const dt = new Date(ev.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const dt = formatHomeTime(ev.ts, tz);
       return `
         <div class="act-item cat-${escapeHtml(ev.category)}">
-          <div class="act-top"><span>${escapeHtml(ev.title)}</span><span class="act-time">${dt}</span></div>
+          <div class="act-top"><span>${escapeHtml(ev.title)}</span><span class="act-time">${escapeHtml(dt)}</span></div>
           ${ev.detail ? `<div class="act-detail">${escapeHtml(ev.detail)}</div>` : ""}
         </div>`;
     }).join("") || `<div class="muted">No events logged yet.</div>`;
   } catch {}
 }
 
-function drawTempChart(readings, hoverIdx = -1) {
-  const canvas = $("tempChart");
-  if (!canvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(280, rect.width || 340);
-  const h = 245;
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  const ctx = canvas.getContext("2d");
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, h);
-
-  const isLight = document.documentElement.dataset.theme === "light";
-  const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.06)";
-  const labelCol = isLight ? "#5a677c" : "#8f9db5";
-  const humAxisCol = isLight ? "#059669" : "#34d399";
-  const targetCol = isLight ? "#334155" : "#e5e7eb";
-  const crossCol = isLight ? "rgba(15,23,42,0.35)" : "rgba(255,255,255,0.35)";
-
-  if (!readings || readings.length < 1) {
-    ctx.fillStyle = labelCol;
-    ctx.font = "13px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("No telemetry recorded for this period", w / 2, h / 2);
-    ctx.textAlign = "start";
-    return;
-  }
-
-  const showIndoor = Boolean(chartSeries.indoor);
-  const showTarget = Boolean(chartSeries.target);
-  const showOutdoor = Boolean(chartSeries.outdoor);
-  const showHumidity = Boolean(chartSeries.humidity);
-  const showHeating = Boolean(chartSeries.heating);
-  const hasAnyTemp = showIndoor || showTarget || showOutdoor;
-
-  const pad = {
-    top: 16,
-    right: showHumidity ? 38 : 12,
-    bottom: 26,
-    left: hasAnyTemp ? 36 : 14,
-  };
-  const plotW = Math.max(100, w - pad.left - pad.right);
-  const plotH = h - pad.top - pad.bottom;
-
-  // Dynamic temperature Y-axis based only on currently visible temperature series
-  const vals = [];
-  for (const r of readings) {
-    if (showIndoor && r.indoor_c != null) vals.push(r.indoor_c);
-    if (showTarget && r.target_c != null) vals.push(r.target_c);
-    if (showOutdoor && r.outdoor_c != null) vals.push(r.outdoor_c);
-  }
-  const minY = vals.length ? Math.floor(Math.min(...vals) - 1) : 10;
-  const maxY = vals.length ? Math.ceil(Math.max(...vals) + 1) : 23;
-  const spanY = Math.max(2, maxY - minY);
-
-  // Right-hand Humidity Y-axis (auto-fitted cleanly around 20-80%, expanding if needed)
-  const humVals = showHumidity ? readings.map((r) => r.humidity_pct).filter((v) => v != null) : [];
-  const minHum = humVals.length ? Math.max(0, Math.min(20, Math.floor((Math.min(...humVals) - 5) / 10) * 10)) : 20;
-  const maxHum = humVals.length ? Math.min(100, Math.max(80, Math.ceil((Math.max(...humVals) + 5) / 10) * 10)) : 80;
-  const spanHum = Math.max(20, maxHum - minHum);
-
-  const minT = readings[0].ts;
-  const maxT = Math.max(readings[readings.length - 1].ts, minT + 60000);
-
-  const xOf = (ts) => pad.left + ((ts - minT) / (maxT - minT)) * plotW;
-  const yOf = (v) => pad.top + (1 - (v - minY) / spanY) * plotH;
-  const yOfHum = (v) => pad.top + (1 - (v - minHum) / spanHum) * plotH;
-
-  // Horizontal grid + Left (°C) and Right (%) axes
-  ctx.strokeStyle = gridCol;
-  ctx.font = "10.5px sans-serif";
-  for (let i = 0; i <= 4; i++) {
-    const frac = i / 4;
-    const y = pad.top + (1 - frac) * plotH;
-    ctx.beginPath();
-    ctx.moveTo(pad.left, y);
-    ctx.lineTo(w - pad.right, y);
-    ctx.stroke();
-
-    if (hasAnyTemp) {
-      const tVal = minY + spanY * frac;
-      ctx.fillStyle = labelCol;
-      ctx.textAlign = "left";
-      ctx.fillText(`${Math.round(tVal)}°`, 4, y + 3);
-    }
-    if (showHumidity) {
-      const hVal = minHum + spanHum * frac;
-      ctx.fillStyle = humAxisCol;
-      ctx.textAlign = "right";
-      ctx.fillText(`${Math.round(hVal)}%`, w - 4, y + 3);
-    }
-  }
-  ctx.textAlign = "left";
-
-  // Subtle ideal 40-60% humidity band when Humidity is shown without indoor fill
-  if (showHumidity && !showIndoor) {
-    const y60 = yOfHum(Math.min(maxHum, 60));
-    const y40 = yOfHum(Math.max(minHum, 40));
-    ctx.fillStyle = "rgba(52, 211, 153, 0.08)";
-    ctx.fillRect(pad.left, y60, plotW, Math.max(0, y40 - y60));
-  }
-
-  // Heating active shading + bottom heat ribbon
-  if (showHeating) {
-    for (let i = 1; i < readings.length; i++) {
-      if (readings[i].heating_inferred) {
-        const x0 = xOf(readings[i - 1].ts);
-        const x1 = xOf(readings[i].ts);
-        const bw = Math.max(2, x1 - x0);
-        ctx.fillStyle = "rgba(255, 107, 53, 0.12)";
-        ctx.fillRect(x0, pad.top, bw, plotH);
-        ctx.fillStyle = "rgba(255, 107, 53, 0.72)";
-        ctx.fillRect(x0, pad.top + plotH - 3, bw, 3);
-      }
-    }
-  }
-
-  // Gradient area under indoor temp
-  if (showIndoor) {
-    const indoorPts = readings.filter((r) => r.indoor_c != null);
-    if (indoorPts.length > 1) {
-      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
-      grad.addColorStop(0, "rgba(255, 140, 66, 0.24)");
-      grad.addColorStop(1, "rgba(255, 140, 66, 0.0)");
-      ctx.beginPath();
-      ctx.moveTo(xOf(indoorPts[0].ts), pad.top + plotH);
-      for (const r of indoorPts) ctx.lineTo(xOf(r.ts), yOf(r.indoor_c));
-      ctx.lineTo(xOf(indoorPts[indoorPts.length - 1].ts), pad.top + plotH);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
-    }
-  }
-
-  const drawSeries = (key, yMapper, color, { dashed = false, lineWidth = 2.2 } = {}) => {
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth;
-    if (dashed) ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    let started = false;
-    for (const r of readings) {
-      if (r[key] == null) continue;
-      const x = xOf(r.ts);
-      const y = yMapper(r[key]);
-      if (!started) { ctx.moveTo(x, y); started = true; }
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-    ctx.restore();
-  };
-
-  if (showOutdoor) drawSeries("outdoor_c", yOf, "#0ea5e9", { lineWidth: 2.1 });
-  if (showHumidity) drawSeries("humidity_pct", yOfHum, humAxisCol, { lineWidth: 1.9 });
-  if (showTarget) drawSeries("target_c", yOf, targetCol, { dashed: true, lineWidth: 1.5 });
-  if (showIndoor) drawSeries("indoor_c", yOf, "#f97316", { lineWidth: 2.3 });
-
-  // Crosshair on hover/touch
-  if (hoverIdx >= 0 && readings[hoverIdx]) {
-    const hr = readings[hoverIdx];
-    const hx = xOf(hr.ts);
-    ctx.strokeStyle = crossCol;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(hx, pad.top);
-    ctx.lineTo(hx, pad.top + plotH);
-    ctx.stroke();
-
-    const drawDot = (yVal, color) => {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(hx, yVal, 4, 0, Math.PI * 2);
-      ctx.fill();
-    };
-    if (showIndoor && hr.indoor_c != null) drawDot(yOf(hr.indoor_c), "#f97316");
-    if (showOutdoor && hr.outdoor_c != null) drawDot(yOf(hr.outdoor_c), "#0ea5e9");
-    if (showHumidity && hr.humidity_pct != null) drawDot(yOfHum(hr.humidity_pct), humAxisCol);
-  }
-
-  const tLabels = [minT, (minT + maxT) / 2, maxT];
-  ctx.fillStyle = labelCol;
-  tLabels.forEach((ts, idx) => {
-    const label = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    const x = idx === 0 ? pad.left : idx === 1 ? pad.left + plotW / 2 - 14 : w - pad.right - 30;
-    ctx.fillText(label, x, h - 6);
-  });
-}
-
-// Interactive tooltip on unified tempChart
 const tempCanvas = $("tempChart");
-function handleChartHover(clientX) {
-  if (!lastReadings.length) return;
-  const rect = tempCanvas.getBoundingClientRect();
-  const leftPad = (chartSeries.indoor || chartSeries.target || chartSeries.outdoor) ? 36 : 14;
-  const rightPad = chartSeries.humidity ? 38 : 12;
-  const relX = Math.max(0, Math.min(1, (clientX - rect.left - leftPad) / Math.max(1, rect.width - leftPad - rightPad)));
-  const idx = Math.min(lastReadings.length - 1, Math.round(relX * (lastReadings.length - 1)));
-  const r = lastReadings[idx];
-  drawTempChart(lastReadings, idx);
-  const tip = $("chartTooltip");
-  tip.classList.remove("hidden");
-  const t = new Date(r.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const parts1 = [`<strong>${t}</strong>`];
-  if (chartSeries.indoor) parts1.push(`In ${r.indoor_c?.toFixed(2) ?? "--"}°`);
-  if (chartSeries.target) parts1.push(`Target ${r.target_c?.toFixed(1) ?? "--"}°`);
-  const parts2 = [];
-  if (chartSeries.outdoor) parts2.push(`Out ${r.outdoor_c?.toFixed(1) ?? "--"}°`);
-  if (chartSeries.humidity) parts2.push(`Hum ${r.humidity_pct?.toFixed(0) ?? "--"}%`);
-  if (chartSeries.heating && r.heating_inferred) parts2.push("Heating");
-  tip.innerHTML = parts2.length ? `${parts1.join(" · ")}<br>${parts2.join(" · ")}` : parts1.join(" · ");
+if (tempCanvas) {
+  function handleChartHover(clientX) {
+    if (!lastReadings.length) return;
+    const rect = tempCanvas.getBoundingClientRect();
+    const leftPad = (chartSeries.indoor || chartSeries.target || chartSeries.outdoor) ? 36 : 14;
+    const rightPad = chartSeries.humidity ? 38 : 12;
+    const relX = Math.max(0, Math.min(1, (clientX - rect.left - leftPad) / Math.max(1, rect.width - leftPad - rightPad)));
+    const minT = lastReadings[0].ts;
+    const maxT = Math.max(lastReadings[lastReadings.length - 1].ts, minT + 60000);
+    const targetTs = minT + relX * (maxT - minT);
+    const idx = findNearestReadingIndex(lastReadings, targetTs);
+    const r = lastReadings[idx];
+    if (!r) return;
+    drawTempChart(lastReadings, idx);
+    const tip = $("chartTooltip");
+    tip.classList.remove("hidden");
+    const tz = getHomeTz();
+    const spanT = maxT - minT;
+    const t = spanT > 30 * 3600 * 1000 ? formatHomeDateTime(r.ts, tz) : formatHomeTime(r.ts, tz);
+    const parts1 = [`<strong>${escapeHtml(t)}</strong>`];
+    if (chartSeries.indoor) parts1.push(`In ${r.indoor_c != null ? Number(r.indoor_c).toFixed(2) : "--"}°`);
+    if (chartSeries.target) parts1.push(`Target ${r.target_c != null ? Number(r.target_c).toFixed(1) : "--"}°`);
+    const parts2 = [];
+    if (chartSeries.outdoor) parts2.push(`Out ${r.outdoor_c != null ? Number(r.outdoor_c).toFixed(1) : "--"}°`);
+    if (chartSeries.humidity) parts2.push(`Hum ${r.humidity_pct != null ? Number(r.humidity_pct).toFixed(0) : "--"}%`);
+    if (chartSeries.heating && r.heating_inferred) parts2.push("Heating");
+    tip.innerHTML = parts2.length ? `${parts1.join(" · ")}<br>${parts2.join(" · ")}` : parts1.join(" · ");
+  }
+  tempCanvas.addEventListener("pointermove", (e) => handleChartHover(e.clientX));
+  tempCanvas.addEventListener("pointerleave", () => {
+    $("chartTooltip")?.classList.add("hidden");
+    drawTempChart(lastReadings, -1);
+  });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      if (lastReadings.length && $("tab-history")?.classList.contains("active")) {
+        drawTempChart(lastReadings, -1);
+      }
+    });
+    ro.observe(tempCanvas);
+  }
 }
-tempCanvas.addEventListener("pointermove", (e) => handleChartHover(e.clientX));
-tempCanvas.addEventListener("pointerleave", () => {
-  $("chartTooltip").classList.add("hidden");
-  drawTempChart(lastReadings, -1);
-});
 
 document.querySelectorAll("#rangePills button").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -1857,7 +1748,7 @@ $("dayNavLabel")?.addEventListener("click", () => {
   syncDayNavBar();
   loadHistory();
 });
-$("btnRefreshActivity").addEventListener("click", loadActivity);
+$("btnRefreshActivity")?.addEventListener("click", loadActivity);
 $("btnExportCsv")?.addEventListener("click", async () => {
   const qNode = selectedNodeId ? `?nodeId=${selectedNodeId}` : "";
   try {
@@ -1871,7 +1762,7 @@ $("btnExportCsv")?.addEventListener("click", async () => {
 
 $("btnExportBackup")?.addEventListener("click", async () => {
   try {
-    showToast("Preparing backup...");
+    showToast("Preparing redacted backup...");
     const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup.json");
     showToast(`Downloaded ${fname}`);
   } catch (err) {
@@ -1880,9 +1771,14 @@ $("btnExportBackup")?.addEventListener("click", async () => {
 });
 
 $("btnExportEncryptedBackup")?.addEventListener("click", async () => {
-  const passphrase = window.prompt("Enter a passphrase (minimum 8 characters) to encrypt this backup (includes secrets):");
+  const passphrase = await openPassphraseModal({
+    title: "Encrypt Backup (Includes Secrets)",
+    body: "Enter a passphrase (minimum 8 characters) to encrypt this archive with AES-256-GCM.",
+    placeholder: "Minimum 8 characters",
+    minLength: 8,
+    confirmLabel: "Encrypt & Download",
+  });
   if (passphrase === null) return;
-  if (passphrase.length < 8) return showToast("Passphrase must be at least 8 characters");
   try {
     showToast("Encrypting backup...");
     const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup-encrypted.json", {
@@ -1912,59 +1808,102 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   e.target.value = "";
   if (!file) return;
-  if (!window.confirm(`Restore backup "${file.name}"? This replaces current settings, readings, events, and learned thermal samples.`)) {
-    return;
-  }
+  const confirmed = await openConfirmModal({
+    title: "Restore Full Backup",
+    body: `Restore "${file.name}"? This replaces current settings, readings, events, smart-meter history, and learned thermal samples.`,
+    confirmLabel: "Restore",
+    danger: true,
+  });
+  if (!confirmed) return;
+
   try {
-    const text = await file.text();
-    const payload = JSON.parse(text);
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const isBinaryEncrypted = bytes.length >= 5 && String.fromCharCode(...bytes.subarray(0, 5)) === "UHBK1";
+    const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
     const headers = { "X-Confirm-Restore": "true" };
-    if (payload?.format === "unbound-heat-encrypted-backup") {
-      const passphrase = window.prompt("This backup is encrypted. Enter its passphrase:");
+    let sendBody = buf;
+    let contentType = "application/octet-stream";
+
+    if (isBinaryEncrypted) {
+      const passphrase = await openPassphraseModal({
+        title: "Encrypted Backup Passphrase",
+        body: "This streaming backup archive is encrypted. Enter its passphrase to restore.",
+        minLength: 1,
+        confirmLabel: "Restore",
+      });
       if (!passphrase) return;
       headers["X-Backup-Passphrase"] = passphrase;
+    } else if (!isGzip) {
+      const text = new TextDecoder().decode(bytes);
+      contentType = text.trim().startsWith('{"type":"header"') ? "application/x-ndjson" : "application/json";
+      if (contentType === "application/json") {
+        const parsed = JSON.parse(text);
+        if (parsed?.format === "unbound-heat-encrypted-backup") {
+          const passphrase = await openPassphraseModal({
+            title: "Encrypted Backup Passphrase",
+            body: "This backup is encrypted. Enter its passphrase to restore.",
+            minLength: 1,
+            confirmLabel: "Restore",
+          });
+          if (!passphrase) return;
+          headers["X-Backup-Passphrase"] = passphrase;
+        }
+      }
+      sendBody = text;
+    } else {
+      contentType = "application/gzip";
     }
-    const res = await api("POST", "/api/backup/restore", payload, headers, 60000);
-    editConfig = structuredClone(res.status.config);
-    renderStatus(res.status);
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 120000);
+    let resData;
+    try {
+      const res = await fetch(apiUrl("/api/backup/restore"), {
+        method: "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: ctrl.signal,
+        headers: { "Content-Type": contentType, ...headers },
+        body: sendBody,
+      });
+      if (res.status === 401) {
+        handleAuthRequired();
+        throw new Error("Authentication required");
+      }
+      resData = await res.json();
+      if (!res.ok) throw new Error(resData.error || `HTTP ${res.status}`);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    editConfig = structuredClone(resData.status.config);
+    clearDirtySections();
+    renderStatus(resData.status);
     populateForms();
-    showToast(`Restored ${res.restored.readings} readings & ${res.restored.thermalSamples} thermal runs`);
+    showToast(`Restored ${resData.restored.readings} readings & ${resData.restored.thermalSamples} thermal runs`);
   } catch (err) {
     showToast(`Restore failed: ${err.message}`);
   }
 });
 
-// --- Schedule & 24h Timeline ---
-function parseMin(hhmm) {
-  const [h, m] = String(hhmm || "00:00").split(":").map(Number);
-  return (h || 0) * 60 + (m || 0);
-}
-
-function tempColor(c) {
-  if (c >= 21) return "linear-gradient(135deg, #ff7a3d, #e8482e)";
-  if (c >= 19) return "linear-gradient(135deg, #f59e0b, #d97706)";
-  if (c >= 17) return "linear-gradient(135deg, #3b82f6, #2563eb)";
-  return "linear-gradient(135deg, #1e3a5f, #172554)";
-}
-
+// --- Schedule & 24h Timeline (with midnight wrap segment + home TZ now marker) ---
 function renderScheduleTimeline() {
-  const blocks = [...(editConfig?.schedules?.[activeSchedKey] || [])]
-    .map((b) => ({ ...b, mins: parseMin(b.start) }))
-    .sort((a, b) => a.mins - b.mins);
-  if (!blocks.length) return;
+  const segments = buildTimelineSegments(editConfig?.schedules?.[activeSchedKey] || []);
+  if (!segments.length) return;
 
-  const segs = [];
-  for (let i = 0; i < blocks.length; i++) {
-    const start = blocks[i].mins;
-    const end = i + 1 < blocks.length ? blocks[i + 1].mins : 1440;
-    const widthPct = Math.max(0, ((end - start) / 1440) * 100);
-    if (widthPct <= 0) continue;
-    segs.push(`<div class="tl-seg" style="width:${widthPct.toFixed(2)}%;background:${tempColor(blocks[i].targetC)}" title="${escapeHtml(blocks[i].label)} ${blocks[i].targetC}°C">${widthPct > 11 ? `${blocks[i].targetC}°` : ""}</div>`);
-  }
-  const now = new Date();
-  const nowPct = ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100;
-  $("timelineBar").innerHTML = segs.join("") + `<div class="tl-now" style="left:${nowPct.toFixed(2)}%"></div>`;
+  const segsHtml = segments.map((seg) =>
+    `<div class="tl-seg" style="width:${seg.widthPct.toFixed(2)}%;background:${tempColor(seg.targetC)}" title="${escapeHtml(seg.label)} ${seg.targetC}°C">${seg.widthPct > 11 ? `${seg.targetC}°` : ""}</div>`
+  );
+  const nowMin = getHomeMinutesOfDay(getHomeTz());
+  const nowPct = (nowMin / 1440) * 100;
+  $("timelineBar").innerHTML = segsHtml.join("") + `<div class="tl-now" style="left:${nowPct.toFixed(2)}%"></div>`;
   $("schedActiveLabel").textContent = activeSchedKey.toUpperCase();
+}
+
+function toggleClearButton(btnId, hasSaved) {
+  const btn = $(btnId);
+  if (btn) btn.classList.toggle("hidden", !hasSaved);
 }
 
 function populateForms() {
@@ -1976,6 +1915,10 @@ function populateForms() {
 
   $("cfgPresenceEnabled").checked = Boolean(editConfig.presence.enabled);
   $("cfgGraceMin").value = editConfig.presence.awayGraceMinutes;
+  if ($("cfgSleepLockEnabled")) $("cfgSleepLockEnabled").checked = editConfig.presence.sleepLockEnabled !== false;
+  if ($("cfgSleepLockStart")) $("cfgSleepLockStart").value = editConfig.presence.sleepLockStart || "23:00";
+  if ($("cfgSleepLockEnd")) $("cfgSleepLockEnd").value = editConfig.presence.sleepLockEnd || "07:00";
+  if ($("cfgStrictMacBinding")) $("cfgStrictMacBinding").checked = Boolean(editConfig.presence.strictMacBinding);
 
   $("cfgCity").value = editConfig.location.city || "";
   $("cfgPostcode").value = editConfig.location.postcode || "";
@@ -1993,6 +1936,7 @@ function populateForms() {
   $("cfgAntiOvershoot").checked = editConfig.flatProfile.antiOvershootEnabled !== false;
   if ($("cfgOptimalStop")) $("cfgOptimalStop").checked = editConfig.flatProfile.optimalStopEnabled !== false;
   $("cfgGridOptEnabled").checked = Boolean(editConfig.gridOpt?.enabled);
+  if ($("cfgHomeType")) $("cfgHomeType").value = editConfig.flatProfile.homeType || "flat";
   $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
   $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
   if ($("cfgFloor")) $("cfgFloor").value = editConfig.flatProfile.floor ?? 1;
@@ -2000,6 +1944,10 @@ function populateForms() {
   if ($("cfgTopFloor")) $("cfgTopFloor").checked = Boolean(editConfig.flatProfile.isTopFloor);
   $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
   $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
+
+  if ($("cfgMasterRelayMode")) {
+    $("cfgMasterRelayMode").value = editConfig.multiRoom?.masterBoilerRelayMode || "independent";
+  }
 
   const sc = editConfig.sensorControl || {};
   $("cfgSensorMode").value = sc.mode || "primary";
@@ -2012,6 +1960,7 @@ function populateForms() {
   $("cfgArrivalSecret").placeholder = editConfig.presence?.hasArrivalWebhookSecret
     ? "Saved locally (leave blank to keep)"
     : "shared-secret";
+  toggleClearButton("btnClearArrivalSecret", Boolean(editConfig.presence?.hasArrivalWebhookSecret));
   $("cfgArrivalHold").value = editConfig.presence?.arrivalHoldMinutes ?? 45;
   if ($("arrivalWebhookUrl")) {
     $("arrivalWebhookUrl").value = apiUrl("/api/presence/arriving");
@@ -2024,6 +1973,8 @@ function populateForms() {
 
   const en = editConfig.energy || {};
   const bSpec = en.boiler || {};
+  if ($("cfgHeatingSource")) $("cfgHeatingSource").value = en.heatingSource || "gas_boiler";
+  if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = en.currencySymbol || "£";
   if ($("cfgBoilerPreset")) $("cfgBoilerPreset").value = bSpec.preset || "worcester_greenstar_4000_25";
   if ($("cfgBoilerControl")) $("cfgBoilerControl").value = bSpec.controlType || "relay_tpi";
   if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = bSpec.minChKw ?? 3.0;
@@ -2059,6 +2010,7 @@ function populateForms() {
     $("cfgSmPassword").value = "";
     $("cfgSmPassword").placeholder = sm.hasPassword ? "Saved locally (leave blank to keep)" : "Enter Bright password";
   }
+  toggleClearButton("btnClearSmPassword", Boolean(sm.hasPassword));
   if ($("cfgSmGasId")) $("cfgSmGasId").value = sm.gasResourceId || "";
   if ($("cfgSmElecId")) $("cfgSmElecId").value = sm.elecResourceId || "";
   if ($("cfgSmAutoCal")) $("cfgSmAutoCal").checked = sm.autoCalibrateBoilerKw !== false;
@@ -2069,14 +2021,18 @@ function populateForms() {
   $("cfgNtfyUrl").value = nf.ntfy?.topicUrl || "";
   $("cfgNtfyToken").value = "";
   $("cfgNtfyToken").placeholder = nf.ntfy?.hasToken ? "Saved locally (leave blank to keep)" : "tk_...";
+  toggleClearButton("btnClearNtfyToken", Boolean(nf.ntfy?.hasToken));
   $("cfgTgEnabled").checked = Boolean(nf.telegram?.enabled);
   $("cfgTgToken").value = "";
   $("cfgTgToken").placeholder = nf.telegram?.hasBotToken ? "Saved locally (leave blank to keep)" : "123456:ABC...";
+  toggleClearButton("btnClearTgToken", Boolean(nf.telegram?.hasBotToken));
   $("cfgTgChat").value = nf.telegram?.chatId || "";
   $("cfgWhEnabled").checked = Boolean(nf.webhook?.enabled);
   $("cfgWhUrl").value = "";
   $("cfgWhUrl").placeholder = nf.webhook?.hasUrl ? "Saved locally (leave blank to keep)" : "https://discord.com/api/webhooks/...";
+  toggleClearButton("btnClearWhUrl", Boolean(nf.webhook?.hasUrl));
   $("cfgEvtBoiler").checked = nf.events?.boilerFault !== false;
+  if ($("cfgEvtFrost")) $("cfgEvtFrost").checked = nf.events?.frostGuard !== false;
   $("cfgEvtWindow").checked = nf.events?.openWindow !== false;
   $("cfgEvtMould").checked = nf.events?.condensationRisk !== false;
   $("cfgEvtOffline").checked = nf.events?.thermostatOffline !== false;
@@ -2089,15 +2045,34 @@ function populateForms() {
   renderPhonesEditor();
 }
 
+function bindClearSecretButton(btnId, inputId, flagKey, label) {
+  $(btnId)?.addEventListener("click", () => {
+    clearSecretFlags[flagKey] = true;
+    if ($(inputId)) {
+      $(inputId).value = "";
+      $(inputId).placeholder = "Will be cleared on Save";
+    }
+    $(btnId)?.classList.add("hidden");
+    markSectionDirty("settings");
+    showToast(`${label} marked for clearing. Tap Save to apply.`);
+  });
+}
+
+bindClearSecretButton("btnClearArrivalSecret", "cfgArrivalSecret", "arrivalSecret", "Webhook secret");
+bindClearSecretButton("btnClearSmPassword", "cfgSmPassword", "smPassword", "Bright password");
+bindClearSecretButton("btnClearNtfyToken", "cfgNtfyToken", "ntfyToken", "ntfy token");
+bindClearSecretButton("btnClearTgToken", "cfgTgToken", "tgToken", "Telegram token");
+bindClearSecretButton("btnClearWhUrl", "cfgWhUrl", "whUrl", "Webhook URL");
+
 function renderScheduleEditor() {
   const blocks = editConfig.schedules[activeSchedKey] || [];
   renderScheduleTimeline();
   $("scheduleEditor").innerHTML = blocks.map((b, i) => `
     <div class="block-row" data-idx="${i}">
-      <input type="time" value="${escapeHtml(b.start)}" data-field="start" />
-      <input type="text" value="${escapeHtml(b.label)}" data-field="label" placeholder="Label" />
-      <input type="number" step="0.5" min="8" max="26" value="${b.targetC}" data-field="targetC" />
-      <button class="btn-icon" data-del-block="${i}" title="Remove">×</button>
+      <input type="time" value="${escapeHtml(b.start)}" data-field="start" aria-label="Block start time" />
+      <input type="text" value="${escapeHtml(b.label)}" data-field="label" placeholder="Label" aria-label="Block label" />
+      <input type="number" step="0.5" min="8" max="26" value="${Number(b.targetC)}" data-field="targetC" aria-label="Target temperature" />
+      <button type="button" class="btn-icon" data-del-block="${i}" title="Remove block" aria-label="Remove block">×</button>
     </div>
   `).join("");
 
@@ -2107,6 +2082,7 @@ function renderScheduleEditor() {
       const field = inp.dataset.field;
       editConfig.schedules[activeSchedKey][idx][field] =
         field === "targetC" ? Number(inp.value) : inp.value;
+      markSectionDirty("schedule");
       renderScheduleTimeline();
     });
   });
@@ -2116,6 +2092,7 @@ function renderScheduleEditor() {
       const idx = Number(btn.dataset.delBlock);
       if (editConfig.schedules[activeSchedKey].length <= 1) return;
       editConfig.schedules[activeSchedKey].splice(idx, 1);
+      markSectionDirty("schedule");
       renderScheduleEditor();
     });
   });
@@ -2123,15 +2100,19 @@ function renderScheduleEditor() {
 
 document.querySelectorAll("#schedTypeTabs button").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll("#schedTypeTabs button").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
+    document.querySelectorAll("#schedTypeTabs button").forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
     activeSchedKey = btn.dataset.sched;
     renderScheduleEditor();
   });
 });
 
-$("btnAddBlock").addEventListener("click", () => {
+$("btnAddBlock")?.addEventListener("click", () => {
   editConfig.schedules[activeSchedKey].push({ start: "18:00", targetC: 21.0, label: "Evening" });
+  markSectionDirty("schedule");
   renderScheduleEditor();
 });
 
@@ -2142,17 +2123,24 @@ function numOr(id, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-$("btnSaveSchedule").addEventListener("click", async () => {
+function collectScheduleIntoEditConfig() {
   editConfig.temperatures.dayC = numOr("cfgDayC", editConfig.temperatures.dayC);
   editConfig.temperatures.awayC = numOr("cfgAwayC", editConfig.temperatures.awayC);
   editConfig.temperatures.ecoC = numOr("cfgEcoC", editConfig.temperatures.ecoC);
   editConfig.temperatures.holidayC = numOr("cfgHolidayC", editConfig.temperatures.holidayC);
+}
+
+$("btnSaveSchedule")?.addEventListener("click", async () => {
+  collectScheduleIntoEditConfig();
   try {
     const res = await api("PUT", "/api/config", {
       temperatures: editConfig.temperatures,
       schedules: editConfig.schedules,
     });
     editConfig = structuredClone(res.config);
+    lastServerConfig = structuredClone(res.config);
+    dirtySections.delete("schedule");
+    updateStickySaveBar();
     renderStatus(res.status);
     showToast("Schedules & presets saved");
   } catch (e) { showToast(e.message); }
@@ -2163,9 +2151,9 @@ function renderPhonesEditor() {
   $("phonesEditor").innerHTML = list.map((d, i) => `
     <div class="phone-edit-card" data-pidx="${i}">
       <div class="phone-edit-top">
-        <input type="text" value="${escapeHtml(d.name)}" data-pfield="name" placeholder="Phone Name" />
+        <input type="text" value="${escapeHtml(d.name)}" data-pfield="name" placeholder="Phone Name" aria-label="Phone name" />
         <label class="inline-switch"><input type="checkbox" ${d.enabled ? "checked" : ""} data-pfield="enabled" /><span>On</span></label>
-        <button class="btn-icon" data-del-phone="${i}">×</button>
+        <button type="button" class="btn-icon" data-del-phone="${i}" aria-label="Remove phone">×</button>
       </div>
       <div class="form-grid">
         <label>IP Address<input type="text" value="${escapeHtml(d.ip)}" data-pfield="ip" placeholder="192.168.x.x" /></label>
@@ -2180,30 +2168,34 @@ function renderPhonesEditor() {
       const idx = Number(inp.closest(".phone-edit-card").dataset.pidx);
       const f = inp.dataset.pfield;
       editConfig.presence.devices[idx][f] = inp.type === "checkbox" ? inp.checked : inp.value.trim();
+      markSectionDirty("settings");
     });
   });
 
   $("phonesEditor").querySelectorAll("[data-del-phone]").forEach((btn) => {
     btn.addEventListener("click", () => {
       editConfig.presence.devices.splice(Number(btn.dataset.delPhone), 1);
+      markSectionDirty("settings");
       renderPhonesEditor();
     });
   });
 }
 
-$("btnAddPhone").addEventListener("click", () => {
+$("btnAddPhone")?.addEventListener("click", () => {
+  const n = (editConfig.presence.devices?.length || 0) + 1;
   editConfig.presence.devices.push({
     id: `phone-${Date.now()}`,
-    name: "New Phone",
+    name: `Phone ${n}`,
     ip: "",
     mac: "",
     mdnsMatch: "",
     enabled: true,
   });
+  markSectionDirty("settings");
   renderPhonesEditor();
 });
 
-$("btnLookupLoc").addEventListener("click", async () => {
+$("btnLookupLoc")?.addEventListener("click", async () => {
   const q = $("cfgLocQuery").value.trim();
   if (!q) return showToast("Enter a postcode or city");
   try {
@@ -2213,19 +2205,27 @@ $("btnLookupLoc").addEventListener("click", async () => {
     $("cfgLat").value = loc.latitude;
     $("cfgLon").value = loc.longitude;
     editConfig.location = { ...editConfig.location, ...loc };
-    showToast(`Found ${loc.city} (${loc.postcode}). Tap Save All Settings`);
+    markSectionDirty("settings");
+    showToast(`Found ${loc.city} (${loc.postcode}). Tap Save`);
   } catch (e) {
     showToast(e.message);
   }
 });
 
-$("btnScanLan").addEventListener("click", async () => {
+// Dynamic Phone N+ LAN scanner assignment
+$("btnScanLan")?.addEventListener("click", async () => {
   const box = $("lanScanResults");
   box.classList.remove("hidden");
   box.innerHTML = `<div class="muted">Scanning Wi-Fi devices…</div>`;
   try {
     const { devices } = await api("POST", "/api/presence/scan");
-    box.innerHTML = `<div class="muted">Tap a device to assign it to Phone 1 or Phone 2:</div>` +
+    const phoneSlots = (editConfig?.presence?.devices || []).length
+      ? editConfig.presence.devices
+      : [{ name: "Phone 1" }, { name: "Phone 2" }];
+    const slotOpts = phoneSlots.map((p, idx) => `<option value="${idx}">${escapeHtml(p.name || `Phone ${idx + 1}`)}</option>`).join("")
+      + `<option value="new">+ New Phone</option>`;
+
+    box.innerHTML = `<div class="muted">Choose a phone slot and tap Assign:</div>` +
       devices.map((d) => {
         const title = d.names?.length ? d.names.join(", ") : (d.ip || "Unknown");
         return `
@@ -2235,24 +2235,34 @@ $("btnScanLan").addEventListener("click", async () => {
               <div class="phone-meta">${escapeHtml(d.ip || "-")} · ${escapeHtml(d.mac || d.state)}</div>
             </div>
             <div class="lan-btns">
-              <button data-assign="0" data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Phone 1</button>
-              <button data-assign="1" data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Phone 2</button>
+              <select class="lan-slot-sel" aria-label="Target phone slot" style="width:auto;padding:4px 6px;font-size:12px;">${slotOpts}</select>
+              <button type="button" data-assign-lan data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Assign</button>
             </div>
           </div>`;
       }).join("");
 
-    box.querySelectorAll("[data-assign]").forEach((btn) => {
+    box.querySelectorAll("[data-assign-lan]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.assign);
-        while (editConfig.presence.devices.length <= idx) {
-          editConfig.presence.devices.push({ id: `phone-${idx + 1}`, name: `Phone ${idx + 1}`, ip: "", mac: "", mdnsMatch: "", enabled: true });
+        const sel = btn.closest(".lan-btns")?.querySelector(".lan-slot-sel");
+        const choice = sel?.value || "0";
+        let dev;
+        if (choice === "new") {
+          const n = editConfig.presence.devices.length + 1;
+          dev = { id: `phone-${Date.now()}`, name: btn.dataset.name || `Phone ${n}`, ip: "", mac: "", mdnsMatch: "", enabled: true };
+          editConfig.presence.devices.push(dev);
+        } else {
+          const idx = Number(choice);
+          while (editConfig.presence.devices.length <= idx) {
+            editConfig.presence.devices.push({ id: `phone-${idx + 1}`, name: `Phone ${idx + 1}`, ip: "", mac: "", mdnsMatch: "", enabled: true });
+          }
+          dev = editConfig.presence.devices[idx];
         }
-        const dev = editConfig.presence.devices[idx];
         if (btn.dataset.ip) dev.ip = btn.dataset.ip;
         if (btn.dataset.mac) dev.mac = btn.dataset.mac;
         if (btn.dataset.name) dev.mdnsMatch = btn.dataset.name;
+        markSectionDirty("settings");
         renderPhonesEditor();
-        showToast(`Assigned to ${dev.name}. Tap Save All Settings`);
+        showToast(`Assigned to ${dev.name}. Tap Save`);
       });
     });
   } catch (e) {
@@ -2267,11 +2277,68 @@ function parseIdList(str) {
     .filter((n) => Number.isInteger(n) && n > 0);
 }
 
+function collectSmartMeterPatch() {
+  return {
+    ...(editConfig.smartMeter || {}),
+    enabled: Boolean($("cfgSmEnabled")?.checked),
+    provider: "glowmarkt",
+    username: $("cfgSmUsername")?.value.trim() || "",
+    password: $("cfgSmPassword")?.value || "",
+    ...(clearSecretFlags.smPassword ? { clearPassword: true } : {}),
+    gasResourceId: $("cfgSmGasId")?.value.trim() || "",
+    elecResourceId: $("cfgSmElecId")?.value.trim() || "",
+    autoCalibrateBoilerKw: Boolean($("cfgSmAutoCal")?.checked),
+  };
+}
+
+function collectNotificationsPatch() {
+  return {
+    enabled: $("cfgNotifEnabled").checked,
+    ntfy: {
+      enabled: $("cfgNtfyEnabled").checked,
+      topicUrl: $("cfgNtfyUrl").value.trim(),
+      token: $("cfgNtfyToken").value.trim(),
+      ...(clearSecretFlags.ntfyToken ? { clearToken: true } : {}),
+    },
+    telegram: {
+      enabled: $("cfgTgEnabled").checked,
+      botToken: $("cfgTgToken").value.trim(),
+      ...(clearSecretFlags.tgToken ? { clearBotToken: true } : {}),
+      chatId: $("cfgTgChat").value.trim(),
+    },
+    webhook: {
+      enabled: $("cfgWhEnabled").checked,
+      url: $("cfgWhUrl").value.trim(),
+      ...(clearSecretFlags.whUrl ? { clearUrl: true } : {}),
+    },
+    events: {
+      boilerFault: $("cfgEvtBoiler").checked,
+      frostGuard: $("cfgEvtFrost") ? $("cfgEvtFrost").checked : true,
+      openWindow: $("cfgEvtWindow").checked,
+      condensationRisk: $("cfgEvtMould").checked,
+      thermostatOffline: $("cfgEvtOffline").checked,
+      awayHome: $("cfgEvtPresence").checked,
+      weeklyDigest: $("cfgEvtDigest").checked,
+      arrival: $("cfgEvtArrival").checked,
+      maintenance: $("cfgEvtMaint").checked,
+    },
+  };
+}
+
 function collectSettingsIntoEditConfig() {
-  editConfig.presence.enabled = $("cfgPresenceEnabled").checked;
-  editConfig.presence.awayGraceMinutes = numOr("cfgGraceMin", editConfig.presence.awayGraceMinutes);
-  editConfig.presence.arrivalWebhookSecret = $("cfgArrivalSecret").value.trim();
-  editConfig.presence.arrivalHoldMinutes = numOr("cfgArrivalHold", editConfig.presence.arrivalHoldMinutes ?? 45);
+  editConfig.presence = {
+    ...(editConfig.presence || {}),
+    enabled: $("cfgPresenceEnabled").checked,
+    awayGraceMinutes: numOr("cfgGraceMin", editConfig.presence.awayGraceMinutes),
+    sleepLockEnabled: $("cfgSleepLockEnabled") ? $("cfgSleepLockEnabled").checked : true,
+    sleepLockStart: $("cfgSleepLockStart")?.value || "23:00",
+    sleepLockEnd: $("cfgSleepLockEnd")?.value || "07:00",
+    strictMacBinding: Boolean($("cfgStrictMacBinding")?.checked),
+    arrivalWebhookSecret: $("cfgArrivalSecret").value.trim(),
+    ...(clearSecretFlags.arrivalSecret ? { clearArrivalWebhookSecret: true } : {}),
+    arrivalHoldMinutes: numOr("cfgArrivalHold", editConfig.presence.arrivalHoldMinutes ?? 45),
+    devices: editConfig.presence.devices,
+  };
   editConfig.location.city = $("cfgCity").value.trim() || editConfig.location.city;
   editConfig.location.postcode = $("cfgPostcode").value.trim();
   editConfig.location.latitude = numOr("cfgLat", editConfig.location.latitude);
@@ -2280,11 +2347,11 @@ function collectSettingsIntoEditConfig() {
   editConfig.openWindow.dropThresholdC = numOr("cfgWinDrop", editConfig.openWindow.dropThresholdC);
   editConfig.openWindow.windowMinutes = numOr("cfgWinLookback", editConfig.openWindow.windowMinutes);
   editConfig.openWindow.pauseMinutes = numOr("cfgWinPause", editConfig.openWindow.pauseMinutes);
-  editConfig.mode.manualHoldMinutes = numOr("cfgManualHold", editConfig.mode.manualHoldMinutes);
   editConfig.flatProfile.weatherCompEnabled = $("cfgWeatherComp").checked;
   editConfig.flatProfile.westSolarGainEnabled = $("cfgWestSolar").checked;
   editConfig.flatProfile.antiOvershootEnabled = $("cfgAntiOvershoot").checked;
   if ($("cfgOptimalStop")) editConfig.flatProfile.optimalStopEnabled = $("cfgOptimalStop").checked;
+  if ($("cfgHomeType")) editConfig.flatProfile.homeType = $("cfgHomeType").value || "flat";
   editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
   editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
   if ($("cfgFloor")) editConfig.flatProfile.floor = Math.round(numOr("cfgFloor", editConfig.flatProfile.floor ?? 1));
@@ -2292,6 +2359,10 @@ function collectSettingsIntoEditConfig() {
   if ($("cfgTopFloor")) editConfig.flatProfile.isTopFloor = Boolean($("cfgTopFloor").checked);
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
   editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
+
+  editConfig.multiRoom = {
+    masterBoilerRelayMode: $("cfgMasterRelayMode")?.value === "aggregated" ? "aggregated" : "independent",
+  };
 
   editConfig.sensorControl = {
     mode: $("cfgSensorMode").value || "primary",
@@ -2328,6 +2399,8 @@ function collectSettingsIntoEditConfig() {
   const maxChKw = Math.max(minChKw, numOr("cfgBoilerMaxKw", editConfig.energy?.boiler?.maxChKw ?? presetDefaults.maxChKw ?? 24.0));
   editConfig.energy = {
     ...(editConfig.energy || {}),
+    heatingSource: $("cfgHeatingSource")?.value || editConfig.energy?.heatingSource || "gas_boiler",
+    currencySymbol: $("cfgCurrencySymbol")?.value.trim() || editConfig.energy?.currencySymbol || "£",
     tariffMode: validTariffs.includes(selTariff) ? selTariff : "fixed",
     unitRatePence: numOr("cfgUnitRate", editConfig.energy?.unitRatePence ?? 6.24),
     standingChargePence: numOr("cfgGasStanding", editConfig.energy?.standingChargePence ?? 31.6),
@@ -2356,54 +2429,20 @@ function collectSettingsIntoEditConfig() {
     },
   };
 
-  editConfig.smartMeter = {
-    ...(editConfig.smartMeter || {}),
-    enabled: Boolean($("cfgSmEnabled")?.checked),
-    provider: "glowmarkt",
-    username: $("cfgSmUsername")?.value.trim() || "",
-    password: $("cfgSmPassword")?.value || "",
-    gasResourceId: $("cfgSmGasId")?.value.trim() || "",
-    elecResourceId: $("cfgSmElecId")?.value.trim() || "",
-    autoCalibrateBoilerKw: Boolean($("cfgSmAutoCal")?.checked),
-  };
-
-  editConfig.notifications = {
-    enabled: $("cfgNotifEnabled").checked,
-    ntfy: {
-      enabled: $("cfgNtfyEnabled").checked,
-      topicUrl: $("cfgNtfyUrl").value.trim(),
-      token: $("cfgNtfyToken").value.trim(),
-    },
-    telegram: {
-      enabled: $("cfgTgEnabled").checked,
-      botToken: $("cfgTgToken").value.trim(),
-      chatId: $("cfgTgChat").value.trim(),
-    },
-    webhook: {
-      enabled: $("cfgWhEnabled").checked,
-      url: $("cfgWhUrl").value.trim(),
-    },
-    events: {
-      boilerFault: $("cfgEvtBoiler").checked,
-      openWindow: $("cfgEvtWindow").checked,
-      condensationRisk: $("cfgEvtMould").checked,
-      thermostatOffline: $("cfgEvtOffline").checked,
-      awayHome: $("cfgEvtPresence").checked,
-      weeklyDigest: $("cfgEvtDigest").checked,
-      arrival: $("cfgEvtArrival").checked,
-      maintenance: $("cfgEvtMaint").checked,
-    },
-  };
+  editConfig.smartMeter = collectSmartMeterPatch();
+  editConfig.notifications = collectNotificationsPatch();
 }
 
-async function persistAllSettings({ silent = false } = {}) {
+// Never sends stale mode.activeMode / wfhToday / holidayReturnAt / tomorrowSchedule — ONLY manualHoldMinutes!
+async function persistAllSettings({ silent = false, includeScheduleIfDirty = true } = {}) {
   collectSettingsIntoEditConfig();
-  const res = await api("PUT", "/api/config", {
+  const patch = {
     location: editConfig.location,
     presence: editConfig.presence,
     openWindow: editConfig.openWindow,
-    mode: editConfig.mode,
+    mode: { manualHoldMinutes: numOr("cfgManualHold", editConfig.mode?.manualHoldMinutes ?? 120) },
     flatProfile: editConfig.flatProfile,
+    multiRoom: editConfig.multiRoom,
     sensorControl: editConfig.sensorControl,
     gridOpt: editConfig.gridOpt,
     maintenance: editConfig.maintenance,
@@ -2411,16 +2450,23 @@ async function persistAllSettings({ silent = false } = {}) {
     energy: editConfig.energy,
     smartMeter: editConfig.smartMeter,
     notifications: editConfig.notifications,
-  });
+  };
+  if (includeScheduleIfDirty && dirtySections.has("schedule")) {
+    collectScheduleIntoEditConfig();
+    patch.temperatures = editConfig.temperatures;
+    patch.schedules = editConfig.schedules;
+  }
+  const res = await api("PUT", "/api/config", patch);
   editConfig = structuredClone(res.config);
   lastServerConfig = structuredClone(res.config);
   clearDirtySections();
   renderStatus(res.status);
+  populateForms();
   if (!silent) showToast("All settings saved");
   return res;
 }
 
-$("btnSaveSettings").addEventListener("click", async () => {
+$("btnSaveSettings")?.addEventListener("click", async () => {
   try {
     await persistAllSettings();
   } catch (e) { showToast(e.message); }
@@ -2428,7 +2474,7 @@ $("btnSaveSettings").addEventListener("click", async () => {
 
 $("btnSaveSettingsSticky")?.addEventListener("click", async () => {
   try {
-    await persistAllSettings();
+    await persistAllSettings({ includeScheduleIfDirty: true });
   } catch (e) { showToast(e.message); }
 });
 
@@ -2480,13 +2526,17 @@ $("btnSyncSmCard")?.addEventListener("click", async () => {
   }
 });
 
+// Scoped save: only saves smartMeter section before syncing (never commits unrelated dirty edits)
 $("btnSyncSmartMeter")?.addEventListener("click", async () => {
   const btn = $("btnSyncSmartMeter");
   btn.disabled = true;
   btn.textContent = "Syncing with Glowmarkt DCC...";
   try {
     if ($("cfgSmEnabled")) $("cfgSmEnabled").checked = true;
-    await persistAllSettings({ silent: true });
+    const smPatch = collectSmartMeterPatch();
+    const saveRes = await api("PUT", "/api/config", { smartMeter: smPatch });
+    clearSecretFlags.smPassword = false;
+    editConfig.smartMeter = structuredClone(saveRes.config.smartMeter);
     const res = await api("POST", "/api/smart-meter/sync", {}, {}, 25000);
     if (res.status) renderStatus(res.status);
     loadHistory();
@@ -2495,15 +2545,21 @@ $("btnSyncSmartMeter")?.addEventListener("click", async () => {
     showToast(e.message || "Smart meter sync failed");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Save & Sync Smart Meters Now";
+    btn.textContent = "Save Smart Meter & Sync Now";
   }
 });
 
+// Scoped save: only saves notifications section before sending test alert
 $("btnTestNotif")?.addEventListener("click", async () => {
   const btn = $("btnTestNotif");
   btn.disabled = true;
   try {
-    await persistAllSettings({ silent: true });
+    const notifPatch = collectNotificationsPatch();
+    const saveRes = await api("PUT", "/api/config", { notifications: notifPatch });
+    clearSecretFlags.ntfyToken = false;
+    clearSecretFlags.tgToken = false;
+    clearSecretFlags.whUrl = false;
+    editConfig.notifications = structuredClone(saveRes.config.notifications);
     const res = await api("POST", "/api/notifications/test", {});
     showToast(res.sent ? "Test alert delivered!" : "Alert failed: check channel credentials");
   } catch (e) {
@@ -2513,24 +2569,31 @@ $("btnTestNotif")?.addEventListener("click", async () => {
   }
 });
 
-// --- Tabs Navigation ---
+// --- Tabs Navigation (with ARIA selected states & automatic flow-sim refresh) ---
 document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
     if (tab === "history") {
       if (lastHistoryNodeId !== selectedNodeId || lastReadings.length === 0) {
         loadHistory();
+      } else {
+        drawTempChart(lastReadings);
       }
       loadActivity();
+      scheduleFlowSimulation(true);
     } else if (tab === "schedule") {
       renderScheduleTimeline();
     }
   });
 });
 
-// --- Live SSE Connection (battery-friendly background pause + mobile handoff recovery) ---
+// --- Live SSE Connection (battery-friendly background pause + bfcache + mobile handoff recovery) ---
 let activeEventSource = null;
 let sseReconnectTimer = null;
 let bgDisconnectTimer = null;
@@ -2543,7 +2606,7 @@ function disconnectSSE() {
 }
 
 function refreshStatusNow() {
-  if (statusRefreshInFlight) return Promise.resolve(null);
+  if (statusRefreshInFlight || authBlocked) return Promise.resolve(null);
   statusRefreshInFlight = true;
   return api("GET", "/api/status", undefined, {}, 8000)
     .then((s) => {
@@ -2554,8 +2617,10 @@ function refreshStatusNow() {
       return s;
     })
     .catch(() => {
-      serverReachable = false;
-      if (state) renderStatus(state);
+      if (!authBlocked) {
+        serverReachable = false;
+        if (state) renderStatus(state);
+      }
       return null;
     })
     .finally(() => {
@@ -2582,12 +2647,15 @@ function connectSSE() {
   };
   es.onerror = () => {
     disconnectSSE();
+    if (authBlocked) return;
     serverReachable = false;
     if (state) renderStatus(state);
-    if (!document.hidden && !authBlocked) {
+    if (!document.hidden) {
       const delay = Math.min(30000, 3000 * Math.pow(2, sseRetryAttempt));
       sseRetryAttempt = Math.min(sseRetryAttempt + 1, 5);
       sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        if (authBlocked || document.hidden) return;
         refreshStatusNow();
         connectSSE();
       }, delay);
@@ -2596,10 +2664,11 @@ function connectSSE() {
 }
 
 function reconnectOnNetworkChange() {
-  if (document.hidden) return;
+  if (document.hidden || authBlocked) return;
   disconnectSSE();
-  // Brief delay lets Tailscale / Android finish rebinding Wi-Fi <-> 5G sockets
   sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null;
+    if (authBlocked || document.hidden) return;
     refreshStatusNow();
     connectSSE();
   }, 800);
@@ -2610,6 +2679,7 @@ document.addEventListener("visibilitychange", () => {
     bgDisconnectTimer = setTimeout(disconnectSSE, 15000);
   } else {
     if (bgDisconnectTimer) { clearTimeout(bgDisconnectTimer); bgDisconnectTimer = null; }
+    if (authBlocked) return;
     refreshStatusNow();
     if (!activeEventSource || (Date.now() - lastServerMessageAt > 35000)) {
       connectSSE();
@@ -2617,9 +2687,16 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && !authBlocked) {
+    refreshStatusNow();
+    connectSSE();
+  }
+});
+
 window.addEventListener("online", reconnectOnNetworkChange);
 window.addEventListener("focus", () => {
-  if (!document.hidden && (Date.now() - lastServerMessageAt > 15000)) {
+  if (!document.hidden && !authBlocked && (Date.now() - lastServerMessageAt > 15000)) {
     refreshStatusNow();
   }
 });
@@ -2627,9 +2704,9 @@ if (navigator.connection?.addEventListener) {
   navigator.connection.addEventListener("change", reconnectOnNetworkChange);
 }
 
-// Watchdog: recovers half-open mobile TCP sockets after silent Wi-Fi -> 5G handoffs
+// Watchdog: never storms when auth-blocked or backoff timer is already armed
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || authBlocked || sseReconnectTimer) return;
   const age = lastServerMessageAt ? Date.now() - lastServerMessageAt : Infinity;
   if (!state || age > 45000) {
     refreshStatusNow();
@@ -2639,15 +2716,23 @@ setInterval(() => {
   }
 }, 10000);
 
+// Auto-refresh Insights chart every 60s while viewing Insights tab
+setInterval(() => {
+  if (document.hidden || authBlocked) return;
+  if ($("tab-history")?.classList.contains("active")) {
+    loadHistory();
+  }
+}, 60000);
+
 const HELP_TOPICS = {
   dial: {
     title: "Interactive Thermostat Dial",
-    body: "Drag around the arc or tap - / + to set a temporary target temperature over local Matter-over-Thread. The small dot on the ring shows your current room temperature, while the glowing handle marks the active setpoint.",
+    body: "Drag or tap around the arc, or tap − / +, to set a temporary target temperature over local Matter-over-Thread. The small dot on the ring shows your current room temperature, while the glowing handle marks the active setpoint.",
     tip: "Manual changes (whether on this dial, the physical wall sensor, or the vendor app) hold for your configured Manual Hold duration instead of fighting your schedule. Tap Resume Auto anytime to return early.",
   },
   boilerEfficiency: {
     title: "Boiler Condensing Efficiency (Gross HHV)",
-    body: "Modern condensing gas boilers only recover latent heat from flue water vapour when return water drops below roughly 54°C. Lowering your boiler central-heating flow dial from 70°C (non-condensing, ~84% gross efficiency) to 58°C (return ~44°C, ~91% gross efficiency) cuts space-heating gas use by roughly 6% to 9%.",
+    body: "Modern condensing gas boilers recover latent heat from flue water vapour once return water drops below roughly 54°C. Lowering your boiler central-heating flow dial from 70°C (non-condensing, ~84% gross efficiency) to 58°C (return ~44°C, ~91% gross efficiency) cuts space-heating gas use by roughly 6% to 9%.",
     tip: "Based on Nesta / University of Salford Energy House (2022) lab results and UK Gross Calorific Value (HHV) billing, matching your actual gas bill.",
   },
   comfortScore: {
@@ -2657,53 +2742,53 @@ const HELP_TOPICS = {
   },
   heating24h: {
     title: "24h Boiler Runtime & Estimated Cost",
-    body: "Estimates total boiler firing time over the past 24 hours from live Matter temperature and setpoint telemetry, then multiplies firing hours by your boiler's modulated output (kW) and unit tariff (p/kWh).",
-    tip: "You can refine your boiler's modulated output (e.g. 4.5 to 6.5 kW for a flat) and switch between Fixed or live Octopus tariffs in Settings.",
+    body: "Models 3-regime boiler modulation (cold-start loop ramp, active warm-up, and steady-state TPI maintenance) from live Matter telemetry, outdoor weather, and your configured fuel tariff.",
+    tip: "Connect UK Smart Meters (Bright / DCC) to auto-calibrate your calm HTC and boiler warm-up output directly from half-hourly gas readings.",
   },
   quickBoost: {
     title: "Quick Boost",
     body: "Starts an immediate timed warm-up for the currently selected room without changing your underlying schedule. Boost timers are saved in SQLite so they survive service restarts.",
-    tip: "Boost cancels automatically if everyone leaves home (Auto-Away) so you never heat an empty flat by mistake.",
+    tip: "Boost cancels automatically if everyone leaves home (Auto-Away) so you never heat an empty home by mistake.",
   },
   operatingMode: {
     title: "Operating Modes & WFH Schedule",
-    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time. Off pauses heating completely.",
+    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time. Off pauses heating completely (while keeping Frost Guard active as a safety floor).",
     tip: "Toggling WFH Schedule switches to your Work-From-Home timetable for today only and automatically resets at midnight.",
   },
   weatherModel: {
     title: "Local Weather & Thermal Exposure Model",
-    body: "Combines live Open-Meteo weather with your home's floor area, boiler flow temperature (BS EN 442 radiator physics), and exposed external walls to predict how early morning pre-heating should start.",
-    tip: "Wind Loss accounts for windward infiltration on exposed upper floors; West Solar trims heating by 0.5°C on bright clear afternoons to avoid solar overshoot.",
+    body: "Combines live Open-Meteo weather with your home's floor area, boiler flow temperature (BS EN 442 radiator physics), and hemisphere-agnostic multi-facade solar and wind exposure.",
+    tip: "Wind Loss accounts for windward infiltration on exposed upper floors; Facade Solar trims heating on bright clear afternoons to prevent overheating.",
   },
   airHealth: {
     title: "Air Health, Dew Point & Condensation Risk",
-    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates the interior temperature of your coldest external wall corner using BS EN ISO 13788 / BRE IP 1/06 surface temperature factors (fRsi) adapted to your Wall Construction (0.72/0.78 insulated, 0.66/0.71 solid brick, 0.62/0.66 uninsulated concrete).",
-    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. Bare concrete corners run 2–3°C colder than insulated walls in winter — select Uninsulated Solid Concrete in Settings if your flat has bare concrete walls.",
+    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates your coldest external wall corner using thermally lagged outdoor temperatures and BS EN ISO 13788 / BRE IP 1/06 fRsi factors adapted to your Wall Construction.",
+    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. Outdoor dew point determines whether opening windows actually removes absolute moisture.",
   },
   presence: {
-    title: "Local Wi-Fi Presence & Pre-Arrival",
-    body: "Detects whether household phones are on your local Wi-Fi using three layers (UDP wake nudges, ICMP ping, ARP neighbour table, and mDNS) with zero GPS apps or cloud location sharing. When all phones leave for longer than the grace period, the home drops to Away temperature.",
-    tip: "Use Heading Home (or the Pre-Arrival GPS Webhook in Settings) to start warming your home during your commute before your phone rejoins Wi-Fi.",
+    title: "Local Wi-Fi Presence, Sleep Lock & Geofencing",
+    body: "Detects household phones locally using pure-JS multicast mDNS, TCP/62078 wake probes, and kernel ARP/NDP tables with zero cloud location tracking. Overnight Sleep Lock protects against 3 AM Wi-Fi deep-sleep false Auto-Away while tolerating iOS 18 rotating Private Wi-Fi MACs.",
+    tip: "Use Heading Home or configure /api/presence/geofence (enter/exit) with X-Webhook-Secret for instant commute pre-warming or early-morning departure Away.",
   },
   tempChart: {
     title: "Climate & Boiler Activity Chart",
-    body: "A dual-axis chart plotting Indoor temperature (amber), Target setpoint (dashed), Outdoor temperature (blue), relative Humidity (green, right axis %), and inferred Boiler firing bands (shaded orange ribbon) across 6 hours, 24 hours, or 7 days.",
-    tip: "Tap any pill above the chart (Indoor, Target, Outdoor, Humidity, Heating) to show or hide that series. Hiding Outdoor zooms the temperature axis right onto indoor stability; touch or hover the chart to inspect exact readings.",
+    body: "A dual-axis chart plotting Indoor temperature (amber), Target setpoint (dashed), Outdoor temperature (blue), relative Humidity (green, right axis %), and Boiler firing bands across Today, 6h, 24h, or 7 days.",
+    tip: "Tap any pill above the chart to show or hide that series. Telemetry outages render cleanly as breaks rather than misleading straight lines.",
   },
   energyCost: {
-    title: "Estimated Gas Cost & Savings",
-    body: "Calculates estimated energy used (kWh) and spend (£) for the chosen window, alongside estimated savings from condensing boiler operation (compared with an 84% HHV 70°C baseline) plus avoided fuel during Auto-Away and Open-Window pauses.",
-    tip: "Supports Fixed p/kWh rates as well as live UK Octopus Tracker (Gas), Octopus Agile, and Octopus Cosy tariffs.",
+    title: "Estimated Heating Cost & Savings",
+    body: "Calculates estimated energy used (kWh) and spend for the chosen window, alongside condensing boiler savings (vs 84% HHV 70°C baseline) and physics-grounded Away/Window avoided fuel.",
+    tip: "Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile, Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs.",
   },
   learnedPhysics: {
     title: "Adaptive 2-Node Thermal Physics Engine",
-    body: "Continuously learns your exact home and boiler physics from live Matter telemetry, Open-Meteo weather, and UK DCC gas smart-meter feedback. Overnight cooldowns are separated into a fast room-air node (used for Optimal Stop) and slow structural mass (τ in hours) with Huber-regularized Bayesian wind regression. Half-hourly gas readings recursively adapt your calm HTC, warm-up output, cold-start loop ramp, TPI proportional band, and weekday/weekend DHW + hob baseline using outlier-resistant damped updates.",
-    tip: "Heat-up samples stay filtered within ±5°C of your boiler flow temp, and 1-hour energy-balance windows cancel TPI cycling and SMETS2 half-hour boundary jitter. Tap Recalibrate anytime to run a fresh pass immediately.",
+    body: "Continuously learns your exact home and boiler physics from nighttime cooldowns (8-iteration MAD-Huber IRLS with actual wind direction and internal gains) and UK DCC half-hourly smart-meter feedback using an event-driven watermark gate (zero drift on static data) and honest prequential out-of-sample scoring.",
+    tip: "Tap Recalibrate anytime to run a fresh prior-anchored pass immediately.",
   },
   gridCare: {
     title: "UK Grid Carbon Intensity & Boiler Care",
-    body: "Displays live postcode-level electricity grid carbon intensity (gCO₂/kWh) from the UK National Grid ESO API, plus your annual Gas Safe boiler service countdown and cumulative heating hours toward your next pressure and radiator-bleed check.",
-    tip: "If you use a heat pump or dynamic electricity tariff, enable Grid Carbon / Agile Thermal Shifting in Settings to pre-warm during clean or cheap windows.",
+    body: "Displays live NESO regional electricity grid carbon intensity (gCO₂/kWh) for GB postcodes, plus your annual boiler service countdown and cumulative heating hours toward your next pressure and radiator-bleed check.",
+    tip: "Grid carbon shifting automatically activates only for electric / heat-pump systems or dynamic electricity tariffs (never wasting gas on a flat-rate gas boiler).",
   },
   activityLog: {
     title: "Decision & Activity Log",
@@ -2712,103 +2797,85 @@ const HELP_TOPICS = {
   },
   suggestions: {
     title: "Smart Schedule Suggestions",
-    body: "Analyses the last 21 days of your manual adjustments and boosts in SQLite. When you repeatedly nudge heating to a different temperature around the same weekday or weekend time, Unbound Heat suggests updating that block.",
-    tip: "Unlike cloud thermostats that silently rewrite your schedule, nothing changes unless you tap Apply.",
+    body: "Analyses the last 21 days of your manual adjustments and boosts in SQLite. When you repeatedly nudge heating around the same weekday or weekend time across 3+ distinct days, Unbound Heat suggests updating that block.",
+    tip: "Nothing changes unless you tap Apply.",
   },
   presets: {
     title: "Temperature Presets",
-    body: "Defines your core mode targets: Day / Return (fallback and Holiday return target), Away (nobody on Wi-Fi), Eco (reduced comfort), and Holiday (frost-guard while travelling). Daytime and Night setback targets are configured directly in the 24-hour schedule blocks below.",
+    body: "Defines your core mode targets: Day / Return (fallback and Holiday return target), Away, Eco, and Holiday frost-guard.",
     tip: "Tap Save Schedules below after editing any preset.",
   },
   schedule24h: {
     title: "24-Hour Visual Schedule",
-    body: "Configure separate timetables for Weekdays, Weekends, and Work-From-Home days. The colour bar visualises warmer and cooler blocks across 24 hours, with the white line showing the current time.",
-    tip: "Blocks wrap cleanly past midnight automatically, and adaptive pre-heating warms ahead of warmer blocks so the room is ready on time.",
+    body: "Configure separate timetables for Weekdays, Weekends, and Work-From-Home days. The colour bar visualises all 24 hours including overnight midnight wrap-around.",
+    tip: "Cross-midnight transitions automatically look ahead to tomorrow's schedule and adjust accurately across DST clock changes.",
   },
   roomsMatter: {
-    title: "Rooms, Matter Pairing & Follow-Me Sensors",
-    body: "Pair additional Matter-over-Thread thermostats, smart radiator valves (TRVs), or passive Matter temperature sensors directly from your browser. Each room supports a custom name and schedule offset (-5°C to +5°C).",
-    tip: "Follow-Me Sensor Steering lets passive room sensors (such as a Bedroom sensor at night) steer your single master boiler thermostat accurately within a ±3°C safety limit.",
+    title: "Rooms, Matter Pairing & Multi-Room Relay",
+    body: "Pair Matter-over-Thread thermostats, TRVs, or passive temperature sensors. For local-only Matter TRVs that don't natively call your boiler receiver, switch Master Boiler Relay Mode to Aggregated.",
+    tip: "Follow-Me Sensor Steering automatically excludes stale or open-window room sensors and protects the primary room from overheating.",
   },
   presencePhones: {
-    title: "Wi-Fi Presence & Pre-Arrival GPS Webhook",
-    body: "Assign household phones using Scan Wi-Fi Devices (reserving their DHCP IPs in your router makes detection rock-solid). The Away Grace Period avoids false Away triggers if a phone briefly drops Wi-Fi.",
-    tip: "Use the Pre-Arrival Webhook URL with iOS Shortcuts, Android Tasker, or OwnTracks to trigger commute warm-up before you reach Wi-Fi range. Protect it with an optional Webhook Secret.",
+    title: "Wi-Fi Presence, Sleep Lock & Geofence Webhooks",
+    body: "Assign household phones via Scan Wi-Fi Devices. Overnight Sleep Lock prevents 3 AM false Auto-Away when phones enter deep Wi-Fi sleep; keeping Strict MAC Binding off tolerates iOS 18 rotating Private Wi-Fi MACs.",
+    tip: "Always pass your optional Webhook Secret via the X-Webhook-Secret HTTP header on POST /api/presence/arriving or POST /api/presence/geofence.",
   },
   location: {
     title: "Location & Weather Station",
-    body: "Sets your postcode or city for hourly Open-Meteo local forecasts (temperature, wind speed/direction, direct solar radiation) and UK National Grid ESO regional carbon intensity.",
-    tip: "Enter any UK postcode or global city and tap Lookup to populate coordinates automatically.",
+    body: "Sets your postcode or global city for Open-Meteo local forecasts and (for GB postcodes) NESO regional grid carbon intensity.",
+    tip: "Enter any UK postcode or international city and tap Lookup.",
   },
   openWindow: {
     title: "Open Window Detection & Manual Hold",
-    body: "Monitors high-resolution (0.01°C) temperature drops per room. If temperature falls sharply within the lookback window while it is colder outside, heating pauses automatically and resumes early once the room stabilises and warms back up.",
-    tip: "Manual Hold sets how long a physical wall-sensor or dashboard adjustment stays active before returning to automatic schedule control.",
+    body: "Monitors per-room high-resolution temperature AND indoor dew-point drops (catching cold rainy draughts while ignoring hot shower steam) and auto-resumes early once temperature climbs back up.",
+    tip: "Manual Hold controls how long wall or dashboard adjustments stay active before returning to Auto.",
   },
   thermalBoiler: {
-    title: "Thermal Profile, Wall Construction, Coast-In & Grid Shifting",
-    body: "Configures your home's floor area, wall construction (Insulated / Modern Cavity, Solid Brick, or Uninsulated Solid Concrete — feeding thermal capacitance C_th, HTC/wind priors, and cold-corner fRsi condensation physics), boiler central-heating flow temperature, adaptive pre-heating cap, West-wall solar anti-overshoot, Thermal-Inertia Coast-In, and optional Grid Carbon / Agile thermal shifting.",
-    tip: "Keep Boiler Flow Temp matched to the actual central-heating dial on your boiler for accurate condensing efficiency and pre-heat timing.",
+    title: "Thermal Profile, Wall Construction & Optimisations",
+    body: "Configures your home type, floor area, storey, wall construction (feeding thermal capacitance, HTC priors, and cold-corner fRsi), boiler flow temp, Adaptive Pre-Heat, Optimal Stop, Facade Solar Trim, and Coast-In.",
+    tip: "Keep Boiler Flow Temp matched to your boiler's central-heating dial for accurate EN 442 radiator simulation.",
   },
   tariffWatchdog: {
-    title: "Boiler Specs, Modulation, Gas Tariff & Watchdog",
-    body: "Select your condensing boiler preset (e.g. Worcester Bosch Greenstar 4000 3.0–24 kW), thermostat wiring (230V Relay TPI vs Digital Modulating OpenTherm/EMS), and whether a gas hob/oven shares your smart meter. Unbound Heat models 3 boiler regimes (cold-start ramp, modulated warm-up, and steady-state TPI maintenance) instead of a flat kW assumption.",
-    tip: "The Boiler Fault Watchdog alerts you if a room calls for heat for 45+ minutes with less than 0.15°C rise, catching low boiler pressure or lockouts.",
+    title: "Boiler Specs, Heating Source, Tariff & Watchdog",
+    body: "Select your heating source (Gas Condensing Boiler, Heat Pump, or Direct Electric), currency symbol, boiler preset, wiring type, and tariffs.",
+    tip: "The Boiler Fault Watchdog checks calling rooms and alerts if temperature fails to rise after the configured window.",
   },
   notifications: {
     title: "Zero-Dependency Push Notifications",
-    body: "Send instant alerts directly from your local host via ntfy.sh (free iOS/Android app), Telegram Bot, or Discord / generic JSON webhooks with built-in cooldown deduplication so you are never spammed.",
-    tip: "Configure at least one channel, choose your alert categories (including Sunday evening Weekly Digests), and tap Send Test Alert to verify delivery immediately.",
+    body: "Send instant alerts via ntfy.sh, Telegram Bot, or Discord / generic JSON webhooks with DNS-pinned SSRF protection, failure backoff, and cooldown deduplication.",
+    tip: "Tap Save & Test Alert to save your notification settings and verify delivery immediately.",
   },
   backupMigration: {
     title: "Data Backup & Server Migration",
-    body: "Exports a single JSON file containing all settings, schedules, learned heat-up/cool-down/overshoot samples, and your entire unlimited telemetry and event history. Importing it on a new Raspberry Pi or Proxmox server restores everything immediately so the thermal learner does not start from scratch.",
-    tip: "To avoid re-pairing your Matter thermostat on a new host, stop the old server and copy the matter-data/ folder alongside your backup (or re-pair once via the setup wizard and import your JSON backup).",
+    body: "Export a redacted JSON backup or a passphrase-encrypted AES-256-GCM archive (required whenever including secrets) containing all settings, schedules, learned thermal runs, smart-meter history, and unlimited telemetry.",
+    tip: "Supports legacy JSON, encrypted JSON, and streaming gzipped NDJSON archives seamlessly on restore.",
   },
   smartMeter: {
     title: "UK Smart Meter Telemetry (DCC / Bright)",
-    body: "Displays real half-hourly metered gas and electricity kWh pulled from the UK national DCC network via Hildebrand Bright. Electricity kWh are automatically priced by your 3-band Green / Amber / Red Time-of-Use tariff when enabled, while metered gas kWh are compared against boiler firing minutes to calibrate your true modulated boiler kW and empirical flat Heat Transfer Coefficient (HTC in W/K).",
-    tip: "DCC half-hourly readings typically arrive with a 30 to 60 minute delay and are stored permanently in your local SQLite database.",
+    body: "Pulls real half-hourly metered gas and electricity kWh from the UK DCC network via Hildebrand Bright, pricing electricity by Agile / Cosy / 3-Band ToU and feeding the adaptive physics engine.",
+    tip: "DCC readings typically publish with a 30 to 60 minute lag and are stored permanently in local SQLite.",
   },
   smartMeterSettings: {
     title: "Connecting Hildebrand Bright (UK Smart Meters)",
-    body: "Works with any UK SMETS2 or SMETS1 smart meter supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware. Sign up in the free Bright mobile app, verify your meters via the GUID printed on your in-home display, then enter your Bright email and password here.",
-    tip: "Your Bright password is stored strictly in your local SQLite database (never exposed in API status or Git) and Gas / Electricity resource IDs are discovered automatically on first sync.",
+    body: "Works with any UK SMETS2 or SMETS1 supplier via the free Hildebrand Bright app. Credentials stay strictly in your local SQLite database.",
+    tip: "Tap Save Smart Meter & Sync Now to save credentials and sync without affecting unrelated settings.",
   },
   flowSim: {
     title: "Boiler Flow Temperature Simulator",
-    body: "Drag the slider between 45°C and 75°C to compare estimated return temperature, condensing efficiency, heat-up speed (BS EN 442), and projected monthly gas difference versus your current boiler setting.",
-    tip: "Most UK combi boilers achieve deep condensing below ~58°C flow (~44°C return). If you lower the flow temp on your boiler, update the setting here too so thermal learning tracks the new flow regime.",
+    body: "Uses the backend BS EN 442 gross-output radiator physics and smooth condensing efficiency curve to preview return temp, efficiency, warm-up rate, projected monthly gas delta, and radiator underpowering risk.",
+    tip: "If your flow temp drops too low for freezing weather, an underpowered-radiator warning appears automatically.",
   },
   tomorrowOverride: {
     title: "Tomorrow Schedule Override",
-    body: "Queue a one-day schedule swap for tomorrow (for example, WFH on a Friday or Weekend on a bank holiday Monday). It applies automatically at midnight and clears after tomorrow ends.",
-    tip: "Does not change today's active schedule or your permanent Weekday / Weekend / WFH templates.",
+    body: "Queue a one-day schedule swap for tomorrow (WFH, Weekend, or Weekday). Applies automatically at midnight using DST-safe calendar arithmetic.",
+    tip: "Does not alter today's active schedule or permanent templates.",
   },
 };
-
-let lastFocusedEl = null;
-
-function trapModalFocus(modal, e) {
-  if (e.key !== "Tab" || !modal || modal.classList.contains("hidden")) return;
-  const focusables = [...modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')];
-  if (focusables.length === 0) return;
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault();
-    last.focus();
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault();
-    first.focus();
-  }
-}
 
 function openHelpModal(topicKey) {
   const info = HELP_TOPICS[topicKey];
   const modal = $("helpModal");
   if (!info || !modal) return;
-  lastFocusedEl = document.activeElement;
   $("helpModalTitle").textContent = info.title;
   $("helpModalBody").textContent = info.body;
   const tipEl = $("helpModalTip");
@@ -2818,23 +2885,13 @@ function openHelpModal(topicKey) {
   } else {
     tipEl.classList.add("hidden");
   }
-  modal.classList.remove("hidden");
-  setTimeout(() => $("btnCloseHelp")?.focus(), 20);
-}
-
-function closeHelpModal() {
-  $("helpModal")?.classList.add("hidden");
-  if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
-    lastFocusedEl.focus();
-    lastFocusedEl = null;
-  }
+  openModalElement(modal, $("btnCloseHelp"));
 }
 
 function openWhyModal() {
   const modal = $("whyModal");
   const list = $("whyStepsList");
   if (!modal || !list || !state) return;
-  lastFocusedEl = document.activeElement;
   const activeRoom = getActiveRoom(state);
   const steps = activeRoom.decision?.details?.explainSteps || [];
   if (steps.length === 0) {
@@ -2850,16 +2907,7 @@ function openWhyModal() {
       </div>
     `).join("");
   }
-  modal.classList.remove("hidden");
-  setTimeout(() => $("btnCloseWhy")?.focus(), 20);
-}
-
-function closeWhyModal() {
-  $("whyModal")?.classList.add("hidden");
-  if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
-    lastFocusedEl.focus();
-    lastFocusedEl = null;
-  }
+  openModalElement(modal, $("btnCloseWhy"));
 }
 
 function initHelpSystem() {
@@ -2870,21 +2918,22 @@ function initHelpSystem() {
     e.stopPropagation();
     openHelpModal(btn.dataset.help);
   });
-  $("helpBackdrop")?.addEventListener("click", closeHelpModal);
-  $("btnCloseHelp")?.addEventListener("click", closeHelpModal);
-  $("btnGotItHelp")?.addEventListener("click", closeHelpModal);
+  $("helpBackdrop")?.addEventListener("click", () => closeModalElement($("helpModal")));
+  $("btnCloseHelp")?.addEventListener("click", () => closeModalElement($("helpModal")));
+  $("btnGotItHelp")?.addEventListener("click", () => closeModalElement($("helpModal")));
   $("btnWhyHeating")?.addEventListener("click", openWhyModal);
-  $("whyBackdrop")?.addEventListener("click", closeWhyModal);
-  $("btnCloseWhy")?.addEventListener("click", closeWhyModal);
-  $("btnGotItWhy")?.addEventListener("click", closeWhyModal);
+  $("whyBackdrop")?.addEventListener("click", () => closeModalElement($("whyModal")));
+  $("btnCloseWhy")?.addEventListener("click", () => closeModalElement($("whyModal")));
+  $("btnGotItWhy")?.addEventListener("click", () => closeModalElement($("whyModal")));
   document.addEventListener("keydown", (e) => {
+    const top = getTopModal();
+    if (!top) return;
     if (e.key === "Escape") {
-      if (!$("helpModal")?.classList.contains("hidden")) closeHelpModal();
-      if (!$("whyModal")?.classList.contains("hidden")) closeWhyModal();
+      if (top.id === "helpModal" || top.id === "whyModal") {
+        closeModalElement(top);
+      }
     } else if (e.key === "Tab") {
-      trapModalFocus($("helpModal"), e);
-      trapModalFocus($("whyModal"), e);
-      trapModalFocus($("authModal"), e);
+      trapFocusInModal(top, e);
     }
   });
 }
@@ -2916,6 +2965,13 @@ function initAuthModal() {
   });
 }
 
+$("btnSwReload")?.addEventListener("click", () => window.location.reload());
+$("btnDismissLanNotice")?.addEventListener("click", () => {
+  safeSetStorage("unbound-heat-lan-notice-dismissed", "1");
+  $("lanNoticeBanner")?.classList.add("hidden");
+});
+
+// --- App Bootstrap ---
 initTheme();
 initChartSeriesToggles();
 syncDayNavBar();
@@ -2923,20 +2979,54 @@ initHelpSystem();
 initAuthModal();
 initPwaInstall();
 initDialTicks();
-if ("serviceWorker" in navigator) {
+
+// Register Service Worker ONLY outside Home Assistant Supervisor Ingress paths
+const isHaIngressPath = window.location.pathname.includes("/api/hassio_ingress/");
+if ("serviceWorker" in navigator && !isHaIngressPath) {
+  let swHadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (swHadController) {
+      $("swUpdateBanner")?.classList.remove("hidden");
+    }
+    swHadController = true;
+  });
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
-refreshStatusNow().then((s) => {
-  if (!s) return;
-  // Support Android PWA app-icon shortcut (?action=boost) with explicit confirmation
+
+// Check auth status BEFORE opening SSE or polling /api/status (eliminates 401 storms!)
+async function bootstrapApp() {
+  try {
+    const authStatus = await api("GET", "/api/auth/status", undefined, {}, 8000);
+    if (authStatus.lanUnprotected && !safeGetStorage("unbound-heat-lan-notice-dismissed")) {
+      $("lanNoticeBanner")?.classList.remove("hidden");
+    }
+    if (authStatus.authRequired && !authStatus.authenticated) {
+      handleAuthRequired();
+      return;
+    }
+  } catch {}
+
+  const s = await refreshStatusNow();
+  if (!s) {
+    if (!authBlocked) connectSSE();
+    return;
+  }
+  connectSSE();
+
   const params = new URLSearchParams(window.location.search);
   if (params.get("action") === "boost") {
     history.replaceState({}, "", window.location.pathname || "./");
-    if (window.confirm("Start a quick +1°C Boost for 30 minutes?")) {
+    const ok = await openConfirmModal({
+      title: "Quick Boost +1°C",
+      body: "Start a quick +1°C Boost for 30 minutes?",
+      confirmLabel: "Start Boost",
+    });
+    if (ok) {
       api("POST", "/api/boost", { deltaC: 1, minutes: 30 })
         .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
         .catch(() => {});
     }
   }
-});
-connectSSE();
+}
+
+bootstrapApp();

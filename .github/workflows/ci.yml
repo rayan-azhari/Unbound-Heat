@@ -47,10 +47,59 @@ jobs:
       - name: Run unit and integration tests with coverage gate
         run: npm run test:coverage
 
+  docker-smoke:
+    name: Docker Compose & HA Add-on Container Smoke Test
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build local test image
+        run: docker build -t unbound-heat:smoke .
+
+      - name: Smoke test Compose-style root-owned ./data bind mount & privilege drop
+        run: |
+          TMP_DATA="$(mktemp -d)"
+          trap 'docker rm -f uh-smoke-compose >/dev/null 2>&1 || true; sudo rm -rf "$TMP_DATA"' EXIT
+          sudo chown root:root "$TMP_DATA"
+          sudo chmod 755 "$TMP_DATA"
+          docker run -d --name uh-smoke-compose \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges:true \
+            -p 18080:8080 \
+            -v "$TMP_DATA:/app/data" \
+            unbound-heat:smoke
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18080/healthz | grep -q '"ok":true'
+          UID_IN_CONTAINER="$(docker exec uh-smoke-compose awk '/^Uid:/{print $2}' /proc/1/status)"
+          test "$UID_IN_CONTAINER" = "1000"
+          test -f "$TMP_DATA/thermostat.db"
+
+      - name: Smoke test Home Assistant Add-on /data/options.json custom port
+        run: |
+          TMP_HA="$(mktemp -d)"
+          trap 'docker rm -f uh-smoke-ha >/dev/null 2>&1 || true; sudo rm -rf "$TMP_HA"' EXIT
+          printf '{"port":8099,"matter_ws_url":"ws://127.0.0.1:5580/ws","api_token":"","allowed_hosts":"ha.local"}\n' > "$TMP_HA/options.json"
+          sudo chown -R root:root "$TMP_HA"
+          docker run -d --name uh-smoke-ha \
+            -p 18099:8099 \
+            -v "$TMP_HA:/data" \
+            unbound-heat:smoke
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18099/healthz >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18099/healthz | grep -q '"ok":true'
+          test -f "$TMP_HA/thermostat.db"
+
   docker-publish:
     name: Build & Publish Multi-Arch Image (GHCR)
     runs-on: ubuntu-latest
-    needs: lint-and-test
+    needs: [lint-and-test, docker-smoke]
     permissions:
       contents: read
       packages: write

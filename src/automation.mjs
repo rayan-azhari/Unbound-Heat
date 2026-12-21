@@ -1,6 +1,9 @@
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
 import {
+  INTERNAL_GAIN_W_PER_M2,
+  calcDewPointC,
   computeAirHealth,
   EnergyCostService,
   computeBoilerCondensingEfficiency,
@@ -36,7 +39,7 @@ function getLocalNow(timezone = "Europe/London", dateObj = new Date()) {
       weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     }).formatToParts(dateObj);
   } catch {
     parts = new Intl.DateTimeFormat("en-GB", {
@@ -47,19 +50,25 @@ function getLocalNow(timezone = "Europe/London", dateObj = new Date()) {
       weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     }).formatToParts(dateObj);
   }
 
-  const year = parts.find((p) => p.type === "year")?.value || "2026";
-  const month = parts.find((p) => p.type === "month")?.value || "01";
-  const day = parts.find((p) => p.type === "day")?.value || "01";
+  const year = Number(parts.find((p) => p.type === "year")?.value || 2026);
+  const month = Number(parts.find((p) => p.type === "month")?.value || 1);
+  const day = Number(parts.find((p) => p.type === "day")?.value || 1);
   const weekday = parts.find((p) => p.type === "weekday")?.value || "Mon";
   const hour = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
   const minute = Number(parts.find((p) => p.type === "minute")?.value || 0);
   const isWeekend = weekday === "Sat" || weekday === "Sun";
+  const yStr = String(year).padStart(4, "0");
+  const mStr = String(month).padStart(2, "0");
+  const dStr = String(day).padStart(2, "0");
   return {
-    dateStr: `${year}-${month}-${day}`,
+    year,
+    month,
+    day,
+    dateStr: `${yStr}-${mStr}-${dStr}`,
     weekday,
     hour,
     minute,
@@ -68,9 +77,62 @@ function getLocalNow(timezone = "Europe/London", dateObj = new Date()) {
   };
 }
 
+// Pure Gregorian calendar date addition (immune to 23h/25h DST transitions)
+export function addCalendarDays(dateStr, deltaDays) {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(deltaDays || 0)));
+  const y = String(dt.getUTCFullYear()).padStart(4, "0");
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const da = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${mo}-${da}`;
+}
+
+function getWeekdayForCalendarDate(dateStr) {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "Mon";
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return days[dt.getUTCDay()];
+}
+
+// Two-pass DST-safe conversion of local wall-clock (YYYY-MM-DD, HH:MM) in `timezone` -> UTC epoch ms
+export function resolveLocalDateTimeToEpochMs(dateStr, hhmm = "00:00", timezone = "Europe/London") {
+  const dm = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const tm = String(hhmm || "00:00").match(/^(\d{2}):(\d{2})/);
+  if (!dm || !tm) return NaN;
+  const y = Number(dm[1]);
+  const mo = Number(dm[2]);
+  const da = Number(dm[3]);
+  const hh = Number(tm[1]);
+  const mm = Number(tm[2]);
+
+  const targetDayUtc = Date.UTC(y, mo - 1, da);
+  const targetMins = hh * 60 + mm;
+  let guess = Date.UTC(y, mo - 1, da, hh, mm, 0);
+
+  for (let pass = 0; pass < 3; pass++) {
+    const loc = getLocalNow(timezone, new Date(guess));
+    const locDayUtc = Date.UTC(loc.year, loc.month - 1, loc.day);
+    const dayDiffMin = Math.round((targetDayUtc - locDayUtc) / 60000);
+    const diffMin = dayDiffMin + (targetMins - loc.minutesOfDay);
+    if (diffMin === 0) break;
+    guess += diffMin * 60000;
+  }
+  return guess;
+}
+
 function parseHHMM(str) {
   const [h, m] = String(str || "00:00").split(":").map(Number);
   return (h || 0) * 60 + (m || 0);
+}
+
+function extractOriginSafe(rawUrl) {
+  try {
+    return new URL(String(rawUrl || "").trim()).origin;
+  } catch {
+    return "";
+  }
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
@@ -84,7 +146,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.grid = grid;
 
     this.config = this.db.getConfig();
-    this.energy = energy || new EnergyCostService(() => this.config);
+    this.configRevision = 1;
+    this.energy = energy || new EnergyCostService(() => this.config, { db: this.db });
     this.smartMeter = smartMeter || new SmartMeterService({
       getConfig: () => this.config,
       saveConfig: (patch) => this.saveSmartMeterPatch(patch),
@@ -93,13 +156,27 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
     this.timer = null;
     this.logTimer = null;
+    this.pruneTimer = null;
+    this.startupTimer = null;
 
     // Per-room timed overrides restored from SQLite across restarts
     const savedRuntime = this.db.getRuntimeState();
     const now = Date.now();
     this.roomOverrides = {};
     this.lastDigestWeek = savedRuntime.lastDigestWeek || null;
+    this.digestInFlight = false;
     this.preArrival = savedRuntime.preArrival && savedRuntime.preArrival.expiresAt > now ? savedRuntime.preArrival : null;
+    this.openWindowClearedAt = new Map();
+
+    if (savedRuntime.openWindowClearedAt && typeof savedRuntime.openWindowClearedAt === "object") {
+      for (const [k, ts] of Object.entries(savedRuntime.openWindowClearedAt)) {
+        const idNum = Number(k);
+        const tsNum = Number(ts);
+        if (Number.isInteger(idNum) && idNum > 0 && Number.isFinite(tsNum) && tsNum > 0) {
+          this.openWindowClearedAt.set(idNum, tsNum);
+        }
+      }
+    }
 
     if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
       for (const [idStr, ov] of Object.entries(savedRuntime.rooms)) {
@@ -110,7 +187,6 @@ export class HeatingAutomationEngine extends EventEmitter {
         };
       }
     } else {
-      // Backwards-compatible migration from single-room runtime snapshot
       const pid = String(this.getPrimaryNodeId());
       this.roomOverrides[pid] = {
         boost: savedRuntime.boost && savedRuntime.boost.expiresAt > now ? savedRuntime.boost : null,
@@ -119,24 +195,35 @@ export class HeatingAutomationEngine extends EventEmitter {
       };
     }
 
+    // Single-slot coalesced evaluation runner
     this.evalChain = Promise.resolve();
+    this.evalRunning = false;
+    this.pendingEvalTrigger = null;
+    this.pendingEvalWaiters = [];
 
-    // Per-room rolling temperature buffers, decisions & watchdog trackers
+    // Per-room rolling temperature buffers, decisions, latches & watchdog trackers
     this.tempBuffers = new Map();
     this.roomDecisions = new Map();
     this.heatingWatch = new Map();
     this.offlineSince = new Map();
+    this.staleAlerted = new Map();
     this.frostGuardActive = new Map();
     this.preheatLatch = new Map();
+    this.optimalStopLatch = new Map();
+    this.solarTrimLatch = new Map();
     this.coastInLatch = new Map();
-    this.openWindowClearedAt = new Map();
+    this.coastInCooldownUntil = new Map();
     this.followMeLastComp = new Map();
     this.valveExercise = new Map();
+    this.actuatorLastState = new Map(); // nodeId -> { calling, mode, targetC, changedAtMono, changedAtWall }
     this.thermalTracker = null;
     this.overshootTracker = null;
     this.lastHeatupInfo = null;
     this.dbIntegrity = { ok: true, detail: "pending", checkedAt: null };
     this.lastIntegrityCheckAt = 0;
+
+    // Short TTL cache for heavy 7-day analytics in getFullStatus()
+    this._analyticsCache = null;
 
     this.lastDecision = {
       desiredMode: "heat",
@@ -147,7 +234,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       evaluatedAt: Date.now(),
     };
 
+    this._listeners = [];
     this.bindEvents();
+  }
+
+  _invalidateAnalyticsCache() {
+    this._analyticsCache = null;
   }
 
   getPrimaryNodeId() {
@@ -207,18 +299,29 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   persistRuntime() {
     const primary = this.getRoomOverrides(this.getPrimaryNodeId());
+    const clearedObj = {};
+    for (const [k, v] of this.openWindowClearedAt.entries()) {
+      if (Number.isFinite(v) && v > 0) clearedObj[String(k)] = v;
+    }
     this.db.saveRuntimeState({
       boost: primary.boost,
       manualHold: primary.manualHold,
       openWindow: primary.openWindow,
       rooms: this.roomOverrides,
+      openWindowClearedAt: clearedObj,
       lastDigestWeek: this.lastDigestWeek,
       preArrival: this.preArrival,
     });
   }
 
+  _bind(emitter, event, fn) {
+    if (!emitter || typeof emitter.on !== "function") return;
+    emitter.on(event, fn);
+    this._listeners.push({ emitter, event, fn });
+  }
+
   bindEvents() {
-    this.matter.on("ready", () => {
+    this._bind(this.matter, "ready", () => {
       this.seedTempBuffersFromDb(Date.now(), { onlyEmpty: true });
       for (const id of this.getRoomIds()) {
         this.recordTempSample(this.getRoomState(id), id);
@@ -226,7 +329,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.evaluateAndApply("matter_ready");
     });
 
-    this.matter.on("node_state", ({ nodeId, state }) => {
+    this._bind(this.matter, "node_state", ({ nodeId, state }) => {
       this.recordTempSample(state, nodeId);
       this.checkOpenWindow(state, nodeId);
       if (nodeId === this.getPrimaryNodeId()) {
@@ -236,7 +339,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     // Support mock clients that only emit "state"
-    this.matter.on("state", (state) => {
+    this._bind(this.matter, "state", (state) => {
       const pid = this.getPrimaryNodeId();
       if (typeof this.matter.getAllNodes !== "function") {
         this.recordTempSample(state, pid);
@@ -246,20 +349,25 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.emit("update");
     });
 
-    this.matter.on("nodes_changed", () => {
+    this._bind(this.matter, "nodes_changed", () => {
       this.seedTempBuffersFromDb(Date.now(), { onlyEmpty: true });
       this.evaluateAndApply("nodes_changed");
     });
 
-    this.matter.on("sensor_state", () => {
+    this._bind(this.matter, "sensor_state", (payload) => {
+      // Passive Follow-Me sensors also track open-window draughts so an open bedroom window cannot blast the master boiler
+      if (payload?.nodeId != null && payload?.state) {
+        this.recordTempSample(payload.state, payload.nodeId);
+        this.checkOpenWindow(payload.state, payload.nodeId, { isPassiveSensor: true });
+      }
       this.evaluateAndApply("sensor_state");
     });
 
-    this.grid?.on?.("update", () => {
+    this._bind(this.grid, "update", () => {
       this.evaluateAndApply("grid_update");
     });
 
-    this.matter.on("external_override", (evt) => {
+    this._bind(this.matter, "external_override", (evt) => {
       const nodeId = Number(evt.nodeId ?? this.getPrimaryNodeId());
       const holdMin = this.config.mode?.manualHoldMinutes ?? 120;
       const mState = this.getRoomState(nodeId);
@@ -267,6 +375,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       const ov = this.getRoomOverrides(nodeId);
 
       ov.boost = null;
+      if (ov.openWindow) {
+        ov.openWindow = null;
+        this.openWindowClearedAt.set(nodeId, Date.now());
+      }
       ov.manualHold = {
         targetC: mState.targetC,
         mode: mState.mode,
@@ -283,7 +395,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.evaluateAndApply("external_override");
     });
 
-    this.presence.on("changed", (pState) => {
+    this._bind(this.presence, "changed", (pState) => {
       const detail = pState.isHome
         ? "Phone detected on Wi-Fi: resuming home heating"
         : `All tracked phones left Wi-Fi: dropping to ${this.config.temperatures.awayC}°C`;
@@ -314,7 +426,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.evaluateAndApply("presence_changed");
     });
 
-    this.weather.on("update", () => {
+    this._bind(this.weather, "update", () => {
       this.evaluateAndApply("weather_update");
     });
   }
@@ -362,8 +474,9 @@ export class HeatingAutomationEngine extends EventEmitter {
   start() {
     this.seedTempBuffersFromDb();
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
+    this.timer.unref?.();
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
-    // Unlimited data retention: checkpoint WAL daily, refresh adaptive physics, and run weekly integrity check
+    this.logTimer.unref?.();
     this.pruneTimer = setInterval(() => {
       this.db.checkpoint?.();
       if (this.config.smartMeter?.autoCalibrateBoilerKw !== false) {
@@ -375,18 +488,24 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.runDbIntegrityCheck();
       }
     }, 24 * 60 * 60 * 1000);
+    this.pruneTimer.unref?.();
 
     this.startupTimer = setTimeout(() => {
       this.evaluateAndApply("startup");
       this.logTelemetrySnapshot();
     }, 3000);
+    this.startupTimer.unref?.();
   }
 
   stop() {
-    if (this.timer) clearInterval(this.timer);
-    if (this.logTimer) clearInterval(this.logTimer);
-    if (this.pruneTimer) clearInterval(this.pruneTimer);
-    if (this.startupTimer) clearTimeout(this.startupTimer);
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.logTimer) { clearInterval(this.logTimer); this.logTimer = null; }
+    if (this.pruneTimer) { clearInterval(this.pruneTimer); this.pruneTimer = null; }
+    if (this.startupTimer) { clearTimeout(this.startupTimer); this.startupTimer = null; }
+    for (const { emitter, event, fn } of this._listeners) {
+      try { emitter.off?.(event, fn); } catch {}
+    }
+    this._listeners = [];
   }
 
   getConfig() {
@@ -399,6 +518,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   saveSmartMeterPatch(patch) {
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.emit("update");
     return this.config;
   }
@@ -412,19 +533,22 @@ export class HeatingAutomationEngine extends EventEmitter {
     return fp;
   }
 
-  runPhysicsCalibration({ now = Date.now() } = {}) {
+  runPhysicsCalibration({ now = Date.now(), force = false } = {}) {
     const thermal = this.getEffectiveThermalRates();
     if (this.smartMeter?.runPhysicsCalibration) {
-      return this.smartMeter.runPhysicsCalibration({
+      const res = this.smartMeter.runPhysicsCalibration({
         nowMs: now,
         nodeId: this.getPrimaryNodeId(),
         thermal,
+        force,
       });
+      this._invalidateAnalyticsCache();
+      return res;
     }
     const nid = this.getPrimaryNodeId();
     const since14d = now - 14 * 86400 * 1000;
     const since60d = now - 60 * 86400 * 1000;
-    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
+    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.("gas") ?? this.db.getLatestNonZeroMeterTs?.() ?? null;
     const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
     const gas14d = latestPublishedTs != null ? rawGas14d.filter((r) => r.ts <= latestPublishedTs) : rawGas14d;
     const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
@@ -439,14 +563,26 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermal,
       timezone: this.config.location?.timezone || "Europe/London",
       now,
+      force,
     });
+    if (calRes.skippedStaticBatch) {
+      return {
+        ok: true,
+        changed: false,
+        skippedStaticBatch: true,
+        calibratedKw: this.config.energy?.boilerOutputKw ?? null,
+        learned: this.config.energy?.learned,
+        diagnostics: calRes.diagnostics,
+        summaryNotes: calRes.summaryNotes,
+      };
+    }
     const hasEvidence = calRes.diagnostics.evaluatedSlots >= 6 || calRes.diagnostics.envelope.settledSamples >= 6;
     if (calRes.changed || hasEvidence) {
       this.saveSmartMeterPatch({ energy: calRes.energyPatch });
     }
     if (calRes.changed && calRes.summaryNotes.length > 0) {
       const accTag = calRes.diagnostics.accuracyPct != null
-        ? ` · slot accuracy ${calRes.diagnostics.accuracyPct}% (MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
+        ? ` · OOS accuracy ${calRes.diagnostics.accuracyPct}% (30m MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
         : "";
       this.db.logEvent("system", "Adaptive physics model updated", `${calRes.summaryNotes.join(" · ")}${accTag}`);
     }
@@ -478,9 +614,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
       if (smPatch.username != null && smPatch.username !== prevSm.username) {
         credentialsChanged = true;
-        // Clear cached resource IDs if switching Bright accounts
         if (!smPatch.gasResourceId) smPatch.gasResourceId = "";
         if (!smPatch.elecResourceId) smPatch.elecResourceId = "";
+        smPatch.resourcesDiscoveredAt = null;
       }
     }
 
@@ -496,14 +632,18 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Preserve or explicitly clear notification secrets
+    // Preserve or explicitly clear notification secrets (and clear ntfy.token if topicUrl origin changes!)
     if (cleanPatch.notifications && typeof cleanPatch.notifications === "object") {
       const prevN = this.config.notifications || {};
       if (cleanPatch.notifications.ntfy && typeof cleanPatch.notifications.ntfy === "object") {
         const sec = cleanPatch.notifications.ntfy;
         const clr = Boolean(sec.clearToken);
         delete sec.clearToken;
-        if (clr) {
+        const prevOrigin = extractOriginSafe(prevN.ntfy?.topicUrl);
+        const nextOrigin = "topicUrl" in sec ? extractOriginSafe(sec.topicUrl) : prevOrigin;
+        const originChanged = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
+        const suppliedNewToken = typeof sec.token === "string" && sec.token.trim().length > 0;
+        if (clr || (originChanged && !suppliedNewToken)) {
           sec.token = "";
         } else if ("token" in sec && (sec.token === "" || sec.token == null)) {
           sec.token = prevN.ntfy?.token || "";
@@ -532,6 +672,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent("config", "Settings updated", "Configuration saved from dashboard");
     this.weather.refresh();
     this.presence.poll();
@@ -549,8 +691,13 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   restoreBackup(payload) {
     const run = async () => {
-      const counts = this.db.importBackup(payload);
+      const isNdjsonStream = typeof payload === "string" || (payload && typeof payload[Symbol.asyncIterator] === "function");
+      const counts = isNdjsonStream && typeof this.db.importBackupNdjsonStream === "function"
+        ? await this.db.importBackupNdjsonStream(payload)
+        : this.db.importBackup(payload);
       this.config = this.db.getConfig();
+      this.configRevision++;
+      this._invalidateAnalyticsCache();
       const savedRuntime = this.db.getRuntimeState();
       const now = Date.now();
       this.roomOverrides = {};
@@ -569,11 +716,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.roomDecisions.clear();
       this.heatingWatch.clear();
       this.offlineSince.clear();
+      this.staleAlerted.clear();
       this.frostGuardActive.clear();
       this.preheatLatch.clear();
+      this.optimalStopLatch.clear();
+      this.solarTrimLatch.clear();
       this.coastInLatch.clear();
+      this.coastInCooldownUntil.clear();
       this.openWindowClearedAt.clear();
       this.followMeLastComp.clear();
+      this.valveExercise.clear();
+      this.actuatorLastState.clear();
       this.thermalTracker = null;
       this.overshootTracker = null;
       this.lastHeatupInfo = null;
@@ -616,6 +769,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       patch.flatProfile = { roomName: nextRoom.name };
     }
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent("config", `Updated ${nextRoom.name}`, `Offset ${nextRoom.offsetC >= 0 ? "+" : ""}${nextRoom.offsetC}°C`);
     await this.evaluateAndApply("room_config_update");
     return nextRoom;
@@ -650,11 +805,17 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.roomDecisions.delete(id);
     this.heatingWatch.delete(id);
     this.offlineSince.delete(id);
+    this.staleAlerted.delete(id);
     this.frostGuardActive.delete(id);
     this.preheatLatch.delete(id);
+    this.optimalStopLatch.delete(id);
+    this.solarTrimLatch.delete(id);
     this.coastInLatch.delete(id);
+    this.coastInCooldownUntil.delete(id);
     this.openWindowClearedAt.delete(id);
     this.followMeLastComp.delete(id);
+    this.valveExercise.delete(id);
+    this.actuatorLastState.delete(id);
 
     const nextCfg = structuredClone(this.config);
     if (nextCfg.rooms && typeof nextCfg.rooms === "object") {
@@ -669,6 +830,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
     this.config = this.db.saveConfig(nextCfg);
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
 
     this.persistRuntime();
     this.db.logEvent("config", `Unpaired Matter node ${id}`, "Removed from local Matter fabric");
@@ -689,9 +852,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     const room = this.getRoomConfig(id);
 
     ov.boost = null;
-    ov.openWindow = null;
+    if (ov.openWindow) {
+      ov.openWindow = null;
+      this.openWindowClearedAt.set(id, Date.now());
+    }
     if (this.config.mode.activeMode === "off") {
       this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto" } }));
+      this.configRevision++;
     }
     ov.manualHold = {
       targetC: clamped,
@@ -701,6 +868,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       source: "Dashboard",
     };
     this.persistRuntime();
+    this._invalidateAnalyticsCache();
     this.db.logEvent("manual", `${room.name}: Target set to ${clamped.toFixed(1)}°C`, `Holding for ${mins} min`);
     await this.evaluateAndApply("dashboard_manual");
   }
@@ -709,15 +877,25 @@ export class HeatingAutomationEngine extends EventEmitter {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const mState = this.getRoomState(id);
     const room = this.getRoomConfig(id);
-    const base = mState.targetC ?? this.config.temperatures.dayC;
+    const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
+    const followMe = this.getFollowMeCompensation(id, new Date(), { dryRun: true });
+    const uncompTargetC = mState.targetC != null
+      ? (followMe.active ? mState.targetC - (followMe.compensationC || 0) : mState.targetC)
+      : this.config.temperatures.dayC;
+    const indoorC = followMe.controlTempC ?? mState.temperatureC ?? uncompTargetC;
+    const base = Math.max(indoorC, uncompTargetC);
     const desired = targetC != null ? targetC : base + (deltaC ?? 1.5);
-    const clamped = Math.max(10.0, Math.min(26.0, roundHalf(desired)));
+    const clamped = Math.max(frostC, Math.min(26.0, roundHalf(desired)));
 
     const ov = this.getRoomOverrides(id);
-    ov.openWindow = null;
+    if (ov.openWindow) {
+      ov.openWindow = null;
+      this.openWindowClearedAt.set(id, Date.now());
+    }
     ov.manualHold = null;
     if (this.config.mode.activeMode === "off") {
       this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto" } }));
+      this.configRevision++;
     }
     ov.boost = {
       targetC: clamped,
@@ -726,6 +904,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       label: `${clamped.toFixed(1)}°C for ${minutes}m`,
     };
     this.persistRuntime();
+    this._invalidateAnalyticsCache();
     this.db.logEvent("boost", `${room.name}: Boost ${clamped.toFixed(1)}°C`, `Duration: ${minutes} minutes`);
     await this.evaluateAndApply("boost_start");
   }
@@ -741,6 +920,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       ov.openWindow = null;
     }
     this.persistRuntime();
+    this._invalidateAnalyticsCache();
     this.db.logEvent("auto", "Resumed automatic schedule", "Cleared manual hold / boost / window pause");
     await this.evaluateAndApply("cancel_overrides");
   }
@@ -748,7 +928,13 @@ export class HeatingAutomationEngine extends EventEmitter {
   async setActiveMode(modeName) {
     const allowed = ["auto", "eco", "holiday", "off"];
     if (!allowed.includes(modeName)) throw new Error(`Invalid mode: ${modeName}`);
-    this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: modeName } }));
+    const modePatch = { activeMode: modeName };
+    if (modeName !== "holiday" && this.config.mode?.holidayReturnAt) {
+      modePatch.holidayReturnAt = null;
+    }
+    this.config = this.db.saveConfig(deepMerge(this.config, { mode: modePatch }));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     if (modeName !== "auto") {
       for (const ov of Object.values(this.roomOverrides)) {
         ov.boost = null;
@@ -771,6 +957,8 @@ export class HeatingAutomationEngine extends EventEmitter {
         },
       })
     );
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent("schedule", enabled ? "WFH schedule enabled (today)" : "WFH schedule disabled", "");
     await this.evaluateAndApply("wfh_toggle");
   }
@@ -781,7 +969,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       throw new Error(`Invalid tomorrow schedule: ${scheduleKey}`);
     }
     const tz = this.config.location?.timezone || "Europe/London";
-    const tomorrowStr = getLocalNow(tz, new Date(Date.now() + 86400 * 1000)).dateStr;
+    const todayStr = getLocalNow(tz).dateStr;
+    // Pure calendar arithmetic (DST-proof across 23h/25h UK clock changes)
+    const tomorrowStr = addCalendarDays(todayStr, 1);
     this.config = this.db.saveConfig(
       deepMerge(this.config, {
         mode: {
@@ -790,6 +980,8 @@ export class HeatingAutomationEngine extends EventEmitter {
         },
       })
     );
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent(
       "schedule",
       clean ? `Tomorrow set to ${clean.toUpperCase()} schedule` : "Tomorrow schedule override cleared",
@@ -802,6 +994,8 @@ export class HeatingAutomationEngine extends EventEmitter {
   async setPresenceOverride(forceState) {
     const val = forceState === "home" || forceState === "away" ? forceState : null;
     this.config = this.db.saveConfig(deepMerge(this.config, { presence: { forceState: val } }));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     await this.presence.poll();
     this.db.logEvent("presence", val ? `Presence forced: ${val.toUpperCase()}` : "Presence returned to Auto Wi-Fi", "");
     await this.evaluateAndApply("presence_override");
@@ -810,13 +1004,28 @@ export class HeatingAutomationEngine extends EventEmitter {
   async setHolidayReturn(returnAt = null) {
     let iso = null;
     if (returnAt) {
-      const ms = typeof returnAt === "number" ? returnAt : Date.parse(String(returnAt));
+      let ms;
+      if (typeof returnAt === "number") {
+        ms = returnAt;
+      } else {
+        const raw = String(returnAt).trim();
+        // Interpret naive YYYY-MM-DDTHH:MM strings in configured home timezone (never container UTC/host TZ)
+        const naive = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::\d{2})?$/);
+        if (naive) {
+          const tz = this.config.location?.timezone || "Europe/London";
+          ms = resolveLocalDateTimeToEpochMs(naive[1], naive[2], tz);
+        } else {
+          ms = Date.parse(raw);
+        }
+      }
       if (!Number.isFinite(ms)) throw new Error("Invalid holiday return date/time");
       iso = new Date(ms).toISOString();
     }
     const patch = { mode: { holidayReturnAt: iso } };
     if (iso) patch.mode.activeMode = "holiday";
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent(
       "mode",
       iso ? `Holiday return scheduled (${iso.slice(0, 16).replace("T", " ")})` : "Holiday return date cleared",
@@ -838,6 +1047,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       person: who,
     };
     this.persistRuntime();
+    this._invalidateAnalyticsCache();
     const detail = `${who} ~${awayMin}m away: pre-warming home for up to ${mins}m until Wi-Fi joins`;
     this.db.logEvent("presence", "Pre-arrival warm-up triggered", detail);
     this.notifications?.notify({
@@ -850,6 +1060,36 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
     await this.evaluateAndApply("pre_arrival");
     return this.preArrival;
+  }
+
+  async handleGeofenceWebhook({ action = "enter", person = "Household", minutesAway = 0 } = {}) {
+    const act = String(action || "enter").toLowerCase();
+    const who = String(person || "Household").trim().slice(0, 40) || "Household";
+    if (act === "exit") {
+      if (this.preArrival) {
+        this.preArrival = null;
+        this.persistRuntime();
+      }
+      if (typeof this.presence?.recordGeofenceEvent === "function") {
+        this.presence.recordGeofenceEvent({ action: "exit", person: who });
+      }
+      this.db.logEvent("presence", `Geofence Exit (${who})`, "Explicit departure received; Sleep Lock bypassed");
+      await this.evaluateAndApply("geofence_exit");
+      return { ok: true, action: "exit", presence: this.presence.getState() };
+    }
+    if (act === "enter") {
+      if (minutesAway > 0) {
+        const pa = await this.triggerPreArrival({ minutesAway, person: who });
+        return { ok: true, action: "enter", preArrival: pa, presence: this.presence.getState() };
+      }
+      if (typeof this.presence?.recordGeofenceEvent === "function") {
+        this.presence.recordGeofenceEvent({ action: "enter", person: who });
+      }
+      this.db.logEvent("presence", `Geofence Enter (${who})`, "Arrival confirmed via geofence webhook");
+      await this.evaluateAndApply("geofence_enter");
+      return { ok: true, action: "enter", presence: this.presence.getState() };
+    }
+    throw new Error("action must be 'enter' or 'exit'");
   }
 
   getScheduleSuggestions() {
@@ -871,6 +1111,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       frostMinC: this.config.temperatures?.frostMinC ?? 8,
     });
     this.config = this.db.saveConfig(deepMerge(this.config, { schedules: nextSchedules }));
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent(
       "schedule",
       `Applied suggestion: ${found.scheduleKey} ${found.startHHMM} → ${found.suggestedTargetC.toFixed(1)}°C`,
@@ -886,6 +1128,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     const existing = Array.isArray(this.config.dismissedSuggestions) ? this.config.dismissedSuggestions : [];
     if (!existing.includes(clean)) {
       this.config = this.db.saveConfig(deepMerge(this.config, { dismissedSuggestions: [...existing, clean].slice(-40) }));
+      this.configRevision++;
+      this._invalidateAnalyticsCache();
     }
     this.emit("update");
     return { ok: true, id: clean };
@@ -910,12 +1154,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.config = this.db.saveConfig(
       deepMerge(this.config, { maintenance: { lastBleedHours: totalHeatingHours } })
     );
+    this.configRevision++;
+    this._invalidateAnalyticsCache();
     this.db.logEvent("config", "Boiler pressure & radiator check logged", `Reset counter at ${totalHeatingHours.toFixed(1)}h runtime`);
     this.emit("update");
     return this.getMaintenanceStatus();
   }
 
-  getFollowMeCompensation(nodeId, dateObj = new Date()) {
+  getFollowMeCompensation(nodeId, dateObj = new Date(), { dryRun = false } = {}) {
     const primaryId = this.getPrimaryNodeId();
     const sc = this.config.sensorControl || { mode: "primary" };
     const mState = this.getRoomState(nodeId);
@@ -926,7 +1172,16 @@ export class HeatingAutomationEngine extends EventEmitter {
     const allSensors = typeof this.matter.getAllSensors === "function"
       ? this.matter.getAllSensors()
       : (typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : []);
-    const available = allSensors.filter((s) => s.available && Number.isFinite(s.temperatureC));
+
+    // Exclude offline, stale (>20m silent or >90m Matter stale flag), or open-window draught sensors
+    const now = dateObj.getTime();
+    const available = allSensors.filter((s) => {
+      if (!s.available || s.stale || !Number.isFinite(s.temperatureC)) return false;
+      if (Number.isFinite(s.lastReportAt) && (now - s.lastReportAt) > 20 * 60 * 1000) return false;
+      const ov = this.roomOverrides[String(s.nodeId)];
+      if (ov?.openWindow && ov.openWindow.expiresAt > now) return false;
+      return true;
+    });
     if (available.length <= 1) {
       return { active: false, mode: sc.mode, compensationC: 0, controlTempC: mState.temperatureC, activeSensors: [] };
     }
@@ -943,7 +1198,9 @@ export class HeatingAutomationEngine extends EventEmitter {
         ? (nowLocal.minutesOfDay >= startM || nowLocal.minutesOfDay < endM)
         : (nowLocal.minutesOfDay >= startM && nowLocal.minutesOfDay < endM);
       period = isNight ? "night" : "day";
-      chosenIds = (isNight ? sc.nightSensorIds : sc.daySensorIds) || [];
+      const rawList = (isNight ? sc.nightSensorIds : sc.daySensorIds) || [];
+      // Default empty schedule sensor list to [primaryId] instead of silently averaging every sensor
+      chosenIds = rawList.length > 0 ? rawList : [primaryId];
     } else if (sc.mode === "average") {
       chosenIds = (sc.daySensorIds && sc.daySensorIds.length) ? sc.daySensorIds : available.map((s) => s.nodeId);
     }
@@ -972,7 +1229,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     } else {
       compensationC = Math.max(-3.0, Math.min(3.0, roundHalf(rawDelta)));
     }
-    this.followMeLastComp.set(Number(nodeId), compensationC);
+    if (!dryRun) {
+      this.followMeLastComp.set(Number(nodeId), compensationC);
+    }
 
     return {
       active: Math.abs(rawDelta) >= 0.15 || activeSensors.some((s) => s.nodeId !== primaryId),
@@ -988,22 +1247,71 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
   }
 
-  getRecentRiseRateCPerHr(nodeId, now = Date.now()) {
-    const allBuf = this.getTempBuffer(nodeId);
-    const shortBuf = allBuf.filter((s) => now - s.ts <= 8 * 60 * 1000);
-    let buf = shortBuf;
-    if (shortBuf.length < 2 || (shortBuf[shortBuf.length - 1].ts - shortBuf[0].ts) / 3600000 < 0.05) {
-      buf = allBuf.filter((s) => now - s.ts <= 15 * 60 * 1000);
+  _applyFollowMeBounded(baseTargetC, followMe, mState, frostC) {
+    if (!followMe?.active || !followMe.compensationC) return { targetC: baseTargetC, appliedC: 0, ceilingCapped: false };
+    let comp = followMe.compensationC;
+    let ceilingCapped = false;
+    // Primary-room overheat guard: prevent baking primary room above max(23.5°C, baseTarget + 3°C) if remote room is isolated/closed
+    if (comp > 0 && mState?.temperatureC != null) {
+      const overheatCeiling = Math.min(26.0, Math.max(23.5, baseTargetC + 3.0));
+      if (mState.temperatureC >= overheatCeiling) {
+        comp = 0;
+        ceilingCapped = true;
+      } else {
+        const maxComp = Math.max(0, roundHalf(overheatCeiling - baseTargetC));
+        if (comp > maxComp) {
+          comp = maxComp;
+          ceilingCapped = true;
+        }
+      }
     }
-    if (buf.length < 2) return 0;
-    const oldest = buf[0];
-    const newest = buf[buf.length - 1];
-    const dtHr = (newest.ts - oldest.ts) / 3600000;
-    if (dtHr < 0.05) return 0; // Need at least 3 minutes
-    return Number(((newest.tempC - oldest.tempC) / dtHr).toFixed(2));
+    const adjusted = Math.max(frostC, Math.min(26.0, roundHalf(baseTargetC + comp)));
+    return { targetC: adjusted, appliedC: Number((adjusted - baseTargetC).toFixed(1)), ceilingCapped };
   }
 
-  // --- Open Window Detection (Per Room) ---
+  // Ordinary Least Squares linear slope over recent buffer (immune to single-sample 0.1°C quantization noise)
+  getRecentRiseStats(nodeId, now = Date.now()) {
+    const allBuf = this.getTempBuffer(nodeId);
+    const shortBuf = allBuf.filter((s) => now - s.ts <= 9 * 60 * 1000 && s.ts <= now);
+    let buf = shortBuf;
+    const shortSpanMin = shortBuf.length >= 2 ? (shortBuf[shortBuf.length - 1].ts - shortBuf[0].ts) / 60000 : 0;
+    if (shortBuf.length < 3 || shortSpanMin < 5) {
+      const medBuf = allBuf.filter((s) => now - s.ts <= 16 * 60 * 1000 && s.ts <= now);
+      if (medBuf.length >= 2 && (medBuf[medBuf.length - 1].ts - medBuf[0].ts) / 60000 >= 5) {
+        buf = medBuf;
+      }
+    }
+    if (buf.length < 2) return { rateCPerHr: 0, netRiseC: 0, spanMin: 0, samples: buf.length };
+    const t0 = buf[0].ts;
+    const spanMin = (buf[buf.length - 1].ts - t0) / 60000;
+    if (spanMin < 5) return { rateCPerHr: 0, netRiseC: 0, spanMin, samples: buf.length };
+
+    const n = buf.length;
+    let sumX = 0;
+    let sumY = 0;
+    for (const s of buf) {
+      sumX += (s.ts - t0) / 3600000;
+      sumY += s.tempC;
+    }
+    const meanX = sumX / n;
+    const meanY = sumY / n;
+    let num = 0;
+    let den = 0;
+    for (const s of buf) {
+      const dx = (s.ts - t0) / 3600000 - meanX;
+      num += dx * (s.tempC - meanY);
+      den += dx * dx;
+    }
+    const rateCPerHr = den > 1e-9 ? Number((num / den).toFixed(2)) : 0;
+    const netRiseC = Number((buf[buf.length - 1].tempC - buf[0].tempC).toFixed(2));
+    return { rateCPerHr, netRiseC, spanMin: Number(spanMin.toFixed(1)), samples: n };
+  }
+
+  getRecentRiseRateCPerHr(nodeId, now = Date.now()) {
+    return this.getRecentRiseStats(nodeId, now).rateCPerHr;
+  }
+
+  // --- Open Window Detection (Per Room & Passive Sensors) ---
 
   recordTempSample(state, nodeId = null) {
     if (!state || state.temperatureC == null) return;
@@ -1013,23 +1321,24 @@ export class HeatingAutomationEngine extends EventEmitter {
     buf.push({
       ts: now,
       tempC: state.temperatureC,
-      humidityPct: state.humidityPct,
-      targetC: state.targetC,
-      mode: state.mode,
+      humidityPct: state.humidityPct ?? null,
+      targetC: state.targetC ?? null,
+      mode: state.mode ?? null,
     });
     const cutoff = now - 45 * 60 * 1000;
     this.tempBuffers.set(id, buf.filter((s) => s.ts >= cutoff));
   }
 
-  checkOpenWindow(state, nodeId = null) {
+  checkOpenWindow(state, nodeId = null, { isPassiveSensor = false } = {}) {
     const owCfg = this.config.openWindow;
     if (!owCfg?.enabled || !state || state.temperatureC == null) return;
-    if (this.config.mode?.activeMode === "off" || state.mode === "off") return;
+    if (this.config.mode?.activeMode === "off") return;
     const id = Number(nodeId ?? state.nodeId ?? this.getPrimaryNodeId());
     const ov = this.getRoomOverrides(id);
     const room = this.getRoomConfig(id);
     const now = Date.now();
 
+    // Early-resume MUST run BEFORE the state.mode === "off" guard because Open Window itself sets mode = "off"!
     if (ov.openWindow) {
       if (state.temperatureC < ov.openWindow.minTempSeenC) {
         ov.openWindow.minTempSeenC = state.temperatureC;
@@ -1049,6 +1358,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
       return;
     }
+
+    if (!isPassiveSensor && state.mode === "off") return;
 
     const w = this.weather.getData();
     const outdoorC = w?.current?.tempC;
@@ -1073,10 +1384,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     const dropC = Number((peakTemp - state.temperatureC).toFixed(2));
     const dtMin = (now - peakTs) / 60000;
 
-    // Temperature + Humidity sensor fusion (detects draughts faster than temp alone)
+    // Temperature + Humidity / Dew-Point sensor fusion (immune to cold humid UK winter rain AND hot shower steam)
     let humidityDeltaPct = null;
+    let dewPointDeltaC = null;
+    const curDewC = state.humidityPct != null ? calcDewPointC(state.temperatureC, state.humidityPct) : null;
     if (state.humidityPct != null) {
       let bestDelta = 0;
+      let bestDewDelta = 0;
       for (const s of recent) {
         if (s.humidityPct == null) continue;
         if ((now - s.ts) / 60000 < 0.5) continue;
@@ -1084,18 +1398,29 @@ export class HeatingAutomationEngine extends EventEmitter {
         if (Math.abs(delta) > Math.abs(bestDelta)) {
           bestDelta = delta;
         }
+        if (curDewC != null) {
+          const prevDew = calcDewPointC(s.tempC, s.humidityPct);
+          if (prevDew != null) {
+            const dDew = curDewC - prevDew;
+            if (dDew < bestDewDelta) bestDewDelta = dDew;
+          }
+        }
       }
       if (bestDelta === 0 && peakHum != null) {
         bestDelta = state.humidityPct - peakHum;
       }
+      if (bestDewDelta === 0 && curDewC != null && peakHum != null) {
+        const peakDew = calcDewPointC(peakTemp, peakHum);
+        if (peakDew != null) bestDewDelta = curDewC - peakDew;
+      }
       humidityDeltaPct = Number(bestDelta.toFixed(1));
+      dewPointDeltaC = Number(bestDewDelta.toFixed(2));
     }
 
     const tempThresh = owCfg.dropThresholdC ?? 0.6;
     const fusionTempThresh = Math.min(tempThresh, owCfg.humidityDropTempC ?? 0.35);
     const fusionHumThresh = owCfg.humidityShiftPct ?? 2.5;
 
-    // Reject positive RH spikes (showers/cooking) unless outdoor dew point is explicitly much higher
     const airCheck = computeAirHealth({
       indoorC: state.temperatureC,
       humidityPct: state.humidityPct,
@@ -1111,25 +1436,38 @@ export class HeatingAutomationEngine extends EventEmitter {
       humidityDeltaPct <= -fusionHumThresh ||
       (outdoorMuchMoreHumid && humidityDeltaPct >= fusionHumThresh)
     );
+    // Absolute moisture (dew-point) drop >= 1.2°C detects winter draughts even during humid UK rain while rejecting showers
+    const dewPointDropQualifies = Boolean(
+      dewPointDeltaC != null &&
+      dewPointDeltaC <= -1.2 &&
+      (airCheck?.outdoorDewPointC == null || airCheck.outdoorDewPointC < (curDewC ?? 99) - 0.8)
+    );
 
     const tempOnlyTrigger = dtMin >= 0.5 && dropC >= tempThresh;
     const fusionTrigger = Boolean(
       dtMin >= 0.5 &&
       dropC >= fusionTempThresh &&
-      rhShiftQualifies
+      (rhShiftQualifies || dewPointDropQualifies)
     );
 
     if (tempOnlyTrigger || fusionTrigger) {
       const pauseMin = owCfg.pauseMinutes ?? 20;
-      const triggerType = tempOnlyTrigger ? "temp_only" : "temp_humidity";
-      const rhTag = fusionTrigger && humidityDeltaPct != null
+      const triggerType = tempOnlyTrigger
+        ? "temp_only"
+        : rhShiftQualifies
+          ? "temp_humidity"
+          : "temp_dewpoint";
+      const rhTag = fusionTrigger && humidityDeltaPct != null && rhShiftQualifies
         ? `, RH ${humidityDeltaPct > 0 ? "+" : ""}${humidityDeltaPct.toFixed(1)}%`
-        : "";
+        : fusionTrigger && dewPointDeltaC != null
+          ? `, dew pt ${dewPointDeltaC.toFixed(1)}°C`
+          : "";
       ov.openWindow = {
         detectedAt: now,
         expiresAt: now + pauseMin * 60 * 1000,
         dropC,
         humidityDeltaPct,
+        dewPointDeltaC,
         triggerType,
         triggerTempC: state.temperatureC,
         minTempSeenC: state.temperatureC,
@@ -1138,7 +1476,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.db.logEvent(
         "window",
         `${room.name}: Open window detected (-${dropC.toFixed(2)}°C${rhTag} in ${Math.max(1, Math.round(dtMin))}m)`,
-        `Pausing heating for ${pauseMin} minutes`
+        isPassiveSensor
+          ? `Excluding ${room.name} from Follow-Me for ${pauseMin} minutes`
+          : `Pausing heating for ${pauseMin} minutes`
       );
       this.notifications?.notify({
         eventType: "openWindow",
@@ -1152,12 +1492,16 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
   }
 
-  // --- Thermal Rate Learner (Primary Zone) ---
+  // --- Thermal Rate Learner (Primary Zone, monotonic elapsed timing + wind_dir logging) ---
 
-  updateThermalLearning(state) {
+  updateThermalLearning(state, nowOverride = null) {
     if (!state || state.temperatureC == null || state.targetC == null || this.openWindow) return;
-    const now = Date.now();
+    const now = nowOverride ?? Date.now();
+    const monoNow = performance.now();
+    const useWall = nowOverride != null;
     const gap = state.targetC - state.temperatureC;
+    const pid = this.getPrimaryNodeId();
+    const fmComp = this.followMeLastComp.get(pid) ?? 0;
 
     const desiredKind =
       state.mode === "heat" && gap >= 0.8
@@ -1168,27 +1512,45 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // Track post-heating thermal-inertia overshoot for 20 minutes after approaching target
     if (desiredKind === "heatup") {
-      this.lastHeatupInfo = { ts: now, targetC: state.targetC };
+      this.lastHeatupInfo = { ts: now, mono: monoNow, targetC: state.targetC, fmComp };
     }
     if (this.overshootTracker) {
-      if (state.temperatureC > this.overshootTracker.peakTempC) {
-        this.overshootTracker.peakTempC = state.temperatureC;
-      }
-      const elapsedMin = (now - this.overshootTracker.startedAt) / 60000;
-      if (elapsedMin >= 20) {
-        const coastC = Number((this.overshootTracker.peakTempC - this.overshootTracker.baseTempC).toFixed(2));
-        if (coastC >= 0.1 && coastC <= 1.8) {
-          this.db.addThermalSample("overshoot", coastC, 0, null, null, this.config.flatProfile?.boilerFlowTempC ?? null);
-        }
+      // Abort overshoot measurement if user/schedule stepped target up >= 0.4°C or Follow-Me shifted mid-window
+      if (
+        (this.overshootTracker.targetC != null && state.targetC - this.overshootTracker.targetC >= 0.4) ||
+        this.overshootTracker.fmComp !== fmComp
+      ) {
         this.overshootTracker = null;
+      } else {
+        if (state.temperatureC > this.overshootTracker.peakTempC) {
+          this.overshootTracker.peakTempC = state.temperatureC;
+        }
+        const elapsedMin = useWall
+          ? (now - this.overshootTracker.startedAt) / 60000
+          : Math.max(0, (monoNow - this.overshootTracker.startedMono) / 60000);
+        if (elapsedMin >= 20) {
+          const coastC = Number(Math.max(0, this.overshootTracker.peakTempC - this.overshootTracker.baseTempC).toFixed(2));
+          // Record 0.0°C runs too (unbiased sample mean — previously >= 0.1 truncated zero-overshoot runs!)
+          if (coastC >= 0 && coastC <= 1.8) {
+            this.db.addThermalSample("overshoot", coastC, 0, null, null, this.config.flatProfile?.boilerFlowTempC ?? null, null);
+          }
+          this.overshootTracker = null;
+        }
       }
     } else if (
       this.lastHeatupInfo &&
-      now - this.lastHeatupInfo.ts <= 25 * 60 * 1000 &&
+      (useWall ? (now - this.lastHeatupInfo.ts) : (monoNow - this.lastHeatupInfo.mono)) <= 25 * 60 * 1000 &&
       gap <= 0.15 &&
       gap >= -0.3
     ) {
-      this.overshootTracker = { startedAt: now, baseTempC: state.temperatureC, peakTempC: state.temperatureC };
+      this.overshootTracker = {
+        startedAt: now,
+        startedMono: monoNow,
+        baseTempC: state.temperatureC,
+        peakTempC: state.temperatureC,
+        targetC: state.targetC,
+        fmComp,
+      };
       this.lastHeatupInfo = null;
     }
 
@@ -1198,11 +1560,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     if (!this.thermalTracker || this.thermalTracker.kind !== desiredKind) {
-      this.thermalTracker = { kind: desiredKind, startTs: now, startTempC: state.temperatureC };
+      this.thermalTracker = { kind: desiredKind, startTs: now, startMono: monoNow, startTempC: state.temperatureC };
       return;
     }
 
-    const elapsedHr = (now - this.thermalTracker.startTs) / 3600000;
+    const elapsedHr = useWall
+      ? (now - this.thermalTracker.startTs) / 3600000
+      : Math.max(0, (monoNow - this.thermalTracker.startMono) / 3600000);
     const deltaTemp = state.temperatureC - this.thermalTracker.startTempC;
 
     const flowC = this.config.flatProfile?.boilerFlowTempC ?? null;
@@ -1211,16 +1575,18 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (rate >= 0.3 && rate <= 5.0) {
         const w = this.weather.getData();
         const deltaT = w?.current?.tempC != null ? state.temperatureC - w.current.tempC : 13;
-        this.db.addThermalSample("heatup", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2, flowC);
-        this.thermalTracker = { kind: desiredKind, startTs: now, startTempC: state.temperatureC };
+        const solarWm2 = w?.exposure?.currentTiltedWm2 ?? w?.current?.directWm2 ?? null;
+        this.db.addThermalSample("heatup", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, solarWm2, flowC, w?.current?.windDir ?? null);
+        this.thermalTracker = { kind: desiredKind, startTs: now, startMono: monoNow, startTempC: state.temperatureC };
       }
     } else if (desiredKind === "cooldown" && elapsedHr >= 0.6 && deltaTemp <= -0.25) {
       const rate = Number((Math.abs(deltaTemp) / elapsedHr).toFixed(2));
       if (rate >= 0.08 && rate <= 2.5) {
         const w = this.weather.getData();
         const deltaT = w?.current?.tempC != null ? state.temperatureC - w.current.tempC : 13;
-        this.db.addThermalSample("cooldown", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, w?.current?.directWm2, flowC);
-        this.thermalTracker = { kind: desiredKind, startTs: now, startTempC: state.temperatureC };
+        const solarWm2 = w?.exposure?.currentTiltedWm2 ?? w?.current?.directWm2 ?? null;
+        this.db.addThermalSample("cooldown", rate, Number(deltaT.toFixed(1)), w?.current?.windKmh, solarWm2, flowC, w?.current?.windDir ?? null);
+        this.thermalTracker = { kind: desiredKind, startTs: now, startMono: monoNow, startTempC: state.temperatureC };
       }
     }
   }
@@ -1232,7 +1598,6 @@ export class HeatingAutomationEngine extends EventEmitter {
     const stats = this.db.getThermalStats(flowC);
 
     // BS EN 442 logarithmic mean water-to-air temperature difference (ΔT_ln)
-    // Assumes a mid-range 14°C radiator drop (between 11°C legacy UK and 20°C condensing design) at 20°C room air
     const calcEn442DeltaT = (tFlow) => {
       const tRet = Math.max(24, tFlow - 14);
       const dFlow = Math.max(2, tFlow - 20);
@@ -1257,8 +1622,6 @@ export class HeatingAutomationEngine extends EventEmitter {
       ? priorCool * (1 - coolWeight) + stats.cooldownAvgRate * coolWeight
       : priorCool;
 
-    // Baseline outdoor ΔT and wind multiplier already baked into learned winter heat-up samples,
-    // preventing pre-heat from double-counting cold/wind penalties on learned rates.
     const coolSamples = this.db.getThermalSamplesSince?.(Date.now() - 60 * 86400 * 1000, "cooldown") || [];
     const envDyn = learnEnvelopeDynamics({ thermalSamples: coolSamples, flatProfile: fp });
     const learnedCfg = this.config.energy?.learned || {};
@@ -1280,10 +1643,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       estReturnC <= 53 ? "Good (condensing)" :
       "Non-condensing (flow temp high)";
 
-    // Smooth Gross (HHV) boiler operating efficiency curve calibrated to Nesta / Salford Energy House (2022)
-    // and CIBSE condensing data: ~84% at 70°C flow (56°C return), ~88% at 60°C, ~91% at 58°C, ~92% at 55°C, up to ~94% <=49°C
     const estimatedEfficiencyPct = Math.round(computeBoilerCondensingEfficiency(flowC));
-    // Exact space-heating fuel reduction vs 70°C non-condensing baseline (84% HHV): 1 - (84 / eff)
     const estimatedSavingsPct = Math.max(0, Number((((estimatedEfficiencyPct - 84) / estimatedEfficiencyPct) * 100).toFixed(1)));
 
     const w = this.weather.getData();
@@ -1304,6 +1664,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         heatUpRateCPerHour: heatUpRate,
         coolDownRateCPerHour: coolDownRate,
         heatupRefDeltaT,
+        cooldownAvgDeltaT: stats.cooldownAvgDeltaT ?? null,
         estimatedEfficiencyPct,
         heatupSamples: stats.heatupSamples,
         cooldownSamples: stats.cooldownSamples,
@@ -1339,13 +1700,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       wallConstruction: rcParams.wallConstruction,
       wallLabel: rcParams.wallLabel,
       adaptiveModel: {
+        physicsModelVersion: Number(learnedCfg.physicsModelVersion || 2),
         confidence: adaptiveConfidence,
         accuracyPct: learnedCfg.accuracyPct ?? null,
+        outOfSampleAccuracyPct: learnedCfg.outOfSampleAccuracyPct ?? learnedCfg.accuracyPct ?? null,
         maeKwhPerSlot: learnedCfg.maeKwhPerSlot ?? null,
+        maeKwhPerHour: learnedCfg.maeKwhPerHour ?? null,
         biasPct: learnedCfg.biasPct ?? null,
         evaluatedSlots: Number(learnedCfg.evaluatedSlots || 0),
         calibrationCount: Number(learnedCfg.calibrationCount || 0),
         lastCalibratedAt: learnedCfg.lastCalibratedAt ?? null,
+        calibrationWatermarkTs: learnedCfg.calibrationWatermarkTs ?? null,
         residualGain: boilerSpecs.residualGain,
         rampMultiplier: boilerSpecs.rampMultiplier,
         rampLearned: learnedCfg.rampMultiplier != null,
@@ -1355,6 +1720,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         nonHeatingWeekdayKwhPerDay: boilerSpecs.nonHeatingWeekdayKwhPerDay,
         nonHeatingWeekendKwhPerDay: boilerSpecs.nonHeatingWeekendKwhPerDay,
         nonHeatingLearned: learnedCfg.nonHeatingKwhPerDay != null,
+        standbyTrickleKwhPerDay: learnedCfg.standbyTrickleKwhPerDay ?? null,
         windSensitivity: Number(effectiveWindSens.toFixed(3)),
         windLearned: learnedCfg.windSensitivity != null,
         calibratedHtcWPerK: boilerSpecs.calibratedHtcWPerK,
@@ -1372,46 +1738,47 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
   }
 
-  // --- Schedule & Decision Engine (Per Room) ---
+  // --- Schedule & Decision Engine (DST-exact, cross-midnight aware, Per Room) ---
 
-  getScheduleEvaluation(dateObj = new Date()) {
-    const tz = this.config.location?.timezone || "Europe/London";
-    const nowLocal = getLocalNow(tz, dateObj);
+  _resolveScheduleNameForDate(dateStr, weekday, modeCfg) {
+    const isWeekend = weekday === "Sat" || weekday === "Sun";
+    const wfhMatches = Boolean(modeCfg?.wfhToday && (!modeCfg?.wfhDate || modeCfg.wfhDate === dateStr));
+    if (wfhMatches) return "wfh";
+    if (modeCfg?.tomorrowSchedule && modeCfg?.tomorrowDate === dateStr) return modeCfg.tomorrowSchedule;
+    return isWeekend ? "weekend" : "weekday";
+  }
 
-    // Automatically reset WFH flag when calendar date rolls past midnight
-    if (this.config.mode?.wfhToday && this.config.mode?.wfhDate && this.config.mode.wfhDate !== nowLocal.dateStr) {
-      this.config = this.db.saveConfig(
-        deepMerge(this.config, { mode: { wfhToday: false, wfhDate: null } })
-      );
-      this.db.logEvent("schedule", "WFH schedule auto-reset at midnight", "");
-    }
-
-    // Automatically clear expired Tomorrow Override after its target date passes
-    if (this.config.mode?.tomorrowDate && nowLocal.dateStr > this.config.mode.tomorrowDate) {
-      this.config = this.db.saveConfig(
-        deepMerge(this.config, { mode: { tomorrowSchedule: null, tomorrowDate: null } })
-      );
-      this.db.logEvent("schedule", "Tomorrow schedule override cleared after date passed", "");
-    }
-
-    const tomorrowActive = Boolean(
-      this.config.mode?.tomorrowSchedule &&
-      this.config.mode?.tomorrowDate === nowLocal.dateStr
-    );
-
-    const schedName = this.config.mode?.wfhToday
-      ? "wfh"
-      : tomorrowActive
-        ? this.config.mode.tomorrowSchedule
-        : nowLocal.isWeekend
-          ? "weekend"
-          : "weekday";
-
+  _getSortedScheduleBlocks(schedName) {
     const rawBlocks = this.config.schedules?.[schedName] || this.config.schedules.weekday || [];
-    const blocks = [...rawBlocks]
+    return [...rawBlocks]
       .filter((b) => b && typeof b.start === "string" && Number.isFinite(Number(b.targetC)))
       .map((b) => ({ ...b, targetC: Number(b.targetC), mins: parseHHMM(b.start) }))
       .sort((a, b) => a.mins - b.mins);
+  }
+
+  getScheduleEvaluation(dateObj = new Date(), { dryRun = false } = {}) {
+    const tz = this.config.location?.timezone || "Europe/London";
+    const nowLocal = getLocalNow(tz, dateObj);
+
+    if (!dryRun) {
+      if (this.config.mode?.wfhToday && this.config.mode?.wfhDate && this.config.mode.wfhDate !== nowLocal.dateStr) {
+        this.config = this.db.saveConfig(
+          deepMerge(this.config, { mode: { wfhToday: false, wfhDate: null } })
+        );
+        this.configRevision++;
+        this.db.logEvent("schedule", "WFH schedule auto-reset at midnight", "");
+      }
+      if (this.config.mode?.tomorrowDate && nowLocal.dateStr > this.config.mode.tomorrowDate) {
+        this.config = this.db.saveConfig(
+          deepMerge(this.config, { mode: { tomorrowSchedule: null, tomorrowDate: null } })
+        );
+        this.configRevision++;
+        this.db.logEvent("schedule", "Tomorrow schedule override cleared after date passed", "");
+      }
+    }
+
+    const schedName = this._resolveScheduleNameForDate(nowLocal.dateStr, nowLocal.weekday, this.config.mode);
+    const blocks = this._getSortedScheduleBlocks(schedName);
 
     if (blocks.length === 0) {
       const fallback = { start: "00:00", targetC: this.config.temperatures.dayC, label: "Day", mins: 0 };
@@ -1425,17 +1792,47 @@ export class HeatingAutomationEngine extends EventEmitter {
       };
     }
 
-    // Wrap around to the final block of the previous evening if before the first block of today
-    let activeIdx = blocks.length - 1;
-    for (let i = 0; i < blocks.length; i++) {
-      if (blocks[i].mins <= nowLocal.minutesOfDay) activeIdx = i;
+    let currentBlock;
+    let nextBlock;
+    let nextDateStr = nowLocal.dateStr;
+
+    if (nowLocal.minutesOfDay < blocks[0].mins) {
+      // Before today's first block: inherit the final block of YESTERDAY's schedule
+      const yestDateStr = addCalendarDays(nowLocal.dateStr, -1);
+      const yestWeekday = getWeekdayForCalendarDate(yestDateStr);
+      const yestSchedName = this._resolveScheduleNameForDate(yestDateStr, yestWeekday, this.config.mode);
+      const yestBlocks = this._getSortedScheduleBlocks(yestSchedName);
+      currentBlock = yestBlocks.length > 0 ? yestBlocks[yestBlocks.length - 1] : blocks[blocks.length - 1];
+      nextBlock = blocks[0];
+      nextDateStr = nowLocal.dateStr;
+    } else {
+      let activeIdx = 0;
+      for (let i = 0; i < blocks.length; i++) {
+        if (blocks[i].mins <= nowLocal.minutesOfDay) activeIdx = i;
+      }
+      currentBlock = blocks[activeIdx];
+      if (activeIdx + 1 < blocks.length) {
+        nextBlock = blocks[activeIdx + 1];
+        nextDateStr = nowLocal.dateStr;
+      } else {
+        // Cross-midnight transition: look up TOMORROW's actual schedule (e.g. Fri night -> Sat weekend, or Tomorrow Override!)
+        nextDateStr = addCalendarDays(nowLocal.dateStr, 1);
+        const tomWeekday = getWeekdayForCalendarDate(nextDateStr);
+        const tomSchedName = this._resolveScheduleNameForDate(nextDateStr, tomWeekday, this.config.mode);
+        const tomBlocks = this._getSortedScheduleBlocks(tomSchedName);
+        nextBlock = tomBlocks.length > 0 ? tomBlocks[0] : blocks[0];
+      }
     }
 
-    const currentBlock = blocks[activeIdx];
-    const nextIdx = (activeIdx + 1) % blocks.length;
-    const nextBlock = blocks[nextIdx];
-    let minutesUntilNext = nextBlock.mins - nowLocal.minutesOfDay;
-    if (minutesUntilNext <= 0) minutesUntilNext += 24 * 60;
+    // DST-exact wall-clock duration until nextBlock in UTC epoch milliseconds
+    const nextEpochMs = resolveLocalDateTimeToEpochMs(nextDateStr, nextBlock.start, tz);
+    let minutesUntilNext;
+    if (Number.isFinite(nextEpochMs) && nextEpochMs > dateObj.getTime()) {
+      minutesUntilNext = Math.max(1, Math.round((nextEpochMs - dateObj.getTime()) / 60000));
+    } else {
+      minutesUntilNext = nextBlock.mins - nowLocal.minutesOfDay;
+      if (minutesUntilNext <= 0) minutesUntilNext += 24 * 60;
+    }
 
     return {
       scheduleName: schedName,
@@ -1443,6 +1840,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       weekday: nowLocal.weekday,
       currentBlock,
       nextBlock,
+      nextDateStr,
       minutesUntilNext,
     };
   }
@@ -1458,11 +1856,11 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     steps.push({
       step: "Frost Guard",
-      active: rc === "frost_guard",
-      impact: rc === "frost_guard" ? `Floor ${frostC.toFixed(1)}°C` : "Standby",
+      active: rc === "frost_guard" || Boolean(d.frostGuardFloorActive),
+      impact: rc === "frost_guard" ? `Floor ${roundHalf(frostC + 0.5).toFixed(1)}°C` : d.frostGuardFloorActive ? "Active (above floor)" : "Standby",
       detail: rc === "frost_guard"
         ? `Indoor temperature dropped to or below ${frostC.toFixed(1)}°C safety floor.`
-        : `Safety floor armed at ${frostC.toFixed(1)}°C (overrides Off mode).`,
+        : `Safety floor armed at ${frostC.toFixed(1)}°C (overrides Off mode; never caps higher targets).`,
     });
 
     steps.push({
@@ -1486,7 +1884,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     steps.push({
       step: "Boost / Manual Hold",
       active: rc === "boost" || rc === "manual_hold",
-      impact: rc === "boost" ? `${decision.desiredTargetC.toFixed(1)}°C` : rc === "manual_hold" ? `${decision.desiredTargetC.toFixed(1)}°C` : "None",
+      impact: rc === "boost" || rc === "manual_hold" ? `${decision.desiredTargetC.toFixed(1)}°C` : "None",
       detail: d.boost
         ? `Quick boost active: ${d.boost.label || `${d.boost.targetC}°C`}.`
         : d.manualHold
@@ -1497,19 +1895,21 @@ export class HeatingAutomationEngine extends EventEmitter {
     steps.push({
       step: "Presence / Pre-Arrival",
       active: rc === "away" || Boolean(d.preArrivalActive),
-      impact: rc === "away" ? "Away setback" : d.preArrivalActive ? "Pre-warming" : (pState?.isHome ? "Home" : "Ignored"),
+      impact: rc === "away" ? "Away setback" : d.preArrivalActive ? "Pre-warming" : pState?.sleepLocked ? "Sleep Lock" : (pState?.isHome ? "Home" : "Ignored"),
       detail: d.preArrivalActive
         ? "Pre-arrival warm-up overriding Auto-Away."
-        : rc === "away"
-          ? "No tracked phones on Wi-Fi beyond grace window."
-          : pState?.isHome ? "Household detected at home." : "Presence automation disabled or overridden.",
+        : pState?.sleepLocked
+          ? "Overnight Sleep Lock protecting Home status during Wi-Fi deep sleep."
+          : rc === "away"
+            ? "No tracked phones on Wi-Fi beyond grace window."
+            : pState?.isHome ? "Household detected at home." : "Presence automation disabled or overridden.",
     });
 
     if (sched?.currentBlock) {
       const offTag = room.offsetC !== 0 ? ` (${room.offsetC > 0 ? "+" : ""}${room.offsetC}°C room offset)` : "";
       steps.push({
         step: "Base Schedule",
-        active: rc === "schedule" || rc === "preheat" || rc === "optimal_stop" || rc === "solar_trim" || rc === "coast_in" || rc === "grid_preheat" || rc === "grid_coast",
+        active: ["schedule", "preheat", "optimal_stop", "solar_trim", "coast_in", "grid_preheat", "grid_coast", "multiroom_demand"].includes(rc),
         impact: `${sched.currentBlock.targetC.toFixed(1)}°C`,
         detail: `${sched.scheduleName.toUpperCase()} · ${sched.currentBlock.label} (${sched.currentBlock.start})${offTag}.`,
       });
@@ -1529,10 +1929,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     steps.push({
-      step: "West Solar Trim",
+      step: "Facade Solar Trim",
       active: Boolean(d.solarTrimmed),
       impact: d.solarTrimmed ? "Trimmed" : "None",
-      detail: d.solarTrimmed ? "Afternoon direct solar gain trimmed target to prevent overheating." : "No solar trim applied.",
+      detail: d.solarTrimmed ? "Direct facade solar gain trimmed target to prevent overheating." : "No solar trim applied.",
     });
 
     steps.push({
@@ -1558,14 +1958,23 @@ export class HeatingAutomationEngine extends EventEmitter {
         : "Using primary thermostat sensor directly.",
     });
 
+    if (d.dwellGuardActive) {
+      steps.push({
+        step: "Actuator Dwell Guard",
+        active: true,
+        impact: "Short-cycle held",
+        detail: "Holding previous boiler state until minimum on/off dwell time elapses.",
+      });
+    }
+
     return steps;
   }
 
-  computeDecision(nodeId = null, nowOverride = null) {
+  computeDecision(nodeId = null, nowOverride = null, { dryRun = false } = {}) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const room = this.getRoomConfig(id);
     const pState = this.presence.getState();
-    const dec = this._computeDecisionCore(id, nowOverride, room, pState);
+    const dec = this._computeDecisionCore(id, nowOverride, room, pState, { dryRun });
     dec.details = {
       ...(dec.details || {}),
       explainSteps: this.buildExplainSteps(dec, room, pState),
@@ -1573,70 +1982,102 @@ export class HeatingAutomationEngine extends EventEmitter {
     return dec;
   }
 
-  _computeDecisionCore(id, nowOverride, room, pState) {
+  _computeDecisionCore(id, nowOverride, room, pState, { dryRun = false } = {}) {
     const now = nowOverride ?? Date.now();
     const dateObj = new Date(now);
     const mState = this.getRoomState(id);
     const ov = this.getRoomOverrides(id);
     const wData = this.weather.getData();
     const thermal = this.getEffectiveThermalRates();
-    const sched = this.getScheduleEvaluation(dateObj);
-    const followMe = this.getFollowMeCompensation(id, dateObj);
+    const sched = this.getScheduleEvaluation(dateObj, { dryRun });
+    const followMe = this.getFollowMeCompensation(id, dateObj, { dryRun });
 
-    let runtimeChanged = false;
-    if (this.preArrival && now >= this.preArrival.expiresAt) {
-      this.preArrival = null;
-      runtimeChanged = true;
-      this.db.logEvent("presence", "Pre-arrival window expired", "No phone joined Wi-Fi: returning to Away control");
+    if (!dryRun) {
+      let runtimeChanged = false;
+      if (this.preArrival && now >= this.preArrival.expiresAt) {
+        this.preArrival = null;
+        runtimeChanged = true;
+        this.db.logEvent("presence", "Pre-arrival window expired", "No phone joined Wi-Fi: returning to Away control");
+      }
+      if (ov.openWindow && now >= ov.openWindow.expiresAt) {
+        ov.openWindow = null;
+        this.openWindowClearedAt.set(id, now);
+        runtimeChanged = true;
+        this.db.logEvent("window", `${room.name}: Open window pause ended`, "Resuming normal heating control");
+      }
+      if (ov.boost && now >= ov.boost.expiresAt) {
+        ov.boost = null;
+        runtimeChanged = true;
+        this.db.logEvent("boost", `${room.name}: Boost timer finished`, "Returning to automatic control");
+      }
+      if (ov.manualHold && now >= ov.manualHold.expiresAt) {
+        ov.manualHold = null;
+        runtimeChanged = true;
+        this.db.logEvent("auto", `${room.name}: Manual hold expired`, "Returning to automatic control");
+      }
+      if (runtimeChanged) this.persistRuntime();
     }
-    if (ov.openWindow && now >= ov.openWindow.expiresAt) {
-      ov.openWindow = null;
-      this.openWindowClearedAt.set(id, now);
-      runtimeChanged = true;
-      this.db.logEvent("window", `${room.name}: Open window pause ended`, "Resuming normal heating control");
-    }
-    if (ov.boost && now >= ov.boost.expiresAt) {
-      ov.boost = null;
-      runtimeChanged = true;
-      this.db.logEvent("boost", `${room.name}: Boost timer finished`, "Returning to automatic control");
-    }
-    if (ov.manualHold && now >= ov.manualHold.expiresAt) {
-      ov.manualHold = null;
-      runtimeChanged = true;
-      this.db.logEvent("auto", `${room.name}: Manual hold expired`, "Returning to automatic control");
-    }
-    if (runtimeChanged) this.persistRuntime();
 
-    // 0. Safety Frost Guard (always active, even in System Off / Open Window / Away / Holiday)
+    // Evaluate Frost Guard latch state first (enforced as a MINIMUM FLOOR on the final decision — never caps higher targets!)
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
-    if (mState.temperatureC != null) {
+    const frostTargetC = roundHalf(frostC + 0.5);
+    if (!dryRun && mState.temperatureC != null) {
       if (mState.temperatureC <= frostC) {
         if (!this.frostGuardActive.get(id)) {
           this.frostGuardActive.set(id, true);
-          this.db.logEvent("alert", `${room.name}: Frost guard activated`, `Indoor temp ${mState.temperatureC.toFixed(1)}°C <= ${frostC.toFixed(1)}°C floor`);
+          const msg = `${room.name} dropped to ${mState.temperatureC.toFixed(1)}°C (≤ ${frostC.toFixed(1)}°C floor). Heating enforced to ${frostTargetC.toFixed(1)}°C.`;
+          this.db.logEvent("alert", `${room.name}: Frost guard activated`, msg);
+          this.notifications?.notify({
+            eventType: "frostGuard",
+            title: `Frost Protection Active (${room.name})`,
+            message: msg,
+            severity: "critical",
+            dedupeKey: `frost_guard:${id}`,
+            cooldownMinutes: 120,
+          });
         }
       } else if (this.frostGuardActive.get(id) && mState.temperatureC >= frostC + 0.5) {
         this.frostGuardActive.delete(id);
         this.db.logEvent("alert", `${room.name}: Frost guard cleared`, `Indoor temp recovered to ${mState.temperatureC.toFixed(1)}°C`);
       }
     }
-    if (this.frostGuardActive.get(id)) {
+    const isFrostActive = Boolean(
+      this.frostGuardActive.get(id) ||
+      (dryRun && mState.temperatureC != null && mState.temperatureC <= frostC)
+    );
+
+    const finalizeWithFrostFloor = (dec) => {
+      if (!isFrostActive) return dec;
+      if (dec.desiredMode !== "heat" || Number(dec.desiredTargetC) < frostTargetC) {
+        return {
+          nodeId: id,
+          desiredMode: "heat",
+          desiredTargetC: frostTargetC,
+          reasonCode: "frost_guard",
+          reasonText: `Frost protection active (${frostC.toFixed(1)}°C floor → ${frostTargetC.toFixed(1)}°C)`,
+          details: { ...(dec.details || {}), sched, thermal, followMe, frostMinC: frostC, frostTargetC, overriddenReason: dec.reasonCode },
+          evaluatedAt: now,
+        };
+      }
+      // Normal decision is already heating above the frost floor (e.g. 21°C Schedule or Boost) — NEVER cap it down!
       return {
-        nodeId: id,
-        desiredMode: "heat",
-        desiredTargetC: frostC,
-        reasonCode: "frost_guard",
-        reasonText: `Frost protection active (${frostC.toFixed(1)}°C floor)`,
-        details: { sched, thermal, followMe, frostMinC: frostC },
-        evaluatedAt: now,
+        ...dec,
+        details: { ...(dec.details || {}), frostMinC: frostC, frostGuardFloorActive: true },
       };
-    }
+    };
+
+    const clearAutoLatches = () => {
+      if (dryRun) return;
+      this.preheatLatch.delete(id);
+      this.optimalStopLatch.delete(id);
+      this.solarTrimLatch.delete(id);
+      this.coastInLatch.delete(id);
+    };
 
     // 1. System Off
     if (this.config.mode?.activeMode === "off") {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
-      return {
+      clearAutoLatches();
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "off",
         desiredTargetC: frostC,
@@ -1644,68 +2085,70 @@ export class HeatingAutomationEngine extends EventEmitter {
         reasonText: "Heating turned Off",
         details: { sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
     // 2. Open Window Pause
-    if (ov.openWindow) {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
-      const remMin = Math.max(1, Math.ceil((ov.openWindow.expiresAt - now) / 60000));
-      return {
+    const activeOpenWindow = ov.openWindow && now < ov.openWindow.expiresAt ? ov.openWindow : null;
+    if (activeOpenWindow) {
+      clearAutoLatches();
+      const remMin = Math.max(1, Math.ceil((activeOpenWindow.expiresAt - now) / 60000));
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "off",
         desiredTargetC: mState.targetC ?? this.config.temperatures.awayC,
         reasonCode: "open_window",
-        reasonText: `Open window pause (-${ov.openWindow.dropC}°C drop) · ${remMin}m left`,
-        details: { openWindow: ov.openWindow, sched, thermal, followMe },
+        reasonText: `Open window pause (-${activeOpenWindow.dropC}°C drop) · ${remMin}m left`,
+        details: { openWindow: activeOpenWindow, sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
     // 3. Boost
-    if (ov.boost) {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
-      const remMin = Math.max(1, Math.ceil((ov.boost.expiresAt - now) / 60000));
-      return {
+    const activeBoost = ov.boost && now < ov.boost.expiresAt ? ov.boost : null;
+    if (activeBoost) {
+      clearAutoLatches();
+      const remMin = Math.max(1, Math.ceil((activeBoost.expiresAt - now) / 60000));
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "heat",
-        desiredTargetC: ov.boost.targetC,
+        desiredTargetC: activeBoost.targetC,
         reasonCode: "boost",
-        reasonText: `Boost active (${ov.boost.targetC.toFixed(1)}°C) · ${remMin}m left`,
-        details: { boost: ov.boost, sched, thermal, followMe },
+        reasonText: `Boost active (${activeBoost.targetC.toFixed(1)}°C) · ${remMin}m left`,
+        details: { boost: activeBoost, sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
     // 4. Manual Hold
-    if (ov.manualHold) {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
-      const remMin = Math.max(1, Math.ceil((ov.manualHold.expiresAt - now) / 60000));
-      return {
+    const activeHold = ov.manualHold && now < ov.manualHold.expiresAt ? ov.manualHold : null;
+    if (activeHold) {
+      clearAutoLatches();
+      const remMin = Math.max(1, Math.ceil((activeHold.expiresAt - now) / 60000));
+      return finalizeWithFrostFloor({
         nodeId: id,
-        desiredMode: ov.manualHold.mode || "heat",
-        desiredTargetC: ov.manualHold.targetC ?? this.config.temperatures.dayC,
+        desiredMode: activeHold.mode || "heat",
+        desiredTargetC: activeHold.targetC ?? this.config.temperatures.dayC,
         reasonCode: "manual_hold",
-        reasonText: `Manual hold (${ov.manualHold.source}) · ${remMin}m left`,
-        details: { manualHold: ov.manualHold, sched, thermal, followMe },
+        reasonText: `Manual hold (${activeHold.source}) · ${remMin}m left`,
+        details: { manualHold: activeHold, sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
     const exposure = wData?.exposure;
     const outdoorC = wData?.current?.tempC ?? 10;
     const indoorC = followMe.controlTempC ?? mState.temperatureC ?? this.config.temperatures.dayC;
+    const tz = this.config.location?.timezone || "Europe/London";
+    const localNow = getLocalNow(tz, dateObj);
 
-    // 4b. Opt-in Summer TRV Valve Anti-Seize Exercise (3-minute stroke after N idle days)
+    // 4b. Opt-in Summer TRV Valve Anti-Seize Exercise (gated to daytime 10:00-16:00, !holiday, outdoor < 24°C, online, !dryRun)
     const activeValveEx = this.valveExercise.get(id);
     if (activeValveEx && now >= activeValveEx.expiresAt) {
-      this.valveExercise.delete(id);
+      if (!dryRun) this.valveExercise.delete(id);
     } else if (activeValveEx && now < activeValveEx.expiresAt) {
       const remMin = Math.max(1, Math.ceil((activeValveEx.expiresAt - now) / 60000));
-      return {
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "heat",
         desiredTargetC: activeValveEx.targetC,
@@ -1713,30 +2156,42 @@ export class HeatingAutomationEngine extends EventEmitter {
         reasonText: `TRV anti-seize valve exercise (${remMin}m left)`,
         details: { sched, thermal, followMe, valveExercise: activeValveEx },
         evaluatedAt: now,
-      };
-    } else if (this.config.maintenance?.enabled !== false && this.config.maintenance?.valveExerciseEnabled) {
+      });
+    } else if (
+      !dryRun &&
+      mState.available !== false &&
+      this.config.mode?.activeMode !== "holiday" &&
+      localNow.hour >= 10 && localNow.hour < 16 &&
+      outdoorC < 24 &&
+      this.config.maintenance?.enabled !== false &&
+      this.config.maintenance?.valveExerciseEnabled
+    ) {
       const maint = this.getMaintenanceStatus(now);
       if (maint.valveExerciseDue) {
-        const exTargetC = Math.min(28, Math.max(24, roundHalf(indoorC + 3)));
-        const ex = { startedAt: now, expiresAt: now + 3 * 60 * 1000, targetC: exTargetC };
+        // Compute room-specific exercise target per room
         for (const rId of this.getRoomIds()) {
-          this.valveExercise.set(rId, ex);
+          const rSt = this.getRoomState(rId);
+          const rIn = rSt.temperatureC ?? indoorC;
+          const rTarget = Math.min(28, Math.max(24, roundHalf(rIn + 3)));
+          this.valveExercise.set(rId, { startedAt: now, expiresAt: now + 3 * 60 * 1000, targetC: rTarget });
         }
         this.config = this.db.saveConfig(deepMerge(this.config, { maintenance: { lastValveExerciseAt: now } }));
+        this.configRevision++;
         this.db.logEvent(
           "maintenance",
           "Summer TRV anti-seize valve exercise started",
           `Exercising radiator valves for 3 min after ${maint.daysSinceLastHeating}d idle`
         );
-        return {
+        const myEx = this.valveExercise.get(id);
+        return finalizeWithFrostFloor({
           nodeId: id,
           desiredMode: "heat",
-          desiredTargetC: exTargetC,
+          desiredTargetC: myEx.targetC,
           reasonCode: "valve_exercise",
           reasonText: "TRV anti-seize valve exercise (3m left)",
-          details: { sched, thermal, followMe, valveExercise: ex },
+          details: { sched, thermal, followMe, valveExercise: myEx },
           evaluatedAt: now,
-        };
+        });
       }
     }
 
@@ -1746,48 +2201,50 @@ export class HeatingAutomationEngine extends EventEmitter {
       const retMs = retRaw ? Date.parse(String(retRaw)) : NaN;
       if (Number.isFinite(retMs)) {
         if (now >= retMs) {
-          this.config = this.db.saveConfig(
-            deepMerge(this.config, { mode: { activeMode: "auto", holidayReturnAt: null } })
-          );
-          this.db.logEvent("mode", "Holiday ended: resumed Auto schedule", "Welcome home");
+          if (!dryRun) {
+            this.config = this.db.saveConfig(
+              deepMerge(this.config, { mode: { activeMode: "auto", holidayReturnAt: null } })
+            );
+            this.configRevision++;
+            this.db.logEvent("mode", "Holiday ended: resumed Auto schedule", "Welcome home");
+          }
         } else {
           const minsUntilReturn = Math.ceil((retMs - now) / 60000);
-          const returnTargetC = Math.max(8, Math.min(26, roundHalf(this.config.temperatures.dayC + room.offsetC)));
+          const returnTargetC = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.dayC + room.offsetC)));
           const neededRiseC = Math.max(0, returnTargetC - indoorC);
-          const holWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
+          const holWeather = computeForecastWindowWeather(wData, this.getEffectiveFlatProfile(), {
             minutesUntilTarget: minsUntilReturn,
             windowMinutes: 180,
+            nowMs: now,
           });
           const deltaT = Math.max(4, returnTargetC - holWeather.tempC);
           const refDeltaT = Math.max(6, thermal.heatupRefDeltaT ?? 13);
           const refWindMult = Math.max(1.0, thermal.heatupRefWindMult ?? 1.0);
           const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / refDeltaT));
           const windMult = holWeather.windHeatLossMultiplier;
-          const relWindPenalty = Math.max(0.85, Math.min(1.35, Math.sqrt(windMult / refWindMult)));
+          const relWindPenalty = Math.max(0.85, Math.min(1.35, windMult / refWindMult));
           const effRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * relWindPenalty));
           const requiredLeadMin = Math.min(240, Math.ceil((neededRiseC / effRate) * 60 + 10));
 
           if (neededRiseC > 0.2 && minsUntilReturn <= requiredLeadMin) {
-            let holTargetC = returnTargetC;
+            const fmApplied = this._applyFollowMeBounded(returnTargetC, followMe, mState, frostC);
             let holReasonText = `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${holWeather.tempC.toFixed(1)}°C)`;
-            if (followMe.active && followMe.compensationC !== 0) {
-              holTargetC = Math.max(frostC, Math.min(26, roundHalf(holTargetC + followMe.compensationC)));
+            if (fmApplied.appliedC !== 0) {
               const names = followMe.activeSensors.map((s) => s.name).join(" + ");
               holReasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
             }
-            return {
+            return finalizeWithFrostFloor({
               nodeId: id,
               desiredMode: "heat",
-              desiredTargetC: holTargetC,
+              desiredTargetC: fmApplied.targetC,
               reasonCode: "holiday_preheat",
               reasonText: holReasonText,
               details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, forecastWeather: holWeather, followMe },
               evaluatedAt: now,
-            };
+            });
           }
-          this.preheatLatch.delete(id);
-          this.coastInLatch.delete(id);
-          return {
+          clearAutoLatches();
+          return finalizeWithFrostFloor({
             nodeId: id,
             desiredMode: "heat",
             desiredTargetC: Math.max(frostC, this.config.temperatures.holidayC),
@@ -1795,12 +2252,11 @@ export class HeatingAutomationEngine extends EventEmitter {
             reasonText: `Holiday frost-guard (${Math.max(frostC, this.config.temperatures.holidayC)}°C) · return pre-heat scheduled`,
             details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, followMe },
             evaluatedAt: now,
-          };
+          });
         }
       } else {
-        this.preheatLatch.delete(id);
-        this.coastInLatch.delete(id);
-        return {
+        clearAutoLatches();
+        return finalizeWithFrostFloor({
           nodeId: id,
           desiredMode: "heat",
           desiredTargetC: Math.max(frostC, this.config.temperatures.holidayC),
@@ -1808,17 +2264,16 @@ export class HeatingAutomationEngine extends EventEmitter {
           reasonText: `Holiday frost-guard mode (${Math.max(frostC, this.config.temperatures.holidayC)}°C)`,
           details: { sched, thermal, followMe },
           evaluatedAt: now,
-        };
+        });
       }
     }
 
     // 6. Presence Away (overridden gracefully by Pre-Arrival GPS warm-up)
     const preArrivalActive = Boolean(this.preArrival && now < this.preArrival.expiresAt);
     if (this.config.presence?.enabled && !pState.isHome && !preArrivalActive) {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
+      clearAutoLatches();
       const awayT = Math.max(frostC, this.config.temperatures.awayC);
-      return {
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "heat",
         desiredTargetC: awayT,
@@ -1826,32 +2281,31 @@ export class HeatingAutomationEngine extends EventEmitter {
         reasonText: `Auto-Away (no phones on Wi-Fi) · ${awayT}°C`,
         details: { sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
-    // 7. Eco Mode (with room offset and Follow-Me compensation)
+    // 7. Eco Mode (with room offset and bounded Follow-Me compensation)
     if (this.config.mode?.activeMode === "eco") {
-      this.preheatLatch.delete(id);
-      this.coastInLatch.delete(id);
-      let ecoT = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
-      let ecoText = `Eco mode active (${ecoT.toFixed(1)}°C)`;
-      if (followMe.active && followMe.compensationC !== 0) {
-        ecoT = Math.max(frostC, Math.min(26, roundHalf(ecoT + followMe.compensationC)));
+      clearAutoLatches();
+      const ecoBase = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
+      const fmApplied = this._applyFollowMeBounded(ecoBase, followMe, mState, frostC);
+      let ecoText = `Eco mode active (${ecoBase.toFixed(1)}°C)`;
+      if (fmApplied.appliedC !== 0) {
         const names = followMe.activeSensors.map((s) => s.name).join(" + ");
         ecoText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
       }
-      return {
+      return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "heat",
-        desiredTargetC: ecoT,
+        desiredTargetC: fmApplied.targetC,
         reasonCode: "eco",
         reasonText: ecoText,
         details: { sched, thermal, followMe },
         evaluatedAt: now,
-      };
+      });
     }
 
-    // 8. Auto Schedule + Pre-Arrival + Adaptive Pre-Heating + Solar Trim + Grid Shift + Coast-In + Follow-Me
+    // 8. Auto Schedule + Pre-Arrival + Adaptive Pre-Heating + Optimal Stop + Solar Trim + Grid Shift + Coast-In + Follow-Me
     let targetC = Math.max(frostC, Math.min(26, roundHalf(sched.currentBlock.targetC + room.offsetC)));
     const nextBlockTargetC = Math.max(frostC, Math.min(26, roundHalf(sched.nextBlock.targetC + room.offsetC)));
     let reasonCode = preArrivalActive ? "pre_arrival" : "schedule";
@@ -1862,10 +2316,14 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const weatherCompOn = this.config.flatProfile?.weatherCompEnabled !== false;
 
-    // Clear pre-heat latch once we reach the target schedule block
+    // Clear pre-heat & optimal-stop latches ONLY when we actually reach the target schedule block
     const existingPreLatch = this.preheatLatch.get(id);
-    if (existingPreLatch && sched.currentBlock.start === existingPreLatch.nextStart) {
+    if (!dryRun && existingPreLatch && sched.currentBlock.start === existingPreLatch.nextStart) {
       this.preheatLatch.delete(id);
+    }
+    const existingOptLatch = this.optimalStopLatch.get(id);
+    if (!dryRun && existingOptLatch && sched.currentBlock.start === existingOptLatch.nextStart) {
+      this.optimalStopLatch.delete(id);
     }
 
     let preheatInfo = null;
@@ -1874,23 +2332,25 @@ export class HeatingAutomationEngine extends EventEmitter {
       const fcWeather = computeForecastWindowWeather(wData, this.getEffectiveFlatProfile(), {
         minutesUntilTarget: sched.minutesUntilNext,
         windowMinutes: maxLead,
+        nowMs: now,
       });
       const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
       const refDeltaT = Math.max(6, thermal.heatupRefDeltaT ?? 13);
       const refWindMult = Math.max(1.0, thermal.heatupRefWindMult ?? 1.0);
       const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / refDeltaT));
       const windMult = fcWeather.windHeatLossMultiplier;
-      const relWindPenalty = Math.max(0.85, Math.min(1.35, Math.sqrt(windMult / refWindMult)));
+      const relWindPenalty = Math.max(0.85, Math.min(1.35, windMult / refWindMult));
       const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * relWindPenalty));
       const neededRiseC = Math.max(0, nextBlockTargetC - indoorC);
       const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
 
+      // Hold Pre-Heat latch cleanly until currentBlock.start === nextStart (no early drop-back to night setback!)
+      const activePreLatch = this.preheatLatch.get(id);
       const latchedMatch = Boolean(
-        existingPreLatch &&
-        existingPreLatch.nextStart === sched.nextBlock.start &&
-        Math.abs(existingPreLatch.nextTargetC - nextBlockTargetC) < 0.05 &&
-        sched.minutesUntilNext <= maxLead &&
-        indoorC < nextBlockTargetC + 0.2
+        activePreLatch &&
+        activePreLatch.nextStart === sched.nextBlock.start &&
+        Math.abs(activePreLatch.nextTargetC - nextBlockTargetC) < 0.05 &&
+        sched.minutesUntilNext <= maxLead
       );
 
       if (neededRiseC > 0.2 || latchedMatch) {
@@ -1909,22 +2369,24 @@ export class HeatingAutomationEngine extends EventEmitter {
         };
 
         if (latchedMatch || sched.minutesUntilNext <= requiredLeadMin) {
-          this.preheatLatch.set(id, {
-            nextStart: sched.nextBlock.start,
-            nextTargetC: nextBlockTargetC,
-            latchedAt: existingPreLatch?.latchedAt || now,
-          });
+          if (!dryRun) {
+            this.preheatLatch.set(id, {
+              nextStart: sched.nextBlock.start,
+              nextTargetC: nextBlockTargetC,
+              latchedAt: activePreLatch?.latchedAt || now,
+            });
+          }
           targetC = nextBlockTargetC;
           reasonCode = "preheat";
           const wTag = fcWeather.source === "forecast" ? "forecast" : "out";
           reasonText = `Adaptive pre-heating to ${targetC.toFixed(1)}°C for ${sched.nextBlock.start} (${wTag} ${fcWeather.tempC.toFixed(1)}°C, wind ×${windMult})`;
         }
       }
-    } else if (existingPreLatch && existingPreLatch.nextStart !== sched.nextBlock.start) {
+    } else if (!dryRun && existingPreLatch && existingPreLatch.nextStart !== sched.nextBlock.start) {
       this.preheatLatch.delete(id);
     }
 
-    // Optimal Stop: coast gently into a downward setback (e.g. Night) before the scheduled transition
+    // Optimal Stop with hysteresis latch & linear wind multiplier
     if (
       this.config.flatProfile?.optimalStopEnabled !== false &&
       reasonCode === "schedule" &&
@@ -1935,42 +2397,71 @@ export class HeatingAutomationEngine extends EventEmitter {
       const baseCoolRate = thermal.initialCoolRateCPerHr ?? thermal.coolDownRateCPerHour;
       const effCoolRate = Math.max(
         0.15,
-        baseCoolRate * Math.max(0.5, Math.min(2.0, deltaT / 13)) * Math.sqrt(windMult)
+        baseCoolRate * Math.max(0.5, Math.min(2.0, deltaT / 13)) * windMult
       );
       const maxOptMin = Math.max(5, Math.min(90, Number(this.config.flatProfile?.maxOptimalStopMinutes ?? 30)));
       const leadMin = Math.min(maxOptMin, Math.max(5, Math.floor((0.4 / effCoolRate) * 60)));
-      if (sched.minutesUntilNext <= leadMin && indoorC >= targetC - 0.35) {
+      const activeOptLatch = this.optimalStopLatch.get(id);
+      const optLatched = Boolean(
+        activeOptLatch &&
+        activeOptLatch.nextStart === sched.nextBlock.start &&
+        sched.minutesUntilNext <= maxOptMin &&
+        indoorC >= targetC - 0.7
+      );
+      if (optLatched || (sched.minutesUntilNext <= leadMin && indoorC >= targetC - 0.35)) {
+        if (!dryRun && !optLatched) {
+          this.optimalStopLatch.set(id, { nextStart: sched.nextBlock.start, nextTargetC: nextBlockTargetC, engagedAt: now });
+        }
         targetC = Math.max(frostC, nextBlockTargetC);
         reasonCode = "optimal_stop";
         reasonText = `Optimal stop: coasting into ${sched.nextBlock.label} (${sched.minutesUntilNext}m early)`;
+      } else if (!dryRun && activeOptLatch) {
+        this.optimalStopLatch.delete(id);
       }
+    } else if (!dryRun && existingOptLatch && existingOptLatch.nextStart !== sched.nextBlock.start) {
+      this.optimalStopLatch.delete(id);
     }
 
+    // Facade Solar Trim with hysteresis latch (prevents passing-cloud chatter)
     let solarTrimmed = false;
-    if (
-      weatherCompOn &&
-      reasonCode === "schedule" &&
-      exposure?.solarGainActive &&
-      indoorC >= targetC - 0.6 &&
-      targetC >= 19.0
-    ) {
-      const trim = this.config.flatProfile?.westSolarTrimC ?? 0.5;
-      targetC = roundHalf(targetC - trim);
-      solarTrimmed = true;
-      reasonCode = "solar_trim";
-      reasonText = `West-wall solar gain (${exposure.currentDirectWm2} W/m²) · trimmed -${trim}°C to avoid overshoot`;
+    if (weatherCompOn && reasonCode === "schedule" && targetC >= 19.0) {
+      const solarThresh = Number(this.config.flatProfile?.westSolarThresholdWm2 ?? 260);
+      const curIrr = Number(exposure?.currentDirectWm2 ?? 0);
+      const solarLatch = this.solarTrimLatch.get(id);
+      const engageSolar = Boolean(exposure?.solarGainActive && indoorC >= targetC - 0.6);
+      const holdSolar = Boolean(
+        solarLatch &&
+        indoorC >= targetC - 0.85 &&
+        (curIrr >= solarThresh * 0.75 || (now - solarLatch.lastStrongAt < 10 * 60 * 1000))
+      );
+      if (engageSolar || holdSolar) {
+        if (!dryRun) {
+          this.solarTrimLatch.set(id, {
+            engagedAt: solarLatch?.engagedAt || now,
+            lastStrongAt: engageSolar ? now : (solarLatch?.lastStrongAt || now),
+          });
+        }
+        const trim = this.config.flatProfile?.westSolarTrimC ?? 0.5;
+        targetC = roundHalf(targetC - trim);
+        solarTrimmed = true;
+        reasonCode = "solar_trim";
+        reasonText = `Facade solar gain (${curIrr} W/m²) · trimmed -${trim}°C to avoid overshoot`;
+      } else if (!dryRun && solarLatch) {
+        this.solarTrimLatch.delete(id);
+      }
+    } else if (!dryRun && this.solarTrimLatch.has(id)) {
+      this.solarTrimLatch.delete(id);
     }
 
-    // Optional Dynamic UK Grid Carbon / Octopus Agile-Cosy thermal-mass shift
+    // Optional Dynamic UK Grid Carbon / Octopus Agile-Cosy thermal-mass shift (respects heatingSource)
     let gridShift = { deltaC: 0, state: "disabled", reason: "" };
     if (reasonCode === "schedule" && targetC >= 18.5) {
-      const tz = this.config.location?.timezone || "Europe/London";
-      const localHour = getLocalNow(tz, dateObj).hour;
       gridShift = computeGridShift({
         gridData: this.grid?.getData?.() || null,
         gridCfg: this.config.gridOpt,
         energyTariff: this.energy?.getActiveUnitRatePence?.() || null,
-        localHour,
+        localHour: localNow.hour,
+        heatingSource: this.config.energy?.heatingSource || "gas_boiler",
       });
       if (gridShift.deltaC !== 0) {
         targetC = Math.max(15.0, Math.min(25.0, roundHalf(targetC + gridShift.deltaC)));
@@ -1979,7 +2470,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Thermal-inertia Anti-Overshoot (Coast-In) with hysteresis latch
+    // Thermal-inertia Anti-Overshoot (Coast-In) with OLS slope, net-rise gate & 15-min release cooldown
     let coastInActive = false;
     if (
       this.config.flatProfile?.antiOvershootEnabled !== false &&
@@ -1987,12 +2478,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       mState.mode === "heat" &&
       targetC >= 18.0
     ) {
-      const learnedCoast = thermal.overshootSamples >= 3 && thermal.overshootAvgC
+      const learnedCoast = thermal.overshootSamples >= 3 && thermal.overshootAvgC != null
         ? Math.max(0.2, Math.min(0.6, thermal.overshootAvgC * 0.8))
         : (this.config.flatProfile?.coastMarginC ?? 0.3);
-      const riseRate = this.getRecentRiseRateCPerHr(id, now);
+      const riseStats = this.getRecentRiseStats(id, now);
+      const riseRate = riseStats.rateCPerHr;
       const gap = targetC - indoorC;
       const latch = this.coastInLatch.get(id);
+      const cooldownUntil = this.coastInCooldownUntil.get(id) || 0;
       const latchActive = Boolean(
         latch &&
         Math.abs(latch.targetC - targetC) < 0.05 &&
@@ -2001,63 +2494,170 @@ export class HeatingAutomationEngine extends EventEmitter {
         gap <= learnedCoast + 0.2 &&
         riseRate >= 0.2
       );
-      const shouldEngage = riseRate >= 0.8 && gap >= 0.05 && gap <= learnedCoast;
+      const shouldEngage = now >= cooldownUntil && riseRate >= 0.8 && riseStats.netRiseC >= 0.15 && gap >= 0.05 && gap <= learnedCoast;
 
       if (shouldEngage || latchActive) {
-        if (!latchActive) {
+        if (!dryRun && !latchActive) {
           this.coastInLatch.set(id, { targetC, engagedAt: now });
         }
         targetC = roundHalf(targetC - 0.5);
         coastInActive = true;
         reasonCode = "coast_in";
         reasonText = `Thermal-inertia coast-in (-0.5°C, rising +${riseRate}°C/h) to prevent overshoot`;
-      } else if (latch) {
+      } else if (!dryRun && latch) {
         this.coastInLatch.delete(id);
+        this.coastInCooldownUntil.set(id, now + 15 * 60 * 1000);
       }
-    } else {
+    } else if (!dryRun && this.coastInLatch.has(id)) {
       this.coastInLatch.delete(id);
+      this.coastInCooldownUntil.set(id, now + 15 * 60 * 1000);
     }
 
-    // Follow-Me Active Sensor Compensation (bounded ±3.0°C for master boiler thermostat)
-    if (followMe.active && followMe.compensationC !== 0) {
-      targetC = Math.max(8.0, Math.min(26.0, roundHalf(targetC + followMe.compensationC)));
+    // Follow-Me Active Sensor Compensation (bounded ±3.0°C, frost floor, primary overheat guard)
+    const fmApplied = this._applyFollowMeBounded(targetC, followMe, mState, frostC);
+    if (fmApplied.appliedC !== 0) {
+      targetC = fmApplied.targetC;
       const names = followMe.activeSensors.map((s) => s.name).join(" + ");
       reasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
     }
 
-    return {
+    return finalizeWithFrostFloor({
       nodeId: id,
       desiredMode: "heat",
       desiredTargetC: roundHalf(targetC),
       reasonCode,
       reasonText,
-      details: { sched, thermal, preheatInfo, solarTrimmed, gridShift, coastInActive, followMe, preArrivalActive },
+      details: {
+        sched,
+        thermal,
+        preheatInfo,
+        solarTrimmed,
+        gridShift,
+        coastInActive,
+        followMe,
+        preArrivalActive,
+      },
       evaluatedAt: now,
-    };
+    });
+  }
+
+  _applyActuatorDwellGuard(id, mState, decision, trigger, now = Date.now(), monoNow = performance.now()) {
+    // Safety overrides and explicit user commands ALWAYS bypass the dwell guard immediately
+    const immediateTriggers = new Set([
+      "dashboard_manual",
+      "boost_start",
+      "mode_change",
+      "cancel_overrides",
+      "open_window_detected",
+      "external_override",
+      "backup_restore",
+    ]);
+    const immediateReasons = new Set(["frost_guard", "system_off", "open_window", "boost", "manual_hold", "valve_exercise"]);
+    if (immediateTriggers.has(trigger) || immediateReasons.has(decision.reasonCode)) {
+      return { decision, held: false };
+    }
+    if (mState.temperatureC == null) return { decision, held: false };
+
+    const minOnMin = Math.max(0, Number(this.config.control?.minOnMinutes ?? 6));
+    const minOffMin = Math.max(0, Number(this.config.control?.minOffMinutes ?? 5));
+    const desiredCalling = decision.desiredMode === "heat" && (decision.desiredTargetC - mState.temperatureC) >= 0.2;
+    const prev = this.actuatorLastState.get(id);
+
+    if (!prev || prev.calling === desiredCalling) {
+      return { decision, held: false };
+    }
+
+    const elapsedMin = Math.max(0, (monoNow - prev.changedAtMono) / 60000);
+    const minWaitMin = prev.calling ? minOnMin : minOffMin;
+    if (elapsedMin < minWaitMin) {
+      const heldDecision = {
+        ...decision,
+        desiredMode: prev.mode || mState.mode || decision.desiredMode,
+        desiredTargetC: prev.targetC ?? mState.targetC ?? decision.desiredTargetC,
+        details: {
+          ...(decision.details || {}),
+          dwellGuardActive: true,
+          dwellGuardRemainingMin: Math.ceil(minWaitMin - elapsedMin),
+        },
+      };
+      return { decision: heldDecision, held: true };
+    }
+    return { decision, held: false };
   }
 
   async _runEvaluateAndApply(trigger = "tick") {
     const ids = this.getRoomIds();
     const primaryId = this.getPrimaryNodeId();
     let primaryDecision = null;
+    const now = Date.now();
+    const monoNow = performance.now();
 
+    // 1. Compute raw decisions for all rooms first (enables optional multi-room master boiler relay aggregation)
+    const computedByNode = new Map();
     for (const id of ids) {
-      const decision = this.computeDecision(id);
+      computedByNode.set(id, this.computeDecision(id));
+    }
+
+    // 2. Opt-in Multi-Room Master Boiler Relay Aggregation (for local-only Matter TRVs)
+    if (
+      this.config.multiRoom?.masterBoilerRelayMode === "aggregated" &&
+      ids.length > 1 &&
+      computedByNode.has(primaryId)
+    ) {
+      const pDec = computedByNode.get(primaryId);
+      const pState = this.getRoomState(primaryId);
+      const pCanRelay = !["system_off", "open_window", "holiday", "frost_guard"].includes(pDec.reasonCode);
+      if (pCanRelay && pState?.temperatureC != null) {
+        const demandingRooms = [];
+        for (const id of ids) {
+          if (id === primaryId) continue;
+          const sState = this.getRoomState(id);
+          const sDec = computedByNode.get(id);
+          if (!sState?.available || sState.temperatureC == null) continue;
+          if (sDec?.desiredMode !== "heat" || sDec.reasonCode === "open_window") continue;
+          if (sDec.desiredTargetC - sState.temperatureC >= 0.5) {
+            demandingRooms.push(this.getRoomConfig(id).name);
+          }
+        }
+        if (demandingRooms.length > 0) {
+          const minRelayTarget = Math.min(25.0, roundHalf(pState.temperatureC + 1.0));
+          if (pDec.desiredMode !== "heat" || pDec.desiredTargetC < minRelayTarget) {
+            const aggDec = {
+              ...pDec,
+              desiredMode: "heat",
+              desiredTargetC: Math.max(pDec.desiredTargetC, minRelayTarget),
+              reasonCode: "multiroom_demand",
+              reasonText: `Master boiler demand from ${demandingRooms.join(", ")} (calling ${Math.max(pDec.desiredTargetC, minRelayTarget).toFixed(1)}°C)`,
+              details: { ...(pDec.details || {}), demandingRooms },
+            };
+            aggDec.details.explainSteps = this.buildExplainSteps(aggDec, this.getRoomConfig(primaryId), this.presence.getState());
+            computedByNode.set(primaryId, aggDec);
+          }
+        }
+      }
+    }
+
+    // 3. Apply actuator dwell guard & dispatch Matter commands per room
+    for (const id of ids) {
+      const mState = this.getRoomState(id);
+      const rawDecision = computedByNode.get(id);
+      const { decision, held } = this._applyActuatorDwellGuard(id, mState, rawDecision, trigger, now, monoNow);
       this.roomDecisions.set(id, decision);
       if (id === primaryId) {
         this.lastDecision = decision;
         primaryDecision = decision;
       }
 
-      const mState = this.getRoomState(id);
       if (!mState.connected || !mState.available) continue;
       const room = this.getRoomConfig(id);
       const prefix = ids.length > 1 ? `${room.name}: ` : "";
 
+      let changed = false;
       try {
         if (mState.mode !== decision.desiredMode) {
           const res = await this.matter.setSystemMode(decision.desiredMode, { nodeId: id, source: `auto:${trigger}` });
           if (!res?.skipped) {
+            changed = true;
             this.db.logEvent("action", `${prefix}Thermostat mode → ${decision.desiredMode.toUpperCase()}`, decision.reasonText);
           }
         }
@@ -2068,11 +2668,26 @@ export class HeatingAutomationEngine extends EventEmitter {
         ) {
           const res = await this.matter.setTargetTemperature(decision.desiredTargetC, { nodeId: id, source: `auto:${trigger}` });
           if (!res?.skipped) {
+            changed = true;
             this.db.logEvent("action", `${prefix}Target → ${decision.desiredTargetC.toFixed(1)}°C`, decision.reasonText);
           }
         }
       } catch (err) {
         this.db.logEvent("error", `${prefix}Matter command failed`, err.message);
+      }
+
+      if (!held && mState.temperatureC != null) {
+        const nowCalling = decision.desiredMode === "heat" && (decision.desiredTargetC - mState.temperatureC) >= 0.2;
+        const prevAct = this.actuatorLastState.get(id);
+        if (!prevAct || prevAct.calling !== nowCalling || changed) {
+          this.actuatorLastState.set(id, {
+            calling: nowCalling,
+            mode: decision.desiredMode,
+            targetC: decision.desiredTargetC,
+            changedAtMono: prevAct && prevAct.calling === nowCalling ? prevAct.changedAtMono : monoNow,
+            changedAtWall: prevAct && prevAct.calling === nowCalling ? prevAct.changedAtWall : now,
+          });
+        }
       }
     }
 
@@ -2081,16 +2696,46 @@ export class HeatingAutomationEngine extends EventEmitter {
     return primaryDecision || this.lastDecision;
   }
 
+  // Single-slot coalesced evaluation runner (prevents unbounded queue pileups during sensor storms)
   evaluateAndApply(trigger = "tick") {
-    const run = () => this._runEvaluateAndApply(trigger);
-    const next = this.evalChain.then(run, run);
+    if (this.evalRunning) {
+      this.pendingEvalTrigger = trigger;
+      return new Promise((resolve) => {
+        this.pendingEvalWaiters.push(resolve);
+      });
+    }
+    this.evalRunning = true;
+    const runLoop = async () => {
+      let currentTrigger = trigger;
+      let latestResult = this.lastDecision;
+      try {
+        while (currentTrigger != null) {
+          const waiters = this.pendingEvalWaiters;
+          this.pendingEvalWaiters = [];
+          this.pendingEvalTrigger = null;
+          latestResult = await this._runEvaluateAndApply(currentTrigger);
+          for (const res of waiters) res(latestResult);
+          currentTrigger = this.pendingEvalTrigger;
+        }
+        return latestResult;
+      } finally {
+        this.evalRunning = false;
+        const leftovers = this.pendingEvalWaiters;
+        this.pendingEvalWaiters = [];
+        for (const res of leftovers) res(latestResult);
+      }
+    };
+    const next = this.evalChain.then(runLoop, runLoop);
     this.evalChain = next.catch(() => {});
     return next;
   }
 
-  // --- Boiler Fault Watchdog, Offline/Battery Monitor, Air Health & Weekly Digest ---
+  // --- Boiler Fault Watchdog, Offline/Stale/Battery Monitor, Air Health & Weekly Digest ---
 
-  evaluateWatchdogs(now = Date.now()) {
+  evaluateWatchdogs(nowOverride = null) {
+    const now = nowOverride ?? Date.now();
+    const monoNow = performance.now();
+    const useWall = nowOverride != null;
     const wdCfg = this.config.watchdog || {};
     const wdEnabled = wdCfg.enabled !== false;
     const checkMin = Math.max(10, Number(wdCfg.heatingCheckMinutes ?? 45));
@@ -2100,10 +2745,20 @@ export class HeatingAutomationEngine extends EventEmitter {
     const wData = this.weather.getData();
     const outdoorC = wData?.current?.tempC ?? null;
     const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
+    const primaryId = this.getPrimaryNodeId();
+    const primaryState = this.getRoomState(primaryId);
 
     const matterNodes = typeof this.matter.getAllNodes === "function"
       ? this.matter.getAllNodes()
-      : [{ ...this.getRoomState(this.getPrimaryNodeId()), nodeId: this.getPrimaryNodeId() }];
+      : [{ ...primaryState, nodeId: primaryId }];
+
+    const masterBoilerCalling = Boolean(
+      primaryState &&
+      primaryState.mode === "heat" &&
+      (primaryState.heatingActive === true ||
+        (primaryState.piHeatingDemand != null && primaryState.piHeatingDemand > 0) ||
+        (primaryState.targetC != null && primaryState.temperatureC != null && primaryState.targetC - primaryState.temperatureC >= 0.3))
+    );
 
     if (wdEnabled) {
       for (const mState of matterNodes) {
@@ -2114,25 +2769,30 @@ export class HeatingAutomationEngine extends EventEmitter {
         // 1. Thermostat offline watchdog
         if (!mState.available) {
           if (!this.offlineSince.has(id)) {
-            this.offlineSince.set(id, { sinceTs: now, alerted: false });
+            this.offlineSince.set(id, { sinceTs: now, sinceMono: monoNow, alerted: false, pushSent: false });
           } else {
             const entry = this.offlineSince.get(id);
-            const downMin = (now - entry.sinceTs) / 60000;
+            const downMin = useWall
+              ? (now - entry.sinceTs) / 60000
+              : Math.max(0, (monoNow - entry.sinceMono) / 60000);
             if (!entry.alerted && downMin >= offlineMin) {
               entry.alerted = true;
               const msg = `${room.name} has been unreachable over Matter/Thread for ${Math.round(downMin)} minutes.`;
               this.db.logEvent("alert", `${room.name}: Thermostat offline`, msg);
-              this.notifications?.notify({
-                eventType: "thermostatOffline",
-                title: `Thermostat Offline (${room.name})`,
-                message: msg,
-                severity: "warning",
-                dedupeKey: `offline:${id}`,
-                cooldownMinutes: 180,
-              });
+              Promise.resolve(
+                this.notifications?.notify({
+                  eventType: "thermostatOffline",
+                  title: `Thermostat Offline (${room.name})`,
+                  message: msg,
+                  severity: "warning",
+                  dedupeKey: `offline:${id}`,
+                  cooldownMinutes: 180,
+                })
+              ).then((res) => {
+                if (res?.sent) entry.pushSent = true;
+              }).catch(() => {});
             }
           }
-          // Do not false-trigger boiler fault while sensor is unreachable
           this.heatingWatch.delete(id);
           continue;
         } else if (this.offlineSince.has(id)) {
@@ -2151,7 +2811,26 @@ export class HeatingAutomationEngine extends EventEmitter {
           }
         }
 
-        // 2. Low battery alert (Matter attribute 0/47/14)
+        // 1b. Stale sensor watchdog (available over Thread, but temperature hasn't reported in >90m)
+        if (mState.stale) {
+          if (!this.staleAlerted.has(id)) {
+            this.staleAlerted.set(id, { sinceTs: now });
+            const msg = `${room.name} has stopped reporting fresh temperature updates (>90 min stale). Check batteries or Thread signal.`;
+            this.db.logEvent("alert", `${room.name}: Stale sensor reading`, msg);
+            this.notifications?.notify({
+              eventType: "thermostatOffline",
+              title: `Stale Sensor Reading (${room.name})`,
+              message: msg,
+              severity: "warning",
+              dedupeKey: `stale:${id}`,
+              cooldownMinutes: 240,
+            });
+          }
+        } else if (this.staleAlerted.has(id)) {
+          this.staleAlerted.delete(id);
+        }
+
+        // 2. Low battery alert (Matter attribute 47/14 or 47/12 <= 15%)
         if (mState.batteryLevel === "warning" || mState.batteryLevel === "critical") {
           const sev = mState.batteryLevel === "critical" ? "critical" : "warning";
           this.notifications?.notify({
@@ -2164,19 +2843,31 @@ export class HeatingAutomationEngine extends EventEmitter {
           });
         }
 
-        // 3. Boiler Fault Watchdog (tracks Follow-Me control sensor for primary zone when active)
-        const primaryId = this.getPrimaryNodeId();
-        const followMe = id === primaryId ? this.getFollowMeCompensation(id, new Date(now)) : null;
+        // 3. Boiler Fault Watchdog (frame-aligned for Follow-Me + suppressed on secondary TRVs when master boiler is idle)
+        const followMe = id === primaryId ? this.getFollowMeCompensation(id, new Date(now), { dryRun: true }) : null;
         const effectiveTempC = followMe?.active && Number.isFinite(followMe.controlTempC)
           ? followMe.controlTempC
           : mState.temperatureC;
+        const uncompTargetC = followMe?.active && mState.targetC != null
+          ? Number((mState.targetC - (followMe.compensationC || 0)).toFixed(2))
+          : mState.targetC;
 
-        const callingForHeat =
+        const secondaryBlockedByIdleMaster = Boolean(
+          id !== primaryId &&
+          this.config.multiRoom?.masterBoilerRelayMode === "aggregated" &&
+          !masterBoilerCalling
+        );
+
+        const wallCalling = mState.targetC != null && mState.temperatureC != null && (mState.targetC - mState.temperatureC) >= 0.4;
+        const controlDemanding = uncompTargetC != null && effectiveTempC != null && (uncompTargetC - effectiveTempC) >= 0.8;
+        const callingForHeat = Boolean(
           mState.mode === "heat" &&
-          effectiveTempC != null &&
-          mState.targetC != null &&
-          mState.targetC - effectiveTempC >= 0.8 &&
-          !ov.openWindow;
+          !mState.stale &&
+          !ov.openWindow &&
+          !secondaryBlockedByIdleMaster &&
+          controlDemanding &&
+          wallCalling
+        );
 
         if (!callingForHeat) {
           const prev = this.heatingWatch.get(id);
@@ -2189,36 +2880,49 @@ export class HeatingAutomationEngine extends EventEmitter {
           if (!existing) {
             this.heatingWatch.set(id, {
               startTs: now,
+              startMono: monoNow,
               startTempC: effectiveTempC,
+              uncompTargetC,
               faultActive: false,
               alertedAt: null,
+              pushSent: false,
             });
           } else {
             const riseC = Number((effectiveTempC - existing.startTempC).toFixed(2));
-            const elapsedMin = (now - existing.startTs) / 60000;
-            if (riseC >= minRiseC) {
+            const elapsedMin = useWall
+              ? (now - existing.startTs) / 60000
+              : Math.max(0, (monoNow - existing.startMono) / 60000);
+            const clearThreshold = existing.faultActive ? Math.max(0.3, minRiseC) : minRiseC;
+            if (riseC >= clearThreshold) {
               if (existing.faultActive) {
                 this.db.logEvent("alert", `${room.name}: Boiler heating recovered`, `Room temperature rose +${riseC.toFixed(2)}°C.`);
               }
               this.heatingWatch.set(id, {
                 startTs: now,
+                startMono: monoNow,
                 startTempC: effectiveTempC,
+                uncompTargetC,
                 faultActive: false,
                 alertedAt: null,
+                pushSent: false,
               });
             } else if (elapsedMin >= checkMin && !existing.faultActive) {
               existing.faultActive = true;
               existing.alertedAt = now;
-              const msg = `Calling for heat (${effectiveTempC.toFixed(1)}°C toward ${mState.targetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
+              const msg = `Calling for heat (${effectiveTempC.toFixed(1)}°C toward ${uncompTargetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
               this.db.logEvent("alert", `${room.name}: Boiler fault suspected`, msg);
-              this.notifications?.notify({
-                eventType: "boilerFault",
-                title: `Boiler Fault Watchdog (${room.name})`,
-                message: msg,
-                severity: "critical",
-                dedupeKey: `boiler_fault:${id}`,
-                cooldownMinutes: 120,
-              });
+              Promise.resolve(
+                this.notifications?.notify({
+                  eventType: "boilerFault",
+                  title: `Boiler Fault Watchdog (${room.name})`,
+                  message: msg,
+                  severity: "critical",
+                  dedupeKey: `boiler_fault:${id}`,
+                  cooldownMinutes: 120,
+                })
+              ).then((res) => {
+                if (res?.sent) existing.pushSent = true;
+              }).catch(() => {});
             }
           }
         }
@@ -2226,10 +2930,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     } else {
       this.heatingWatch.clear();
       this.offlineSince.clear();
+      this.staleAlerted.clear();
     }
 
     // 4. Primary room Dew-Point / Condensation Risk notification
-    const primaryState = this.getRoomState(this.getPrimaryNodeId());
     const airHealth = computeAirHealth({
       indoorC: primaryState.temperatureC,
       humidityPct: primaryState.humidityPct,
@@ -2249,57 +2953,84 @@ export class HeatingAutomationEngine extends EventEmitter {
       });
     }
 
-    // 5. Sunday Evening Weekly Digest (19:00-20:59 local time, once per Sunday)
-    if (this.notifications && this.notifications.isEventEnabled("weeklyDigest")) {
+    // 5. Sunday Evening Weekly Digest (only persist lastDigestWeek when delivery resolves sent: true)
+    if (this.notifications && this.notifications.isEventEnabled("weeklyDigest") && !this.digestInFlight) {
       const tz = this.config.location?.timezone || "Europe/London";
       const local = getLocalNow(tz, new Date(now));
       if (local.weekday === "Sun" && local.hour >= 19 && local.hour < 21 && this.lastDigestWeek !== local.dateStr) {
-        const energy7d = this.getEnergySummary(168, this.getPrimaryNodeId());
-        const sum7d = this.db.getDailySummary(now - 7 * 24 * 3600 * 1000, this.getPrimaryNodeId());
+        const energy7d = this.getEnergySummary(168, primaryId);
+        const sum7d = this.db.getDailySummary(now - 7 * 24 * 3600 * 1000, primaryId);
         const hrs = (sum7d.heatingMinutes / 60).toFixed(1);
         const cur = energy7d.currency;
         const msg = `Last 7 days: ${hrs}h heating (~${energy7d.estKwh} kWh, est. ${cur}${energy7d.estCost.toFixed(2)}). Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortScore ?? "--"}/100.`;
-        this.lastDigestWeek = local.dateStr;
-        this.persistRuntime();
-        this.notifications.notify({
-          eventType: "weeklyDigest",
-          title: "Unbound Heat Weekly Digest",
-          message: msg,
-          severity: "info",
-          dedupeKey: `weekly_digest:${local.dateStr}`,
-          cooldownMinutes: 1440,
+        this.digestInFlight = true;
+        Promise.resolve(
+          this.notifications.notify({
+            eventType: "weeklyDigest",
+            title: "Unbound Heat Weekly Digest",
+            message: msg,
+            severity: "info",
+            dedupeKey: `weekly_digest:${local.dateStr}`,
+            cooldownMinutes: 1440,
+          })
+        ).then((res) => {
+          if (res?.sent) {
+            this.lastDigestWeek = local.dateStr;
+            this.persistRuntime();
+          }
+        }).catch(() => {}).finally(() => {
+          this.digestInFlight = false;
         });
       }
     }
 
-    // 6. Annual Boiler Service & Runtime Radiator-Bleed / Pressure Check Reminder (30-day cooldown)
+    // 6. Independent Boiler Service & Runtime Radiator-Bleed / Pressure Check Reminders (30-day cooldown each)
     const maint = this.getMaintenanceStatus(now);
-    if (maint.enabled && (maint.serviceDue || maint.bleedCheckDue)) {
+    if (maint.enabled && maint.serviceDue) {
       this.notifications?.notify({
         eventType: "maintenance",
-        title: maint.serviceDue ? "Boiler Service Reminder" : "Radiator & Boiler Pressure Check",
+        title: "Boiler Service Reminder",
         message: maint.summary,
         severity: maint.serviceOverdue ? "warning" : "info",
-        dedupeKey: maint.serviceDue ? `service:${maint.nextServiceDate}` : `bleed:${maint.bleedIntervalHours}`,
+        dedupeKey: `service:${maint.nextServiceDate}`,
+        cooldownMinutes: 30 * 24 * 60,
+      });
+    }
+    if (maint.enabled && maint.bleedCheckDue) {
+      this.notifications?.notify({
+        eventType: "maintenance",
+        title: "Radiator & Boiler Pressure Check",
+        message: maint.summary,
+        severity: "info",
+        dedupeKey: `bleed:${maint.bleedIntervalHours}`,
         cooldownMinutes: 30 * 24 * 60,
       });
     }
   }
 
-  getWatchdogStatus(now = Date.now()) {
+  getWatchdogStatus(nowOverride = null) {
+    const now = nowOverride ?? Date.now();
+    const monoNow = performance.now();
+    const useWall = nowOverride != null;
+    const primaryId = this.getPrimaryNodeId();
     const boilerFaults = [];
     for (const [id, w] of this.heatingWatch.entries()) {
       if (!w.faultActive) continue;
       const room = this.getRoomConfig(id);
       const st = this.getRoomState(id);
-      const riseC = st.temperatureC != null ? Number((st.temperatureC - w.startTempC).toFixed(2)) : 0;
+      const fm = id === primaryId ? this.getFollowMeCompensation(id, new Date(now), { dryRun: true }) : null;
+      const currentTempC = fm?.active && Number.isFinite(fm.controlTempC) ? fm.controlTempC : st.temperatureC;
+      const riseC = currentTempC != null ? Number((currentTempC - w.startTempC).toFixed(2)) : 0;
+      const elapsedMinutes = Math.round(
+        useWall ? (now - w.startTs) / 60000 : Math.max(0, (monoNow - w.startMono) / 60000)
+      );
       boilerFaults.push({
         nodeId: id,
         roomName: room.name,
-        elapsedMinutes: Math.round((now - w.startTs) / 60000),
+        elapsedMinutes,
         startTempC: w.startTempC,
-        currentTempC: st.temperatureC,
-        targetC: st.targetC,
+        currentTempC,
+        targetC: w.uncompTargetC ?? st.targetC,
         riseC,
         alertedAt: w.alertedAt,
       });
@@ -2309,31 +3040,49 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (const [id, entry] of this.offlineSince.entries()) {
       if (!entry.alerted) continue;
       const room = this.getRoomConfig(id);
+      const offlineMinutes = Math.round(
+        useWall ? (now - entry.sinceTs) / 60000 : Math.max(0, (monoNow - entry.sinceMono) / 60000)
+      );
       offlineNodes.push({
         nodeId: id,
         roomName: room.name,
-        offlineMinutes: Math.round((now - entry.sinceTs) / 60000),
+        offlineMinutes,
         sinceTs: entry.sinceTs,
       });
     }
 
+    const staleNodes = [];
     const lowBatteryNodes = [];
     const nodes = typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : [];
     for (const n of nodes) {
+      if (n.stale) {
+        staleNodes.push({
+          nodeId: n.nodeId,
+          roomName: this.getRoomConfig(n.nodeId).name,
+          lastReportAt: n.lastReportAt ?? null,
+        });
+      }
       if (n.batteryLevel === "warning" || n.batteryLevel === "critical") {
         lowBatteryNodes.push({
           nodeId: n.nodeId,
           roomName: this.getRoomConfig(n.nodeId).name,
           batteryLevel: n.batteryLevel,
+          batteryPct: n.batteryPct ?? null,
         });
       }
     }
 
     return {
       enabled: this.config.watchdog?.enabled !== false,
-      hasActiveAlert: boilerFaults.length > 0 || offlineNodes.length > 0 || lowBatteryNodes.length > 0 || !this.dbIntegrity.ok,
+      hasActiveAlert:
+        boilerFaults.length > 0 ||
+        offlineNodes.length > 0 ||
+        staleNodes.length > 0 ||
+        lowBatteryNodes.length > 0 ||
+        !this.dbIntegrity.ok,
       boilerFaults,
       offlineNodes,
+      staleNodes,
       lowBatteryNodes,
       dbIntegrity: this.dbIntegrity,
     };
@@ -2344,7 +3093,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const sinceMs = Date.now() - hours * 3600 * 1000;
     const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id);
     const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 2500, id);
-    const thermal = this.getEffectiveThermalRates();
+    const thermal = precomputed?.thermal || this.getEffectiveThermalRates();
     return this.energy.computeEnergySummary({ summary, readings, thermal, hours });
   }
 
@@ -2371,7 +3120,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       };
     }
     const gap = mState.targetC - mState.temperatureC;
-    if (gap <= -0.35) {
+    if (gap <= -0.35 && mState.heatingActive !== true && !(mState.piHeatingDemand > 0)) {
       return {
         regime: "off",
         regimeLabel: "Coasting above target",
@@ -2382,26 +3131,31 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     const th = thermal || this.getEffectiveThermalRates();
+    const fp = this.getEffectiveFlatProfile();
     const rc = deriveHomeThermalParams({
-      flatProfile: this.getEffectiveFlatProfile(),
+      flatProfile: fp,
       energyCfg: this.config.energy,
       thermal: th,
     });
     const wData = this.weather.getData();
     const outC = wData?.current?.tempC ?? (mState.temperatureC - 12);
     const windMult = wData?.exposure?.windHeatLossMultiplier ?? 1.08;
-    const solarKw = Math.max(0, Number(wData?.current?.directWm2 || 0) * 0.0012);
+    const areaScale = Math.max(0.4, Math.min(3.0, Number(fp.floorAreaM2 ?? 60) / 60));
+    const solarWm2 = wData?.exposure?.currentTiltedWm2 ?? wData?.current?.directWm2 ?? 0;
+    const solarKw = Math.max(0, Number(solarWm2) * 0.0012 * areaScale);
+    const qInternalKw = (Number(fp.floorAreaM2 ?? 60) * INTERNAL_GAIN_W_PER_M2) / 1000;
     const riseRate = this.getRecentRiseRateCPerHr(id);
-    const qLossKw = Math.max(0, (rc.htcWPerK / 1000) * Math.max(0, mState.temperatureC - outC) * windMult - solarKw);
-    const qReqKw = Math.max(0, qLossKw + rc.thermalCapKwhPerK * Math.max(-0.65, Math.min(0.35, riseRate)));
-    const flowC = this.config.flatProfile?.boilerFlowTempC ?? 58;
+    const qLossKw = Math.max(0, (rc.htcWPerK / 1000) * Math.max(0, mState.temperatureC - outC) * windMult - solarKw - qInternalKw);
+    const qReqKw = Math.max(0, qLossKw + rc.thermalCapKwhPerK * Math.max(-0.8, Math.min(0.8, riseRate)));
+    const flowC = fp.boilerFlowTempC ?? 58;
 
     let netKw = 0;
     let regime = "tpi_maintenance";
     let regimeLabel = specs.controlType === "relay_tpi" ? "TPI maintenance" : "Low modulation";
     if (gap > 0.15) {
       const alpha = Math.max(0, Math.min(1, (gap - 0.15) / Math.max(0.25, specs.tpiBandwidthC - 0.15)));
-      netKw = Math.min(specs.maxChKw, (1 - alpha) * qReqKw + alpha * rc.warmupNetKw);
+      const blend = (1 - alpha) * qReqKw + alpha * rc.warmupNetKw;
+      netKw = Math.min(specs.maxChKw, Math.max(qReqKw, blend));
       if (alpha >= 0.35) {
         regime = "modulated_heatup";
         regimeLabel = "Modulated warm-up";
@@ -2420,14 +3174,16 @@ export class HeatingAutomationEngine extends EventEmitter {
       };
     }
 
-    const loadRatio = Math.min(1, netKw / specs.minChKw);
+    const loadRatio = Math.min(1, netKw / Math.max(0.5, specs.minChKw));
     const eff = computeBoilerCondensingEfficiency(flowC, {
       controlType: specs.controlType,
       regime: netKw < specs.minChKw ? "tpi_maintenance" : "nominal",
       loadRatio,
     }) / 100;
     const gasKw = (netKw / eff) * specs.residualGain;
-    const demandPct = Math.min(100, Math.round((netKw / rc.warmupNetKw) * 100));
+    const demandPct = mState.piHeatingDemand != null
+      ? Math.max(0, Math.min(100, Math.round(mState.piHeatingDemand)))
+      : Math.min(100, Math.round((netKw / Math.max(0.5, rc.warmupNetKw)) * 100));
 
     return {
       regime,
@@ -2439,9 +3195,11 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   isHeatingInferred(mState, nodeId = null) {
-    if (!mState || mState.mode !== "heat" || mState.temperatureC == null || mState.targetC == null) {
-      return false;
-    }
+    if (!mState || mState.mode !== "heat") return false;
+    // Prefer native Matter Thermostat demand/running-state telemetry (clusters 513/8 and 513/41) when available
+    if (mState.heatingActive != null) return Boolean(mState.heatingActive);
+    if (mState.piHeatingDemand != null) return Number(mState.piHeatingDemand) > 0;
+    if (mState.temperatureC == null || mState.targetC == null) return false;
     if (mState.temperatureC <= mState.targetC - 0.15) return true;
     const id = nodeId ?? mState.nodeId ?? this.getPrimaryNodeId();
     const buf = this.getTempBuffer(id);
@@ -2474,38 +3232,44 @@ export class HeatingAutomationEngine extends EventEmitter {
         apparent_c: wData?.current?.apparentC ?? null,
         wind_kmh: wData?.current?.windKmh ?? null,
         wind_dir: wData?.current?.windDir ?? null,
-        solar_wm2: wData?.current?.directWm2 ?? null,
+        // Log tilted facade irradiance when available so physics-learner & charts use actual solar facade flux
+        solar_wm2: wData?.exposure?.currentTiltedWm2 ?? wData?.current?.directWm2 ?? null,
         presence_home: pState.isHome,
         reason: dec?.reasonCode || null,
       });
     }
+    this._invalidateAnalyticsCache();
   }
 
-  getFullStatus() {
-    const now = Date.now();
-    const primaryId = this.getPrimaryNodeId();
-    const mState = this.getRoomState(primaryId);
-    const wData = this.weather.getData();
-    const pState = this.presence.getState();
-    const summary24h = this.db.getDailySummary(now - 24 * 60 * 60 * 1000, primaryId);
-    const thermal = this.getEffectiveThermalRates();
-    const outdoorC = wData?.current?.tempC ?? null;
-    const outdoorHumidityPct = wData?.current?.humidityPct ?? null;
-    const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
-    const wallConstruction = this.config.flatProfile?.wallConstruction || "insulated";
+  _getLaggedOutdoorC(now, primaryId, fallbackOutdoorC) {
+    try {
+      const rows = this.db.getReadingsSince(now - 6 * 3600 * 1000, 60, primaryId);
+      const valid = rows.filter((r) => r.outdoor_c != null);
+      if (valid.length >= 3) {
+        return Number((valid.reduce((s, r) => s + r.outdoor_c, 0) / valid.length).toFixed(1));
+      }
+    } catch {}
+    return fallbackOutdoorC;
+  }
 
-    const airHealth = computeAirHealth({
-      indoorC: mState.temperatureC,
-      humidityPct: mState.humidityPct,
-      outdoorC,
-      outdoorHumidityPct,
-      isTopFloor,
-      wallConstruction,
-    });
-    const watchdog = this.getWatchdogStatus(now);
-    const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
+  _getCachedHeavyAnalytics(now, primaryId, thermal) {
+    const latestGasTs = this.db.getLatestNonZeroMeterTs?.("gas") ?? 0;
+    const latestElecTs = this.db.getLatestNonZeroMeterTs?.("electricity") ?? 0;
+    const cacheKey = `${primaryId}:${this.configRevision}:${latestGasTs}:${latestElecTs}`;
+    if (
+      this._analyticsCache &&
+      this._analyticsCache.key === cacheKey &&
+      now - this._analyticsCache.at < 15000
+    ) {
+      return this._analyticsCache.value;
+    }
+
+    const summary24h = this.db.getDailySummary(now - 24 * 60 * 60 * 1000, primaryId);
+    const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h, thermal });
     const summary7d = this.db.getDailySummary(now - 168 * 60 * 60 * 1000, primaryId);
-    const energy7d = this.getEnergySummary(168, primaryId, { summary: summary7d });
+    const readings7d = this.db.getReadingsSince(now - 168 * 60 * 60 * 1000, 2500, primaryId);
+    const energy7d = this.getEnergySummary(168, primaryId, { summary: summary7d, readings: readings7d, thermal });
+
     const smartMeter24h = this.smartMeter?.getMeteredSummary?.({
       sinceMs: now - 24 * 60 * 60 * 1000,
       hours: 24,
@@ -2518,31 +3282,91 @@ export class HeatingAutomationEngine extends EventEmitter {
       nodeId: primaryId,
       thermal,
     }) || null;
-    const hddPerformance = computeHddPerformance({
-      summary: summary7d,
-      gasKwh: smartMeter7d?.gas?.intervals > 0 ? smartMeter7d.gas.kwh : null,
-      estKwh: energy7d?.estKwh ?? 0,
-      floorAreaM2: this.config.flatProfile?.floorAreaM2 ?? 60,
-    });
-    const elec7d = smartMeter7d?.electricity?.intervals > 0
+
+    const gas7dReadings = smartMeter7d?.gas?.intervals > 0
+      ? this.db.getMeterReadingsSince("gas", now - 168 * 60 * 60 * 1000)
+      : [];
+    const elec7dReadings = smartMeter7d?.electricity?.intervals > 0
       ? this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000)
       : [];
+
+    const meterStartMs = gas7dReadings.length > 0 ? gas7dReadings[0].ts : null;
+    const meterEndMs = gas7dReadings.length > 0 ? gas7dReadings[gas7dReadings.length - 1].ts + 30 * 60 * 1000 : null;
+    const hddPerformance = computeHddPerformance({
+      readings: readings7d,
+      summary: summary7d,
+      spaceHeatingKwh: smartMeter7d?.disaggregation?.spaceHeatingKwh ?? null,
+      gasKwh: smartMeter7d?.gas?.intervals > 0 ? smartMeter7d.gas.kwh : null,
+      estKwh: energy7d?.estKwh ?? 0,
+      windowStartMs: meterStartMs,
+      windowEndMs: meterEndMs,
+      floorAreaM2: this.config.flatProfile?.floorAreaM2 ?? 60,
+    });
+
+    const gasCoveredDays = smartMeter7d?.gas?.coveredHours > 0 ? smartMeter7d.gas.coveredHours / 24 : null;
+    const elecCoveredDays = smartMeter7d?.electricity?.coveredHours > 0 ? smartMeter7d.electricity.coveredHours / 24 : null;
     const tariffReplay = computeTariffReplay({
       gasKwh: smartMeter7d?.gas?.intervals > 0 ? smartMeter7d.gas.kwh : 0,
-      gasDays: 7,
-      elecReadings: elec7d,
-      elecDays: 7,
+      gasReadings: gas7dReadings,
+      gasDays: gasCoveredDays,
+      elecReadings: elec7dReadings,
+      elecDays: elecCoveredDays,
       energyCfg: { ...(this.config.energy || {}), timezone: this.config.location?.timezone || "Europe/London" },
       energyService: this.energy,
     });
+
+    const suggestions = this.getScheduleSuggestions();
+    const maintenance = this.getMaintenanceStatus(now);
+
+    const value = {
+      summary24h,
+      energy24h,
+      energy7d,
+      smartMeter24h,
+      smartMeter7d,
+      hddPerformance,
+      tariffReplay,
+      suggestions,
+      maintenance,
+    };
+    this._analyticsCache = { key: cacheKey, at: now, value };
+    return value;
+  }
+
+  getFullStatus() {
+    const now = Date.now();
+    const primaryId = this.getPrimaryNodeId();
+    const mState = this.getRoomState(primaryId);
+    const wData = this.weather.getData();
+    const pState = this.presence.getState();
+    const thermal = this.getEffectiveThermalRates();
+    const outdoorC = wData?.current?.tempC ?? null;
+    const laggedOutdoorC = this._getLaggedOutdoorC(now, primaryId, outdoorC);
+    const outdoorHumidityPct = wData?.current?.humidityPct ?? null;
+    const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
+    const wallConstruction = this.config.flatProfile?.wallConstruction || "insulated";
+
+    const airHealth = computeAirHealth({
+      indoorC: mState.temperatureC,
+      humidityPct: mState.humidityPct,
+      outdoorC,
+      laggedOutdoorC,
+      outdoorHumidityPct,
+      isTopFloor,
+      wallConstruction,
+    });
+    const watchdog = this.getWatchdogStatus(now);
+    const analytics = this._getCachedHeavyAnalytics(now, primaryId, thermal);
+
     const overheatingAdvisor = computeOverheatingAdvisor({
       indoorC: mState.temperatureC,
       outdoorC,
+      outdoorDewPointC: airHealth?.outdoorDewPointC ?? null,
       weather: wData,
       flatProfile: this.config.flatProfile || {},
       activeMode: this.config.mode?.activeMode || "auto",
     });
-    const followMe = this.getFollowMeCompensation(primaryId, new Date(now));
+    const followMe = this.getFollowMeCompensation(primaryId, new Date(now), { dryRun: true });
     const sensors = typeof this.matter.getAllSensors === "function"
       ? this.matter.getAllSensors().map((s) => ({
           ...s,
@@ -2551,8 +3375,6 @@ export class HeatingAutomationEngine extends EventEmitter {
       : [];
     const grid = this.grid?.getData?.() || null;
     const electricityBand = this.energy?.getActiveElectricityBand?.(new Date(now)) || null;
-    const suggestions = this.getScheduleSuggestions();
-    const maintenance = this.getMaintenanceStatus(now);
 
     const matterNodes = typeof this.matter.getAllNodes === "function"
       ? this.matter.getAllNodes()
@@ -2561,7 +3383,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const rooms = matterNodes.map((n) => {
       const rCfg = this.getRoomConfig(n.nodeId);
       const ov = this.getRoomOverrides(n.nodeId);
-      const dec = this.roomDecisions.get(n.nodeId) || this.computeDecision(n.nodeId);
+      const dec = this.roomDecisions.get(n.nodeId) || this.computeDecision(n.nodeId, now, { dryRun: true });
       return {
         nodeId: n.nodeId,
         name: rCfg.name,
@@ -2576,6 +3398,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           indoorC: n.temperatureC,
           humidityPct: n.humidityPct,
           outdoorC,
+          laggedOutdoorC,
           outdoorHumidityPct,
           isTopFloor,
           wallConstruction,
@@ -2619,15 +3442,15 @@ export class HeatingAutomationEngine extends EventEmitter {
       overheatingAdvisor,
       hydraulicBalance,
       watchdog,
-      energy24h,
-      energy7d,
-      hddPerformance,
-      tariffReplay,
-      smartMeter24h,
-      smartMeter7d,
-      suggestions,
-      maintenance,
-      summary24h,
+      energy24h: analytics.energy24h,
+      energy7d: analytics.energy7d,
+      hddPerformance: analytics.hddPerformance,
+      tariffReplay: analytics.tariffReplay,
+      smartMeter24h: analytics.smartMeter24h,
+      smartMeter7d: analytics.smartMeter7d,
+      suggestions: analytics.suggestions,
+      maintenance: analytics.maintenance,
+      summary24h: analytics.summary24h,
       config: this.getPublicConfig(),
     };
   }

@@ -135,7 +135,9 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |
 | `POST` | `/api/presence/poll` | None | Trigger immediate Wi-Fi presence poll |
 | `POST` | `/api/presence/scan` | None | Scan LAN (ARP and mDNS) for device assignment |
-| `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | Pre-Arrival GPS geofence webhook (supports `X-Webhook-Secret` / `?secret=`) |
+| `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | Pre-Arrival GPS geofence webhook (`X-Webhook-Secret` header or master auth) |
+| `POST` | `/api/presence/geofence` | `{ action: "enter"\|"exit", person?, minutesAway? }` | Explicit arrival/departure geofence webhook (`"exit"` bypasses Overnight Sleep Lock) |
+| `GET` / `POST` | `/api/simulate/flow` | `{ flowTempC, outdoorC? }` | Authoritative EN 442 radiator gross-output & condensing efficiency flow-temp simulator |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
 | `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |
 | `POST` | `/api/suggestions/dismiss` | `{ id }` | Dismiss a learned schedule suggestion |

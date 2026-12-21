@@ -21,7 +21,9 @@ services:
     cap_drop:
       - ALL
     cap_add:
-      - NET_RAW
+      - CHOWN
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -29,10 +31,9 @@ services:
     environment:
       - PORT=8080
       - MATTER_WS_URL=ws://127.0.0.1:5580/ws
-      # Optional: set a shared bearer token to require auth on /api/*
+      # Optional: set a shared bearer token to require auth on /api/* and /metrics
       # - UNBOUND_HEAT_TOKEN=your-secret-token
+      # Optional: comma-separated extra reverse-proxy hostnames allowed in Host header
+      # - ALLOWED_HOSTS=heat.example.com
     volumes:
       - ./data:/app/data
-      - /var/run/avahi-daemon:/var/run/avahi-daemon:ro
-      # Opt-in: uncomment only if your host avahi-browse requires the system D-Bus socket:
-      # - /run/dbus:/run/dbus:ro

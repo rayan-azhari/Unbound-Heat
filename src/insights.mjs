@@ -1,8 +1,6 @@
 /**
- * Unbound Heat: Transparent Behavioural Schedule Suggestions & Boiler Maintenance Tracker.
- * Analyses recurring manual overrides and boosts logged in SQLite to propose
- * 1-tap schedule improvements (never silently mutating schedules), and tracks
- * annual boiler servicing and runtime radiator-bleed / pressure checks.
+ * Unbound Heat: Transparent Behavioural Schedule Suggestions, Boiler Maintenance Tracker,
+ * HDD Performance, Tariff Replay, CIBSE TM59 Overheating Advisor & Hydraulic Balance.
  */
 
 function localParts(ts, timezone = "Europe/London") {
@@ -16,7 +14,7 @@ function localParts(ts, timezone = "Europe/London") {
       weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     }).formatToParts(new Date(ts));
   } catch {
     parts = new Intl.DateTimeFormat("en-GB", {
@@ -27,7 +25,7 @@ function localParts(ts, timezone = "Europe/London") {
       weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
-      hour12: false,
+      hourCycle: "h23",
     }).formatToParts(new Date(ts));
   }
   const weekday = parts.find((p) => p.type === "weekday")?.value || "Mon";
@@ -85,7 +83,6 @@ export function computeScheduleSuggestions({ events = [], schedules = {}, dismis
   const dismissed = new Set(Array.isArray(dismissedIds) ? dismissedIds : []);
   const relevant = events.filter((e) => ["manual", "boost", "override"].includes(e.category));
 
-  // Bucket nudges by weekday/weekend + 30-minute slot
   const buckets = new Map();
   for (const ev of relevant) {
     const targetC = extractTargetFromEvent(ev);
@@ -144,7 +141,6 @@ export function applyScheduleSuggestion(schedules, suggestion, { frostMinC = 8 }
   const targetMins = parseHHMM(suggestion.startHHMM);
   const existingIdx = next[key].findIndex((b) => {
     if (Math.abs(parseHHMM(b.start) - targetMins) > 30) return false;
-    // Protect cooler Night setback blocks from being overwritten by a warmer late-evening boost suggestion
     const isCoolSetback = Number(b.targetC) <= 18.5 && clampedTarget - Number(b.targetC) >= 2.0;
     if (isCoolSetback) return false;
     return true;
@@ -163,7 +159,6 @@ export function applyScheduleSuggestion(schedules, suggestion, { frostMinC = 8 }
     });
   }
 
-  // Deduplicate identical start times (keeping the latest/updated entry) and sort ascending
   const byStart = new Map();
   for (const blk of next[key]) {
     if (!blk || typeof blk.start !== "string") continue;
@@ -225,7 +220,7 @@ export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHour
     summary = `${hoursSinceBleed.toFixed(0)}h of heating logged since last check: inspect boiler pressure (1.0 to 1.5 bar) and bleed radiators.`;
   } else if (valveExerciseDue) {
     summary = valveExerciseEnabled
-      ? `${daysSinceLastHeating}d idle: running monthly 3-minute TRV anti-seize pin exercise.`
+      ? `${daysSinceLastHeating}d idle: monthly 3-minute TRV anti-seize pin exercise queued (runs daytime 10:00–16:00).`
       : `${daysSinceLastHeating}d without heating: exercise radiator valves briefly or enable monthly anti-seize in Settings.`;
   } else if (nextServiceDate) {
     summary = `Next boiler service due ${nextServiceDate} (${daysUntilService} days) · ${hoursSinceBleed.toFixed(0)}/${bleedIntervalHours}h until radiator check.`;
@@ -251,30 +246,52 @@ export function computeMaintenanceStatus({ maintenanceCfg = {}, totalHeatingHour
   };
 }
 
-// Heating Degree Days (UK CIBSE 15.5°C base) energy efficiency normalisation
+// Heating Degree Days (UK CIBSE 15.5°C base) energy efficiency normalisation.
+// Prefers space-heating-only kWh and strictly overlapping telemetry window to avoid DHW & DCC-lag distortion.
 export function computeHddPerformance({
   readings = [],
   summary = null,
+  spaceHeatingKwh = null,
   gasKwh = null,
   estKwh = 0,
+  windowStartMs = null,
+  windowEndMs = null,
   baseTempC = 15.5,
   floorAreaM2 = 60,
 } = {}) {
-  let hdd = Number.isFinite(summary?.hdd) && summary.hdd > 0 ? Number(summary.hdd) : 0;
+  const hasExplicitBounds = Number.isFinite(windowStartMs) || Number.isFinite(windowEndMs);
+  let hdd = (!hasExplicitBounds && Number.isFinite(summary?.hdd) && summary.hdd > 0)
+    ? Number(summary.hdd)
+    : 0;
+
   if (hdd <= 0 && Array.isArray(readings) && readings.length > 1) {
+    // Adaptive gap cap so downsampled arrays never lose elapsed time
+    const gaps = [];
+    for (let i = 1; i < readings.length; i++) {
+      const g = (readings[i].ts - readings[i - 1].ts) / 60000;
+      if (g > 0 && g <= 60) gaps.push(g);
+    }
+    gaps.sort((a, b) => a - b);
+    const maxGapMs = gaps.length
+      ? Math.max(5, Math.min(30, gaps[Math.floor(gaps.length / 2)] * 1.5)) * 60000
+      : 5 * 60000;
+
     for (let i = 1; i < readings.length; i++) {
       const r = readings[i];
       if (r?.outdoor_c == null) continue;
-      const dtHours = Math.min(r.ts - readings[i - 1].ts, 5 * 60 * 1000) / 3600000;
+      if (Number.isFinite(windowStartMs) && r.ts < windowStartMs) continue;
+      if (Number.isFinite(windowEndMs) && r.ts > windowEndMs) continue;
+      const dtHours = Math.min(r.ts - readings[i - 1].ts, maxGapMs) / 3600000;
       if (dtHours <= 0) continue;
       hdd += (Math.max(0, baseTempC - r.outdoor_c) * dtHours) / 24;
     }
   }
   hdd = Number(hdd.toFixed(2));
 
-  const useMetered = gasKwh != null && Number(gasKwh) > 0;
-  const energyKwh = Number((useMetered ? Number(gasKwh) : Number(estKwh || 0)).toFixed(2));
-  const source = useMetered ? "metered" : "estimated";
+  const useSpaceMetered = spaceHeatingKwh != null && Number(spaceHeatingKwh) > 0;
+  const useTotalMetered = !useSpaceMetered && gasKwh != null && Number(gasKwh) > 0;
+  const energyKwh = Number((useSpaceMetered ? Number(spaceHeatingKwh) : useTotalMetered ? Number(gasKwh) : Number(estKwh || 0)).toFixed(2));
+  const source = useSpaceMetered ? "metered_space" : useTotalMetered ? "metered" : "estimated";
   const area = Math.max(20, Number(floorAreaM2 || 60));
 
   if (hdd < 0.5 || energyKwh <= 0) {
@@ -310,24 +327,33 @@ export function computeHddPerformance({
   };
 }
 
-// Replay metered consumption against UK benchmark tariffs (Standard Flat, Off-Peak Night, Gas Price Cap)
+// Replay metered consumption against benchmark tariffs (honoring live Agile/Cosy/ToU & historical Tracker)
 export function computeTariffReplay({
   gasKwh = 0,
-  gasDays = 1,
+  gasReadings = [],
+  gasDays = null,
   elecReadings = [],
-  elecDays = 1,
+  elecDays = null,
   energyCfg = {},
   energyService = null,
 } = {}) {
-  const gDays = Math.max(0.25, Number(gasDays || 1));
-  const eDays = Math.max(0.25, Number(elecDays || 1));
+  const inferredElecDays = Array.isArray(elecReadings) && elecReadings.length > 0
+    ? (elecReadings.length * 0.5) / 24
+    : 1;
+  const inferredGasDays = Array.isArray(gasReadings) && gasReadings.length > 0
+    ? (gasReadings.length * 0.5) / 24
+    : 1;
+  const gDays = Math.max(0.25, Number(gasDays ?? inferredGasDays) || 1);
+  const eDays = Math.max(0.25, Number(elecDays ?? inferredElecDays) || 1);
   const tou = energyCfg?.tou || {};
   const fallbackRatePence = Number(tou.amberRatePence ?? 25.0);
   const currentElecStanding = Math.max(0, Number(tou.standingChargePence ?? 36.0));
   const tz = energyCfg?.timezone || "Europe/London";
+  const currency = energyCfg?.currencySymbol || "£";
 
   let elecResult = {
     available: false,
+    currency,
     currentGbp: null,
     benchmarks: [],
     bestOption: null,
@@ -339,20 +365,29 @@ export function computeTariffReplay({
     let totalKwh = 0;
     let nightKwh = 0;
     let dayKwh = 0;
+    let currentLabel = tou.name || "Current Tariff";
 
     for (const r of elecReadings) {
       const kwh = Number(r?.kwh || 0);
       if (!Number.isFinite(kwh) || kwh <= 0) continue;
       totalKwh += kwh;
       const dt = new Date(r.ts);
-      const bandInfo = tou.enabled && energyService?.getActiveElectricityBand
-        ? energyService.getActiveElectricityBand(dt)
-        : null;
-      curUnitPence += kwh * (bandInfo ? bandInfo.ratePence : fallbackRatePence);
+      let ratePence = fallbackRatePence;
+      if (energyService?.getActiveElectricityUnitRatePence) {
+        const res = energyService.getActiveElectricityUnitRatePence(dt);
+        if (Number.isFinite(res?.unitRatePence)) {
+          ratePence = res.unitRatePence;
+          if (res.source) currentLabel = res.source;
+        }
+      } else if (tou.enabled && energyService?.getActiveElectricityBand) {
+        const bandInfo = energyService.getActiveElectricityBand(dt);
+        if (bandInfo) ratePence = bandInfo.ratePence;
+      }
+      curUnitPence += kwh * ratePence;
 
       let hr = dt.getUTCHours();
       try {
-        const hp = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", hour12: false }).formatToParts(dt);
+        const hp = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", hourCycle: "h23" }).formatToParts(dt);
         hr = Number(hp.find((p) => p.type === "hour")?.value || 0) % 24;
       } catch {}
       if (hr >= 0 && hr < 7) nightKwh += kwh;
@@ -364,7 +399,7 @@ export function computeTariffReplay({
     const offPeakGbp = Number(((nightKwh * 14.0 + dayKwh * 27.5 + 50.0 * eDays) / 100).toFixed(2));
 
     const benchmarks = [
-      { id: "current", name: tou.name || "Current Tariff", periodGbp: currentGbp, annualGbp: Math.round((currentGbp / eDays) * 365) },
+      { id: "current", name: currentLabel, periodGbp: currentGbp, annualGbp: Math.round((currentGbp / eDays) * 365) },
       { id: "uk_flat", name: "UK Standard Flat (24.5p)", periodGbp: flatGbp, annualGbp: Math.round((flatGbp / eDays) * 365) },
       { id: "uk_offpeak", name: "Off-Peak Night (14p/27.5p)", periodGbp: offPeakGbp, annualGbp: Math.round((offPeakGbp / eDays) * 365) },
     ];
@@ -373,6 +408,7 @@ export function computeTariffReplay({
 
     elecResult = {
       available: true,
+      currency,
       currentGbp,
       benchmarks,
       bestOption: best.name,
@@ -382,33 +418,48 @@ export function computeTariffReplay({
 
   let gasResult = {
     available: false,
+    currency,
     currentGbp: null,
     priceCapGbp: null,
     diffGbp: null,
   };
 
   if (Number(gasKwh) > 0) {
-    const gasRate = energyService?.getActiveGasUnitRatePence
-      ? energyService.getActiveGasUnitRatePence().unitRatePence
-      : Number(energyCfg?.unitRatePence ?? 6.24);
     const gasStanding = Math.max(0, Number(energyCfg?.standingChargePence ?? 31.6));
-    const currentGbp = Number(((gasKwh * gasRate + gasStanding * gDays) / 100).toFixed(2));
+    let curGasUnitPence = 0;
+    if (Array.isArray(gasReadings) && gasReadings.length > 0 && energyService?.getActiveGasUnitRatePence) {
+      for (const r of gasReadings) {
+        const kwh = Number(r?.kwh || 0);
+        if (!Number.isFinite(kwh) || kwh <= 0) continue;
+        const rate = energyService.getActiveGasUnitRatePence(new Date(r.ts)).unitRatePence;
+        curGasUnitPence += kwh * rate;
+      }
+    } else {
+      const gasRate = energyService?.getActiveGasUnitRatePence
+        ? energyService.getActiveGasUnitRatePence().unitRatePence
+        : Number(energyCfg?.unitRatePence ?? 6.24);
+      curGasUnitPence = gasKwh * gasRate;
+    }
+    const currentGbp = Number(((curGasUnitPence + gasStanding * gDays) / 100).toFixed(2));
     const priceCapGbp = Number(((gasKwh * 6.34 + 31.65 * gDays) / 100).toFixed(2));
     gasResult = {
       available: true,
+      currency,
       currentGbp,
       priceCapGbp,
       diffGbp: Number((currentGbp - priceCapGbp).toFixed(2)),
     };
   }
 
-  return { electricity: elecResult, gas: gasResult };
+  return { currency, electricity: elecResult, gas: gasResult };
 }
 
-// Summer overheating and night-purge ventilation advisor
+// Summer overheating and night-purge ventilation advisor (CIBSE TM59 adaptive limits)
 export function computeOverheatingAdvisor({
   indoorC = null,
   outdoorC = null,
+  outdoorDewPointC = null,
+  runningMeanOutdoorC = null,
   weather = null,
   flatProfile = {},
   activeMode = "auto",
@@ -416,18 +467,21 @@ export function computeOverheatingAdvisor({
   if (!Number.isFinite(indoorC)) {
     return { active: false, level: "normal", headline: "", advice: "" };
   }
+
   const directWm2 = Number(weather?.exposure?.currentDirectWm2 || 0);
   const next2hWm2 = Number(weather?.exposure?.next2hMaxDirectWm2 || 0);
-  const isWarmConditions = (Number.isFinite(outdoorC) && outdoorC >= 20) || directWm2 >= 250 || next2hWm2 >= 300;
-  if (indoorC < 23.5 || !isWarmConditions) {
-    return { active: false, level: "normal", headline: "", advice: "" };
-  }
-
   const walls = Array.isArray(flatProfile?.exposedWalls) && flatProfile.exposedWalls.length
     ? flatProfile.exposedWalls.join(", ")
     : "sun-facing";
 
-  if (Number.isFinite(outdoorC) && outdoorC <= indoorC - 1.5) {
+  // 1. Night-purge cooling does NOT require outdoorC >= 20°C (normal UK summer nights are 12–18°C!)
+  if (
+    indoorC >= 23.5 &&
+    Number.isFinite(outdoorC) &&
+    outdoorC <= indoorC - 1.5 &&
+    outdoorC >= 8.0 &&
+    (outdoorDewPointC == null || outdoorDewPointC < 17.5)
+  ) {
     return {
       active: true,
       level: "night_purge",
@@ -436,13 +490,23 @@ export function computeOverheatingAdvisor({
     };
   }
 
-  if (indoorC >= 25.0) {
+  // CIBSE TM59 / BS EN 15251 adaptive overheating ceiling: T_max = 0.33 * T_rm + 21.8 + 3°C (min 25.0°C)
+  const adaptiveMaxC = Number.isFinite(runningMeanOutdoorC)
+    ? Math.max(25.0, Math.min(28.5, Number((0.33 * runningMeanOutdoorC + 24.8).toFixed(1))))
+    : 25.0;
+
+  const isWarmConditions = (Number.isFinite(outdoorC) && outdoorC >= 20) || directWm2 >= 250 || next2hWm2 >= 300;
+  if (indoorC < 23.5 || !isWarmConditions) {
+    return { active: false, level: "normal", headline: "", advice: "" };
+  }
+
+  if (indoorC >= adaptiveMaxC) {
     const modeNote = activeMode === "off" ? "" : " Switch heating Off if not needed.";
     return {
       active: true,
       level: "overheating",
       headline: "Peak heat: keep blinds & windows shut",
-      advice: `Indoor has reached ${indoorC.toFixed(1)}°C during warm conditions. Keep windows and blinds closed until outdoor air drops below indoor temperature.${modeNote}`,
+      advice: `Indoor has reached ${indoorC.toFixed(1)}°C (CIBSE TM59 threshold ${adaptiveMaxC.toFixed(1)}°C). Keep windows and blinds closed until outdoor air drops below indoor temperature.${modeNote}`,
     };
   }
 
@@ -458,7 +522,7 @@ export function computeOverheatingAdvisor({
   return { active: false, level: "normal", headline: "", advice: "" };
 }
 
-// Multi-room hydraulic balance hint comparing room warm-up speeds and lagging zones
+// Multi-room hydraulic balance hint comparing room warm-up speeds, stalled/airlocked radiators, and lagging zones
 export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map() } = {}) {
   if (!Array.isArray(rooms) || rooms.length <= 1) {
     return {
@@ -492,13 +556,20 @@ export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map(
   let flaggedCount = 0;
   for (const e of entries) {
     if (!e.calling) continue;
-    if (e.gapC >= 1.0 && anySatisfied) {
+    // Flag dead/airlocked/stuck-closed radiators even when riseRate <= 0!
+    if (e.gapC >= 1.0 && e.riseRateCPerHr <= 0.15 && (anySatisfied || fastestCallingRate >= 0.6)) {
       e.flagged = true;
-      e.note = `Lagging ${e.gapC.toFixed(1)}°C behind target while another zone is satisfied`;
+      e.note = e.riseRateCPerHr <= 0
+        ? `Not warming (${e.riseRateCPerHr}°C/h with ${e.gapC.toFixed(1)}°C gap) — check airlock, stuck TRV pin, or boiler call`
+        : `Lagging ${e.gapC.toFixed(1)}°C behind target (+${e.riseRateCPerHr}°C/h)`;
       flaggedCount++;
-    } else if (fastestCallingRate >= 0.8 && e.riseRateCPerHr > 0 && e.riseRateCPerHr < fastestCallingRate * 0.45) {
+    } else if (fastestCallingRate >= 0.8 && e.riseRateCPerHr < fastestCallingRate * 0.45) {
       e.flagged = true;
       e.note = `Warming slowly (${e.riseRateCPerHr}°C/h vs ${fastestCallingRate.toFixed(2)}°C/h fastest room)`;
+      flaggedCount++;
+    } else if (e.gapC >= 1.0 && anySatisfied && e.riseRateCPerHr < 0.5) {
+      e.flagged = true;
+      e.note = `Lagging ${e.gapC.toFixed(1)}°C behind target while another zone is satisfied`;
       flaggedCount++;
     }
   }

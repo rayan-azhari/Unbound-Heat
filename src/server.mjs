@@ -5,12 +5,18 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-import { ThermostatDB, encryptBackupPayload, decryptBackupPayload } from "./db.mjs";
+import {
+  ThermostatDB,
+  encryptBackupPayloadAsync,
+  decryptBackupPayloadAsync,
+  createEncryptedNdjsonStream,
+  decryptNdjsonStreamBuffer,
+} from "./db.mjs";
 import { MatterThermostatClient } from "./matter-client.mjs";
 import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
-import { EnergyCostService } from "./energy.mjs";
+import { EnergyCostService, simulateFlowTemperature } from "./energy.mjs";
 import { GridCarbonService } from "./grid.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
@@ -21,8 +27,12 @@ const DEFAULT_PUBLIC_DIR = path.join(ROOT_DIR, "public");
 const SESSION_COOKIE_NAME = "uh_session";
 const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SSE_CLIENTS = 32;
+const MAX_SSE_PER_IP = 6;
 const MAX_SSE_BACKPRESSURE_BYTES = 256 * 1024;
-const CSP_HEADER = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
+const MAX_RATE_LIMITER_KEYS = 2048;
+const HA_SUPERVISOR_IPS = new Set(["172.30.32.2", "::ffff:172.30.32.2"]);
+const LOOPBACK_IPS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const CSP_HEADER = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -63,7 +73,7 @@ function httpError(status, message) {
 
 function parseHostnameFromHostHeader(hostHeader) {
   const raw = String(hostHeader || "").trim().toLowerCase();
-  if (!raw) return "";
+  if (!raw) return null;
   if (raw.startsWith("[")) {
     const end = raw.indexOf("]");
     if (end === -1) return null;
@@ -89,8 +99,10 @@ function isPrivateOrTailscaleIpv4(host) {
   return false;
 }
 
-function isHostAllowed(hostHeader, extraAllowedHosts = new Set()) {
-  if (!hostHeader) return { ok: true, hostname: "localhost" };
+export function isHostAllowed(hostHeader, extraAllowedHosts = new Set()) {
+  if (!hostHeader || !String(hostHeader).trim()) {
+    return { ok: false, status: 400, reason: "Missing Host header" };
+  }
   const hostname = parseHostnameFromHostHeader(hostHeader);
   if (hostname === null) return { ok: false, status: 400, reason: "Invalid Host header" };
   if (
@@ -109,12 +121,11 @@ function isHostAllowed(hostHeader, extraAllowedHosts = new Set()) {
   return { ok: false, status: 403, reason: "Disallowed Host header" };
 }
 
-function readJsonBody(req, maxBytes = 512 * 1024) {
+function readRawBody(req, maxBytes = 512 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
-    let tooLarge = false;
 
     const fail = (err) => {
       if (settled) return;
@@ -123,14 +134,15 @@ function readJsonBody(req, maxBytes = 512 * 1024) {
     };
 
     req.on("data", (chunk) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (tooLarge) return;
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
-        tooLarge = true;
         chunks.length = 0;
         fail(httpError(413, "Payload too large"));
-        req.resume();
+        // Stop reading unbounded payloads immediately
+        req.pause();
+        req.destroy();
         return;
       }
       chunks.push(buf);
@@ -138,40 +150,39 @@ function readJsonBody(req, maxBytes = 512 * 1024) {
 
     req.on("end", () => {
       if (settled) return;
-      if (chunks.length === 0) {
-        settled = true;
-        return resolve({});
-      }
-      let buf = Buffer.concat(chunks);
-      const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
-      if (encoding === "gzip") {
-        try {
-          buf = zlib.gunzipSync(buf, { maxOutputLength: Math.min(200 * 1024 * 1024, maxBytes * 4) });
-        } catch {
-          return fail(httpError(400, "Invalid gzip body"));
-        }
-      } else if (encoding && encoding !== "identity") {
-        return fail(httpError(415, "Unsupported Content-Encoding"));
-      }
-      const raw = buf.toString("utf8");
-      if (!raw.trim()) {
-        settled = true;
-        return resolve({});
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return fail(httpError(400, "JSON object required"));
-        }
-        settled = true;
-        resolve(parsed);
-      } catch {
-        fail(httpError(400, "Invalid JSON"));
-      }
+      settled = true;
+      resolve(chunks.length ? Buffer.concat(chunks) : Buffer.alloc(0));
     });
 
     req.on("error", (err) => fail(err));
   });
+}
+
+async function readJsonBody(req, maxBytes = 512 * 1024) {
+  let buf = await readRawBody(req, maxBytes);
+  if (buf.length === 0) return {};
+  const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
+  if (encoding === "gzip") {
+    try {
+      buf = zlib.gunzipSync(buf, { maxOutputLength: Math.min(250 * 1024 * 1024, maxBytes * 4) });
+    } catch {
+      throw httpError(400, "Invalid gzip body");
+    }
+  } else if (encoding && encoding !== "identity") {
+    throw httpError(415, "Unsupported Content-Encoding");
+  }
+  const raw = buf.toString("utf8");
+  if (!raw.trim()) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw httpError(400, "Invalid JSON");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw httpError(400, "JSON object required");
+  }
+  return parsed;
 }
 
 function timingSafeEqualsStr(a, b) {
@@ -199,7 +210,7 @@ function parseCookies(header) {
   return out;
 }
 
-function createRateLimiter(maxRequests, windowMs) {
+function createRateLimiter(maxRequests, windowMs, maxKeys = MAX_RATE_LIMITER_KEYS) {
   const hits = new Map();
   return function allow(key) {
     const now = Date.now();
@@ -207,23 +218,78 @@ function createRateLimiter(maxRequests, windowMs) {
     const prev = hits.get(key) || [];
     const recent = prev.filter((ts) => ts > cutoff);
     if (recent.length >= maxRequests) {
+      hits.delete(key);
       hits.set(key, recent);
       return false;
     }
     recent.push(now);
+    hits.delete(key);
     hits.set(key, recent);
-    if (hits.size > 1000) {
+    if (hits.size > maxKeys) {
       for (const [k, v] of hits.entries()) {
         if (v.every((ts) => ts <= cutoff)) hits.delete(k);
+        if (hits.size <= maxKeys) break;
+      }
+      while (hits.size > maxKeys) {
+        const oldestKey = hits.keys().next().value;
+        if (oldestKey === undefined) break;
+        hits.delete(oldestKey);
       }
     }
     return true;
   };
 }
 
-function getClientIp(req) {
-  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  return xff || req.socket?.remoteAddress || "unknown";
+function normalizeIp(ip) {
+  const s = String(ip || "").trim();
+  if (s.startsWith("::ffff:")) return s.slice(7);
+  return s;
+}
+
+function buildTrustedProxiesSet(trustedProxiesOpt = null) {
+  const raw = trustedProxiesOpt ?? process.env.TRUSTED_PROXIES ?? "";
+  const set = new Set([...LOOPBACK_IPS, ...HA_SUPERVISOR_IPS]);
+  for (const ip of String(raw).split(",")) {
+    const clean = ip.trim();
+    if (clean) {
+      set.add(clean);
+      set.add(normalizeIp(clean));
+    }
+  }
+  return set;
+}
+
+function getClientIp(req, trustedProxies) {
+  const remoteRaw = req.socket?.remoteAddress || "unknown";
+  const remoteNorm = normalizeIp(remoteRaw);
+  const isTrustedProxy = trustedProxies.has(remoteRaw) || trustedProxies.has(remoteNorm);
+  if (!isTrustedProxy) {
+    return remoteNorm || "unknown";
+  }
+  // Right-to-left XFF parsing: take the rightmost IP that is not itself a trusted proxy
+  const xffHeader = String(req.headers["x-forwarded-for"] || "");
+  if (xffHeader) {
+    const hops = xffHeader.split(",").map((s) => normalizeIp(s)).filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!trustedProxies.has(hops[i])) {
+        return hops[i];
+      }
+    }
+    if (hops.length > 0) return hops[0];
+  }
+  return remoteNorm || "unknown";
+}
+
+function isTrustedHaIngressRequest(req, trustedHaIps = HA_SUPERVISOR_IPS) {
+  const remoteRaw = req.socket?.remoteAddress || "";
+  const remoteNorm = normalizeIp(remoteRaw);
+  const isHaPeer = trustedHaIps.has(remoteRaw) || trustedHaIps.has(remoteNorm);
+  const ingressPath = String(req.headers["x-ingress-path"] || "").trim();
+  if (!isHaPeer || !ingressPath) return { active: false, path: "/" };
+  if (!/^\/[a-zA-Z0-9/_-]+$/.test(ingressPath) || ingressPath.includes("..")) {
+    return { active: false, path: "/" };
+  }
+  return { active: true, path: ingressPath };
 }
 
 function isSameOriginAllowed(req) {
@@ -246,6 +312,19 @@ function hasAcceptableJsonContentType(req) {
   const hasBody = Number(req.headers["content-length"] || 0) > 0 || Boolean(req.headers["transfer-encoding"]);
   if (!ct) return !hasBody;
   return ct.startsWith("application/json");
+}
+
+function hasAcceptableBackupRestoreContentType(req) {
+  const ct = String(req.headers["content-type"] || "").trim().toLowerCase();
+  const hasBody = Number(req.headers["content-length"] || 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+  if (!ct) return !hasBody;
+  return (
+    ct.startsWith("application/json") ||
+    ct.startsWith("application/x-ndjson") ||
+    ct.startsWith("application/octet-stream") ||
+    ct.startsWith("application/gzip") ||
+    ct.startsWith("text/plain")
+  );
 }
 
 function csvCell(v) {
@@ -275,7 +354,7 @@ function makeLocalFormatter(timeZone = "Europe/London") {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }).formatToParts(d);
     } catch {
       return new Intl.DateTimeFormat("en-CA", {
@@ -286,7 +365,7 @@ function makeLocalFormatter(timeZone = "Europe/London") {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }).formatToParts(d);
     }
   };
@@ -298,12 +377,19 @@ function getLocalDateStr(timeZone = "Europe/London", nowMs = Date.now()) {
   return `${val("year")}-${val("month")}-${val("day")}`;
 }
 
+// Two-pass DST-safe convergence for local midnight (exact 23h / 25h UK DST day bounds)
 function getLocalMidnightFromParts(year, month, day, formatParts) {
-  const utcGuess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  const gp = formatParts(new Date(utcGuess));
-  const gVal = (t) => Number(gp.find((x) => x.type === t)?.value || 0);
-  const guessAsUtc = Date.UTC(gVal("year"), gVal("month") - 1, gVal("day"), gVal("hour") % 24, gVal("minute"), gVal("second"));
-  return utcGuess - (guessAsUtc - utcGuess);
+  const targetUtc = Date.UTC(year, month - 1, day, 0, 0, 0);
+  let guess = targetUtc;
+  for (let pass = 0; pass < 3; pass++) {
+    const gp = formatParts(new Date(guess));
+    const gVal = (t) => Number(gp.find((x) => x.type === t)?.value || 0);
+    const guessAsUtc = Date.UTC(gVal("year"), gVal("month") - 1, gVal("day"), gVal("hour") % 24, gVal("minute"), gVal("second"));
+    const diffMs = targetUtc - guessAsUtc;
+    if (diffMs === 0) break;
+    guess += diffMs;
+  }
+  return guess;
 }
 
 function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
@@ -313,7 +399,7 @@ function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
   return getLocalMidnightFromParts(val("year"), val("month"), val("day"), formatParts);
 }
 
-function getLocalDayBoundsMs(dateStr, timeZone = "Europe/London") {
+export function getLocalDayBoundsMs(dateStr, timeZone = "Europe/London") {
   const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return null;
   const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
@@ -354,7 +440,7 @@ function formatPrometheusMetrics({ engine, matter, db }) {
   ];
 
   if (typeof db?.getDbStats === "function") {
-    const stats = db.getDbStats();
+    const stats = db.getDbStats({ useCache: true });
     lines.push(
       "# HELP unbound_heat_db_size_bytes SQLite main database file size in bytes.",
       "# TYPE unbound_heat_db_size_bytes gauge",
@@ -397,7 +483,7 @@ function formatPrometheusMetrics({ engine, matter, db }) {
 
   if (status.energy24h?.estCost != null) {
     lines.push(
-      "# HELP unbound_heat_energy_24h_estimated_cost Estimated 24h gas cost in local currency.",
+      "# HELP unbound_heat_energy_24h_estimated_cost Estimated 24h heating cost in local currency.",
       "# TYPE unbound_heat_energy_24h_estimated_cost gauge",
       `unbound_heat_energy_24h_estimated_cost ${status.energy24h.estCost}`
     );
@@ -406,7 +492,38 @@ function formatPrometheusMetrics({ engine, matter, db }) {
   return lines.join("\n") + "\n";
 }
 
-export function createAppServer({ db, matter, weather, presence, engine, notifications = null, grid = null, smartMeter = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "", allowedHosts = null }) {
+function writeWithBackpressure(res, chunk) {
+  if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+  if (res.write(chunk)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onClose);
+    };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onClose);
+  });
+}
+
+export function createAppServer({
+  db,
+  matter,
+  weather,
+  presence,
+  engine,
+  notifications = null,
+  grid = null,
+  smartMeter = null,
+  publicDir = DEFAULT_PUBLIC_DIR,
+  apiToken = "",
+  allowedHosts = null,
+  trustedProxies = null,
+  trustedHaIps = null,
+}) {
   const notifService = notifications || engine.notifications || null;
   const gridService = grid || engine.grid || null;
   const smartMeterService = smartMeter || engine.smartMeter || null;
@@ -414,24 +531,34 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
   const resolvedPublicDirReal = fs.existsSync(resolvedPublicDir) ? fs.realpathSync(resolvedPublicDir) : resolvedPublicDir;
 
   const extraHosts = new Set(
-    (allowedHosts || process.env.ALLOWED_HOSTS || "")
+    String(allowedHosts ?? process.env.ALLOWED_HOSTS ?? "")
       .split(",")
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean)
   );
+  const trustedProxySet = buildTrustedProxiesSet(trustedProxies);
+  const haIpSet = trustedHaIps ? new Set(trustedHaIps) : HA_SUPERVISOR_IPS;
 
   const sessionSecret = apiToken
-    ? crypto.createHmac("sha256", apiToken).update("unbound-heat-session-v1").digest()
+    ? crypto.createHmac("sha256", apiToken).update("unbound-heat-session-v2").digest()
     : crypto.randomBytes(32);
 
   const loginLimiter = createRateLimiter(10, 5 * 60 * 1000);
+  const authFailureLimiter = createRateLimiter(25, 5 * 60 * 1000);
   const arrivalLimiter = createRateLimiter(20, 5 * 60 * 1000);
+  const backupLimiter = createRateLimiter(8, 5 * 60 * 1000);
   let lastAuthAuditAt = 0;
 
+  function getCurrentSessionEpoch() {
+    return typeof db?.getSessionEpoch === "function" ? db.getSessionEpoch() : 1;
+  }
+
   function signSessionCookie() {
+    const epoch = getCurrentSessionEpoch();
     const exp = Date.now() + SESSION_MAX_AGE_MS;
-    const sig = crypto.createHmac("sha256", sessionSecret).update(String(exp)).digest("hex");
-    return `${exp}.${sig}`;
+    const payload = `${epoch}.${exp}`;
+    const sig = crypto.createHmac("sha256", sessionSecret).update(payload).digest("hex");
+    return `${payload}.${sig}`;
   }
 
   function hasValidSessionCookie(req) {
@@ -439,24 +566,31 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
     const cookies = parseCookies(req.headers.cookie);
     const raw = cookies[SESSION_COOKIE_NAME];
     if (!raw) return false;
-    const dot = raw.indexOf(".");
-    if (dot === -1) return false;
-    const expStr = raw.slice(0, dot);
-    const sig = raw.slice(dot + 1);
+    const parts = raw.split(".");
+    if (parts.length !== 3) return false;
+    const [epochStr, expStr, sig] = parts;
+    const epoch = Number(epochStr);
     const exp = Number(expStr);
+    if (!Number.isInteger(epoch) || epoch !== getCurrentSessionEpoch()) return false;
     if (!Number.isFinite(exp) || exp <= Date.now()) return false;
-    const expected = crypto.createHmac("sha256", sessionSecret).update(expStr).digest("hex");
+    const expected = crypto.createHmac("sha256", sessionSecret).update(`${epochStr}.${expStr}`).digest("hex");
     return timingSafeEqualsStr(sig, expected);
   }
 
-  function isRequestMasterAuth(req, url) {
+  // Header & cookie auth ONLY (query-string ?token= intentionally dropped so secrets never leak in logs/Referrer)
+  function isRequestMasterAuth(req) {
     if (!apiToken) return false;
     if (hasValidSessionCookie(req)) return true;
     const authHeader = String(req.headers.authorization || "");
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const queryTok = url.searchParams.get("token") || "";
-    const provided = bearer || queryTok;
-    return Boolean(provided && timingSafeEqualsStr(provided, apiToken));
+    return Boolean(bearer && timingSafeEqualsStr(bearer, apiToken));
+  }
+
+  function isSecureRequest(req) {
+    return (
+      String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" ||
+      Boolean(req.socket?.encrypted)
+    );
   }
 
   function logFailedAuth(ip, pathname) {
@@ -471,13 +605,23 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 
   const sseClients = new Set();
   const sseTimers = new Map();
+  const sseIpByRes = new Map();
+  const sseCountByIp = new Map();
   let broadcastTimer = null;
 
   function dropSseClient(res) {
     const t = sseTimers.get(res);
     if (t) clearInterval(t);
     sseTimers.delete(res);
-    sseClients.delete(res);
+    if (sseClients.delete(res)) {
+      const ip = sseIpByRes.get(res);
+      sseIpByRes.delete(res);
+      if (ip) {
+        const next = (sseCountByIp.get(ip) || 1) - 1;
+        if (next <= 0) sseCountByIp.delete(ip);
+        else sseCountByIp.set(ip, next);
+      }
+    }
   }
 
   function scheduleBroadcast() {
@@ -499,6 +643,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         }
       }
     }, 150);
+    broadcastTimer.unref?.();
   }
 
   engine.on("update", scheduleBroadcast);
@@ -557,7 +702,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
     res.writeHead(200, applySecurityHeaders({
       "Content-Type": MIME[ext] || "application/octet-stream",
       "Content-Length": stat.size,
-      "Cache-Control": ext === ".html" || ext === ".js" || ext === ".css" ? "no-cache" : "public, max-age=3600",
+      "Cache-Control": [".html", ".js", ".mjs", ".css"].includes(ext) ? "no-cache" : "public, max-age=3600",
     }));
     if (headOnly) {
       res.end();
@@ -574,7 +719,8 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
   }
 
   const server = http.createServer(async (req, res) => {
-    let pathname = req.url || "/";
+    // Strip query string immediately so secrets never hit logs even if early parsing throws
+    let pathname = String(req.url || "/").split("?")[0];
     try {
       const hostCheck = isHostAllowed(req.headers.host, extraHosts);
       if (!hostCheck.ok) {
@@ -585,7 +731,9 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       pathname = url.pathname;
       const isApi = pathname.startsWith("/api/");
       const isMutating = ["POST", "PUT", "DELETE", "PATCH"].includes(req.method);
-      const clientIp = getClientIp(req);
+      const clientIp = getClientIp(req, trustedProxySet);
+      const haIngress = isTrustedHaIngressRequest(req, haIpSet);
+      const cookiePath = haIngress.active ? haIngress.path : "/";
 
       // Unauthenticated liveness probe (zero DB scan)
       if (req.method === "GET" && pathname === "/healthz") {
@@ -598,12 +746,14 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         });
       }
 
-      // Auth session endpoints (unauthenticated by design)
+      // Auth session status (cookie-only check — never acts as a Bearer-token oracle)
       if (req.method === "GET" && pathname === "/api/auth/status") {
-        const masterAuth = isRequestMasterAuth(req, url);
+        const cookieAuthed = apiToken ? hasValidSessionCookie(req) : true;
         return sendJson(res, 200, {
           authRequired: Boolean(apiToken),
-          authenticated: !apiToken || masterAuth,
+          authenticated: cookieAuthed,
+          haIngress: haIngress.active,
+          lanUnprotected: !apiToken && !haIngress.active,
         });
       }
 
@@ -625,26 +775,36 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
           logFailedAuth(clientIp, pathname);
           return sendJson(res, 401, { error: "Invalid access token" });
         }
-        const isSecure = String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" || Boolean(req.socket?.encrypted);
-        const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(signSessionCookie())}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}${isSecure ? "; Secure" : ""}`;
+        const secureAttr = isSecureRequest(req) ? "; Secure" : "";
+        const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(signSessionCookie())}; HttpOnly; SameSite=Strict; Path=${cookiePath}; Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}${secureAttr}`;
         return sendJson(res, 200, { ok: true, authRequired: true }, { "Set-Cookie": cookie });
       }
 
       if (req.method === "POST" && pathname === "/api/auth/logout") {
-        const cookie = `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+        if (!isSameOriginAllowed(req)) {
+          return sendJson(res, 403, { error: "Cross-origin request blocked" });
+        }
+        if (!apiToken || isRequestMasterAuth(req)) {
+          db?.bumpSessionEpoch?.();
+        }
+        const secureAttr = isSecureRequest(req) ? "; Secure" : "";
+        const cookie = `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=${cookiePath}; Max-Age=0${secureAttr}`;
         return sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
       }
 
-      // Check auth for /api/* and /metrics
-      const isArrivalWebhook = req.method === "POST" && pathname === "/api/presence/arriving";
+      // Check auth for /api/* and /metrics (headers/cookie ONLY — no query-string secrets)
+      const isPresenceWebhook = req.method === "POST" && (pathname === "/api/presence/arriving" || pathname === "/api/presence/geofence");
       const configuredWebhookSecret = String(engine.getConfig()?.presence?.arrivalWebhookSecret || "").trim();
-      const providedWebhookSecret = String(req.headers["x-webhook-secret"] || url.searchParams.get("secret") || "").trim();
+      const providedWebhookSecret = String(req.headers["x-webhook-secret"] || "").trim();
       const hasValidWebhookSecret = Boolean(
-        isArrivalWebhook && configuredWebhookSecret && timingSafeEqualsStr(providedWebhookSecret, configuredWebhookSecret)
+        isPresenceWebhook && configuredWebhookSecret && timingSafeEqualsStr(providedWebhookSecret, configuredWebhookSecret)
       );
-      const isMasterAuthorized = apiToken ? isRequestMasterAuth(req, url) : false;
+      const isMasterAuthorized = apiToken ? isRequestMasterAuth(req) : false;
 
       if ((isApi || pathname === "/metrics") && apiToken && !hasValidWebhookSecret && !isMasterAuthorized) {
+        if (!authFailureLimiter(clientIp)) {
+          return sendJson(res, 429, { error: "Too many failed authentication attempts. Try again later." });
+        }
         logFailedAuth(clientIp, pathname);
         return sendJson(res, 401, { error: "Unauthorised" });
       }
@@ -664,15 +824,22 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, 403, { error: "Cross-origin request blocked" });
       }
 
-      // Enforce application/json when a mutating API request includes a body or non-JSON Content-Type
-      if (isApi && isMutating && !hasAcceptableJsonContentType(req)) {
-        return sendJson(res, 415, { error: "Content-Type must be application/json" });
+      // Enforce Content-Type on mutating API requests (backup restore accepts NDJSON/octet-stream/gzip as well as JSON)
+      const isBackupRestore = req.method === "POST" && pathname === "/api/backup/restore";
+      if (isApi && isMutating) {
+        const okCt = isBackupRestore ? hasAcceptableBackupRestoreContentType(req) : hasAcceptableJsonContentType(req);
+        if (!okCt) {
+          return sendJson(res, 415, { error: "Content-Type must be application/json" });
+        }
       }
 
-      // --- Server-Sent Events ---
+      // --- Server-Sent Events (per-IP cap + full socket cleanup) ---
       if (req.method === "GET" && pathname === "/api/events") {
         if (sseClients.size >= MAX_SSE_CLIENTS) {
           return sendJson(res, 503, { error: "Too many live stream clients connected" });
+        }
+        if ((sseCountByIp.get(clientIp) || 0) >= MAX_SSE_PER_IP) {
+          return sendJson(res, 429, { error: "Too many live stream connections from this client" });
         }
         res.writeHead(200, applySecurityHeaders({
           "Content-Type": "text/event-stream",
@@ -681,6 +848,8 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         }));
         res.write(`data: ${JSON.stringify(engine.getFullStatus())}\n\n`);
         sseClients.add(res);
+        sseIpByRes.set(res, clientIp);
+        sseCountByIp.set(clientIp, (sseCountByIp.get(clientIp) || 0) + 1);
         const keepAlive = setInterval(() => {
           if (res.destroyed || res.writableEnded) {
             dropSseClient(res);
@@ -692,8 +861,12 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
             dropSseClient(res);
           }
         }, 25000);
+        keepAlive.unref?.();
         sseTimers.set(res, keepAlive);
-        req.on("close", () => dropSseClient(res));
+        const onDrop = () => dropSseClient(res);
+        req.on("close", onDrop);
+        res.on("close", onDrop);
+        res.on("error", onDrop);
         return;
       }
 
@@ -726,6 +899,35 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
           recentEvents: db.getRecentEvents(40),
           config: engine.getPublicConfig(),
         });
+      }
+
+      // Authoritative EN 442 + condensing efficiency flow-temperature simulator (single source of truth for UI)
+      if ((req.method === "GET" || req.method === "POST") && pathname === "/api/simulate/flow") {
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+        const simFlowParam = req.method === "POST" ? body.flowTempC : url.searchParams.get("flowTempC");
+        const simFlowC = finiteNumberOrNull(simFlowParam);
+        if (simFlowC === null || Number.isNaN(simFlowC)) {
+          return sendJson(res, 400, { error: "Finite flowTempC number required" });
+        }
+        const cfg = engine.getConfig();
+        const thermal = engine.getEffectiveThermalRates();
+        const primaryId = engine.getPrimaryNodeId();
+        const primaryState = engine.getRoomState(primaryId);
+        const energy7d = typeof engine.getEnergySummary === "function"
+          ? engine.getEnergySummary(168, primaryId)
+          : null;
+        const roomTempParam = finiteNumberOrNull(req.method === "POST" ? body.roomTempC : url.searchParams.get("roomTempC"));
+        const sim = simulateFlowTemperature({
+          currentFlowC: cfg.flatProfile?.boilerFlowTempC ?? thermal.boilerFlowTempC ?? 58,
+          simFlowC,
+          currentHeatUpRate: thermal.heatUpRateCPerHour,
+          coolDownRate: thermal.coolDownRateCPerHour,
+          weeklyGasKwh: energy7d?.estKwh ?? 100,
+          gasRatePence: cfg.energy?.unitRatePence ?? 6.24,
+          controlType: cfg.energy?.boiler?.controlType ?? "relay_tpi",
+          roomTempC: Number.isFinite(roomTempParam) ? roomTempParam : (primaryState?.temperatureC ?? 20),
+        });
+        return sendJson(res, 200, sim);
       }
 
       if (req.method === "GET" && pathname === "/api/matter/nodes") {
@@ -847,7 +1049,8 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       }
 
       if (req.method === "POST" && pathname === "/api/physics/calibrate") {
-        const result = engine.runPhysicsCalibration();
+        const body = await readJsonBody(req);
+        const result = engine.runPhysicsCalibration({ force: Boolean(body.force) });
         return sendJson(res, 200, { ...result, status: engine.getFullStatus() });
       }
 
@@ -874,6 +1077,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, 200, { events: db.getRecentEvents(limit) });
       }
 
+      // Keyset-paginated backpressure-aware CSV export (scales cleanly to years of 2-min telemetry)
       if (req.method === "GET" && pathname === "/api/export/readings.csv") {
         const nodeParam = url.searchParams.get("nodeId");
         const nodeId = nodeParam && Number.isFinite(Number(nodeParam)) ? Math.floor(Number(nodeParam)) : null;
@@ -888,25 +1092,70 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
           "Content-Disposition": `attachment; filename="unbound-heat-readings-${dateTag}.csv"`,
           "Cache-Control": "no-store",
         }));
-        res.write(cols.join(",") + "\n");
-        const rowsIter = typeof db.iterateAllReadings === "function"
-          ? db.iterateAllReadings(nodeId)
-          : db.getAllReadings(nodeId);
-        for (const r of rowsIter) {
-          res.write([
-            new Date(r.ts).toISOString(),
-            r.ts, r.node_id ?? 1, r.indoor_c, r.target_c, r.humidity_pct,
-            r.mode, r.heating_inferred, r.outdoor_c, r.apparent_c, r.wind_kmh, r.wind_dir,
-            r.solar_wm2, r.presence_home, r.reason,
-          ].map(csvCell).join(",") + "\n");
+        await writeWithBackpressure(res, cols.join(",") + "\n");
+
+        if (typeof db.iterateReadingsBatches === "function") {
+          for (const batch of db.iterateReadingsBatches(nodeId, 2000)) {
+            if (res.destroyed || res.writableEnded) break;
+            let block = "";
+            for (const r of batch) {
+              block += [
+                new Date(r.ts).toISOString(),
+                r.ts, r.node_id ?? 1, r.indoor_c, r.target_c, r.humidity_pct,
+                r.mode, r.heating_inferred, r.outdoor_c, r.apparent_c, r.wind_kmh, r.wind_dir,
+                r.solar_wm2, r.presence_home, r.reason,
+              ].map(csvCell).join(",") + "\n";
+            }
+            const ok = await writeWithBackpressure(res, block);
+            if (!ok) break;
+          }
+        } else {
+          const rowsIter = typeof db.iterateAllReadings === "function"
+            ? db.iterateAllReadings(nodeId)
+            : db.getAllReadings(nodeId);
+          for (const r of rowsIter) {
+            if (res.destroyed || res.writableEnded) break;
+            const line = [
+              new Date(r.ts).toISOString(),
+              r.ts, r.node_id ?? 1, r.indoor_c, r.target_c, r.humidity_pct,
+              r.mode, r.heating_inferred, r.outdoor_c, r.apparent_c, r.wind_kmh, r.wind_dir,
+              r.solar_wm2, r.presence_home, r.reason,
+            ].map(csvCell).join(",") + "\n";
+            const ok = await writeWithBackpressure(res, line);
+            if (!ok) break;
+          }
         }
-        return res.end();
+        if (!res.writableEnded) res.end();
+        return;
       }
 
+      // Redacted-only GET backup (secret-bearing backups require encrypted POST /api/backup)
       if (req.method === "GET" && pathname === "/api/backup") {
-        const includeSecrets = url.searchParams.get("includeSecrets") === "true";
-        const backup = db.exportBackup({ includeSecrets });
+        if (url.searchParams.get("includeSecrets") === "true") {
+          return sendJson(res, 400, {
+            error: "Secret-bearing backups are encrypted-only. Use POST /api/backup with includeSecrets: true and a passphrase.",
+          });
+        }
+        const wantStream = url.searchParams.get("format") === "ndjson";
         const dateTag = new Date().toISOString().slice(0, 10);
+        if (wantStream && typeof db.exportBackupNdjsonStream === "function") {
+          res.writeHead(200, applySecurityHeaders({
+            "Content-Type": "application/gzip",
+            "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.ndjson.gz"`,
+            "Cache-Control": "no-store",
+          }));
+          const gz = zlib.createGzip({ level: 6 });
+          gz.pipe(res);
+          for (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) {
+            if (res.destroyed) break;
+            if (!gz.write(chunk)) {
+              await new Promise((r) => gz.once("drain", r));
+            }
+          }
+          gz.end();
+          return;
+        }
+        const backup = db.exportBackup({ includeSecrets: false });
         res.writeHead(200, applySecurityHeaders({
           "Content-Type": "application/json; charset=utf-8",
           "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.json"`,
@@ -916,13 +1165,52 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       }
 
       if (req.method === "POST" && pathname === "/api/backup") {
+        if (!backupLimiter(clientIp)) {
+          return sendJson(res, 429, { error: "Too many backup requests. Try again shortly." });
+        }
         const body = await readJsonBody(req);
         const includeSecrets = Boolean(body.includeSecrets);
         const passphrase = typeof body.passphrase === "string" ? body.passphrase : "";
-        const backup = db.exportBackup({ includeSecrets });
+        const format = String(body.format || "json").toLowerCase();
+        if (includeSecrets && passphrase.length < 8) {
+          return sendJson(res, 400, { error: "Passphrase (at least 8 characters) is required when includeSecrets is true" });
+        }
         const dateTag = new Date().toISOString().slice(0, 10);
+
+        if (format === "ndjson" && typeof db.exportBackupNdjsonStream === "function") {
+          if (passphrase) {
+            const encryptedStream = await createEncryptedNdjsonStream(
+              db.exportBackupNdjsonStream({ includeSecrets }),
+              passphrase
+            );
+            res.writeHead(200, applySecurityHeaders({
+              "Content-Type": "application/octet-stream",
+              "Content-Disposition": `attachment; filename="unbound-heat-backup-encrypted-${dateTag}.uhbak"`,
+              "Cache-Control": "no-store",
+            }));
+            encryptedStream.pipe(res);
+            return;
+          }
+          res.writeHead(200, applySecurityHeaders({
+            "Content-Type": "application/gzip",
+            "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.ndjson.gz"`,
+            "Cache-Control": "no-store",
+          }));
+          const gz = zlib.createGzip({ level: 6 });
+          gz.pipe(res);
+          for (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) {
+            if (res.destroyed) break;
+            if (!gz.write(chunk)) {
+              await new Promise((r) => gz.once("drain", r));
+            }
+          }
+          gz.end();
+          return;
+        }
+
+        const backup = db.exportBackup({ includeSecrets });
         if (passphrase) {
-          const encrypted = encryptBackupPayload(backup, passphrase);
+          const encrypted = await encryptBackupPayloadAsync(backup, passphrase);
           res.writeHead(200, applySecurityHeaders({
             "Content-Type": "application/json; charset=utf-8",
             "Content-Disposition": `attachment; filename="unbound-heat-backup-encrypted-${dateTag}.json"`,
@@ -939,15 +1227,56 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
       }
 
       if (req.method === "POST" && pathname === "/api/backup/restore") {
+        if (!backupLimiter(clientIp)) {
+          return sendJson(res, 429, { error: "Too many restore attempts. Try again shortly." });
+        }
         if (String(req.headers["x-confirm-restore"] || "").toLowerCase() !== "true") {
           return sendJson(res, 400, { error: "Missing X-Confirm-Restore: true confirmation header" });
         }
-        const rawBody = await readJsonBody(req, 50 * 1024 * 1024);
-        let payload = rawBody;
-        if (rawBody?.format === "unbound-heat-encrypted-backup") {
-          const passphrase = String(req.headers["x-backup-passphrase"] || rawBody.passphrase || "");
-          payload = decryptBackupPayload(rawBody, passphrase);
+        const rawBuf = await readRawBody(req, 250 * 1024 * 1024);
+        if (rawBuf.length === 0) {
+          return sendJson(res, 400, { error: "Empty backup payload" });
         }
+        const hdrPassphrase = String(req.headers["x-backup-passphrase"] || "");
+        let payload;
+
+        // 1. Streaming binary encrypted NDJSON format (magic "UHBK" + version byte 2)
+        if (rawBuf.length >= 5 && rawBuf.subarray(0, 4).toString("ascii") === "UHBK" && rawBuf[4] === 2) {
+          payload = await decryptNdjsonStreamBuffer(rawBuf, hdrPassphrase);
+        } else {
+          // 2. Gzipped plain NDJSON or JSON
+          let workingBuf = rawBuf;
+          const isGzipMagic = workingBuf.length >= 2 && workingBuf[0] === 0x1f && workingBuf[1] === 0x8b;
+          const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
+          if (encoding === "gzip" || isGzipMagic) {
+            try {
+              workingBuf = zlib.gunzipSync(workingBuf, { maxOutputLength: 512 * 1024 * 1024 });
+            } catch {
+              return sendJson(res, 400, { error: "Invalid gzip body" });
+            }
+          }
+          const text = workingBuf.toString("utf8").trim();
+          if (text.startsWith('{"type":"meta","format":"unbound-heat-backup-ndjson"')) {
+            payload = text;
+          } else {
+            let parsed;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              return sendJson(res, 400, { error: "Invalid JSON" });
+            }
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return sendJson(res, 400, { error: "JSON object required" });
+            }
+            if (parsed.format === "unbound-heat-encrypted-backup") {
+              const passphrase = hdrPassphrase || String(parsed.passphrase || "");
+              payload = await decryptBackupPayloadAsync(parsed, passphrase);
+            } else {
+              payload = parsed;
+            }
+          }
+        }
+
         const counts = await engine.restoreBackup(payload);
         return sendJson(res, 200, { ok: true, restored: counts, status: engine.getFullStatus() });
       }
@@ -1029,12 +1358,12 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, 200, { devices });
       }
 
+      // Pre-Arrival GPS webhook (strictly requires X-Webhook-Secret or master auth when secret configured; no X-Dashboard-Request bypass!)
       if (req.method === "POST" && pathname === "/api/presence/arriving") {
         if (!arrivalLimiter(clientIp)) {
           return sendJson(res, 429, { error: "Too many arrival requests. Try again later." });
         }
-        const isDashboardFallback = !apiToken && req.headers["x-dashboard-request"] === "1" && isSameOriginAllowed(req);
-        if (configuredWebhookSecret && !hasValidWebhookSecret && !isMasterAuthorized && !isDashboardFallback) {
+        if (configuredWebhookSecret && !hasValidWebhookSecret && !isMasterAuthorized) {
           logFailedAuth(clientIp, pathname);
           return sendJson(res, 401, { error: "Invalid or missing arrival webhook secret" });
         }
@@ -1049,11 +1378,41 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
           holdMinutes,
           person: body.person || "Household",
         });
-        const webhookOnly = hasValidWebhookSecret && !isMasterAuthorized && !isDashboardFallback;
+        const webhookOnly = hasValidWebhookSecret && !isMasterAuthorized;
         if (webhookOnly) {
           return sendJson(res, 200, { ok: true, preArrival });
         }
         return sendJson(res, 200, { ok: true, preArrival, status: engine.getFullStatus() });
+      }
+
+      // Enter + Exit Geofence webhook (iOS Shortcuts / Home Assistant / OwnTracks)
+      if (req.method === "POST" && pathname === "/api/presence/geofence") {
+        if (!arrivalLimiter(clientIp)) {
+          return sendJson(res, 429, { error: "Too many geofence requests. Try again later." });
+        }
+        if (configuredWebhookSecret && !hasValidWebhookSecret && !isMasterAuthorized) {
+          logFailedAuth(clientIp, pathname);
+          return sendJson(res, 401, { error: "Invalid or missing webhook secret" });
+        }
+        const body = await readJsonBody(req);
+        const action = String(body.action || "").trim().toLowerCase();
+        if (action !== "enter" && action !== "exit") {
+          return sendJson(res, 400, { error: "action must be 'enter' or 'exit'" });
+        }
+        const minutesAway = finiteNumberOrNull(body.minutesAway);
+        if (Number.isNaN(minutesAway)) {
+          return sendJson(res, 400, { error: "Invalid minutesAway" });
+        }
+        const result = await engine.handleGeofenceWebhook({
+          action,
+          person: body.person || "Household",
+          minutesAway: minutesAway ?? 0,
+        });
+        const webhookOnly = hasValidWebhookSecret && !isMasterAuthorized;
+        if (webhookOnly) {
+          return sendJson(res, 200, result);
+        }
+        return sendJson(res, 200, { ...result, status: engine.getFullStatus() });
       }
 
       if (req.method === "POST" && pathname === "/api/holiday") {
@@ -1130,7 +1489,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const isBadInput = /Invalid JSON|Payload too large|JSON object required|Invalid mode|Invalid config|Invalid room|Invalid holiday|Passphrase|encrypted backup|Incorrect backup|Unsupported Content-Encoding|Invalid gzip/i.test(err.message || "");
+      const isBadInput = /Invalid JSON|Payload too large|JSON object required|Invalid mode|Invalid config|Invalid room|Invalid holiday|Passphrase|encrypted backup|Incorrect backup|Unsupported Content-Encoding|Invalid gzip|Invalid Unbound Heat|Invalid NDJSON|Unsupported encrypted/i.test(err.message || "");
       const status = err.status || (isBadInput ? 400 : 500);
       console.error(`[http] ${req.method} ${pathname} error:`, err.message);
       if (!res.headersSent && !res.writableEnded) {
@@ -1165,18 +1524,22 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 // Standalone boot when run directly as entry point
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
+  const HA_OPTIONS_PATH = process.env.HA_OPTIONS_PATH || "/data/options.json";
+  const hasHaOptions = fs.existsSync(HA_OPTIONS_PATH);
   let haOptions = {};
-  if (fs.existsSync("/data/options.json")) {
+  if (hasHaOptions) {
     try {
-      haOptions = JSON.parse(fs.readFileSync("/data/options.json", "utf8"));
+      haOptions = JSON.parse(fs.readFileSync(HA_OPTIONS_PATH, "utf8"));
     } catch {}
   }
 
-  const DATA_DIR = process.env.DATA_DIR || (fs.existsSync("/data/options.json") ? "/data" : path.join(ROOT_DIR, "data"));
+  const DATA_DIR = process.env.DATA_DIR || (hasHaOptions ? path.dirname(HA_OPTIONS_PATH) : path.join(ROOT_DIR, "data"));
   const DB_PATH = path.join(DATA_DIR, "thermostat.db");
-  const PORT = Number(process.env.PORT || haOptions.port || 8080);
+  // Prioritize HA add-on option port when running under Home Assistant Supervisor
+  const PORT = Number((hasHaOptions && haOptions.port) ? haOptions.port : (process.env.PORT || 8080));
   const HOST = process.env.HOST || "0.0.0.0";
   const API_TOKEN = String(process.env.UNBOUND_HEAT_TOKEN || haOptions.api_token || "").trim();
+  const ALLOWED_HOSTS = String(process.env.ALLOWED_HOSTS || haOptions.allowed_hosts || "").trim();
 
   const db = new ThermostatDB(DB_PATH);
   const initialConfig = db.getConfig();
@@ -1190,9 +1553,9 @@ if (isMain) {
   const getConfig = () => (engine ? engine.getConfig() : db.getConfig());
 
   const weather = new WeatherService(getConfig);
-  const presence = new PresenceService(getConfig);
+  const presence = new PresenceService(getConfig, { db });
   const notifications = new NotificationService(getConfig, db);
-  const energy = new EnergyCostService(getConfig);
+  const energy = new EnergyCostService(getConfig, { db });
   const grid = new GridCarbonService(getConfig);
   const smartMeter = new SmartMeterService({
     getConfig,
@@ -1205,9 +1568,35 @@ if (isMain) {
   matter.on("log", (m) => console.log(`[matter] ${m}`));
   matter.on("error_log", (m) => console.error(`[matter] ${m}`));
   weather.on("error_log", (m) => console.error(`[weather] ${m}`));
+  grid.on("error_log", (m) => console.error(`[grid] ${m}`));
   smartMeter.on("error_log", (m) => console.error(`[smart-meter] ${m}`));
 
-  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, grid, smartMeter, apiToken: API_TOKEN });
+  const { server, closeAll } = createAppServer({
+    db,
+    matter,
+    weather,
+    presence,
+    engine,
+    notifications,
+    grid,
+    smartMeter,
+    apiToken: API_TOKEN,
+    allowedHosts: ALLOWED_HOSTS,
+  });
+
+  server.on("error", (err) => {
+    console.error(`[unbound-heat] HTTP server fatal error (${HOST}:${PORT}):`, err.message);
+    try { db.close(); } catch {}
+    process.exit(1);
+  });
+
+  process.on("unhandledRejection", (reason) => {
+    console.error("[unbound-heat] Unhandled rejection:", reason?.message || reason);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[unbound-heat] Uncaught exception:", err?.stack || err?.message || err);
+    shutdown(1);
+  });
 
   matter.start();
   weather.start();
@@ -1222,39 +1611,49 @@ if (isMain) {
   });
 
   let shuttingDown = false;
-  async function shutdown() {
+  async function shutdown(exitCode = 0) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log("[unbound-heat] Shutting down...");
+
+    const forceExitTimer = setTimeout(() => {
+      try { db.close(); } catch {}
+      process.exit(exitCode);
+    }, 5000);
+    forceExitTimer.unref?.();
+
+    // 1. Stop accepting new HTTP connections first
+    const serverClosed = new Promise((resolve) => server.close(() => resolve()));
+
+    // 2. Stop periodic timers so no new background work starts
     engine.stop();
     smartMeter.stop();
     grid.stop();
     energy.stop();
     presence.stop();
     weather.stop();
-    matter.stop();
-    closeAll();
 
-    const forceExitTimer = setTimeout(() => {
-      try { db.close(); } catch {}
-      process.exit(0);
-    }, 4000);
-    forceExitTimer.unref?.();
-
-    // Drain in-flight automation evaluation and smart-meter sync (max 3s)
+    // 3. Drain in-flight automation evaluations, smart-meter syncs, and presence scans (max 3s)
     const drain = Promise.allSettled([
       engine.evalChain,
       smartMeter.syncPromise || Promise.resolve(),
+      presence.pollPromise || Promise.resolve(),
+      presence.scanPromise || Promise.resolve(),
     ]);
     await Promise.race([drain, new Promise((r) => setTimeout(r, 3000))]);
 
-    server.close(() => {
-      clearTimeout(forceExitTimer);
-      try { db.close(); } catch {}
-      process.exit(0);
-    });
+    // 4. Disconnect Matter WebSocket and drop SSE/keep-alive HTTP sockets
+    matter.stop();
+    closeAll();
+    await Promise.race([serverClosed, new Promise((r) => setTimeout(r, 1000))]);
+
+    // 5. Final WAL checkpoint and clean SQLite close
+    clearTimeout(forceExitTimer);
+    try { db.checkpoint?.(); } catch {}
+    try { db.close(); } catch {}
+    process.exit(exitCode);
   }
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
 }
