@@ -8,6 +8,7 @@ import { EventEmitter } from "node:events";
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { ThermostatDB } from "../src/db.mjs";
 import { computeFlatExposure, computeForecastWindowWeather } from "../src/weather.mjs";
+import { isMdnsMatchEligible } from "../src/presence.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
 import { computeGridShift } from "../src/grid.mjs";
@@ -570,6 +571,16 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     engine.seedTempBuffersFromDb(now);
     assert.equal(engine.getTempBuffer(1).length, 1);
     assert.equal(engine.getTempBuffer(1)[0].tempC, 21.2);
+  });
+
+  it("rejects cross-device mDNS matches when ARP maps the IP to another phone's MAC", () => {
+    const arp = [{ ip: "192.168.8.122", mac: "aa:bb:cc:dd:ee:02", state: "REACHABLE" }];
+    const phone1 = { mac: "aa:bb:cc:dd:ee:01", mdnsMatch: "Galaxy S25" };
+    const phone2 = { mac: "aa:bb:cc:dd:ee:02", mdnsMatch: "Galaxy S25" };
+
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.122" }, dev: phone1, arp }), false);
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.122" }, dev: phone2, arp }), true);
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.149" }, dev: phone1, arp }), true);
   });
 });
 

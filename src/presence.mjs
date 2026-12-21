@@ -82,6 +82,18 @@ async function scanMdnsNames() {
   return items;
 }
 
+export function isMdnsMatchEligible({ match, dev, arp = [] }) {
+  if (!match) return false;
+  // If we know the device's MAC and ARP maps match.ip to a DIFFERENT MAC, reject cross-device match
+  if (dev?.mac && match.ip) {
+    const arpEntry = arp.find((a) => a.ip === match.ip);
+    if (arpEntry && arpEntry.mac && arpEntry.mac.toLowerCase() !== dev.mac.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class PresenceService extends EventEmitter {
   constructor(getConfig) {
     super();
@@ -128,21 +140,26 @@ export class PresenceService extends EventEmitter {
       const devices = cfg.devices || [];
       const now = Date.now();
 
-      // 1. Gently nudge + ping known IPs in parallel to refresh ARP even for sleeping phones
+      // 1. Gently nudge + ping known configured AND last-seen IPs in parallel to refresh ARP
+      const probeIps = new Set();
+      for (const d of devices) {
+        if (!d.enabled) continue;
+        if (d.ip) probeIps.add(d.ip);
+        const prev = this.deviceStatus.get(d.id);
+        if (prev?.lastIp) probeIps.add(prev.lastIp);
+      }
       await Promise.all(
-        devices
-          .filter((d) => d.enabled && d.ip)
-          .map(async (d) => {
-            await udpNudge(d.ip, 5353);
-            await udpNudge(d.ip, 62078);
-            await pingHost(d.ip);
-          })
+        [...probeIps].map(async (ip) => {
+          await udpNudge(ip, 5353);
+          await udpNudge(ip, 62078);
+          await pingHost(ip);
+        })
       );
 
       // 2. Read kernel ARP table
       const arp = await readArpTable();
 
-      // 3. Scan mDNS if any enabled device uses mdnsMatch (or every 2nd cycle)
+      // 3. Scan mDNS if any enabled device uses mdnsMatch
       const needsMdns = devices.some((d) => d.enabled && d.mdnsMatch);
       const mdns = needsMdns ? await scanMdnsNames() : [];
 
@@ -166,16 +183,16 @@ export class PresenceService extends EventEmitter {
         let seenMac = prev.lastMac || dev.mac || null;
 
         if (dev.enabled) {
-          // Match by MAC in ARP table (REACHABLE / DELAY / PROBE, or STALE + successful ping)
+          // Match by MAC in ARP table (REACHABLE / DELAY, or STALE / PROBE verified by live ping)
           if (dev.mac) {
             const macLow = dev.mac.toLowerCase();
             const match = arp.find((a) => a.mac === macLow);
-            if (match && ["REACHABLE", "DELAY", "PROBE"].includes(match.state)) {
+            if (match && ["REACHABLE", "DELAY"].includes(match.state)) {
               seenNow = true;
               method = `arp-mac (${match.state})`;
               seenIp = match.ip;
               seenMac = match.mac;
-            } else if (match && match.state === "STALE") {
+            } else if (match && ["STALE", "PROBE"].includes(match.state)) {
               if (await pingHost(match.ip)) {
                 seenNow = true;
                 method = "arp-mac+ping";
@@ -185,37 +202,45 @@ export class PresenceService extends EventEmitter {
             }
           }
 
-          // Match by IP in ARP or ping
+          // Match by IP in ARP or ping (only if ARP doesn't show a different device's MAC when dev.mac is set)
           if (!seenNow && dev.ip) {
             const match = arp.find((a) => a.ip === dev.ip);
-            if (match && ["REACHABLE", "DELAY", "PROBE"].includes(match.state)) {
-              seenNow = true;
-              method = `arp-ip (${match.state})`;
-              seenIp = match.ip;
-              seenMac = match.mac;
-            } else if (await pingHost(dev.ip)) {
-              seenNow = true;
-              method = "ping";
-              seenIp = dev.ip;
+            const macConflict = Boolean(dev.mac && match?.mac && match.mac !== dev.mac.toLowerCase());
+            if (!macConflict) {
+              if (match && ["REACHABLE", "DELAY"].includes(match.state)) {
+                seenNow = true;
+                method = `arp-ip (${match.state})`;
+                seenIp = match.ip;
+                seenMac = match.mac;
+              } else if (await pingHost(dev.ip)) {
+                seenNow = true;
+                method = "ping";
+                seenIp = dev.ip;
+              }
             }
           }
 
-          // Match by mDNS service/hostname/txt substring (e.g., "iPhone", "Galaxy S25")
+          // Match by mDNS service/hostname/txt substring ONLY when liveness-verified (avoids stale Avahi cache)
           if (!seenNow && dev.mdnsMatch) {
             const needle = dev.mdnsMatch.toLowerCase();
-            const match = mdns.find(
+            const candidates = mdns.filter(
               (m) =>
                 (m.serviceName && m.serviceName.toLowerCase().includes(needle)) ||
                 (m.hostname && m.hostname.toLowerCase().includes(needle)) ||
                 (m.txt && m.txt.toLowerCase().includes(needle))
             );
-            if (match) {
-              seenNow = true;
-              method = "mdns";
-              if (match.ip) {
+            for (const match of candidates) {
+              if (!isMdnsMatchEligible({ match, dev, arp })) continue;
+              if (!match.ip) continue;
+              const arpEntry = arp.find((a) => a.ip === match.ip);
+              const arpLive = Boolean(arpEntry && ["REACHABLE", "DELAY"].includes(arpEntry.state));
+              const pingLive = arpLive || (await pingHost(match.ip));
+              if (pingLive) {
+                seenNow = true;
+                method = arpLive ? "mdns+arp" : "mdns+ping";
                 seenIp = match.ip;
-                const arpEntry = arp.find((a) => a.ip === match.ip);
-                if (arpEntry) seenMac = arpEntry.mac;
+                if (arpEntry?.mac) seenMac = arpEntry.mac;
+                break;
               }
             }
           }
