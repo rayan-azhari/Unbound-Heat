@@ -5,7 +5,7 @@
 Unbound Heat communicates exclusively over your local network using the open **Matter** specification:
 
 1. **Thread Border Router:** Devices like the tado° Wireless Receiver X or Bridge X expose an OpenThread 1.3.0 Border Router (`_meshcop._udp`) that advertises an Off-Mesh Routable (OMR) IPv6 prefix (`fdxx:...::/64`) via Router Advertisements onto the local Wi-Fi subnet.
-2. **Matter Controller (`python-matter-server`):** Runs with host networking (`--network=host`) to discover and talk directly to Matter nodes over IPv6 UDP port `5540`. Fabric keys and operational credentials live in gitignored `matter-data/`.
+2. **Matter Controller (`python-matter-server`):** Runs with host networking (`--network=host`) to discover and talk directly to Matter nodes over IPv6 UDP port `5540`, while binding its WebSocket API strictly to loopback (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's authentication. Fabric keys and operational credentials live in gitignored `matter-data/`.
 3. **WebSocket Push Subscription (`src/matter-client.mjs`):** On connect to `ws://127.0.0.1:5580/ws`, the client issues `start_listening` and receives real-time `attribute_updated` events whenever temperature, humidity, setpoint, or mode changes.
 
 ### Multi-Room Discovery & Matter Attributes
@@ -47,7 +47,9 @@ flowchart TD
   D -- Yes --> R3["Mode: HEAT · Boost Target"]
   D -- No --> E{"4. Manual Hold Active?"}
   E -- Yes --> R4["Mode: Held · Held Target"]
-  E -- No --> F{"5. Mode == HOLIDAY?"}
+  E -- No --> E2{"4b. Valve Anti-Seize Exercise?"}
+  E2 -- Yes --> R4B["Mode: HEAT · 3m TRV Stroke (opt-in)"]
+  E2 -- No --> F{"5. Mode == HOLIDAY?"}
   F -- Yes --> R5["Mode: HEAT · Holiday Temp"]
   F -- No --> G{"6. Presence == AWAY?"}
   G -- Yes --> R6["Mode: HEAT · Away Temp"]
@@ -101,12 +103,12 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
-| `GET` | `/api/history` | `?range=today\|hours=6\|24\|168&nodeId=1` | Downsampled per-room telemetry points (today since midnight or rolling hours), summary, period `energy`, and `smartMeter` summary |
-| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings, and run boiler kW calibration |
+| `GET` | `/api/history` | `?date=YYYY-MM-DD\|range=today\|hours=6\|24\|168&nodeId=1` | Per-room telemetry points (specific calendar day, today since midnight, or rolling hours), summary, period `energy`, and aligned `smartMeter` breakdown |
+| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (7-day chunks), trim unpublished zeros, and run boiler kW calibration |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
-| `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Download complete telemetry history as RFC 4180 CSV |
-| `GET` | `/api/backup` | None | Download full JSON backup (config, runtime, readings, events, thermal samples) |
-| `POST` | `/api/backup/restore` | Full backup JSON | Atomically restore full database (`X-Confirm-Restore: true`) |
+| `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Stream complete telemetry history as RFC 4180 CSV (formula-injection neutralised) |
+| `GET` / `POST` | `/api/backup` | `{ passphrase? }` (POST) | Download full JSON backup (optionally AES-256-GCM encrypted with `scryptSync` when passphrase supplied via POST) |
+| `POST` | `/api/backup/restore` | Backup JSON or `{ encrypted, passphrase }` | Atomically restore full database (`X-Confirm-Restore: true`) |
 | `POST` | `/api/notifications/test` | `{}` | Dispatch a test alert to all enabled notification channels |
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |

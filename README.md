@@ -24,18 +24,18 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 
 ## Highlights
 
-- **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X). No cloud API quotas and no extra hub purchase required.
-- **In-App Matter Pairing Wizard & Multi-Room / TRV Support:** Pair your first thermostat or add extra bedroom radiator valves (TRVs) directly from your phone browser with no terminal commands required. Supports per-room temperature offsets, independent boosts, manual holds, and per-room open-window detection.
-- **Interactive Mobile-First Standalone PWA:** Accessible rotary touch thermostat dial (`role="slider"` + keyboard support + scroll-safe drag threshold) with ambient state lighting, **Why Is It Heating?** step-by-step decision drawer, **Tomorrow Override** selector, interactive **Boiler Flow Temp Simulator**, collapsible Settings with sticky Save/Discard bar, dynamic **System / Light / Dark** theme, Home Assistant Ingress relative paths, live SSE (`ping` + exponential backoff), unified dual-axis **Climate & Boiler Activity** chart, contextual `i` help guides, streamed CSV export (formula-injection safe), optional **AES-256-GCM encrypted backup/restore**, and an Android long-press Boost shortcut.
-- **Security & Observability:** Priority 0 `frost_guard` safety floor, optional `HttpOnly` HMAC session-cookie auth (`UNBOUND_HEAT_TOKEN`), `Host` allowlist + CSP headers, SSRF-safe notifications with persisted cooldowns, `GET /healthz`, Prometheus `GET /metrics`, `GET /api/diagnostics`, non-root `USER node` Docker image with dropped capabilities, and a `>= 80%` `src/` line-coverage CI gate.
+- **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X), with `matter-server` bound strictly to loopback (`127.0.0.1:5580`). No cloud API quotas and no extra hub purchase required.
+- **In-App Matter Pairing Wizard & Multi-Room / TRV Support:** Pair your first thermostat or add extra bedroom radiator valves (TRVs) directly from your phone browser (11/21-digit codes or `MT:...` QR payloads) with no terminal commands required. Supports per-room temperature offsets, independent boosts, manual holds, hydraulic balance diagnostics, and per-room open-window detection.
+- **Interactive Mobile-First Standalone PWA:** Accessible rotary touch thermostat dial (`role="slider"` + keyboard support + scroll-safe drag threshold) with ambient state lighting, **Why Is It Heating?** step-by-step decision drawer, **Tomorrow Override** selector, interactive **Boiler Flow Temp Simulator**, collapsible Settings with sticky Save/Discard bar, dynamic **System / Light / Dark** theme, Home Assistant Ingress relative paths, live SSE (`ping` + exponential backoff), unified dual-axis **Climate & Boiler Activity** chart with **`‹ Today · Date ›` day-stepper navigation**, contextual `i` help guides, streamed CSV export (formula-injection safe), optional **AES-256-GCM encrypted backup/restore**, and an Android long-press Boost shortcut.
+- **Security & Observability:** Priority 0 `frost_guard` safety floor, optional `HttpOnly` HMAC session-cookie auth (`UNBOUND_HEAT_TOKEN`), `Host` allowlist + CSP headers, SSRF-safe notifications with persisted cooldowns, `GET /healthz`, Prometheus `GET /metrics`, `GET /api/diagnostics`, non-root `USER node` Docker image with dropped capabilities, SHA-pinned CI actions, and a `>= 80%` `src/` line-coverage CI gate.
 - **Home Assistant Add-on & Pre-Built Multi-Arch Docker Images:** Install in two clicks from the Home Assistant Add-on Store or pull `ghcr.io/rayan-azhari/unbound-heat:latest` on `amd64` and `arm64` (Raspberry Pi).
-- **Wi-Fi Presence & Pre-Arrival GPS Webhook:** Three-layer household phone detection (UDP wake nudges, ICMP ping, kernel ARP, and mDNS) with a configurable away grace period, 1-click LAN scanner, and a scoped `POST /api/presence/arriving` webhook for iOS Shortcuts, Android Tasker, and OwnTracks.
+- **Wi-Fi Presence & Pre-Arrival GPS Webhook:** Three-layer household phone detection (UDP wake nudges, ICMP ping, kernel ARP, and parseable `avahi-browse -p` mDNS) with a configurable away grace period, 1-click LAN scanner, and a scoped `POST /api/presence/arriving` webhook for iOS Shortcuts, Android Tasker, and OwnTracks.
 - **Follow-Me Active Sensor Steering & Dated Holiday Return:** Discovers both Matter thermostats/TRVs and passive Matter temperature sensors (`0x0402`), letting day/night room sensors or multi-room averages steer a single master boiler zone, alongside dated Holiday return pre-heating.
-- **Physics-Informed Thermal Model, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, West-wall solar anti-overshoot, thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite with unlimited data retention.
-- **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides to propose 1-tap schedule refinements (never silently rewriting your schedule), and tracks annual Gas Safe boiler service dates plus cumulative runtime radiator-bleed checks.
-- **UK Smart Meter Integration (Hildebrand Bright / DCC), Gas Cost & 3-Band ToU:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API to pull half-hourly metered gas and electricity `kWh`, price electricity across 3-band Green / Amber / Red ToU tariffs, auto-calibrate `boilerOutputKw`, and compute your home's empirical Heat Transfer Coefficient (`W/K`), alongside Fixed, Octopus Tracker, Agile, and Cosy tariffs and UK National Grid ESO Carbon Intensity.
-- **Open Window Detection (Temperature + Humidity Fusion):** Combines rapid temperature drops with simultaneous humidity shifts (`>= 0.35 °C` + `|ΔRH| >= 2.5%`, or `0.60 °C` pure drop) to pause the boiler in 2 to 3 minutes, seeded from SQLite across restarts, and resumes early once the room stabilises and warms back up.
-- **Boiler Fault Watchdog & Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), and calculates real-time indoor dew point (Alduchov & Eskridge 1996) and cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06).
+- **Physics-Informed Thermal Model, Optimal Stop, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, vertical facade tilted solar irradiance (`global_tilted_irradiance`), latched adaptive pre-heating (using learned winter baselines without double-counting cold/wind penalties), **Optimal Stop** pre-setback coast-off, **Summer Overheating & Night-Purge Cooling Advisor (CIBSE TM59)**, hysteresis-latched thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite with unlimited data retention.
+- **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides (`>= 3` distinct days) to propose 1-tap schedule refinements (protecting cooler Night setback blocks and never silently rewriting your schedule), tracks annual Gas Safe boiler service dates and cumulative runtime radiator checks, and offers an opt-in monthly **Summer TRV Anti-Seize Valve Exercise**.
+- **UK Smart Meter Integration (Hildebrand Bright / DCC), Gas Disaggregation & 3-Band ToU:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API (30-minute auto-sync plus a direct **Sync Now** button in Insights) to pull half-hourly metered gas and electricity `kWh`, trim unpublished trailing DCC zeros, display visual **Green / Amber / Red ToU electricity stacked bars** and aligned **Metered vs Estimated Gas** reconciliation bars, disaggregate space heating vs domestic hot water (DHW), compute weather-normalised **kWh/HDD** performance, **Tariff Replay** comparisons, automatic `boilerOutputKw` calibration, and empirical flat Heat Transfer Coefficient (`W/K`), alongside Fixed, Octopus Tracker, Agile, and Cosy tariffs and UK National Grid ESO Carbon Intensity.
+- **Open Window Detection (Temperature + Humidity Fusion):** Combines rapid temperature drops with simultaneous negative humidity shifts (`>= 0.35 °C` + `ΔRH <= -2.5%`, filtering out rising bathroom/kettle steam, or `0.60 °C` pure drop) to pause the boiler in 2 to 3 minutes, seeded from SQLite across restarts and newly discovered rooms, and resumes early once the room stabilises and warms back up.
+- **Boiler Fault Watchdog & Psychrometric Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), calculates real-time indoor and outdoor dew points (Alduchov & Eskridge 1996) plus cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06), and only recommends opening windows when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`).
 - **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
 - **Manual Override Respect & Restart Resilience:** Detects when someone adjusts the wall thermostat or vendor app, holds cleanly without fighting back, and persists active Boost, Manual Hold, and Open Window timers in SQLite across restarts.
 - **Zero External npm Dependencies:** Built entirely on Node.js 22 native modules (`node:http`, `node:sqlite`, native `WebSocket`, `fetch`, `node:test`).
@@ -55,7 +55,7 @@ flowchart LR
   end
 
   subgraph Host["Local Linux Host / Raspberry Pi"]
-    MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws"]
+    MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws (loopback)"]
     UH["Unbound Heat (Node.js 22)\nsrc/server.mjs · :8080"]
     DB[("SQLite WAL\ndata/thermostat.db")]
     LAN["Wi-Fi Presence\n(ping · ARP · mDNS)"]
@@ -124,29 +124,29 @@ cd Unbound-Heat
 ```text
 Unbound-Heat/
 ├── src/
-│   ├── config.mjs            # Default schema and recursive deepMerge helper
-│   ├── db.mjs                # SQLite WAL store (readings, events, thermal samples, runtime state)
-│   ├── matter-client.mjs     # Multi-room Matter WebSocket client, pairing, external override detection
-│   ├── weather.mjs           # Open-Meteo client and directional wind / West-wall solar exposure model
-│   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker and live LAN scanner
-│   ├── notifications.mjs     # Push notification dispatcher (ntfy.sh, Telegram, Discord / JSON webhooks)
-│   ├── energy.mjs            # Dew-point / mould-risk physics, gas/standing/aux cost, Octopus & 3-band ToU tariffs
-│   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC smart meter client, boiler kW calibration & empirical HTC
+│   ├── config.mjs            # Default schema, strict validation, secret redaction & deepMerge
+│   ├── db.mjs                # SQLite WAL store (readings, heating_totals, meter_readings, AES-256-GCM backups)
+│   ├── matter-client.mjs     # Resilient multi-room Matter WS client, QR/code pairing, heartbeat & override detection
+│   ├── weather.mjs           # Open-Meteo client, directional wind loss & tilted facade solar irradiance model
+│   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker (ARP, ping, avahi-browse -p) & LAN scanner
+│   ├── notifications.mjs     # SSRF-safe push dispatcher (ntfy.sh, Telegram, Discord / webhooks) with persisted cooldowns
+│   ├── energy.mjs            # Indoor/outdoor dew-point physics, split gas/elec tariffs, Octopus cache & 3-band ToU
+│   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC sync, watermark trim, DHW split, kW calibration & HTC
 │   ├── grid.mjs              # UK National Grid ESO Carbon Intensity client and thermal-mass shifting
-│   ├── insights.mjs          # Transparent schedule suggestion learner and boiler maintenance tracker
-│   ├── automation.mjs        # Multi-room priority engine, Follow-Me, coast-in, holiday return, watchdogs, learner
-│   └── server.mjs            # Zero-dependency HTTP/SSE API server, CSV/backup endpoints, HA options loader, PWA host
+│   ├── insights.mjs          # Schedule suggestions, HDD performance, tariff replay, overheating, hydraulic & valve care
+│   ├── automation.mjs        # Multi-room priority engine, frost guard, pre-heat latch, Optimal Stop, coast-in & Follow-Me
+│   └── server.mjs            # Zero-dependency HTTP/SSE server, session auth, /healthz, /metrics, diagnostics & CSV/backups
 ├── public/
-│   ├── index.html            # Mobile-first PWA shell (pairing wizard, room tabs, contextual help, 4 main views)
-│   ├── styles.css            # Dynamic System/Light/Dark adaptive UI
-│   ├── app.js                # Rotary SVG dial, dual-axis chart toggles, resilient SSE handoff, theme & PWA installer
+│   ├── index.html            # Mobile-first PWA shell (pairing wizard, day-stepper, Why modal, flow sim, collapsible settings)
+│   ├── styles.css            # Dynamic System/Light/Dark WCAG AA adaptive UI
+│   ├── app.js                # Accessible rotary SVG dial, dual-axis chart, ToU bar, resilient SSE & PWA installer
 │   ├── manifest.json         # Standalone WebAPK manifest and Boost shortcut
 │   ├── sw.js                 # Service worker
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
-│   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
+│   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (44 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, mocked I/O, and HTTP integration suite (67 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -170,13 +170,14 @@ Unbound-Heat/
 
 Run all checks locally:
 ```bash
-npm run lint    # Syntax checks, JSON validation, and static hygiene checks
-npm test        # Unit and integration tests (node:test)
-npm run check   # Both lint and test
+npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene checks
+npm test              # Unit and integration tests (node:test, 67 tests)
+npm run test:coverage # Full test suite enforcing >= 80% line coverage across src/*.mjs
+npm run check         # Both lint and test
 ```
 
-Every push and tag runs `.github/workflows/ci.yml`:
-1. **`lint-and-test`** on Node.js 22 (`npm run lint` and `npm test`)
+Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actions):
+1. **`lint-and-test`** on Node.js 22 (`npm run lint`, `package.json` vs Home Assistant add-on version parity check, and `npm run test:coverage` with an `80%` line-coverage gate)
 2. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ---

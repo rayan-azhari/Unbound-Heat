@@ -116,20 +116,20 @@ Open the **Settings** tab in the PWA:
 2. **UK Smart Meters (Hildebrand Bright / Glowmarkt DCC):**
    - Works with any UK SMETS2 or SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware.
    - Install the free **Bright** mobile app, link your smart meters via the GUID printed on your in-home display, and wait for DCC verification to show half-hourly gas/electricity readings in Bright.
-   - In Unbound Heat **Settings → Smart Meters (UK Bright / DCC)**, enter your Bright email and password (stored strictly in local SQLite, redacted in API responses) and tap **Save & Sync Smart Meters Now**. Unbound Heat automatically discovers your gas and electricity resource IDs (skipping `.cost` resources), trims unpublished trailing zero-padded DCC slots, disaggregates space heating vs domestic hot water (DHW), aligns **Estimated vs Metered** reconciliation bars to the exact published window, auto-calibrates `boilerOutputKw`, and computes your empirical flat Heat Transfer Coefficient (`W/K`).
+   - In Unbound Heat **Settings → Smart Meters (UK Bright / DCC)**, enter your Bright email and password (stored strictly in local SQLite, redacted in API responses) and tap **Save & Sync Smart Meters Now**. Unbound Heat automatically polls every 30 minutes (with a direct **Sync Now** button on the Insights Smart Meter card), discovers your gas and electricity resource IDs (skipping `.cost` resources), trims unpublished trailing zero-padded DCC slots, disaggregates space heating vs domestic hot water (DHW), displays a visual **Green / Amber / Red ToU electricity stacked bar** and aligned **Metered vs Estimated Gas** reconciliation bars, auto-calibrates `boilerOutputKw`, and computes your empirical flat Heat Transfer Coefficient (`W/K`).
 3. **Push Notifications (Zero Dependencies):**
    - Enable **Push Notifications** and configure any combination of:
      - **ntfy.sh:** Install the free ntfy app on iOS/Android, pick a private topic name, and enter `https://ntfy.sh/<your-private-topic>` (plus optional Bearer token for self-hosted/protected servers).
      - **Telegram Bot:** Create a bot via `@BotFather`, enter the Bot Token and your numeric Chat ID.
      - **Discord / Generic Webhook:** Paste a Discord webhook URL (auto-formatted) or any JSON webhook endpoint.
    - Select your preferred alert categories (Boiler fault, Open window, Condensation risk, Offline / Battery, Home / Away, Sunday evening Weekly digest, Pre-arrival, Maintenance) and tap **Send Test Alert** to verify delivery immediately.
-3. **Pre-Arrival GPS Webhook (iOS Shortcuts / Android Tasker / OwnTracks):**
-   - In **Settings → Wi-Fi Presence Phones**, enter an optional **Webhook Secret**, save settings, and tap **Copy** to grab your `POST /api/presence/arriving?secret=...` URL.
+4. **Pre-Arrival GPS Webhook (iOS Shortcuts / Android Tasker / OwnTracks):**
+   - In **Settings → Wi-Fi Presence Phones**, enter an optional **Webhook Secret**, save settings, and tap **Copy** to grab your `/api/presence/arriving` endpoint URL (the secret is never printed in cleartext; send it via `X-Webhook-Secret: <secret>` header or append `?secret=<secret>` in your automation tool).
    - Configure a geofence automation in **iOS Shortcuts** (*Arrive / Leave radius*) or **Android Tasker / MacroDroid** to send a `POST` request with JSON body `{"minutesAway": 20, "person": "YourName"}` when approaching home. Unbound Heat warms the flat immediately and hands over seamlessly once your phone joins home Wi-Fi (or falls back to Away if nobody arrives before the hold expires).
-4. **Dated Holiday Return, Follow-Me Sensors & Boiler Care:**
+5. **Dated Holiday Return, Follow-Me Sensors & Boiler / TRV Care:**
    - Switch to **Holiday** mode on the Control tab to reveal the **Return Date & Time** picker for automatic adaptive return pre-heating.
    - Pair additional passive Matter temperature sensors (`0x0402`) in **Settings → Rooms & Matter Thermostats** and select **Time-of-day Follow-Me** to track e.g. the Bedroom at night and Living Room by day.
-   - Enter your **Last Boiler Service** date in Settings to track annual Gas Safe reminders alongside cumulative heating-hour radiator checks.
+   - Enter your **Last Boiler Service** date in Settings to track annual Gas Safe reminders alongside cumulative heating-hour radiator checks, and optionally enable **Summer TRV Anti-Seize Valve Exercise** to run a 3-minute monthly pin stroke after 30 idle days.
 
 ---
 
@@ -143,7 +143,7 @@ Because all Matter fabric keys live in `matter-data/` and all settings, schedule
 2. Copy the repository along with `matter-data/` and `data/` to the new Raspberry Pi or Proxmox host.
 3. Run `./start.sh` or `docker compose up -d`. It resumes controlling the thermostat immediately with zero re-pairing and all learned parameters preserved.
 
-### Option B: In-App 1-Click JSON Backup & Restore (Fresh Host)
-1. On the old machine, open **Settings → Data Backup & Migration → Export Full Backup** (downloads a single `unbound-heat-backup-YYYY-MM-DD.json` containing all settings, schedules, unlimited telemetry readings, events, and learned `thermal_samples`).
+### Option B: In-App 1-Click JSON Backup & Restore (Optional AES-256-GCM Encryption)
+1. On the old machine, open **Settings → Data Backup & Migration → Export Full Backup** (optionally entering a passphrase to encrypt the archive with `scryptSync` + **AES-256-GCM**). This downloads a single backup file containing all settings, schedules, unlimited telemetry readings, smart-meter readings, events, and learned `thermal_samples`.
 2. Start Unbound Heat on your new Raspberry Pi or Proxmox server (either copying `matter-data/` to skip re-pairing, or pairing once via the in-app Setup Wizard).
-3. Open **Settings → Data Backup & Migration → Import Backup** and select the downloaded JSON file. Everything restores atomically in one transaction so the thermal learner picks up exactly where it left off.
+3. Open **Settings → Data Backup & Migration → Import Backup**, enter your passphrase if encrypted, and select the downloaded file. Everything restores atomically in one transaction so the thermal learner picks up exactly where it left off.
