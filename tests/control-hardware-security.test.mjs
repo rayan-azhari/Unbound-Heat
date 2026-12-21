@@ -20,7 +20,7 @@ import {
   createEncryptedNdjsonStream,
   decryptNdjsonStreamBuffer,
 } from "../src/db.mjs";
-import { HeatingAutomationEngine } from "../src/automation.mjs";
+import { HeatingAutomationEngine, computeRcPreheatLeadMinutes } from "../src/automation.mjs";
 import {
   parseMatterTemp,
   parseMatterHumidity,
@@ -253,6 +253,47 @@ describe("v2.6.0 Control Safety, Hysteresis, Multi-Room & DST", () => {
       const overheatApplied = engine._applyFollowMeBounded(20.5, { active: true, compensationC: 2.5 }, matter.getState(1), 8);
       assert.equal(overheatApplied.appliedC, 0);
       assert.equal(overheatApplied.ceilingCapped, true);
+
+      // 2b. Follow-Me stall shedder: primary rises >= +1.5°C while remote stays flat over >= 30m -> sheds comp to 0
+      matter.nodes.get(1).temperatureC = 20.0;
+      matter.getAllSensors = () => [
+        { nodeId: 1, available: true, temperatureC: 20.0, lastReportAt: now },
+        { nodeId: 3, available: true, temperatureC: 18.0, lastReportAt: now },
+      ];
+      const fmStart = engine.getFollowMeCompensation(1, new Date(now), { dryRun: false });
+      assert.equal(fmStart.compensationC, 2.0);
+      assert.equal(fmStart.stallShed, false);
+
+      // 35 minutes later: primary rose +1.8°C (20.0 -> 21.8°C), remote stuck at 18.05°C (+0.05°C <= 0.1°C) -> shed!
+      const later = now + 35 * 60000;
+      matter.nodes.get(1).temperatureC = 21.8;
+      matter.getAllSensors = () => [
+        { nodeId: 1, available: true, temperatureC: 21.8, lastReportAt: later },
+        { nodeId: 3, available: true, temperatureC: 18.05, lastReportAt: later },
+      ];
+      const fmShed = engine.getFollowMeCompensation(1, new Date(later), { dryRun: false });
+      assert.equal(fmShed.compensationC, 0, "Stalled remote room must shed Follow-Me positive compensation");
+      assert.equal(fmShed.stallShed, true);
+
+      // 2c. Closed-form logarithmic RC pre-heat lead time increases cleanly in cold windy weather & caps if underpowered
+      const mildLead = computeRcPreheatLeadMinutes({
+        indoorC: 17.5, targetC: 21.0, outdoorC: 10.0, heatUpRateCPerHr: 1.5,
+        forecastWindMult: 1.0, htcWPerK: 110, thermalCapKwhPerK: 2.8, maxLeadMin: 240,
+      });
+      const coldWindyLead = computeRcPreheatLeadMinutes({
+        indoorC: 17.5, targetC: 21.0, outdoorC: -2.0, heatUpRateCPerHr: 1.5,
+        forecastWindMult: 1.35, htcWPerK: 110, thermalCapKwhPerK: 2.8, maxLeadMin: 240,
+      });
+      assert.ok(coldWindyLead.requiredLeadMin > mildLead.requiredLeadMin + 30,
+        `Cold windy RC lead (${coldWindyLead.requiredLeadMin}m) should greatly exceed mild (${mildLead.requiredLeadMin}m)`);
+      assert.ok(coldWindyLead.tEqC > 21 && coldWindyLead.tauHours > 10);
+
+      // Extreme freeze where T_eq <= target + 0.5 caps cleanly at maxLeadMin
+      const underpoweredLead = computeRcPreheatLeadMinutes({
+        indoorC: 15.0, targetC: 21.0, outdoorC: -35.0, heatUpRateCPerHr: 0.5,
+        forecastWindMult: 2.0, htcWPerK: 250, thermalCapKwhPerK: 2.8, maxLeadMin: 120,
+      });
+      assert.equal(underpoweredLead.requiredLeadMin, 120);
 
       // 3. Multi-Room masterBoilerRelayMode = "aggregated" calls primary boiler when Bedroom (node 2) demands heat
       engine.updateConfig({

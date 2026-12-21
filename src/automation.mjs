@@ -28,6 +28,72 @@ function roundHalf(c) {
   return Math.round(c * 2) / 2;
 }
 
+/**
+ * Exact closed-form first-order RC exponential approach lead time:
+ *   t = -tau * ln((T_eq - T_target) / (T_eq - T_in))
+ * where tau = C_th / H_eff and T_eq = T_out + P_gross / H_eff.
+ * Calibrated seamlessly to empirical heatUpRateCPerHr at (refDeltaT, refWindMult).
+ */
+export function computeRcPreheatLeadMinutes({
+  indoorC,
+  targetC,
+  outdoorC,
+  heatUpRateCPerHr = 1.5,
+  refDeltaT = 13,
+  refWindMult = 1.0,
+  forecastWindMult = 1.0,
+  htcWPerK = null,
+  thermalCapKwhPerK = null,
+  maxLeadMin = 90,
+  bufferMin = 8,
+} = {}) {
+  const neededRiseC = Math.max(0, Number(targetC) - Number(indoorC));
+  const maxLead = Math.max(15, Math.min(240, Number(maxLeadMin) || 90));
+  if (neededRiseC <= 0.05) {
+    return {
+      requiredLeadMin: Math.min(maxLead, bufferMin),
+      effectiveRateCPerHr: Number(Math.max(0.45, Number(heatUpRateCPerHr) || 1.5).toFixed(2)),
+      tauHours: null,
+      tEqC: null,
+    };
+  }
+
+  const rHeat = Math.max(0.25, Number(heatUpRateCPerHr) || 1.5);
+  const hCalmKwPerK = Number(htcWPerK) > 15 ? Number(htcWPerK) / 1000 : 0.11;
+  const cTh = Number(thermalCapKwhPerK) > 0.3 ? Number(thermalCapKwhPerK) : 2.6;
+  const wRef = Math.max(0.8, Number(refWindMult) || 1.0);
+  const wFc = Math.max(0.8, Number(forecastWindMult) || 1.0);
+  const dtRef = Math.max(6, Number(refDeltaT) || 13);
+
+  // Gross net thermal power delivered into the RC node at reference conditions
+  const hRefKwPerK = hCalmKwPerK * wRef;
+  const pGrossKw = cTh * rHeat + hRefKwPerK * dtRef;
+  const hEffKwPerK = hCalmKwPerK * wFc;
+  const tauHours = cTh / Math.max(0.015, hEffKwPerK);
+  const tEqC = Number(outdoorC) + pGrossKw / Math.max(0.015, hEffKwPerK);
+
+  // If forecast weather is so extreme radiators cannot reach target + 0.5°C, start at maxLead
+  if (!Number.isFinite(tEqC) || tEqC <= Number(targetC) + 0.5 || tEqC <= Number(indoorC) + 0.5) {
+    return {
+      requiredLeadMin: maxLead,
+      effectiveRateCPerHr: Number(Math.max(0.25, (neededRiseC / (maxLead / 60))).toFixed(2)),
+      tauHours: Number(tauHours.toFixed(1)),
+      tEqC: Number.isFinite(tEqC) ? Number(tEqC.toFixed(1)) : null,
+    };
+  }
+
+  const ratio = (tEqC - Number(targetC)) / (tEqC - Number(indoorC));
+  const leadHr = Math.max(0, -tauHours * Math.log(Math.max(1e-6, Math.min(0.9999, ratio))));
+  const effectiveRate = Math.max(0.3, neededRiseC / Math.max(1 / 60, leadHr));
+  const requiredLeadMin = Math.min(maxLead, Math.ceil(leadHr * 60 + bufferMin));
+  return {
+    requiredLeadMin,
+    effectiveRateCPerHr: Number(effectiveRate.toFixed(2)),
+    tauHours: Number(tauHours.toFixed(1)),
+    tEqC: Number(tEqC.toFixed(1)),
+  };
+}
+
 function getLocalNow(timezone = "Europe/London", dateObj = new Date()) {
   let parts;
   try {
@@ -214,6 +280,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.coastInLatch = new Map();
     this.coastInCooldownUntil = new Map();
     this.followMeLastComp = new Map();
+    this.followMeStallTracker = new Map(); // nodeId -> { startTs, startPrimaryC, startRemoteC, shed }
     this.valveExercise = new Map();
     this.actuatorLastState = new Map(); // nodeId -> { calling, mode, targetC, changedAtMono, changedAtWall }
     this.thermalTracker = null;
@@ -725,6 +792,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.coastInCooldownUntil.clear();
       this.openWindowClearedAt.clear();
       this.followMeLastComp.clear();
+      this.followMeStallTracker.clear();
       this.valveExercise.clear();
       this.actuatorLastState.clear();
       this.thermalTracker = null;
@@ -1229,8 +1297,51 @@ export class HeatingAutomationEngine extends EventEmitter {
     } else {
       compensationC = Math.max(-3.0, Math.min(3.0, roundHalf(rawDelta)));
     }
+    let stallShed = false;
+    const nid = Number(nodeId);
+    if (compensationC > 0) {
+      const tr = this.followMeStallTracker.get(nid);
+      if (!tr) {
+        if (!dryRun) {
+          this.followMeStallTracker.set(nid, {
+            startTs: now,
+            startPrimaryC: mState.temperatureC,
+            startRemoteC: controlTempC,
+            shed: false,
+          });
+        }
+      } else {
+        const primaryRise = mState.temperatureC - tr.startPrimaryC;
+        const remoteRise = controlTempC - tr.startRemoteC;
+        const elapsedMin = Math.max(0, (now - tr.startTs) / 60000);
+        if (remoteRise >= 0.3) {
+          if (!dryRun) {
+            this.followMeStallTracker.set(nid, {
+              startTs: now,
+              startPrimaryC: mState.temperatureC,
+              startRemoteC: controlTempC,
+              shed: false,
+            });
+          }
+        } else if (tr.shed || (elapsedMin >= 30 && primaryRise >= 1.5 && remoteRise <= 0.1)) {
+          stallShed = true;
+          compensationC = 0;
+          if (!dryRun && !tr.shed) {
+            tr.shed = true;
+            this.db.logEvent(
+              "safety",
+              "Follow-Me compensation shed (remote room stalled)",
+              `Primary rose +${primaryRise.toFixed(1)}°C while remote changed ${remoteRise >= 0 ? "+" : ""}${remoteRise.toFixed(1)}°C over ${Math.round(elapsedMin)}m`
+            );
+          }
+        }
+      }
+    } else if (!dryRun && this.followMeStallTracker.has(nid)) {
+      this.followMeStallTracker.delete(nid);
+    }
+
     if (!dryRun) {
-      this.followMeLastComp.set(Number(nodeId), compensationC);
+      this.followMeLastComp.set(nid, compensationC);
     }
 
     return {
@@ -1239,6 +1350,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       period,
       controlTempC,
       compensationC,
+      stallShed,
       activeSensors: activeSensors.map((s) => ({
         nodeId: s.nodeId,
         name: this.getRoomConfig(s.nodeId).name,
@@ -2334,15 +2446,26 @@ export class HeatingAutomationEngine extends EventEmitter {
         windowMinutes: maxLead,
         nowMs: now,
       });
-      const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
       const refDeltaT = Math.max(6, thermal.heatupRefDeltaT ?? 13);
       const refWindMult = Math.max(1.0, thermal.heatupRefWindMult ?? 1.0);
-      const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / refDeltaT));
       const windMult = fcWeather.windHeatLossMultiplier;
-      const relWindPenalty = Math.max(0.85, Math.min(1.35, windMult / refWindMult));
-      const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * relWindPenalty));
       const neededRiseC = Math.max(0, nextBlockTargetC - indoorC);
-      const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
+
+      // Exact first-order RC exponential approach: t = -tau * ln((T_eq - T_target) / (T_eq - T_in))
+      const rcLead = computeRcPreheatLeadMinutes({
+        indoorC,
+        targetC: nextBlockTargetC,
+        outdoorC: fcWeather.tempC,
+        heatUpRateCPerHr: thermal.heatUpRateCPerHour,
+        refDeltaT,
+        refWindMult,
+        forecastWindMult: windMult,
+        htcWPerK: thermal.derivedHtcWPerK,
+        thermalCapKwhPerK: thermal.thermalCapKwhPerK,
+        maxLeadMin: maxLead,
+      });
+      const effectiveRate = rcLead.effectiveRateCPerHr;
+      const requiredLeadMin = rcLead.requiredLeadMin;
 
       // Hold Pre-Heat latch cleanly until currentBlock.start === nextStart (no early drop-back to night setback!)
       const activePreLatch = this.preheatLatch.get(id);
