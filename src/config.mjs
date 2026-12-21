@@ -124,7 +124,7 @@ export const BOILER_PRESETS = {
   },
 };
 
-export const CURRENT_PHYSICS_MODEL_VERSION = 2;
+export const CURRENT_PHYSICS_MODEL_VERSION = 3;
 
 export const DEFAULT_LEARNED_PHYSICS = {
   physicsModelVersion: CURRENT_PHYSICS_MODEL_VERSION,
@@ -147,6 +147,10 @@ export const DEFAULT_LEARNED_PHYSICS = {
   lastCalibratedAt: null,                // Epoch ms of last update
   calibrationWatermarkTs: null,          // Latest gas meter timestamp already assimilated (prevents static re-batch drift)
   lastCooldownCalibratedAt: null,        // Epoch ms of last Stage 1 cooldown-only update
+  ekfParams: null,                       // v3.0 2R2C Grey-Box EKF-MLE identified parameters
+  ekfUncertainty: null,                  // v3.0 95% credible intervals & Fisher diagonal
+  ekfRmseC: null,                        // v3.0 prequential 1-step temperature innovation RMSE (°C)
+  ekfLastIdentifiedAt: null,             // Epoch ms of last EKF-MLE identification pass
 };
 
 export const DEFAULT_CONFIG = {
@@ -349,8 +353,24 @@ export const DEFAULT_CONFIG = {
   control: {
     // v3.0 strategy seam: "priority_rules" | "empc_shadow" | "empc_active"
     strategy: "priority_rules",
+    empcPreset: "balanced",       // "eco" (±0.6°C) | "balanced" (±0.3°C) | "comfort" (0.0°C floor)
+    empcCarbonWeight: 0.15,       // Relative weight on grid carbon intensity [0..1]
     minOnMinutes: 6,
     minOffMinutes: 5,
+  },
+  comfort: {
+    // Pillar 6: Opt-in Operative Temperature (T_op = 0.5*T_air + 0.5*T_env) radiant cold-wall compensation
+    operativeBoostEnabled: false,
+    operativeBoostMaxC: 0.5,      // Hard cap on radiant cold-wall setpoint boost (°C)
+    vttSensitivityClass: "medium_resistant", // "sensitive" | "medium_resistant" | "resistant"
+  },
+  occupancy: {
+    // Pillar 7: Passive weekday/weekend histogram learning + opt-in predictive pre-heating
+    learningEnabled: true,
+    predictivePreheatEnabled: false,
+    minConfidence: 0.75,
+    minHistoryDays: 14,
+    autoCancelMinutes: 30,
   },
   gridOpt: {
     enabled: false,               // Optional thermal-mass shifting for heat pumps / Agile / low-carbon grid
@@ -383,8 +403,8 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const OBJECT_SECTIONS = new Set([
   "location", "flatProfile", "temperatures", "mode", "schedules",
   "presence", "openWindow", "watchdog", "energy", "smartMeter",
-  "notifications", "sensorControl", "multiRoom", "control",
-  "gridOpt", "maintenance", "matter", "rooms",
+  "notifications", "sensorControl", "multiRoom", "control", "comfort",
+  "occupancy", "gridOpt", "maintenance", "matter", "rooms",
 ]);
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -840,12 +860,21 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
         }
         l.confidence = conf;
       }
-      for (const tsKey of ["lastCalibratedAt", "calibrationWatermarkTs", "lastCooldownCalibratedAt"]) {
+      for (const tsKey of ["lastCalibratedAt", "calibrationWatermarkTs", "lastCooldownCalibratedAt", "ekfLastIdentifiedAt"]) {
         if (tsKey in l) {
           l[tsKey] = l[tsKey] === null || l[tsKey] === ""
             ? null
             : Math.round(clampFinite(l[tsKey], 0, 8.64e15, `energy.learned.${tsKey}`));
         }
+      }
+      if ("ekfRmseC" in l) {
+        l.ekfRmseC = l.ekfRmseC === null || l.ekfRmseC === "" ? null : clampFinite(l.ekfRmseC, 0, 10, "energy.learned.ekfRmseC");
+      }
+      if ("ekfParams" in l && l.ekfParams !== null && !isPlainObject(l.ekfParams)) {
+        throw new Error("Invalid config: energy.learned.ekfParams must be an object or null");
+      }
+      if ("ekfUncertainty" in l && l.ekfUncertainty !== null && !isPlainObject(l.ekfUncertainty)) {
+        throw new Error("Invalid config: energy.learned.ekfUncertainty must be an object or null");
       }
     }
 
@@ -954,8 +983,42 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       }
       ctrl.strategy = s;
     }
+    if ("empcPreset" in ctrl) {
+      const preset = String(ctrl.empcPreset || "balanced").trim();
+      if (!["eco", "balanced", "comfort"].includes(preset)) {
+        throw new Error("Invalid config: control.empcPreset must be eco, balanced, or comfort");
+      }
+      ctrl.empcPreset = preset;
+    }
+    if ("empcCarbonWeight" in ctrl) {
+      ctrl.empcCarbonWeight = clampFinite(ctrl.empcCarbonWeight, 0, 1, "control.empcCarbonWeight");
+    }
     if ("minOnMinutes" in ctrl) ctrl.minOnMinutes = Math.round(clampFinite(ctrl.minOnMinutes, 0, 30, "control.minOnMinutes"));
     if ("minOffMinutes" in ctrl) ctrl.minOffMinutes = Math.round(clampFinite(ctrl.minOffMinutes, 0, 30, "control.minOffMinutes"));
+  }
+
+  if (isPlainObject(clean.comfort)) {
+    const cm = clean.comfort;
+    if ("operativeBoostEnabled" in cm) cm.operativeBoostEnabled = Boolean(cm.operativeBoostEnabled);
+    if ("operativeBoostMaxC" in cm) {
+      cm.operativeBoostMaxC = clampFinite(cm.operativeBoostMaxC, 0, 1.0, "comfort.operativeBoostMaxC");
+    }
+    if ("vttSensitivityClass" in cm) {
+      const cls = String(cm.vttSensitivityClass || "medium_resistant").trim();
+      if (!["sensitive", "medium_resistant", "resistant"].includes(cls)) {
+        throw new Error("Invalid config: comfort.vttSensitivityClass must be sensitive, medium_resistant, or resistant");
+      }
+      cm.vttSensitivityClass = cls;
+    }
+  }
+
+  if (isPlainObject(clean.occupancy)) {
+    const oc = clean.occupancy;
+    if ("learningEnabled" in oc) oc.learningEnabled = Boolean(oc.learningEnabled);
+    if ("predictivePreheatEnabled" in oc) oc.predictivePreheatEnabled = Boolean(oc.predictivePreheatEnabled);
+    if ("minConfidence" in oc) oc.minConfidence = clampFinite(oc.minConfidence, 0.5, 0.99, "occupancy.minConfidence");
+    if ("minHistoryDays" in oc) oc.minHistoryDays = Math.round(clampFinite(oc.minHistoryDays, 7, 90, "occupancy.minHistoryDays"));
+    if ("autoCancelMinutes" in oc) oc.autoCancelMinutes = Math.round(clampFinite(oc.autoCancelMinutes, 10, 90, "occupancy.autoCancelMinutes"));
   }
 
   if (isPlainObject(clean.gridOpt)) {

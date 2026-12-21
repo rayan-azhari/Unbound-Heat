@@ -23,6 +23,23 @@ import {
 import { computeForecastWindowWeather } from "./weather.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 import { learnEnvelopeDynamics, runRecursiveCalibration } from "./physics-learner.mjs";
+import {
+  warmStartEkfParams,
+  ekfParamsToPhysicalMetrics,
+  createEkfState,
+  stepEkf2R2C,
+  estimateNetHeatingPowerKw,
+  replayHistoryIntoEkf,
+  identifyEkf2R2C,
+  predictTrajectory2R2C,
+} from "./ekf-2r2c.mjs";
+import {
+  computeDynamicWallSurfaceTemp,
+  computeSurfaceRhPct,
+  stepVttMouldIndex,
+  computeOperativeComfort,
+  evaluateHygrothermalState,
+} from "./hygrothermal.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -281,6 +298,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.coastInCooldownUntil = new Map();
     this.followMeLastComp = new Map();
     this.followMeStallTracker = new Map(); // nodeId -> { startTs, startPrimaryC, startRemoteC, shed }
+    this.ekfStates = new Map(); // nodeId -> v3.0 2R2C EKF + VTT Mould state
+    this.ekfLastSavedAt = new Map();
     this.valveExercise = new Map();
     this.actuatorLastState = new Map(); // nodeId -> { calling, mode, targetC, changedAtMono, changedAtWall }
     this.thermalTracker = null;
@@ -399,6 +418,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this._bind(this.matter, "node_state", ({ nodeId, state }) => {
       this.recordTempSample(state, nodeId);
       this.checkOpenWindow(state, nodeId);
+      this.updateEkfAndVtt(state, nodeId);
       if (nodeId === this.getPrimaryNodeId()) {
         this.updateThermalLearning(state);
       }
@@ -411,6 +431,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (typeof this.matter.getAllNodes !== "function") {
         this.recordTempSample(state, pid);
         this.checkOpenWindow(state, pid);
+        this.updateEkfAndVtt(state, pid);
         this.updateThermalLearning(state);
       }
       this.emit("update");
@@ -609,6 +630,9 @@ export class HeatingAutomationEngine extends EventEmitter {
         thermal,
         force,
       });
+      if (force || !res?.skippedStaticBatch) {
+        res.ekf = this.runEkfIdentification({ now, force });
+      }
       this._invalidateAnalyticsCache();
       return res;
     }
@@ -653,14 +677,215 @@ export class HeatingAutomationEngine extends EventEmitter {
         : "";
       this.db.logEvent("system", "Adaptive physics model updated", `${calRes.summaryNotes.join(" · ")}${accTag}`);
     }
+    const ekfRes = this.runEkfIdentification({ now, force });
     return {
       ok: true,
       changed: calRes.changed,
       calibratedKw: calRes.energyPatch.boilerOutputKw ?? null,
       learned: calRes.energyPatch.learned,
       diagnostics: calRes.diagnostics,
+      ekf: ekfRes,
       summaryNotes: calRes.summaryNotes,
     };
+  }
+
+  // --- v3.0.0 Pillar 1 (2R2C EKF-MLE) & Pillar 6 (VTT Mould / Operative Comfort) ---
+
+  ensureEkfState(nodeId = null, { allowReplay = true } = {}) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    if (this.ekfStates.has(id)) return this.ekfStates.get(id);
+
+    const saved = this.db.getEkfState?.(id);
+    if (saved && Number.isFinite(saved.tAir) && Number.isFinite(saved.tEnv)) {
+      this.ekfStates.set(id, saved);
+      return saved;
+    }
+
+    const thermal = this.getEffectiveThermalRates();
+    const warmParams = this.config.energy?.learned?.ekfParams || warmStartEkfParams({
+      flatProfile: this.getEffectiveFlatProfile(),
+      energyCfg: this.config.energy,
+      thermal,
+    });
+
+    if (allowReplay && typeof this.db.getReadingsSince === "function") {
+      const since72h = Date.now() - 72 * 3600 * 1000;
+      const hist = this.db.getReadingsSince(since72h, 2400, id);
+      if (hist.length >= 4) {
+        const replayed = replayHistoryIntoEkf({
+          readings: hist,
+          params: warmParams,
+          flatProfile: this.getEffectiveFlatProfile(),
+          energyCfg: this.config.energy,
+          thermal,
+        });
+        this.ekfStates.set(id, replayed.state);
+        try { this.db.saveEkfState?.(id, replayed.state); } catch {}
+        this.ekfLastSavedAt.set(id, Date.now());
+        return replayed.state;
+      }
+    }
+
+    const mState = this.getRoomState(id);
+    const wData = this.weather?.getData?.();
+    const init = createEkfState({
+      tAirC: mState?.temperatureC ?? 19.5,
+      outdoorC: wData?.current?.tempC ?? 7.0,
+      ts: Date.now(),
+      params: warmParams,
+    });
+    this.ekfStates.set(id, init);
+    return init;
+  }
+
+  updateEkfAndVtt(state, nodeId = null, now = Date.now()) {
+    if (!state || !Number.isFinite(state.temperatureC)) return null;
+    const id = Number(nodeId ?? state.nodeId ?? this.getPrimaryNodeId());
+    const prev = this.ensureEkfState(id);
+    const wData = this.weather?.getData?.();
+    const outdoorC = wData?.current?.tempC ?? 7.0;
+    const windKmh = wData?.current?.windKmh ?? 0;
+    const windDir = wData?.current?.windDir ?? null;
+    const solarWm2 = wData?.exposure?.currentTiltedWm2 ?? wData?.current?.directWm2 ?? 0;
+    const fp = this.getEffectiveFlatProfile();
+
+    const pHeatNetKw = estimateNetHeatingPowerKw({
+      indoor_c: state.temperatureC,
+      target_c: state.targetC,
+      mode: state.mode,
+      pi_heating_demand: state.piHeatingDemand,
+      heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
+    }, { flatProfile: fp, energyCfg: this.config.energy });
+
+    const step = stepEkf2R2C(prev, {
+      ts: now,
+      tAirObs: state.temperatureC,
+      outdoorC,
+      windKmh,
+      windDir,
+      solarWm2,
+      pHeatNetKw,
+    }, prev.params, { flatProfile: fp });
+
+    const nextState = { ...step.state };
+
+    // Advance Pillar 6 VTT Mould Growth Index using dynamic wall surface temp T_surf(T_env, T_air, T_out)
+    if (Number.isFinite(state.humidityPct)) {
+      const prevVttTs = prev.vttUpdatedTs ?? prev.ts ?? now;
+      const dtHours = Math.max(0, Math.min(24, (now - prevVttTs) / 3600000));
+      const tSurfC = computeDynamicWallSurfaceTemp({
+        tAirC: state.temperatureC,
+        tEnvC: nextState.tEnv,
+        tOutC: outdoorC,
+        flatProfile: fp,
+      });
+      const rhSurfPct = computeSurfaceRhPct(state.temperatureC, state.humidityPct, tSurfC);
+      const vttRes = stepVttMouldIndex({
+        prevIndex: prev.vttMouldIndex ?? 0,
+        tSurfC,
+        rhSurfPct,
+        dtHours,
+        sensitivityClass: this.config.comfort?.vttSensitivityClass || "medium_resistant",
+      });
+      nextState.vttMouldIndex = vttRes.index;
+      nextState.vttUpdatedTs = now;
+    }
+
+    this.ekfStates.set(id, nextState);
+    const lastSaved = this.ekfLastSavedAt.get(id) || 0;
+    if (now - lastSaved >= 5 * 60 * 1000) {
+      try { this.db.saveEkfState?.(id, nextState); } catch {}
+      this.ekfLastSavedAt.set(id, now);
+    }
+    return nextState;
+  }
+
+  runEkfIdentification({ now = Date.now(), nodeId = null } = {}) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const since14d = now - 14 * 86400 * 1000;
+    const readings = this.db.getReadingsSince?.(since14d, 12000, id) || [];
+    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
+    const rawGas = this.db.getMeterReadingsSince?.("gas", since14d) || [];
+    const gas = latestPublishedTs != null ? rawGas.filter((r) => r.ts <= latestPublishedTs) : rawGas;
+    const prior = this.ensureEkfState(id, { allowReplay: false });
+    const thermal = this.getEffectiveThermalRates();
+
+    const res = identifyEkf2R2C({
+      readings,
+      gasMeterReadings: gas,
+      flatProfile: this.getEffectiveFlatProfile(),
+      energyCfg: this.config.energy,
+      thermal,
+      priorEkfState: prior,
+      now,
+    });
+    if (!res.ok) return res;
+
+    this.ekfStates.set(id, res.endState);
+    try { this.db.saveEkfState?.(id, res.endState); } catch {}
+    this.ekfLastSavedAt.set(id, now);
+
+    this.saveSmartMeterPatch({
+      energy: {
+        learned: {
+          ekfParams: res.params,
+          ekfUncertainty: res.uncertainty,
+          ekfRmseC: res.prequentialRmseC,
+          ekfLastIdentifiedAt: now,
+        },
+      },
+    });
+    return res;
+  }
+
+  getEkfSummary(nodeId = null) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const st = this.ensureEkfState(id);
+    const metrics = ekfParamsToPhysicalMetrics(st.params);
+    const unc = this.config.energy?.learned?.ekfUncertainty || null;
+    const z = Number(st.lastInnovationZ || 0);
+    return {
+      nodeId: id,
+      tAirC: Number((st.tAir ?? 0).toFixed(2)),
+      tEnvC: Number((st.tEnv ?? 0).toFixed(2)),
+      ...metrics,
+      htcCi95: unc?.htcCi95 ?? null,
+      cEnvCi95: unc?.cEnvCi95 ?? null,
+      aSolCi95: unc?.aSolCi95 ?? null,
+      kWindCi95: unc?.kWindCi95 ?? null,
+      lastInnovationC: Number(st.lastInnovationC || 0),
+      lastInnovationZ: z,
+      healthy: Math.abs(z) < 3.5,
+      rmseC: this.config.energy?.learned?.ekfRmseC ?? null,
+      lastIdentifiedAt: this.config.energy?.learned?.ekfLastIdentifiedAt ?? null,
+    };
+  }
+
+  getHygrothermalStatus(nodeId = null, mStateOverride = null) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const mState = mStateOverride || this.getRoomState(id);
+    const wData = this.weather?.getData?.();
+    const st = this.ensureEkfState(id);
+    return evaluateHygrothermalState({
+      tAirC: mState?.temperatureC ?? null,
+      rhAirPct: mState?.humidityPct ?? null,
+      tEnvC: st?.tEnv ?? null,
+      tOutC: wData?.current?.tempC ?? null,
+      vttMouldIndex: st?.vttMouldIndex ?? 0,
+      flatProfile: this.getEffectiveFlatProfile(),
+      comfortCfg: this.config.comfort || {},
+    });
+  }
+
+  predictEkfTrajectory(forecastSteps = [], nodeId = null) {
+    const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const st = this.ensureEkfState(id);
+    return predictTrajectory2R2C({
+      startState: st,
+      params: st.params,
+      forecastSteps,
+      flatProfile: this.getEffectiveFlatProfile(),
+    });
   }
 
   updateConfig(patch) {
@@ -793,6 +1018,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.openWindowClearedAt.clear();
       this.followMeLastComp.clear();
       this.followMeStallTracker.clear();
+      this.ekfStates.clear();
+      this.ekfLastSavedAt.clear();
       this.valveExercise.clear();
       this.actuatorLastState.clear();
       this.thermalTracker = null;
@@ -2593,6 +2820,27 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
+    // Optional Pillar 6 Operative Temperature (T_op = 0.5*T_air + 0.5*T_env) radiant cold-wall boost (opt-in, <= +0.5°C)
+    let operativeBoostC = 0;
+    if (
+      this.config.comfort?.operativeBoostEnabled &&
+      reasonCode === "schedule" &&
+      targetC >= 18.0
+    ) {
+      const ekfSt = this.ekfStates.get(id) || this.db.getEkfState?.(id);
+      const op = computeOperativeComfort({
+        tAirC: indoorC,
+        tEnvC: ekfSt?.tEnv ?? null,
+        operativeBoostEnabled: true,
+        maxBoostC: this.config.comfort?.operativeBoostMaxC ?? 0.5,
+      });
+      if (op.operativeBoostC > 0) {
+        operativeBoostC = op.operativeBoostC;
+        targetC = Math.max(frostC, Math.min(26.0, roundHalf(targetC + operativeBoostC)));
+        reasonText = `${reasonText} · Operative cold-wall boost +${operativeBoostC.toFixed(1)}°C`;
+      }
+    }
+
     // Thermal-inertia Anti-Overshoot (Coast-In) with OLS slope, net-rise gate & 15-min release cooldown
     let coastInActive = false;
     if (
@@ -3056,20 +3304,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.staleAlerted.clear();
     }
 
-    // 4. Primary room Dew-Point / Condensation Risk notification
-    const airHealth = computeAirHealth({
-      indoorC: primaryState.temperatureC,
-      humidityPct: primaryState.humidityPct,
-      outdoorC,
-      outdoorHumidityPct: wData?.current?.humidityPct ?? null,
-      isTopFloor,
-      wallConstruction: this.config.flatProfile?.wallConstruction || "insulated",
-    });
-    if (airHealth?.riskLevel === "high") {
+    // 4. Primary room Hygrothermal VTT Mould Growth Risk notification (immune to 10-min shower spikes)
+    const hygro = this.getHygrothermalStatus(primaryId, primaryState);
+    if (hygro?.mouldRiskLevel === "high") {
       this.notifications?.notify({
         eventType: "condensationRisk",
-        title: "High Condensation / Mould Risk",
-        message: `Indoor humidity ${Math.round(primaryState.humidityPct)}%, dew point ${airHealth.dewPointC}°C, cold wall ~${airHealth.estWallTempC}°C (${airHealth.wallRhPct}% surface RH). ${airHealth.advice}`,
+        title: "Sustained Wall Condensation / Mould Risk (VTT)",
+        message: `VTT Mould Index ${hygro.vttMouldIndex.toFixed(2)} (cold wall ${hygro.tSurfC}°C, ${hygro.rhSurfPct}% surface RH, dew point ${hygro.dewPointC}°C). ${hygro.advice}`,
         severity: "warning",
         dedupeKey: "condensation_risk",
         cooldownMinutes: 360,
@@ -3539,6 +3780,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     const hydraulicBalance = computeHydraulicBalance({ rooms, riseRatesByNode });
 
+    const ekf = this.getEkfSummary(primaryId);
+    const hygrothermal = this.getHygrothermalStatus(primaryId, mState);
+
     return {
       now,
       needsSetup: matterNodes.length === 0,
@@ -3561,6 +3805,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       grid,
       electricityBand,
       thermal,
+      ekf,
+      hygrothermal,
       airHealth,
       overheatingAdvisor,
       hydraulicBalance,
