@@ -461,7 +461,7 @@ function renderAirHealth(air) {
   $("airAdviceStrip").textContent = air.advice;
 }
 
-function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
+function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
   if (!energy) return;
   const cur = energy.currency || "£";
   if ($("energyTariffBadge")) {
@@ -482,8 +482,11 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
     const standStr = energy.standingChargeGbp != null
       ? ` · ${rangeLabel} standing ${cur}${energy.standingChargeGbp.toFixed(2)} (total ${cur}${energy.totalWithStandingGbp.toFixed(2)}, aux elec ~${cur}${(energy.auxElecCostGbp || 0).toFixed(2)})`
       : "";
+    const hddStr = hddPerf?.available && hddPerf.kwhPerHdd != null
+      ? ` · ${hddPerf.kwhPerHdd.toFixed(2)} kWh/HDD (${hddPerf.rating})`
+      : "";
     $("energyWeekStrip").textContent =
-      `7-day est: ${c7}${energy7d.estCost.toFixed(2)} gas (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${standStr}`;
+      `7-day est: ${c7}${energy7d.estCost.toFixed(2)} gas (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${hddStr}${standStr}`;
   }
 }
 
@@ -549,7 +552,11 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
         ? `Elec bands: Green ${b.greenKwh} kWh · Amber ${b.amberKwh} kWh · Red ${b.redKwh} kWh`
         : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
       const combined = (sm.gas.totalGbp + sm.electricity.totalGbp).toFixed(2);
-      strip.textContent = `${rangeLabel} combined inc. standing: ${cur}${combined} · ${bandPart}`;
+      const disagg = sm.disaggregation;
+      const dhwPart = disagg && disagg.coveredSlots >= 4
+        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} kWh heat / ${disagg.dhwKwh.toFixed(1)} kWh DHW (${disagg.dhwPct}%)`
+        : "";
+      strip.textContent = `${rangeLabel} combined inc. standing: ${cur}${combined} · ${bandPart}${dhwPart}`;
     } else {
       strip.textContent = "Waiting for half-hourly DCC readings from Hildebrand Bright.";
     }
@@ -754,7 +761,7 @@ function renderStatus(s) {
       $("heroCostSub").textContent = `Est. ${cur}${s.energy24h.estCost.toFixed(2)} · ${s.energy24h.estKwh.toFixed(1)} kWh`;
     }
     if (historyRange === "24") {
-      renderEnergyCard(s.energy24h, s.energy7d, "24h");
+      renderEnergyCard(s.energy24h, s.energy7d, "24h", s.hddPerformance);
       if (s.smartMeter24h) renderSmartMeterCard(s.smartMeter24h, "24h");
     }
   }
@@ -888,7 +895,7 @@ async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnE
   const roomName = $(nameInputId)?.value.trim();
   const statusEl = $(statusElId);
   const btn = $(btnElId);
-  if (!code) return showToast("Enter an 11 or 21-digit Matter pairing code");
+  if (!code) return showToast("Enter an 11/21-digit Matter pairing code or MT:... QR payload");
 
   btn.disabled = true;
   statusEl?.classList.remove("hidden");
@@ -1477,6 +1484,7 @@ function populateForms() {
   $("cfgWeatherComp").checked = Boolean(editConfig.flatProfile.weatherCompEnabled);
   $("cfgWestSolar").checked = Boolean(editConfig.flatProfile.westSolarGainEnabled);
   $("cfgAntiOvershoot").checked = editConfig.flatProfile.antiOvershootEnabled !== false;
+  if ($("cfgOptimalStop")) $("cfgOptimalStop").checked = editConfig.flatProfile.optimalStopEnabled !== false;
   $("cfgGridOptEnabled").checked = Boolean(editConfig.gridOpt?.enabled);
   $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
   $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
@@ -1760,6 +1768,7 @@ function collectSettingsIntoEditConfig() {
   editConfig.flatProfile.weatherCompEnabled = $("cfgWeatherComp").checked;
   editConfig.flatProfile.westSolarGainEnabled = $("cfgWestSolar").checked;
   editConfig.flatProfile.antiOvershootEnabled = $("cfgAntiOvershoot").checked;
+  if ($("cfgOptimalStop")) editConfig.flatProfile.optimalStopEnabled = $("cfgOptimalStop").checked;
   editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
   editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);

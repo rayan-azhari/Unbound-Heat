@@ -31,6 +31,8 @@ export const DEFAULT_CONFIG = {
     westSolarTrimC: 0.5,          // Max °C trim when strong afternoon sun hits West facade
     weatherCompEnabled: true,     // Enable adaptive pre-heat & weather compensation
     maxPreheatMinutes: 90,        // Cap adaptive pre-heating lead time
+    optimalStopEnabled: true,     // Coast slightly early ahead of downward setbacks
+    maxOptimalStopMinutes: 30,    // Cap optimal-stop lead time (minutes)
     antiOvershootEnabled: true,   // Coast-in trim when rising briskly near target
     coastMarginC: 0.3,            // Prior thermal-inertia coast margin (°C, refined from SQLite)
   },
@@ -329,6 +331,9 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     }
     if ("maxPreheatMinutes" in clean.flatProfile) {
       clean.flatProfile.maxPreheatMinutes = Math.round(clampFinite(clean.flatProfile.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));
+    }
+    if ("maxOptimalStopMinutes" in clean.flatProfile) {
+      clean.flatProfile.maxOptimalStopMinutes = Math.round(clampFinite(clean.flatProfile.maxOptimalStopMinutes, 5, 90, "flatProfile.maxOptimalStopMinutes"));
     }
     if ("roomName" in clean.flatProfile) {
       clean.flatProfile.roomName = String(clean.flatProfile.roomName || "Living Room").trim().slice(0, 64);

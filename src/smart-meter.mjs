@@ -22,6 +22,9 @@ export function extractGlowmarktResources(virtualEntities) {
       const classifier = String(r?.classifier || "").toLowerCase();
       const name = String(r?.name || "").toLowerCase();
 
+      // Skip monetary cost resources (gas.consumption.cost, electricity.consumption.cost, etc.)
+      if (classifier.includes("cost") || name.includes("cost")) continue;
+
       if (!gasResourceId && (classifier === "gas.consumption" || (classifier.includes("gas") && classifier.includes("consumption")) || name === "gas consumption")) {
         gasResourceId = id;
         gasName = r?.name || "Gas consumption";
@@ -158,8 +161,79 @@ export function calibrateBoilerOutputKw({ gasMeterReadings = [], thermostatReadi
   };
 }
 
+// Disaggregate half-hourly gas meter readings into space heating vs domestic hot water (DHW)
+export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings = [] }) {
+  const slotMs = 30 * 60 * 1000;
+  const slots = new Map();
+  for (let i = 1; i < thermostatReadings.length; i++) {
+    const prev = thermostatReadings[i - 1];
+    const cur = thermostatReadings[i];
+    const dt = Math.min(cur.ts - prev.ts, 5 * 60 * 1000);
+    if (dt <= 0) continue;
+    const slot = Math.floor(cur.ts / slotMs) * slotMs;
+    let entry = slots.get(slot);
+    if (!entry) {
+      entry = { coveredMs: 0, heatMs: 0 };
+      slots.set(slot, entry);
+    }
+    entry.coveredMs += dt;
+    if (cur?.heating_inferred) entry.heatMs += dt;
+  }
+
+  const cal = calibrateBoilerOutputKw({ gasMeterReadings, thermostatReadings });
+  const medianKw = cal.rawMedianKw ?? cal.calibratedKw ?? null;
+
+  let totalGasKwh = 0;
+  let spaceHeatingKwh = 0;
+  let dhwKwh = 0;
+  let unclassifiedKwh = 0;
+  let coveredSlots = 0;
+
+  for (const m of gasMeterReadings) {
+    const kwh = Number(m?.kwh || 0);
+    if (!Number.isFinite(kwh) || kwh < 0) continue;
+    totalGasKwh += kwh;
+    const slot = Math.floor(m.ts / slotMs) * slotMs;
+    const info = slots.get(slot);
+    if (!info || info.coveredMs < 5 * 60 * 1000) {
+      unclassifiedKwh += kwh;
+      continue;
+    }
+    coveredSlots++;
+    const duty = info.heatMs / info.coveredMs;
+    if (duty < 0.1) {
+      dhwKwh += kwh;
+    } else if (medianKw != null) {
+      const heatHours = info.heatMs / 3600000;
+      const expectedSpace = heatHours * medianKw;
+      if (kwh > expectedSpace * 2.0 + 0.5) {
+        spaceHeatingKwh += expectedSpace;
+        dhwKwh += kwh - expectedSpace;
+      } else {
+        spaceHeatingKwh += kwh;
+      }
+    } else {
+      spaceHeatingKwh += kwh;
+    }
+  }
+
+  const dhwPct = totalGasKwh > 0 ? Number(((dhwKwh / totalGasKwh) * 100).toFixed(1)) : 0;
+  const coveredDays = Math.max(0.25, (coveredSlots * 30) / 1440);
+  const dhwDailyAvgKwh = coveredSlots > 0 ? Number((dhwKwh / coveredDays).toFixed(2)) : 0;
+
+  return {
+    totalGasKwh: Number(totalGasKwh.toFixed(2)),
+    spaceHeatingKwh: Number(spaceHeatingKwh.toFixed(2)),
+    dhwKwh: Number(dhwKwh.toFixed(2)),
+    unclassifiedKwh: Number(unclassifiedKwh.toFixed(2)),
+    dhwPct,
+    dhwDailyAvgKwh,
+    coveredSlots,
+  };
+}
+
 // Compute empirical Home Heat Transfer Coefficient (HTC, W/K) from metered gas and indoor-outdoor delta-T
-export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings = [], boilerEfficiencyPct = 91 }) {
+export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings = [], boilerEfficiencyPct = 91, disaggregation = null }) {
   if (gasMeterReadings.length < 24 || thermostatReadings.length < 30) {
     return { htcWPerK: null, avgDeltaTC: null, hoursAnalysed: 0 };
   }
@@ -197,10 +271,16 @@ export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings 
     return { htcWPerK: null, avgDeltaTC: Number(avgDeltaTC.toFixed(1)), hoursAnalysed: Number(coveredHours.toFixed(1)) };
   }
 
-  // Scale gas to covered fraction, subtract modest UK combi DHW allowance (~2.2 kWh/day), apply condensing eff
-  const coverageRatio = Math.min(1, coveredHours / spanHours);
-  const dhwAllowanceKwh = 2.2 * (coveredHours / 24);
-  const spaceHeatGasKwh = Math.max(0.5, totalGasKwh * coverageRatio - dhwAllowanceKwh);
+  // Use measured DHW vs space-heating disaggregation when coverage is strong; otherwise fall back to 2.2 kWh/day
+  const disagg = disaggregation || disaggregateGasUsage({ gasMeterReadings, thermostatReadings });
+  let spaceHeatGasKwh;
+  if (disagg.coveredSlots >= 16 && disagg.spaceHeatingKwh > 0.5) {
+    spaceHeatGasKwh = disagg.spaceHeatingKwh;
+  } else {
+    const coverageRatio = Math.min(1, coveredHours / spanHours);
+    const dhwAllowanceKwh = 2.2 * (coveredHours / 24);
+    spaceHeatGasKwh = Math.max(0.5, totalGasKwh * coverageRatio - dhwAllowanceKwh);
+  }
   const eff = Math.max(0.75, Math.min(0.98, Number(boilerEfficiencyPct || 91) / 100));
   const deliveredHeatWh = spaceHeatGasKwh * eff * 1000;
   const rawHtc = deliveredHeatWh / degreeHours;
@@ -350,25 +430,35 @@ export class SmartMeterService extends EventEmitter {
         return { ok: false, error: this.lastError, gasResourceId: "", elecResourceId: "" };
       }
 
-      // First sync pulls 7 days of half-hourly readings; routine syncs backfill the last 48 hours
+      // First sync pulls 7 days of half-hourly readings; routine syncs backfill the last 48 hours.
+      // Chunk requests into windows of at most 7 days to respect Glowmarkt PT30M query caps.
       const existing = this.db.getMeterSummary(0);
       const lookbackDays = days != null ? days : (existing.gasIntervals === 0 && existing.elecIntervals === 0 ? 7 : 2);
       const nowMs = Date.now();
-      const fromStr = formatGlowmarktUtc(nowMs - lookbackDays * 86400 * 1000);
-      const toStr = formatGlowmarktUtc(nowMs);
-      const qs = `from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}&period=PT30M&offset=0&function=sum`;
+      const totalStartMs = nowMs - lookbackDays * 86400 * 1000;
+      const CHUNK_MS = 7 * 86400 * 1000;
+
+      const windows = [];
+      for (let wStart = totalStartMs; wStart < nowMs; wStart += CHUNK_MS) {
+        windows.push({ fromMs: wStart, toMs: Math.min(nowMs, wStart + CHUNK_MS) });
+      }
 
       let gasCount = 0;
       let elecCount = 0;
-      if (gasId) {
-        const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm);
-        const gasItems = parseGlowmarktReadings(gasJson);
-        gasCount = this.db.upsertMeterReadings("gas", gasItems, "glowmarkt");
-      }
-      if (elecId) {
-        const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm);
-        const elecItems = parseGlowmarktReadings(elecJson);
-        elecCount = this.db.upsertMeterReadings("electricity", elecItems, "glowmarkt");
+      for (const win of windows) {
+        const fromStr = formatGlowmarktUtc(win.fromMs);
+        const toStr = formatGlowmarktUtc(win.toMs);
+        const qs = `from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}&period=PT30M&offset=0&function=sum`;
+        if (gasId) {
+          const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm);
+          const gasItems = parseGlowmarktReadings(gasJson);
+          gasCount += this.db.upsertMeterReadings("gas", gasItems, "glowmarkt");
+        }
+        if (elecId) {
+          const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm);
+          const elecItems = parseGlowmarktReadings(elecJson);
+          elecCount += this.db.upsertMeterReadings("electricity", elecItems, "glowmarkt");
+        }
       }
 
       // Auto-calibrate energy.boilerOutputKw when enough clean heating intervals exist
@@ -423,9 +513,11 @@ export class SmartMeterService extends EventEmitter {
     const elecReadings = this.db.getMeterReadingsSince("electricity", sinceMs);
 
     const gasKwh = Number(gasReadings.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
-    const { unitRatePence } = this.energyService
-      ? this.energyService.getActiveUnitRatePence()
-      : { unitRatePence: Number(eCfg.unitRatePence ?? 6.24) };
+    const { unitRatePence } = this.energyService?.getActiveGasUnitRatePence
+      ? this.energyService.getActiveGasUnitRatePence()
+      : this.energyService?.getActiveUnitRatePence
+        ? this.energyService.getActiveUnitRatePence()
+        : { unitRatePence: Number(eCfg.unitRatePence ?? 6.24) };
     const gasStandingPence = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
     const gasUnitCostGbp = Number(((gasKwh * unitRatePence) / 100).toFixed(2));
     const gasStandingGbp = Number(((gasStandingPence * days) / 100).toFixed(2));
@@ -438,15 +530,22 @@ export class SmartMeterService extends EventEmitter {
       days,
     });
 
+    const thWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId) : [];
+    const disaggregation = gasReadings.length > 0
+      ? disaggregateGasUsage({ gasMeterReadings: gasReadings, thermostatReadings: thWindow })
+      : null;
+
     // 7-day rolling calibration & empirical HTC
     const since7d = Date.now() - 7 * 86400 * 1000;
     const gas7d = this.db.getMeterReadingsSince("gas", since7d);
     const th7d = gas7d.length >= 3 ? this.db.getReadingsSince(since7d, 5000, nodeId) : [];
     const calibration = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
+    const disagg7d = gas7d.length >= 24 ? disaggregateGasUsage({ gasMeterReadings: gas7d, thermostatReadings: th7d }) : null;
     const htc = computeEmpiricalHTC({
       gasMeterReadings: gas7d,
       thermostatReadings: th7d,
       boilerEfficiencyPct: thermal?.estimatedEfficiencyPct ?? 91,
+      disaggregation: disagg7d,
     });
 
     return {
@@ -467,6 +566,7 @@ export class SmartMeterService extends EventEmitter {
         totalGbp: gasTotalGbp,
       },
       electricity: elec,
+      disaggregation,
       calibration,
       htc,
     };

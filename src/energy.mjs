@@ -1,18 +1,33 @@
 /**
- * Unbound Heat: UK Gas Cost & Savings Estimator + Dew-Point / Condensation Physics.
- * Supports fixed p/kWh tariffs and live Octopus Energy UK Tracker gas unit rates.
+ * Unbound Heat: UK Gas & Electricity Cost/Savings Estimator + Dew-Point / Condensation Physics.
+ * Supports fixed p/kWh tariffs, 3-band static Time-of-Use electricity tariffs,
+ * live Octopus Energy UK Tracker gas, and cached half-hourly Agile / Cosy electricity slots.
  */
 
+const MAGNUS_A = 17.625;
+const MAGNUS_B = 243.04;
+
+function calcDewPointC(tempC, humidityPct) {
+  const rh = Math.max(1, Math.min(100, humidityPct));
+  const gamma = (MAGNUS_A * tempC) / (MAGNUS_B + tempC) + Math.log(rh / 100);
+  return Number(((MAGNUS_B * gamma) / (MAGNUS_A - gamma)).toFixed(1));
+}
+
 // Alduchov & Eskridge (1996) Magnus saturation vapour pressure & dew-point calculation
-export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = true }) {
+export function computeAirHealth({ indoorC, humidityPct, outdoorC, outdoorHumidityPct = null, isTopFloor = true }) {
   if (!Number.isFinite(indoorC) || !Number.isFinite(humidityPct)) {
     return null;
   }
   const rh = Math.max(1, Math.min(100, humidityPct));
-  const a = 17.625;
-  const b = 243.04;
-  const gamma = (a * indoorC) / (b + indoorC) + Math.log(rh / 100);
-  const dewPointC = Number(((b * gamma) / (a - gamma)).toFixed(1));
+  const dewPointC = calcDewPointC(indoorC, rh);
+
+  // Outdoor dew point determines whether opening windows actually purges moisture in absolute terms
+  const outdoorDewPointC = Number.isFinite(outdoorC) && Number.isFinite(outdoorHumidityPct)
+    ? calcDewPointC(outdoorC, outdoorHumidityPct)
+    : null;
+  const outdoorDrier = outdoorDewPointC != null
+    ? outdoorDewPointC < dewPointC - 1.5
+    : null;
 
   // Estimate cold external corner surface temperature via BS EN ISO 13788 / BRE IP 1/06 temperature factor (fRsi).
   // Statutory UK dwelling minimum is 0.75; 0.72 is a conservative exposed-corner proxy for top-floor junctions.
@@ -21,7 +36,7 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = 
   const estWallTempC = Number((outC + fRsi * (indoorC - outC)).toFixed(1));
 
   // Relative humidity at the cold wall surface (BS EN ISO 13788: sustained >= 80% surface RH risks mould growth)
-  const satVp = (t) => Math.exp((a * t) / (b + t));
+  const satVp = (t) => Math.exp((MAGNUS_A * t) / (MAGNUS_B + t));
   const actualVp = (rh / 100) * satVp(indoorC);
   const wallRhPct = Math.min(100, Math.round((actualVp / satVp(estWallTempC)) * 100));
 
@@ -34,15 +49,29 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = 
   if (wallRhPct >= 80 || marginToDewC <= 1.5 || rh >= 70) {
     riskLevel = "high";
     riskLabel = "Condensation / mould risk";
-    advice = "Cold external corners are near dew point (sustained >=80% surface RH risks mould). Ventilate for 5 minutes to purge moisture.";
+    if (outdoorDrier === false) {
+      advice = `Cold external corners are near dew point (sustained >=80% surface RH risks mould). Use extractor / dehumidifier (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+    } else if (outdoorDrier === true) {
+      advice = `Cold external corners are near dew point (sustained >=80% surface RH risks mould). Open windows for 5 minutes to purge moisture (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+    } else {
+      advice = "Cold external corners are near dew point (sustained >=80% surface RH risks mould). Ventilate for 5 minutes to purge moisture.";
+    }
   } else if (wallRhPct >= 68 || marginToDewC <= 3.5 || rh >= 62) {
     riskLevel = "moderate";
     riskLabel = "Elevated moisture";
-    advice = "Humidity is climbing near colder external walls. Consider brief ventilation after cooking or showering.";
+    if (outdoorDrier === false) {
+      advice = `Humidity is climbing near colder external walls. Use extractor / dehumidifier after cooking or showering (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+    } else if (outdoorDrier === true) {
+      advice = `Humidity is climbing near colder external walls. Brief ventilation will help (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+    } else {
+      advice = "Humidity is climbing near colder external walls. Consider brief ventilation after cooking or showering.";
+    }
   }
 
   return {
     dewPointC,
+    outdoorDewPointC,
+    outdoorDrier,
     estWallTempC,
     wallRhPct,
     marginToDewC,
@@ -52,16 +81,31 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, isTopFloor = 
   };
 }
 
+function estimateAdaptiveMaxGapMin(readings) {
+  if (!Array.isArray(readings) || readings.length < 3) return 5;
+  const gaps = [];
+  for (let i = 1; i < readings.length; i++) {
+    const g = (readings[i].ts - readings[i - 1].ts) / 60000;
+    if (g > 0 && g <= 60) gaps.push(g);
+  }
+  if (gaps.length === 0) return 5;
+  gaps.sort((a, b) => a - b);
+  const median = gaps[Math.floor(gaps.length / 2)];
+  return Math.max(5, Math.min(30, median * 1.5));
+}
+
 export class EnergyCostService {
   constructor(getConfig) {
     this.getConfig = getConfig;
     this.timer = null;
-    this.liveTariff = null; // { unitRatePence, source, fetchedAt, productCode }
+    this.liveTariff = null;
+    this.liveGasTariff = null;  // { unitRatePence, source, fetchedAt, validFromMs, validToMs }
+    this.liveElecTariff = null; // { unitRatePence, source, isDynamicElec, slots, p30Pence, p80Pence, fetchedAt }
   }
 
   start() {
     this.refreshTariff();
-    this.timer = setInterval(() => this.refreshTariff(), 6 * 60 * 60 * 1000);
+    this.timer = setInterval(() => this.refreshTariff(), 3 * 60 * 60 * 1000);
   }
 
   stop() {
@@ -72,13 +116,15 @@ export class EnergyCostService {
     const eCfg = this.getConfig().energy || {};
     const mode = eCfg.tariffMode || "fixed";
     if (!["octopus", "octopus_agile", "octopus_cosy"].includes(mode)) {
+      this.liveGasTariff = null;
+      this.liveElecTariff = null;
       this.liveTariff = null;
       return null;
     }
 
     const region = String(eCfg.octopusRegion || "C").toUpperCase().replace(/[^A-Z]/g, "") || "C";
 
-    // Octopus Agile / Cosy half-hourly electricity tariffs (for heat pump / electric shifting)
+    // Octopus Agile / Cosy half-hourly electricity tariffs (cache all slots for exact time lookup)
     if (mode === "octopus_agile" || mode === "octopus_cosy") {
       const product = mode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
       const tariffCode = `E-1R-${product}-${region}`;
@@ -88,51 +134,68 @@ export class EnergyCostService {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const nowMs = Date.now();
-        const items = (json.results || []).filter((r) => Number.isFinite(Number(r.value_inc_vat)));
-        const active = items.find((r) => {
-          const from = Date.parse(r.valid_from);
-          const to = Date.parse(r.valid_to);
-          return nowMs >= from && nowMs < to;
-        }) || items[0];
-        if (active) {
-          const rates = items.map((r) => Number(r.value_inc_vat)).sort((a, b) => a - b);
-          this.liveTariff = {
-            unitRatePence: Number(Number(active.value_inc_vat).toFixed(2)),
+        const slots = (json.results || [])
+          .filter((r) => Number.isFinite(Number(r.value_inc_vat)))
+          .map((r) => ({
+            fromMs: Date.parse(r.valid_from),
+            toMs: r.valid_to ? Date.parse(r.valid_to) : Infinity,
+            ratePence: Number(Number(r.value_inc_vat).toFixed(2)),
+          }))
+          .filter((s) => Number.isFinite(s.fromMs))
+          .sort((a, b) => a.fromMs - b.fromMs);
+
+        if (slots.length > 0) {
+          const active = slots.find((s) => nowMs >= s.fromMs && nowMs < s.toMs) || slots[0];
+          const rates = slots.map((s) => s.ratePence).sort((a, b) => a - b);
+          this.liveElecTariff = {
+            unitRatePence: active.ratePence,
             source: `Octopus ${mode === "octopus_cosy" ? "Cosy" : "Agile"} (${region})`,
             isDynamicElec: true,
+            slots,
             p30Pence: rates.length ? rates[Math.floor(rates.length * 0.3)] : null,
             p80Pence: rates.length ? rates[Math.floor(rates.length * 0.8)] : null,
             fetchedAt: nowMs,
           };
-          return this.liveTariff;
+          this.liveTariff = this.liveElecTariff;
+          return this.liveElecTariff;
         }
       } catch {}
-      return this.liveTariff;
+      return this.liveElecTariff;
     }
 
-    // Fetch current Octopus Tracker Gas unit rate for configured UK region (default C = London)
+    // Fetch Octopus Tracker Gas unit rates and select the slot valid right now
     const product = String(eCfg.octopusProduct || "SILVER-24-12-31").replace(/[^A-Za-z0-9-]/g, "");
     const tariffCode = `G-1R-${product}-${region}`;
-    const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/gas-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=1`;
+    const url = `https://api.octopus.energy/v1/products/${encodeURIComponent(product)}/gas-tariffs/${encodeURIComponent(tariffCode)}/standard-unit-rates/?page_size=4`;
 
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      const latest = json.results?.[0];
-      if (latest && Number.isFinite(Number(latest.value_inc_vat))) {
-        this.liveTariff = {
-          unitRatePence: Number(Number(latest.value_inc_vat).toFixed(2)),
+      const nowMs = Date.now();
+      const items = (json.results || []).filter((r) => Number.isFinite(Number(r.value_inc_vat)));
+      const matched = items.find((r) => {
+        const from = r.valid_from ? Date.parse(r.valid_from) : -Infinity;
+        const to = r.valid_to ? Date.parse(r.valid_to) : Infinity;
+        return Number.isFinite(from) && nowMs >= from && nowMs < to;
+      }) || items[0];
+
+      if (matched) {
+        this.liveGasTariff = {
+          unitRatePence: Number(Number(matched.value_inc_vat).toFixed(2)),
           source: `Octopus ${product} (Region ${region})`,
           isDynamicElec: false,
-          fetchedAt: Date.now(),
+          validFromMs: matched.valid_from ? Date.parse(matched.valid_from) : null,
+          validToMs: matched.valid_to ? Date.parse(matched.valid_to) : null,
+          fetchedAt: nowMs,
         };
-        return this.liveTariff;
+        this.liveTariff = this.liveGasTariff;
+        return this.liveGasTariff;
       }
     } catch {
       // Fall back gracefully to configured manual unitRatePence
     }
-    return this.liveTariff;
+    return this.liveGasTariff;
   }
 
   getActiveElectricityBand(dateObj = new Date()) {
@@ -211,28 +274,16 @@ export class EnergyCostService {
     };
   }
 
-  getActiveUnitRatePence(dateObj = new Date()) {
+  // Strictly returns the gas unit rate (never Agile/Cosy/ToU electricity rates)
+  getActiveGasUnitRatePence(_dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
-    if (eCfg.tariffMode === "tou_static") {
-      const b = this.getActiveElectricityBand(dateObj);
-      if (b) {
-        return {
-          unitRatePence: b.ratePence,
-          source: `${b.tariffName} (${b.band.toUpperCase()})`,
-          isDynamicElec: true,
-          touBand: b.band,
-          p30Pence: b.greenRatePence,
-          p80Pence: b.redRatePence,
-        };
-      }
-    }
-    if (["octopus", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveTariff?.unitRatePence != null) {
+    if (eCfg.tariffMode === "octopus" && this.liveGasTariff?.unitRatePence != null) {
       return {
-        unitRatePence: this.liveTariff.unitRatePence,
-        source: this.liveTariff.source,
-        isDynamicElec: Boolean(this.liveTariff.isDynamicElec),
-        p30Pence: this.liveTariff.p30Pence ?? null,
-        p80Pence: this.liveTariff.p80Pence ?? null,
+        unitRatePence: this.liveGasTariff.unitRatePence,
+        source: this.liveGasTariff.source,
+        isDynamicElec: false,
+        p30Pence: null,
+        p80Pence: null,
       };
     }
     return {
@@ -244,9 +295,57 @@ export class EnergyCostService {
     };
   }
 
+  // Resolves the electricity unit rate at any timestamp from cached Agile/Cosy slots or ToU bands
+  getActiveElectricityUnitRatePence(dateObj = new Date()) {
+    const eCfg = this.getConfig().energy || {};
+    const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
+    if (["octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveElecTariff) {
+      const slots = Array.isArray(this.liveElecTariff.slots) ? this.liveElecTariff.slots : [];
+      const slot = slots.find((s) => atMs >= s.fromMs && atMs < s.toMs);
+      const rate = slot ? slot.ratePence : this.liveElecTariff.unitRatePence;
+      if (rate != null) {
+        return {
+          unitRatePence: rate,
+          source: this.liveElecTariff.source,
+          isDynamicElec: true,
+          p30Pence: this.liveElecTariff.p30Pence ?? null,
+          p80Pence: this.liveElecTariff.p80Pence ?? null,
+        };
+      }
+    }
+    if (eCfg.tariffMode === "tou_static" || eCfg.tou?.enabled) {
+      const b = this.getActiveElectricityBand(dateObj instanceof Date ? dateObj : new Date(atMs));
+      if (b) {
+        return {
+          unitRatePence: b.ratePence,
+          source: `${b.tariffName} (${b.band.toUpperCase()})`,
+          isDynamicElec: true,
+          touBand: b.band,
+          p30Pence: b.greenRatePence,
+          p80Pence: b.redRatePence,
+        };
+      }
+    }
+    return {
+      unitRatePence: Number(eCfg.tou?.amberRatePence ?? 25.0),
+      source: "Standard electricity",
+      isDynamicElec: false,
+      p30Pence: null,
+      p80Pence: null,
+    };
+  }
+
+  getActiveUnitRatePence(dateObj = new Date()) {
+    const eCfg = this.getConfig().energy || {};
+    if (["tou_static", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)) {
+      return this.getActiveElectricityUnitRatePence(dateObj);
+    }
+    return this.getActiveGasUnitRatePence(dateObj);
+  }
+
   computeEnergySummary({ summary, readings, thermal, hours = 24 }) {
     const eCfg = this.getConfig().energy || {};
-    const { unitRatePence, source } = this.getActiveUnitRatePence();
+    const { unitRatePence, source } = this.getActiveGasUnitRatePence();
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
     const currency = eCfg.currencySymbol || "£";
     const standingPencePerDay = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
@@ -273,19 +372,27 @@ export class EnergyCostService {
     const condensingSavedKwh = Math.max(0, baselineKwhIf70C - estKwh);
     const condensingSavedGbp = Number(((condensingSavedKwh * unitRatePence) / 100).toFixed(2));
 
-    // Estimate avoided heating from Away & Open-Window intervals logged in readings
+    // Prefer exact raw-row durations from summary to avoid down-sampling truncation on 7-day windows
     let savedAwayMin = 0;
     let savedWindowMin = 0;
-    if (Array.isArray(readings)) {
+    let savedOptimalStopMin = Number.isFinite(summary?.optimalStopMinutes) ? summary.optimalStopMinutes : 0;
+
+    if (Number.isFinite(summary?.awayMinutes) && Number.isFinite(summary?.windowPausedMinutes)) {
+      savedAwayMin = summary.awayMinutes;
+      savedWindowMin = summary.windowPausedMinutes;
+    } else if (Array.isArray(readings)) {
+      const maxGapMin = estimateAdaptiveMaxGapMin(readings);
       for (let i = 1; i < readings.length; i++) {
-        const dtMin = Math.min((readings[i].ts - readings[i - 1].ts) / 60000, 5);
+        const dtMin = Math.min((readings[i].ts - readings[i - 1].ts) / 60000, maxGapMin);
         if (dtMin <= 0) continue;
         if (readings[i].reason === "away") savedAwayMin += dtMin;
         else if (readings[i].reason === "open_window") savedWindowMin += dtMin;
+        else if (readings[i].reason === "optimal_stop") savedOptimalStopMin += dtMin;
       }
     }
-    // Conservative duty-cycle equivalent: Away saves ~25% boiler duty; Open Window saves ~70%
-    const automationSavedKwh = ((savedAwayMin * 0.25 + savedWindowMin * 0.7) / 60) * boilerKw;
+
+    // Conservative duty-cycle equivalent: Away saves ~25%, Open Window ~70%, Optimal Stop ~45%
+    const automationSavedKwh = ((savedAwayMin * 0.25 + savedWindowMin * 0.7 + savedOptimalStopMin * 0.45) / 60) * boilerKw;
     const automationSavedGbp = Number(((automationSavedKwh * unitRatePence) / 100).toFixed(2));
     const totalSavedGbp = Number((condensingSavedGbp + automationSavedGbp).toFixed(2));
 
@@ -307,6 +414,7 @@ export class EnergyCostService {
       totalSavedGbp,
       awayMinutes: Math.round(savedAwayMin),
       windowPausedMinutes: Math.round(savedWindowMin),
+      optimalStopMinutes: Math.round(savedOptimalStopMin),
     };
   }
 }

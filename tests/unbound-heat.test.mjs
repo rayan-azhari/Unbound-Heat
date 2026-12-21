@@ -13,15 +13,26 @@ import { isMdnsMatchEligible } from "../src/presence.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
 import { computeGridShift } from "../src/grid.mjs";
-import { computeScheduleSuggestions, computeMaintenanceStatus } from "../src/insights.mjs";
+import {
+  computeScheduleSuggestions,
+  applyScheduleSuggestion,
+  computeMaintenanceStatus,
+  computeHddPerformance,
+  computeTariffReplay,
+  computeOverheatingAdvisor,
+  computeHydraulicBalance,
+} from "../src/insights.mjs";
 import {
   extractGlowmarktResources,
   parseGlowmarktReadings,
   computeElectricityMeterCost,
   calibrateBoilerOutputKw,
+  disaggregateGasUsage,
   computeEmpiricalHTC,
   SmartMeterService,
 } from "../src/smart-meter.mjs";
+import { MatterThermostatClient } from "../src/matter-client.mjs";
+import { WeatherService } from "../src/weather.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
 
@@ -1428,5 +1439,401 @@ describe("Batch 1 safety, security, and persistence hardening", () => {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Batch 2 heating intelligence, Matter client, and smart-meter accuracy", () => {
+  it("latches pre-heat, applies optimal stop, and maintains coast-in hysteresis", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-b2-"));
+    const db = new ThermostatDB(path.join(tmpDir, "b2.db"));
+    const matter = new MockMatter({ temperatureC: 19.0, targetC: 17.5, mode: "heat", available: true, connected: true });
+    const weather = new MockWeather({
+      current: { tempC: 5.0, windKmh: 15, windDir: 270, directWm2: 0 },
+      exposure: { windHeatLossMultiplier: 1.2, solarGainActive: false },
+    });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      // 1. Pre-heat latch holds even as room warms up close to target
+      const tPre = Date.parse("2026-12-16T05:55:00Z"); // 50m before 06:45 21.0°C
+      const d1 = engine.computeDecision(1, tPre);
+      assert.equal(d1.reasonCode, "preheat");
+      matter.state.temperatureC = 20.85; // neededRiseC shrinks to 0.15°C (< 0.2 threshold)
+      const d2 = engine.computeDecision(1, tPre + 5 * 60000);
+      assert.equal(d2.reasonCode, "preheat");
+      assert.equal(d2.details.preheatInfo.latched, true);
+
+      // 2. Optimal stop coasts into 22:30 Night block when warm and close to setback
+      const tOpt = Date.parse("2026-12-16T22:18:00Z"); // 12m before 22:30 17.5°C
+      matter.state.temperatureC = 20.9;
+      const dOpt = engine.computeDecision(1, tOpt);
+      assert.equal(dOpt.reasonCode, "optimal_stop");
+      assert.equal(dOpt.desiredTargetC, 17.5);
+
+      // 3. Coast-in 6-8 min slope + hysteresis latch
+      const tCoast = Date.parse("2026-12-16T14:00:00Z");
+      matter.state.temperatureC = 20.8;
+      matter.state.mode = "heat";
+      engine.tempBuffers.set(1, [
+        { ts: tCoast - 7 * 60000, tempC: 20.6, targetC: 21.0, mode: "heat" },
+        { ts: tCoast, tempC: 20.8, targetC: 21.0, mode: "heat" }, // +1.71°C/h
+      ]);
+      const c1 = engine.computeDecision(1, tCoast);
+      assert.equal(c1.reasonCode, "coast_in");
+      // Rate slows slightly to +0.5°C/h (below 0.8 engage, above 0.2 release) -> stays latched
+      engine.tempBuffers.set(1, [
+        { ts: tCoast - 5 * 60000, tempC: 20.76, targetC: 21.0, mode: "heat" },
+        { ts: tCoast + 1 * 60000, tempC: 20.81, targetC: 21.0, mode: "heat" },
+      ]);
+      matter.state.temperatureC = 20.81;
+      const c2 = engine.computeDecision(1, tCoast + 60000);
+      assert.equal(c2.reasonCode, "coast_in");
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("guards open-window against mode-off, shower RH spikes, and post-clear retriggering", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-ow-"));
+    const db = new ThermostatDB(path.join(tmpDir, "ow.db"));
+    const matter = new MockMatter({ temperatureC: 21.0, humidityPct: 45, targetC: 21.0, mode: "heat", available: true, connected: true });
+    const weather = new MockWeather({ current: { tempC: 6.0, humidityPct: 60, windKmh: 10, windDir: 0, directWm2: 0 } });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      const now = Date.now();
+      // 1. Positive RH spike (shower steam) with -0.45°C drop should NOT trigger fusion
+      engine.tempBuffers.set(1, [
+        { ts: now - 3 * 60000, tempC: 21.2, humidityPct: 45.0, targetC: 21.0, mode: "heat" },
+        { ts: now, tempC: 20.75, humidityPct: 51.0, targetC: 21.0, mode: "heat" },
+      ]);
+      matter.state.temperatureC = 20.75;
+      matter.state.humidityPct = 51.0;
+      engine.checkOpenWindow(matter.state, 1);
+      assert.equal(engine.openWindow, null);
+
+      // 2. Mode off guard
+      engine.updateConfig({ mode: { activeMode: "off" } });
+      matter.state.temperatureC = 19.5;
+      engine.checkOpenWindow(matter.state, 1);
+      assert.equal(engine.openWindow, null);
+
+      // 3. After clearing open window, stale samples before openWindowClearedAt cannot retrigger
+      engine.updateConfig({ mode: { activeMode: "auto" } });
+      engine.openWindowClearedAt.set(1, now + 1000);
+      engine.checkOpenWindow(matter.state, 1);
+      assert.equal(engine.openWindow, null);
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks post-heatup overshoot across the gap < 0.8 transition", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-ovs-"));
+    const db = new ThermostatDB(path.join(tmpDir, "ovs.db"));
+    const matter = new MockMatter({ temperatureC: 19.5, targetC: 21.0, mode: "heat", available: true, connected: true });
+    const weather = new MockWeather({ current: { tempC: 7.0, windKmh: 10, windDir: 0, directWm2: 0 } });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      engine.updateThermalLearning({ temperatureC: 19.5, targetC: 21.0, mode: "heat" });
+      assert.ok(engine.lastHeatupInfo);
+      // Intermediate step where gap = 0.5 (clears thermalTracker, preserves lastHeatupInfo)
+      engine.updateThermalLearning({ temperatureC: 20.5, targetC: 21.0, mode: "heat" });
+      assert.equal(engine.thermalTracker, null);
+      assert.ok(engine.lastHeatupInfo);
+      // Approaching target (gap = 0.1) starts overshootTracker!
+      engine.updateThermalLearning({ temperatureC: 20.9, targetC: 21.0, mode: "heat" });
+      assert.ok(engine.overshootTracker);
+      assert.equal(engine.overshootTracker.baseTempC, 20.9);
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies Follow-Me deadband, eco compensation, and watchdog controlTempC tracking", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-fm-"));
+    const db = new ThermostatDB(path.join(tmpDir, "fm.db"));
+    const matter = new MockMatter({ temperatureC: 20.5, targetC: 21.0, mode: "heat", available: true, connected: true });
+    matter.getAllSensors = () => [
+      { nodeId: 1, available: true, temperatureC: 20.5 },
+      { nodeId: 2, available: true, temperatureC: 20.3 }, // 0.2°C diff -> deadband keeps 0
+    ];
+    const weather = new MockWeather({ current: { tempC: 7.0, windKmh: 10, windDir: 0, directWm2: 0 } });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      engine.updateConfig({
+        mode: { activeMode: "eco" },
+        temperatures: { ecoC: 18.5 },
+        sensorControl: { mode: "average", daySensorIds: [2], nightSensorIds: [2] },
+      });
+      const dSmall = engine.computeDecision(1);
+      assert.equal(dSmall.details.followMe.compensationC, 0);
+
+      // Now bedroom drops to 18.5°C -> +2.0°C compensation applies in Eco mode too
+      matter.getAllSensors = () => [
+        { nodeId: 1, available: true, temperatureC: 20.5 },
+        { nodeId: 2, available: true, temperatureC: 18.5 },
+      ];
+      const dEco = engine.computeDecision(1);
+      assert.equal(dEco.details.followMe.compensationC, 2.0);
+      assert.equal(dEco.desiredTargetC, 20.5);
+
+      // Watchdog tracks controlTempC (18.5°C) instead of wall temp (20.5°C)
+      const t0 = Date.now();
+      matter.state.targetC = 20.5;
+      engine.evaluateWatchdogs(t0);
+      assert.equal(engine.heatingWatch.get(1)?.startTempC, 18.5);
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("splits gas vs electricity tariffs, caches Octopus Agile slots, handles Tracker validity, and uses outdoor dew point", async () => {
+    let cfg = deepMerge(DEFAULT_CONFIG, {
+      energy: {
+        tariffMode: "octopus_agile",
+        unitRatePence: 8.65,
+        standingChargePence: 30.2,
+        tou: { enabled: true, amberRatePence: 24.65, greenRatePence: 16.85, redRatePence: 45.85 },
+      },
+    });
+    const svc = new EnergyCostService(() => cfg);
+    const nowMs = Date.now();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("AGILE")) {
+        return {
+          ok: true,
+          json: async () => ({
+            results: [
+              { value_inc_vat: 32.5, valid_from: new Date(nowMs - 1800000).toISOString(), valid_to: new Date(nowMs + 1800000).toISOString() },
+              { value_inc_vat: 11.2, valid_from: new Date(nowMs + 1800000).toISOString(), valid_to: new Date(nowMs + 3600000).toISOString() },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          results: [
+            { value_inc_vat: 9.9, valid_from: new Date(nowMs + 3600000).toISOString(), valid_to: new Date(nowMs + 7200000).toISOString() },
+            { value_inc_vat: 6.1, valid_from: new Date(nowMs - 3600000).toISOString(), valid_to: new Date(nowMs + 3600000).toISOString() },
+          ],
+        }),
+      };
+    };
+    try {
+      await svc.refreshTariff();
+      // Gas strictly stays at 8.65p even when Agile electricity is 32.5p
+      assert.equal(svc.getActiveGasUnitRatePence().unitRatePence, 8.65);
+      // Electricity resolves exact slot from cache
+      assert.equal(svc.getActiveElectricityUnitRatePence(new Date(nowMs)).unitRatePence, 32.5);
+      assert.equal(svc.getActiveElectricityUnitRatePence(new Date(nowMs + 2400000)).unitRatePence, 11.2);
+
+      // Summary awayMinutes overrides down-sampled readings array
+      const eSum = svc.computeEnergySummary({
+        summary: { heatingMinutes: 60, awayMinutes: 120, windowPausedMinutes: 30, optimalStopMinutes: 20 },
+        readings: [],
+        thermal: { estimatedEfficiencyPct: 91 },
+        hours: 24,
+      });
+      assert.equal(eSum.unitRatePence, 8.65);
+      assert.equal(eSum.awayMinutes, 120);
+      assert.equal(eSum.windowPausedMinutes, 30);
+      assert.equal(eSum.optimalStopMinutes, 20);
+      assert.ok(eSum.automationSavedGbp > 0);
+
+      // Octopus Tracker picks currently valid slot (6.1p, not future 9.9p)
+      cfg = deepMerge(cfg, { energy: { tariffMode: "octopus" } });
+      await svc.refreshTariff();
+      assert.equal(svc.getActiveGasUnitRatePence().unitRatePence, 6.1);
+
+      // Outdoor dew point advises extractor/dehumidifier when outdoor air is muggy
+      const muggy = computeAirHealth({ indoorC: 20, humidityPct: 72, outdoorC: 17, outdoorHumidityPct: 95 });
+      assert.equal(muggy.outdoorDrier, false);
+      assert.ok(muggy.advice.includes("extractor"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("fixes weather null coercion, hyphenated walls, and unixtime parsing", async () => {
+    const fc = computeForecastWindowWeather(
+      { current: { tempC: 8, windKmh: 10, windDir: 180 }, upcoming: [{ temp_c: null, wind_kmh: null, wind_dir: null }, { temp_c: 6, wind_kmh: 20, wind_dir: 225 }] },
+      { exposedWalls: ["South-West (long)"] },
+      { minutesUntilTarget: 60, windowMinutes: 60 }
+    );
+    assert.equal(fc.tempC, 6);
+    assert.equal(fc.windKmh, 20);
+
+    const wSvc = new WeatherService(() => DEFAULT_CONFIG);
+    const origFetch = globalThis.fetch;
+    let seenUrl = "";
+    globalThis.fetch = async (url) => {
+      seenUrl = String(url);
+      const t0 = Math.floor(Date.now() / 1000);
+      return {
+        ok: true,
+        json: async () => ({
+          current: { time: t0, temperature_2m: 9, relative_humidity_2m: 78, wind_speed_10m: 12, wind_direction_10m: 225 },
+          hourly: {
+            time: [t0 - 3600, t0, t0 + 3600],
+            temperature_2m: [8, 9, 10],
+            relative_humidity_2m: [80, 78, 75],
+            wind_speed_10m: [10, 12, 14],
+            wind_direction_10m: [225, 225, 225],
+          },
+        }),
+      };
+    };
+    try {
+      await wSvc.refresh();
+      assert.ok(seenUrl.includes("timeformat=unixtime"));
+      assert.equal(wSvc.getData().upcoming[0].humidity_pct, 78);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("rejects Glowmarkt .cost resources, chunks 14d syncs, and disaggregates DHW vs space heating", async () => {
+    const resIds = extractGlowmarktResources([
+      {
+        resources: [
+          { resourceId: "cost-gas", classifier: "gas.consumption.cost", name: "gas cost" },
+          { resourceId: "real-gas", classifier: "gas.consumption", name: "gas consumption" },
+          { resourceId: "cost-elec", classifier: "electricity.consumption.cost", name: "electricity cost" },
+          { resourceId: "real-elec", classifier: "electricity.consumption", name: "electricity consumption" },
+        ],
+      },
+    ]);
+    assert.equal(resIds.gasResourceId, "real-gas");
+    assert.equal(resIds.elecResourceId, "real-elec");
+
+    const slot0 = Math.floor(Date.now() / 1800000) * 1800000 - 3600000;
+    const gasMeterReadings = [
+      { ts: slot0, kwh: 2.0 },
+      { ts: slot0 + 1800000, kwh: 0.6 },
+    ];
+    const thReadings = [];
+    for (let m = 0; m <= 28; m += 2) {
+      thReadings.push({ ts: slot0 + m * 60000, heating_inferred: 1 });
+    }
+    for (let m = 0; m <= 28; m += 2) {
+      thReadings.push({ ts: slot0 + 1800000 + m * 60000, heating_inferred: 0 });
+    }
+    const dis = disaggregateGasUsage({ gasMeterReadings, thermostatReadings: thReadings });
+    assert.equal(dis.spaceHeatingKwh, 2.0);
+    assert.equal(dis.dhwKwh, 0.6);
+    assert.equal(dis.dhwPct, 23.1);
+
+    // 14-day sync chunks into 2 windows <= 7 days
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-sm-chunk-"));
+    const db = new ThermostatDB(path.join(tmpDir, "sm.db"));
+    const calls = [];
+    const smSvc = new SmartMeterService({
+      getConfig: () => deepMerge(DEFAULT_CONFIG, {
+        smartMeter: { enabled: true, username: "u@example.com", password: "pw", gasResourceId: "real-gas", elecResourceId: "" },
+      }),
+      saveConfig: () => {},
+      db,
+      fetchImpl: async (url) => {
+        calls.push(String(url));
+        if (String(url).endsWith("/auth")) return { ok: true, json: async () => ({ token: "tok", exp: Math.floor(Date.now() / 1000) + 3600 }) };
+        return { ok: true, json: async () => ({ data: [] }) };
+      },
+    });
+    try {
+      await smSvc.syncNow({ days: 14 });
+      const readingCalls = calls.filter((u) => u.includes("/readings?"));
+      assert.equal(readingCalls.length, 2);
+    } finally {
+      smSvc.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("hardens Matter client: ghost pruning, node_removed reassignment, stale flag, and QR payloads", async () => {
+    const client = new MatterThermostatClient({ wsUrl: "ws://127.0.0.1:0", nodeId: 1 });
+    client.nodes.set(1, { nodeId: 1, thermostatEp: 1, humidityEp: 2, available: true, lastReportAt: Date.now() - 2 * 3600000 });
+    client.nodes.set(2, { nodeId: 2, thermostatEp: 1, humidityEp: 2, available: true, lastReportAt: Date.now() });
+    assert.equal(client.getState(1).stale, true);
+    assert.equal(client.getState(2).stale, false);
+
+    // QR code commissioning normalises and accepts MT:... payloads
+    let capturedArgs = null;
+    client.sendCommand = async (cmd, args) => {
+      if (cmd === "commission_with_code") capturedArgs = args;
+      if (cmd === "remove_node") return {};
+      return { node_id: 3, available: true, attributes: { "1/513/0": 2000 } };
+    };
+    await client.commissionWithCode("mt:y.3k9042c00ka0648g00");
+    assert.equal(capturedArgs.code, "MT:Y.3K9042C00KA0648G00");
+
+    // removeNode reassigns primary nodeId
+    await client.removeNode(1);
+    assert.equal(client.nodes.has(1), false);
+    assert.equal(client.nodeId, 2);
+    client.stop();
+  });
+
+  it("computes HDD performance, tariff replay, overheating advisor, hydraulic balance, and distinctDays >= 3", () => {
+    // 3 nudges on SAME day -> rejected
+    const sameDayEvents = [
+      { ts: Date.parse("2026-12-14T21:10:00Z"), category: "boost", title: "Boost 22.0°C", detail: "" },
+      { ts: Date.parse("2026-12-14T21:15:00Z"), category: "boost", title: "Boost 22.0°C", detail: "" },
+      { ts: Date.parse("2026-12-14T21:20:00Z"), category: "boost", title: "Boost 22.0°C", detail: "" },
+    ];
+    assert.equal(computeScheduleSuggestions({ events: sameDayEvents, schedules: DEFAULT_CONFIG.schedules }).length, 0);
+
+    // Safe merge deduplicates and clamps to frostMinC
+    const merged = applyScheduleSuggestion(
+      { weekday: [{ start: "21:00", targetC: 17.5, label: "Evening" }] },
+      { scheduleKey: "weekday", startHHMM: "21:15", suggestedTargetC: 6.0, label: "Evening" },
+      { frostMinC: 8.0 }
+    );
+    assert.equal(merged.weekday.length, 1);
+    assert.equal(merged.weekday[0].targetC, 8.0);
+
+    const hdd = computeHddPerformance({ summary: { hdd: 10 }, gasKwh: 30, floorAreaM2: 60 });
+    assert.equal(hdd.available, true);
+    assert.equal(hdd.kwhPerHdd, 3);
+    assert.equal(hdd.whPerHddPerM2, 50);
+    assert.equal(hdd.rating, "Good");
+
+    const replay = computeTariffReplay({
+      gasKwh: 100,
+      gasDays: 7,
+      elecReadings: [{ ts: Date.parse("2026-12-16T02:00:00Z"), kwh: 5 }, { ts: Date.parse("2026-12-16T17:00:00Z"), kwh: 5 }],
+      elecDays: 7,
+      energyCfg: DEFAULT_CONFIG.energy,
+    });
+    assert.equal(replay.electricity.available, true);
+    assert.equal(replay.electricity.benchmarks.length, 3);
+    assert.equal(replay.gas.available, true);
+
+    const purge = computeOverheatingAdvisor({ indoorC: 24.5, outdoorC: 19.0, weather: { exposure: { currentDirectWm2: 300 } } });
+    assert.equal(purge.active, true);
+    assert.equal(purge.level, "night_purge");
+
+    const hyd = computeHydraulicBalance({
+      rooms: [
+        { nodeId: 1, name: "Living", thermostat: { mode: "heat", temperatureC: 21.0, targetC: 21.0 } },
+        { nodeId: 2, name: "Bedroom", thermostat: { mode: "heat", temperatureC: 18.5, targetC: 21.0 } },
+      ],
+      riseRatesByNode: new Map([[1, 1.0], [2, 0.3]]),
+    });
+    assert.equal(hyd.status, "check_suggested");
+    assert.equal(hyd.rooms[1].flagged, true);
   });
 });

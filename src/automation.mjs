@@ -2,7 +2,15 @@ import { EventEmitter } from "node:events";
 import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
 import { computeAirHealth, EnergyCostService } from "./energy.mjs";
 import { computeGridShift } from "./grid.mjs";
-import { computeScheduleSuggestions, applyScheduleSuggestion, computeMaintenanceStatus } from "./insights.mjs";
+import {
+  computeScheduleSuggestions,
+  applyScheduleSuggestion,
+  computeMaintenanceStatus,
+  computeHddPerformance,
+  computeTariffReplay,
+  computeOverheatingAdvisor,
+  computeHydraulicBalance,
+} from "./insights.mjs";
 import { computeForecastWindowWeather } from "./weather.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 
@@ -112,8 +120,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.heatingWatch = new Map();
     this.offlineSince = new Map();
     this.frostGuardActive = new Map();
+    this.preheatLatch = new Map();
+    this.coastInLatch = new Map();
+    this.openWindowClearedAt = new Map();
+    this.followMeLastComp = new Map();
     this.thermalTracker = null;
     this.overshootTracker = null;
+    this.lastHeatupInfo = null;
     this.dbIntegrity = { ok: true, detail: "pending", checkedAt: null };
     this.lastIntegrityCheckAt = 0;
 
@@ -484,8 +497,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.heatingWatch.clear();
       this.offlineSince.clear();
       this.frostGuardActive.clear();
+      this.preheatLatch.clear();
+      this.coastInLatch.clear();
+      this.openWindowClearedAt.clear();
+      this.followMeLastComp.clear();
       this.thermalTracker = null;
       this.overshootTracker = null;
+      this.lastHeatupInfo = null;
       this.smartMeter?.invalidateToken?.();
       this.seedTempBuffersFromDb(now);
 
@@ -560,6 +578,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.heatingWatch.delete(id);
     this.offlineSince.delete(id);
     this.frostGuardActive.delete(id);
+    this.preheatLatch.delete(id);
+    this.coastInLatch.delete(id);
+    this.openWindowClearedAt.delete(id);
+    this.followMeLastComp.delete(id);
 
     const nextCfg = structuredClone(this.config);
     if (nextCfg.rooms && typeof nextCfg.rooms === "object") {
@@ -637,8 +659,10 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   async cancelOverrides(nodeId = null) {
     const ids = nodeId != null ? [Number(nodeId)] : this.getRoomIds();
+    const now = Date.now();
     for (const id of ids) {
       const ov = this.getRoomOverrides(id);
+      if (ov.openWindow) this.openWindowClearedAt.set(id, now);
       ov.boost = null;
       ov.manualHold = null;
       ov.openWindow = null;
@@ -746,7 +770,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const list = this.getScheduleSuggestions();
     const found = list.find((s) => s.id === id);
     if (!found) throw new Error("Schedule suggestion not found or already applied");
-    const nextSchedules = applyScheduleSuggestion(this.config.schedules, found);
+    const nextSchedules = applyScheduleSuggestion(this.config.schedules, found, {
+      frostMinC: this.config.temperatures?.frostMinC ?? 8,
+    });
     this.config = this.db.saveConfig(deepMerge(this.config, { schedules: nextSchedules }));
     this.db.logEvent(
       "schedule",
@@ -833,7 +859,18 @@ export class HeatingAutomationEngine extends EventEmitter {
       (activeSensors.reduce((sum, s) => sum + s.temperatureC, 0) / activeSensors.length).toFixed(2)
     );
     const rawDelta = mState.temperatureC - controlTempC;
-    const compensationC = Math.max(-3.0, Math.min(3.0, roundHalf(rawDelta)));
+    const prevComp = this.followMeLastComp.get(Number(nodeId)) ?? 0;
+    let compensationC;
+    if (Math.abs(rawDelta) < 0.2) {
+      compensationC = 0;
+    } else if (prevComp === 0 && Math.abs(rawDelta) < 0.3) {
+      compensationC = 0;
+    } else if (prevComp !== 0 && Math.abs(rawDelta - prevComp) < 0.35) {
+      compensationC = prevComp;
+    } else {
+      compensationC = Math.max(-3.0, Math.min(3.0, roundHalf(rawDelta)));
+    }
+    this.followMeLastComp.set(Number(nodeId), compensationC);
 
     return {
       active: Math.abs(rawDelta) >= 0.15 || activeSensors.some((s) => s.nodeId !== primaryId),
@@ -850,7 +887,12 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   getRecentRiseRateCPerHr(nodeId, now = Date.now()) {
-    const buf = this.getTempBuffer(nodeId).filter((s) => now - s.ts <= 18 * 60 * 1000);
+    const allBuf = this.getTempBuffer(nodeId);
+    const shortBuf = allBuf.filter((s) => now - s.ts <= 8 * 60 * 1000);
+    let buf = shortBuf;
+    if (shortBuf.length < 2 || (shortBuf[shortBuf.length - 1].ts - shortBuf[0].ts) / 3600000 < 0.05) {
+      buf = allBuf.filter((s) => now - s.ts <= 15 * 60 * 1000);
+    }
     if (buf.length < 2) return 0;
     const oldest = buf[0];
     const newest = buf[buf.length - 1];
@@ -880,6 +922,7 @@ export class HeatingAutomationEngine extends EventEmitter {
   checkOpenWindow(state, nodeId = null) {
     const owCfg = this.config.openWindow;
     if (!owCfg?.enabled || !state || state.temperatureC == null) return;
+    if (this.config.mode?.activeMode === "off" || state.mode === "off") return;
     const id = Number(nodeId ?? state.nodeId ?? this.getPrimaryNodeId());
     const ov = this.getRoomOverrides(id);
     const room = this.getRoomConfig(id);
@@ -893,6 +936,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       const risenC = state.temperatureC - ov.openWindow.minTempSeenC;
       if (elapsedMin >= 5 && risenC >= (owCfg.minResumeRiseC ?? 0.15)) {
         ov.openWindow = null;
+        this.openWindowClearedAt.set(id, now);
         this.persistRuntime();
         this.db.logEvent(
           "window",
@@ -908,8 +952,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const outdoorC = w?.current?.tempC;
     if (outdoorC != null && state.temperatureC - outdoorC < 2.5) return;
 
+    const clearedAt = this.openWindowClearedAt.get(id) || 0;
     const windowMs = (owCfg.windowMinutes ?? 6) * 60 * 1000;
-    const recent = this.getTempBuffer(id).filter((s) => now - s.ts <= windowMs);
+    const recent = this.getTempBuffer(id).filter((s) => now - s.ts <= windowMs && s.ts > clearedAt);
     if (recent.length < 2) return;
 
     let peakTemp = -Infinity;
@@ -948,12 +993,27 @@ export class HeatingAutomationEngine extends EventEmitter {
     const fusionTempThresh = Math.min(tempThresh, owCfg.humidityDropTempC ?? 0.35);
     const fusionHumThresh = owCfg.humidityShiftPct ?? 2.5;
 
+    // Reject positive RH spikes (showers/cooking) unless outdoor dew point is explicitly much higher
+    const airCheck = computeAirHealth({
+      indoorC: state.temperatureC,
+      humidityPct: state.humidityPct,
+      outdoorC,
+      outdoorHumidityPct: w?.current?.humidityPct ?? null,
+      isTopFloor: Boolean(this.config.flatProfile?.isTopFloor),
+    });
+    const outdoorMuchMoreHumid = Boolean(
+      airCheck?.outdoorDewPointC != null && airCheck.outdoorDewPointC >= airCheck.dewPointC + 1.5
+    );
+    const rhShiftQualifies = humidityDeltaPct != null && (
+      humidityDeltaPct <= -fusionHumThresh ||
+      (outdoorMuchMoreHumid && humidityDeltaPct >= fusionHumThresh)
+    );
+
     const tempOnlyTrigger = dtMin >= 0.5 && dropC >= tempThresh;
     const fusionTrigger = Boolean(
       dtMin >= 0.5 &&
       dropC >= fusionTempThresh &&
-      humidityDeltaPct != null &&
-      Math.abs(humidityDeltaPct) >= fusionHumThresh
+      rhShiftQualifies
     );
 
     if (tempOnlyTrigger || fusionTrigger) {
@@ -1004,6 +1064,9 @@ export class HeatingAutomationEngine extends EventEmitter {
           : null;
 
     // Track post-heating thermal-inertia overshoot for 20 minutes after approaching target
+    if (desiredKind === "heatup") {
+      this.lastHeatupInfo = { ts: now, targetC: state.targetC };
+    }
     if (this.overshootTracker) {
       if (state.temperatureC > this.overshootTracker.peakTempC) {
         this.overshootTracker.peakTempC = state.temperatureC;
@@ -1016,8 +1079,14 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
         this.overshootTracker = null;
       }
-    } else if (this.thermalTracker?.kind === "heatup" && gap <= 0.15 && gap >= -0.3) {
+    } else if (
+      this.lastHeatupInfo &&
+      now - this.lastHeatupInfo.ts <= 25 * 60 * 1000 &&
+      gap <= 0.15 &&
+      gap >= -0.3
+    ) {
       this.overshootTracker = { startedAt: now, baseTempC: state.temperatureC, peakTempC: state.temperatureC };
+      this.lastHeatupInfo = null;
     }
 
     if (!desiredKind) {
@@ -1208,6 +1277,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     if (ov.openWindow && now >= ov.openWindow.expiresAt) {
       ov.openWindow = null;
+      this.openWindowClearedAt.set(id, now);
       runtimeChanged = true;
       this.db.logEvent("window", `${room.name}: Open window pause ended`, "Resuming normal heating control");
     }
@@ -1250,6 +1320,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // 1. System Off
     if (this.config.mode?.activeMode === "off") {
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
       return {
         nodeId: id,
         desiredMode: "off",
@@ -1263,6 +1335,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // 2. Open Window Pause
     if (ov.openWindow) {
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
       const remMin = Math.max(1, Math.ceil((ov.openWindow.expiresAt - now) / 60000));
       return {
         nodeId: id,
@@ -1277,6 +1351,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // 3. Boost
     if (ov.boost) {
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
       const remMin = Math.max(1, Math.ceil((ov.boost.expiresAt - now) / 60000));
       return {
         nodeId: id,
@@ -1291,6 +1367,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // 4. Manual Hold
     if (ov.manualHold) {
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
       const remMin = Math.max(1, Math.ceil((ov.manualHold.expiresAt - now) / 60000));
       return {
         nodeId: id,
@@ -1332,16 +1410,25 @@ export class HeatingAutomationEngine extends EventEmitter {
           const requiredLeadMin = Math.min(240, Math.ceil((neededRiseC / effRate) * 60 + 10));
 
           if (neededRiseC > 0.2 && minsUntilReturn <= requiredLeadMin) {
+            let holTargetC = returnTargetC;
+            let holReasonText = `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${holWeather.tempC.toFixed(1)}°C)`;
+            if (followMe.active && followMe.compensationC !== 0) {
+              holTargetC = Math.max(frostC, Math.min(26, roundHalf(holTargetC + followMe.compensationC)));
+              const names = followMe.activeSensors.map((s) => s.name).join(" + ");
+              holReasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+            }
             return {
               nodeId: id,
               desiredMode: "heat",
-              desiredTargetC: returnTargetC,
+              desiredTargetC: holTargetC,
               reasonCode: "holiday_preheat",
-              reasonText: `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${holWeather.tempC.toFixed(1)}°C)`,
+              reasonText: holReasonText,
               details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, forecastWeather: holWeather, followMe },
               evaluatedAt: now,
             };
           }
+          this.preheatLatch.delete(id);
+          this.coastInLatch.delete(id);
           return {
             nodeId: id,
             desiredMode: "heat",
@@ -1353,6 +1440,8 @@ export class HeatingAutomationEngine extends EventEmitter {
           };
         }
       } else {
+        this.preheatLatch.delete(id);
+        this.coastInLatch.delete(id);
         return {
           nodeId: id,
           desiredMode: "heat",
@@ -1368,6 +1457,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     // 6. Presence Away (overridden gracefully by Pre-Arrival GPS warm-up)
     const preArrivalActive = Boolean(this.preArrival && now < this.preArrival.expiresAt);
     if (this.config.presence?.enabled && !pState.isHome && !preArrivalActive) {
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
       const awayT = Math.max(frostC, this.config.temperatures.awayC);
       return {
         nodeId: id,
@@ -1380,15 +1471,23 @@ export class HeatingAutomationEngine extends EventEmitter {
       };
     }
 
-    // 7. Eco Mode (with room offset)
+    // 7. Eco Mode (with room offset and Follow-Me compensation)
     if (this.config.mode?.activeMode === "eco") {
-      const ecoT = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
+      this.preheatLatch.delete(id);
+      this.coastInLatch.delete(id);
+      let ecoT = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
+      let ecoText = `Eco mode active (${ecoT.toFixed(1)}°C)`;
+      if (followMe.active && followMe.compensationC !== 0) {
+        ecoT = Math.max(frostC, Math.min(26, roundHalf(ecoT + followMe.compensationC)));
+        const names = followMe.activeSensors.map((s) => s.name).join(" + ");
+        ecoText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+      }
       return {
         nodeId: id,
         desiredMode: "heat",
         desiredTargetC: ecoT,
         reasonCode: "eco",
-        reasonText: `Eco mode active (${ecoT.toFixed(1)}°C)`,
+        reasonText: ecoText,
         details: { sched, thermal, followMe },
         evaluatedAt: now,
       };
@@ -1405,21 +1504,35 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const weatherCompOn = this.config.flatProfile?.weatherCompEnabled !== false;
 
+    // Clear pre-heat latch once we reach the target schedule block
+    const existingPreLatch = this.preheatLatch.get(id);
+    if (existingPreLatch && sched.currentBlock.start === existingPreLatch.nextStart) {
+      this.preheatLatch.delete(id);
+    }
+
     let preheatInfo = null;
     if (weatherCompOn && nextBlockTargetC > targetC + 0.4) {
+      const maxLead = this.config.flatProfile?.maxPreheatMinutes ?? 90;
+      const fcWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
+        minutesUntilTarget: sched.minutesUntilNext,
+        windowMinutes: maxLead,
+      });
+      const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
+      const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
+      const windMult = fcWeather.windHeatLossMultiplier;
+      const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
       const neededRiseC = Math.max(0, nextBlockTargetC - indoorC);
-      if (neededRiseC > 0.2) {
-        const maxLead = this.config.flatProfile?.maxPreheatMinutes ?? 90;
-        const fcWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
-          minutesUntilTarget: sched.minutesUntilNext,
-          windowMinutes: maxLead,
-        });
-        const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
-        const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
-        const windMult = fcWeather.windHeatLossMultiplier;
-        const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
-        const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
+      const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
 
+      const latchedMatch = Boolean(
+        existingPreLatch &&
+        existingPreLatch.nextStart === sched.nextBlock.start &&
+        Math.abs(existingPreLatch.nextTargetC - nextBlockTargetC) < 0.05 &&
+        sched.minutesUntilNext <= maxLead &&
+        indoorC < nextBlockTargetC + 0.2
+      );
+
+      if (neededRiseC > 0.2 || latchedMatch) {
         preheatInfo = {
           nextTargetC: nextBlockTargetC,
           nextLabel: sched.nextBlock.label,
@@ -1431,14 +1544,43 @@ export class HeatingAutomationEngine extends EventEmitter {
           forecastWindMult: windMult,
           weatherSource: fcWeather.source,
           hoursUsed: fcWeather.hoursUsed,
+          latched: latchedMatch,
         };
 
-        if (sched.minutesUntilNext <= requiredLeadMin) {
+        if (latchedMatch || sched.minutesUntilNext <= requiredLeadMin) {
+          this.preheatLatch.set(id, {
+            nextStart: sched.nextBlock.start,
+            nextTargetC: nextBlockTargetC,
+            latchedAt: existingPreLatch?.latchedAt || now,
+          });
           targetC = nextBlockTargetC;
           reasonCode = "preheat";
           const wTag = fcWeather.source === "forecast" ? "forecast" : "out";
           reasonText = `Adaptive pre-heating to ${targetC.toFixed(1)}°C for ${sched.nextBlock.start} (${wTag} ${fcWeather.tempC.toFixed(1)}°C, wind ×${windMult})`;
         }
+      }
+    } else if (existingPreLatch && existingPreLatch.nextStart !== sched.nextBlock.start) {
+      this.preheatLatch.delete(id);
+    }
+
+    // Optimal Stop: coast gently into a downward setback (e.g. Night) before the scheduled transition
+    if (
+      this.config.flatProfile?.optimalStopEnabled !== false &&
+      reasonCode === "schedule" &&
+      nextBlockTargetC < targetC - 0.9
+    ) {
+      const deltaT = Math.max(4, indoorC - outdoorC);
+      const windMult = exposure?.windHeatLossMultiplier ?? 1.0;
+      const effCoolRate = Math.max(
+        0.15,
+        thermal.coolDownRateCPerHour * Math.max(0.5, Math.min(2.0, deltaT / 13)) * Math.sqrt(windMult)
+      );
+      const maxOptMin = Math.max(5, Math.min(90, Number(this.config.flatProfile?.maxOptimalStopMinutes ?? 30)));
+      const leadMin = Math.min(maxOptMin, Math.max(5, Math.floor((0.4 / effCoolRate) * 60)));
+      if (sched.minutesUntilNext <= leadMin && indoorC >= targetC - 0.35) {
+        targetC = Math.max(frostC, nextBlockTargetC);
+        reasonCode = "optimal_stop";
+        reasonText = `Optimal stop: coasting into ${sched.nextBlock.label} (${sched.minutesUntilNext}m early)`;
       }
     }
 
@@ -1475,7 +1617,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Thermal-inertia Anti-Overshoot (Coast-In) when rising briskly just below target
+    // Thermal-inertia Anti-Overshoot (Coast-In) with hysteresis latch
     let coastInActive = false;
     if (
       this.config.flatProfile?.antiOvershootEnabled !== false &&
@@ -1488,12 +1630,30 @@ export class HeatingAutomationEngine extends EventEmitter {
         : (this.config.flatProfile?.coastMarginC ?? 0.3);
       const riseRate = this.getRecentRiseRateCPerHr(id, now);
       const gap = targetC - indoorC;
-      if (riseRate >= 0.8 && gap >= 0.05 && gap <= learnedCoast) {
+      const latch = this.coastInLatch.get(id);
+      const latchActive = Boolean(
+        latch &&
+        Math.abs(latch.targetC - targetC) < 0.05 &&
+        now - latch.engagedAt <= 12 * 60 * 1000 &&
+        indoorC < targetC &&
+        gap <= learnedCoast + 0.2 &&
+        riseRate >= 0.2
+      );
+      const shouldEngage = riseRate >= 0.8 && gap >= 0.05 && gap <= learnedCoast;
+
+      if (shouldEngage || latchActive) {
+        if (!latchActive) {
+          this.coastInLatch.set(id, { targetC, engagedAt: now });
+        }
         targetC = roundHalf(targetC - 0.5);
         coastInActive = true;
         reasonCode = "coast_in";
         reasonText = `Thermal-inertia coast-in (-0.5°C, rising +${riseRate}°C/h) to prevent overshoot`;
+      } else if (latch) {
+        this.coastInLatch.delete(id);
       }
+    } else {
+      this.coastInLatch.delete(id);
     }
 
     // Follow-Me Active Sensor Compensation (bounded ±3.0°C for master boiler thermostat)
@@ -1642,12 +1802,18 @@ export class HeatingAutomationEngine extends EventEmitter {
           });
         }
 
-        // 3. Boiler Fault Watchdog
+        // 3. Boiler Fault Watchdog (tracks Follow-Me control sensor for primary zone when active)
+        const primaryId = this.getPrimaryNodeId();
+        const followMe = id === primaryId ? this.getFollowMeCompensation(id, new Date(now)) : null;
+        const effectiveTempC = followMe?.active && Number.isFinite(followMe.controlTempC)
+          ? followMe.controlTempC
+          : mState.temperatureC;
+
         const callingForHeat =
           mState.mode === "heat" &&
-          mState.temperatureC != null &&
+          effectiveTempC != null &&
           mState.targetC != null &&
-          mState.targetC - mState.temperatureC >= 0.8 &&
+          mState.targetC - effectiveTempC >= 0.8 &&
           !ov.openWindow;
 
         if (!callingForHeat) {
@@ -1661,12 +1827,12 @@ export class HeatingAutomationEngine extends EventEmitter {
           if (!existing) {
             this.heatingWatch.set(id, {
               startTs: now,
-              startTempC: mState.temperatureC,
+              startTempC: effectiveTempC,
               faultActive: false,
               alertedAt: null,
             });
           } else {
-            const riseC = Number((mState.temperatureC - existing.startTempC).toFixed(2));
+            const riseC = Number((effectiveTempC - existing.startTempC).toFixed(2));
             const elapsedMin = (now - existing.startTs) / 60000;
             if (riseC >= minRiseC) {
               if (existing.faultActive) {
@@ -1674,14 +1840,14 @@ export class HeatingAutomationEngine extends EventEmitter {
               }
               this.heatingWatch.set(id, {
                 startTs: now,
-                startTempC: mState.temperatureC,
+                startTempC: effectiveTempC,
                 faultActive: false,
                 alertedAt: null,
               });
             } else if (elapsedMin >= checkMin && !existing.faultActive) {
               existing.faultActive = true;
               existing.alertedAt = now;
-              const msg = `Calling for heat (${mState.temperatureC.toFixed(1)}°C toward ${mState.targetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
+              const msg = `Calling for heat (${effectiveTempC.toFixed(1)}°C toward ${mState.targetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
               this.db.logEvent("alert", `${room.name}: Boiler fault suspected`, msg);
               this.notifications?.notify({
                 eventType: "boilerFault",
@@ -1706,6 +1872,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       indoorC: primaryState.temperatureC,
       humidityPct: primaryState.humidityPct,
       outdoorC,
+      outdoorHumidityPct: wData?.current?.humidityPct ?? null,
       isTopFloor,
     });
     if (airHealth?.riskLevel === "high") {
@@ -1868,17 +2035,20 @@ export class HeatingAutomationEngine extends EventEmitter {
     const summary24h = this.db.getDailySummary(now - 24 * 60 * 60 * 1000, primaryId);
     const thermal = this.getEffectiveThermalRates();
     const outdoorC = wData?.current?.tempC ?? null;
+    const outdoorHumidityPct = wData?.current?.humidityPct ?? null;
     const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
 
     const airHealth = computeAirHealth({
       indoorC: mState.temperatureC,
       humidityPct: mState.humidityPct,
       outdoorC,
+      outdoorHumidityPct,
       isTopFloor,
     });
     const watchdog = this.getWatchdogStatus(now);
     const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
-    const energy7d = this.getEnergySummary(168, primaryId);
+    const summary7d = this.db.getDailySummary(now - 168 * 60 * 60 * 1000, primaryId);
+    const energy7d = this.getEnergySummary(168, primaryId, { summary: summary7d });
     const smartMeter24h = this.smartMeter?.getMeteredSummary?.({
       sinceMs: now - 24 * 60 * 60 * 1000,
       hours: 24,
@@ -1891,6 +2061,30 @@ export class HeatingAutomationEngine extends EventEmitter {
       nodeId: primaryId,
       thermal,
     }) || null;
+    const hddPerformance = computeHddPerformance({
+      summary: summary7d,
+      gasKwh: smartMeter7d?.gas?.intervals > 0 ? smartMeter7d.gas.kwh : null,
+      estKwh: energy7d?.estKwh ?? 0,
+      floorAreaM2: this.config.flatProfile?.floorAreaM2 ?? 60,
+    });
+    const elec7d = smartMeter7d?.electricity?.intervals > 0
+      ? this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000)
+      : [];
+    const tariffReplay = computeTariffReplay({
+      gasKwh: smartMeter7d?.gas?.intervals > 0 ? smartMeter7d.gas.kwh : 0,
+      gasDays: 7,
+      elecReadings: elec7d,
+      elecDays: 7,
+      energyCfg: { ...(this.config.energy || {}), timezone: this.config.location?.timezone || "Europe/London" },
+      energyService: this.energy,
+    });
+    const overheatingAdvisor = computeOverheatingAdvisor({
+      indoorC: mState.temperatureC,
+      outdoorC,
+      weather: wData,
+      flatProfile: this.config.flatProfile || {},
+      activeMode: this.config.mode?.activeMode || "auto",
+    });
     const followMe = this.getFollowMeCompensation(primaryId, new Date(now));
     const sensors = typeof this.matter.getAllSensors === "function"
       ? this.matter.getAllSensors().map((s) => ({
@@ -1924,6 +2118,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           indoorC: n.temperatureC,
           humidityPct: n.humidityPct,
           outdoorC,
+          outdoorHumidityPct,
           isTopFloor,
         }),
         decision: dec,
@@ -1932,6 +2127,12 @@ export class HeatingAutomationEngine extends EventEmitter {
         openWindow: ov.openWindow,
       };
     });
+
+    const riseRatesByNode = new Map();
+    for (const r of rooms) {
+      riseRatesByNode.set(r.nodeId, this.getRecentRiseRateCPerHr(r.nodeId, now));
+    }
+    const hydraulicBalance = computeHydraulicBalance({ rooms, riseRatesByNode });
 
     return {
       now,
@@ -1955,9 +2156,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       electricityBand,
       thermal,
       airHealth,
+      overheatingAdvisor,
+      hydraulicBalance,
       watchdog,
       energy24h,
       energy7d,
+      hddPerformance,
+      tariffReplay,
       smartMeter24h,
       smartMeter7d,
       suggestions,

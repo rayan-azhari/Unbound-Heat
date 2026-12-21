@@ -28,20 +28,22 @@ function compassFromDeg(deg) {
   return dirs[Math.round(((deg % 360) / 45)) % 8];
 }
 
-const WALL_BEARINGS = {
-  north: 0,
-  northeast: 45,
-  ne: 45,
-  east: 90,
-  southeast: 135,
-  se: 135,
-  south: 180,
-  southwest: 225,
-  sw: 225,
-  west: 270,
-  northwest: 315,
-  nw: 315,
-};
+function finiteOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+const WALL_RULES = [
+  { re: /\bnorth[\s-]*east\b|\bne\b/, bearing: 45 },
+  { re: /\bsouth[\s-]*east\b|\bse\b/, bearing: 135 },
+  { re: /\bsouth[\s-]*west\b|\bsw\b/, bearing: 225 },
+  { re: /\bnorth[\s-]*west\b|\bnw\b/, bearing: 315 },
+  { re: /\bnorth\b/, bearing: 0 },
+  { re: /\beast\b/, bearing: 90 },
+  { re: /\bsouth\b/, bearing: 180 },
+  { re: /\bwest\b/, bearing: 270 },
+];
 
 function parseExposedWalls(exposedWalls) {
   const list = Array.isArray(exposedWalls) && exposedWalls.length > 0
@@ -51,9 +53,9 @@ function parseExposedWalls(exposedWalls) {
   for (const raw of list) {
     const low = String(raw || "").toLowerCase();
     let bearing = null;
-    for (const [k, deg] of Object.entries(WALL_BEARINGS)) {
-      if (new RegExp(`\\b${k}\\b`).test(low)) {
-        bearing = deg;
+    for (const rule of WALL_RULES) {
+      if (rule.re.test(low)) {
+        bearing = rule.bearing;
         break;
       }
     }
@@ -129,7 +131,7 @@ export function computeForecastWindowWeather(wData, flatProfile, { minutesUntilT
 
   const slice = upcoming
     .slice(startIdx, endIdx + 1)
-    .filter((h) => h && Number.isFinite(Number(h.temp_c)));
+    .filter((h) => h && finiteOrNull(h.temp_c) !== null);
 
   if (slice.length === 0) {
     return {
@@ -145,9 +147,11 @@ export function computeForecastWindowWeather(wData, flatProfile, { minutesUntilT
   let windMultSum = 0;
   let windKmhSum = 0;
   for (const h of slice) {
-    tempSum += Number(h.temp_c);
-    const wKmh = Number.isFinite(Number(h.wind_kmh)) ? Number(h.wind_kmh) : fallbackWindKmh;
-    const wDir = Number.isFinite(Number(h.wind_dir)) ? Number(h.wind_dir) : (wData?.current?.windDir ?? 0);
+    tempSum += finiteOrNull(h.temp_c);
+    const wKmhVal = finiteOrNull(h.wind_kmh);
+    const wDirVal = finiteOrNull(h.wind_dir);
+    const wKmh = wKmhVal !== null ? wKmhVal : fallbackWindKmh;
+    const wDir = wDirVal !== null ? wDirVal : (wData?.current?.windDir ?? 0);
     windKmhSum += wKmh;
     windMultSum += computeWindHeatLossMultiplier(wKmh, wDir, flatProfile).windHeatLossMultiplier;
   }
@@ -232,7 +236,8 @@ export class WeatherService extends EventEmitter {
       `?latitude=${encodeURIComponent(latitude)}` +
       `&longitude=${encodeURIComponent(longitude)}` +
       `&current=temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,wind_direction_10m,cloud_cover,shortwave_radiation,direct_radiation,weather_code` +
-      `&hourly=temperature_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation,direct_radiation,cloud_cover` +
+      `&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation,direct_radiation,cloud_cover` +
+      `&timeformat=unixtime` +
       `&forecast_days=2` +
       `&timezone=${encodeURIComponent(timezone || "Europe/London")}`;
 
@@ -244,24 +249,35 @@ export class WeatherService extends EventEmitter {
       const cur = json.current || {};
       const wmo = WMO_CODES[cur.weather_code] || { text: "Fair", icon: "🌡️" };
 
-      // Build upcoming 18 hours from current local time
+      // Build upcoming 18 hours from current epoch (with ISO string fallback for mocks)
       const h = json.hourly || {};
-      const nowIsoPrefix = (cur.time || "").slice(0, 13);
-      let startIdx = Array.isArray(h.time)
-        ? h.time.findIndex((t) => t.slice(0, 13) >= nowIsoPrefix)
-        : 0;
+      const times = Array.isArray(h.time) ? h.time : [];
+      let startIdx = 0;
+      const curEpoch = finiteOrNull(cur.time);
+      if (times.length > 0 && typeof times[0] === "number") {
+        const refSec = curEpoch !== null ? curEpoch : Math.floor(Date.now() / 1000);
+        startIdx = times.findIndex((t) => Number(t) >= refSec - 1800);
+      } else if (times.length > 0) {
+        const nowIsoPrefix = String(cur.time || "").slice(0, 13);
+        startIdx = times.findIndex((t) => String(t).slice(0, 13) >= nowIsoPrefix);
+      }
       if (startIdx < 0) startIdx = 0;
 
       const upcoming = [];
-      for (let i = startIdx; i < Math.min(startIdx + 18, (h.time || []).length); i++) {
+      for (let i = startIdx; i < Math.min(startIdx + 18, times.length); i++) {
+        const rawTime = times[i];
+        const isNum = typeof rawTime === "number" && Number.isFinite(rawTime);
+        const tsMs = isNum ? rawTime * 1000 : Date.parse(String(rawTime));
         upcoming.push({
-          time: h.time[i],
-          temp_c: h.temperature_2m?.[i] ?? null,
-          wind_kmh: h.wind_speed_10m?.[i] ?? null,
-          wind_dir: h.wind_direction_10m?.[i] ?? null,
-          shortwave_radiation: h.shortwave_radiation?.[i] ?? 0,
-          direct_radiation: h.direct_radiation?.[i] ?? 0,
-          cloud_cover: h.cloud_cover?.[i] ?? null,
+          time: isNum ? new Date(rawTime * 1000).toISOString() : String(rawTime),
+          ts: Number.isFinite(tsMs) ? tsMs : null,
+          temp_c: finiteOrNull(h.temperature_2m?.[i]),
+          humidity_pct: finiteOrNull(h.relative_humidity_2m?.[i]),
+          wind_kmh: finiteOrNull(h.wind_speed_10m?.[i]),
+          wind_dir: finiteOrNull(h.wind_direction_10m?.[i]),
+          shortwave_radiation: finiteOrNull(h.shortwave_radiation?.[i]) ?? 0,
+          direct_radiation: finiteOrNull(h.direct_radiation?.[i]) ?? 0,
+          cloud_cover: finiteOrNull(h.cloud_cover?.[i]),
         });
       }
 

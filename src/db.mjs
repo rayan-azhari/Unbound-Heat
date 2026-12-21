@@ -412,10 +412,27 @@ export class ThermostatDB {
     `).all(nid, sinceMs);
 
     if (rows.length === 0) {
-      return { samples: 0, heatingMinutes: 0, avgIndoorC: null, minIndoorC: null, maxIndoorC: null, avgOutdoorC: null, avgHumidityPct: null, comfortScore: null };
+      return {
+        samples: 0,
+        heatingMinutes: 0,
+        awayMinutes: 0,
+        windowPausedMinutes: 0,
+        optimalStopMinutes: 0,
+        hdd: 0,
+        avgIndoorC: null,
+        minIndoorC: null,
+        maxIndoorC: null,
+        avgOutdoorC: null,
+        avgHumidityPct: null,
+        comfortScore: null,
+      };
     }
 
     let heatingMs = 0;
+    let awayMs = 0;
+    let windowMs = 0;
+    let optimalStopMs = 0;
+    let hdd = 0;
     let sumIn = 0, cntIn = 0, minIn = Infinity, maxIn = -Infinity;
     let sumOut = 0, cntOut = 0;
     let sumAbsErr = 0, cntErr = 0;
@@ -444,9 +461,17 @@ export class ThermostatDB {
         sumOut += r.outdoor_c;
         cntOut++;
       }
-      if (i > 0 && r.heating_inferred) {
+      if (i > 0) {
         const dt = Math.min(r.ts - rows[i - 1].ts, 5 * 60 * 1000);
-        if (dt > 0) heatingMs += dt;
+        if (dt > 0) {
+          if (r.heating_inferred) heatingMs += dt;
+          if (r.reason === "away") awayMs += dt;
+          else if (r.reason === "open_window") windowMs += dt;
+          else if (r.reason === "optimal_stop") optimalStopMs += dt;
+          if (r.outdoor_c != null) {
+            hdd += Math.max(0, 15.5 - r.outdoor_c) * (dt / 3600000) / 24;
+          }
+        }
       }
     }
 
@@ -463,6 +488,10 @@ export class ThermostatDB {
     return {
       samples: rows.length,
       heatingMinutes: Math.round(heatingMs / 60000),
+      awayMinutes: Math.round(awayMs / 60000),
+      windowPausedMinutes: Math.round(windowMs / 60000),
+      optimalStopMinutes: Math.round(optimalStopMs / 60000),
+      hdd: Number(hdd.toFixed(2)),
       avgIndoorC: cntIn ? Number((sumIn / cntIn).toFixed(2)) : null,
       minIndoorC: cntIn ? Number(minIn.toFixed(2)) : null,
       maxIndoorC: cntIn ? Number(maxIn.toFixed(2)) : null,

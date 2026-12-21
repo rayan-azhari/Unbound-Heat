@@ -3,6 +3,9 @@ import { EventEmitter } from "node:events";
 const SYSTEM_MODES = { 0: "off", 1: "auto", 4: "heat" };
 const MODE_TO_NUM = { off: 0, auto: 1, heat: 4 };
 const BATTERY_LEVELS = { 0: "ok", 1: "warning", 2: "critical" };
+const STALE_THRESHOLD_MS = 60 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 45 * 1000;
+const HANDSHAKE_TIMEOUT_MS = 15 * 1000;
 
 function detectEndpoints(attributes = {}) {
   let thermostatEp = 1;
@@ -28,6 +31,10 @@ function detectEndpoints(attributes = {}) {
   return { hasThermostat, hasTempSensor, thermostatEp, humidityEp, tempSensorEp };
 }
 
+function isStale(st, now = Date.now()) {
+  return Boolean(st?.available && st?.lastReportAt && now - st.lastReportAt > STALE_THRESHOLD_MS);
+}
+
 export class MatterThermostatClient extends EventEmitter {
   constructor({ wsUrl = "ws://127.0.0.1:5580/ws", nodeId = 1 } = {}) {
     super();
@@ -38,6 +45,9 @@ export class MatterThermostatClient extends EventEmitter {
     this.pending = new Map();
     this.msgCounter = 1;
     this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.heartbeatTimer = null;
+    this.handshakeTimer = null;
     this.stopped = false;
 
     // Multi-room store: Map<nodeId, nodeState> (thermostats) & Map<nodeId, sensorState> (passive temp sensors)
@@ -51,15 +61,49 @@ export class MatterThermostatClient extends EventEmitter {
 
   start() {
     this.stopped = false;
+    this.reconnectAttempts = 0;
     this.connect();
   }
 
   stop() {
     this.stopped = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    if (this.ws) {
-      try { this.ws.close(); } catch {}
+    this.stopTimers();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      try { oldWs.close(); } catch {}
+    }
+  }
+
+  stopTimers() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  startHeartbeat(ws) {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(async () => {
+      if (this.stopped || this.ws !== ws || !this.connected) return;
+      try {
+        await this.sendCommand("server_info", {}, 10000);
+      } catch (err) {
+        this.emit("error_log", `Matter WS heartbeat failed: ${err.message}`);
+        if (this.ws === ws) {
+          try { ws.close(); } catch {}
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
   }
 
   connect() {
@@ -67,6 +111,12 @@ export class MatterThermostatClient extends EventEmitter {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    this.stopTimers();
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      try { prev.close(); } catch {}
     }
 
     let ws;
@@ -82,10 +132,18 @@ export class MatterThermostatClient extends EventEmitter {
     let receivedInfo = false;
 
     ws.addEventListener("open", () => {
+      if (this.ws !== ws) return;
       this.emit("log", `Connected to Matter server at ${this.wsUrl}`);
+      this.handshakeTimer = setTimeout(() => {
+        if (this.ws !== ws || this.stopped) return;
+        this.emit("error_log", "Matter handshake/start_listening timed out; reconnecting");
+        try { ws.close(); } catch {}
+      }, HANDSHAKE_TIMEOUT_MS);
+      this.handshakeTimer.unref?.();
     });
 
     ws.addEventListener("message", async (event) => {
+      if (this.ws !== ws) return;
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -97,20 +155,40 @@ export class MatterThermostatClient extends EventEmitter {
         receivedInfo = true;
         this.connected = true;
         try {
-          const allNodes = await this.sendCommand("start_listening");
+          const allNodes = await this.sendCommand("start_listening", {}, 15000);
+          if (this.ws !== ws) return;
+          if (this.handshakeTimer) {
+            clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = null;
+          }
+          this.reconnectAttempts = 0;
+
+          const seenIds = new Set();
           if (Array.isArray(allNodes)) {
             for (const node of allNodes) {
+              if (node?.node_id != null) seenIds.add(Number(node.node_id));
               this.applyNodeSnapshot(node, { silent: true });
             }
           }
-          // Ensure primary nodeId points to an existing thermostat if configured one is absent
+          // Prune ghost nodes no longer present in the Matter fabric
+          for (const id of [...this.nodes.keys()]) {
+            if (!seenIds.has(id)) this.nodes.delete(id);
+          }
+          for (const id of [...this.sensors.keys()]) {
+            if (!seenIds.has(id)) this.sensors.delete(id);
+          }
+
           if (!this.nodes.has(this.nodeId) && this.nodes.size > 0) {
             this.nodeId = Array.from(this.nodes.keys()).sort((a, b) => a - b)[0];
           }
+          this.startHeartbeat(ws);
           this.emit("ready", this.getState());
           this.emit("nodes_changed", this.getAllNodes());
         } catch (err) {
           this.emit("error_log", `start_listening failed: ${err.message}`);
+          if (this.ws === ws) {
+            try { ws.close(); } catch {}
+          }
         }
         return;
       }
@@ -140,10 +218,13 @@ export class MatterThermostatClient extends EventEmitter {
           this.emit("nodes_changed", this.getAllNodes());
         }
       } else if (msg.event === "node_removed") {
-        const removedId = typeof msg.data === "number" ? msg.data : msg.data?.node_id;
-        if (removedId != null && (this.nodes.has(removedId) || this.sensors.has(removedId))) {
+        const removedId = Number(typeof msg.data === "number" ? msg.data : msg.data?.node_id);
+        if (Number.isFinite(removedId) && (this.nodes.has(removedId) || this.sensors.has(removedId))) {
           this.nodes.delete(removedId);
           this.sensors.delete(removedId);
+          if (this.nodeId === removedId && this.nodes.size > 0) {
+            this.nodeId = Array.from(this.nodes.keys()).sort((a, b) => a - b)[0];
+          }
           this.emit("nodes_changed", this.getAllNodes());
           this.emit("state", this.getState());
         }
@@ -151,6 +232,8 @@ export class MatterThermostatClient extends EventEmitter {
     });
 
     ws.addEventListener("close", () => {
+      if (this.ws !== ws) return;
+      this.stopTimers();
       this.connected = false;
       for (const node of this.nodes.values()) {
         node.available = false;
@@ -168,16 +251,20 @@ export class MatterThermostatClient extends EventEmitter {
     });
 
     ws.addEventListener("error", () => {
+      if (this.ws !== ws) return;
       // close event handles reconnect
     });
   }
 
   scheduleReconnect() {
     if (this.stopped || this.reconnectTimer) return;
+    const delayMs = Math.min(30000, 5000 * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
-    }, 5000);
+    }, delayMs);
+    this.reconnectTimer.unref?.();
   }
 
   sendCommand(command, args = {}, timeoutMs = 25000) {
@@ -199,6 +286,7 @@ export class MatterThermostatClient extends EventEmitter {
 
   applyNodeSnapshot(node, { silent = false } = {}) {
     const a = node.attributes || {};
+    const now = Date.now();
     const { hasThermostat, hasTempSensor, thermostatEp, humidityEp, tempSensorEp } = detectEndpoints(a);
     if (!hasThermostat) {
       if (!hasTempSensor) return null;
@@ -216,6 +304,7 @@ export class MatterThermostatClient extends EventEmitter {
         humidityPct: null,
         batteryLevel: null,
         lastUpdatedAt: null,
+        lastReportAt: null,
       };
       existingSensor.tempSensorEp = tempSensorEp;
       existingSensor.humidityEp = humidityEp;
@@ -227,9 +316,15 @@ export class MatterThermostatClient extends EventEmitter {
       if (a["0/47/14"] != null) existingSensor.batteryLevel = BATTERY_LEVELS[a["0/47/14"]] ?? null;
       if (a[`${tempSensorEp}/1026/0`] != null) existingSensor.temperatureC = Number((a[`${tempSensorEp}/1026/0`] / 100).toFixed(2));
       if (a[`${humidityEp}/1029/0`] != null) existingSensor.humidityPct = Number((a[`${humidityEp}/1029/0`] / 100).toFixed(2));
-      existingSensor.lastUpdatedAt = Date.now();
+      existingSensor.lastUpdatedAt = now;
+      if (node.available) existingSensor.lastReportAt = now;
       this.sensors.set(node.node_id, existingSensor);
-      if (!silent) this.emit("sensor_state", { nodeId: node.node_id, state: { connected: this.connected, ...existingSensor } });
+      if (!silent) {
+        this.emit("sensor_state", {
+          nodeId: node.node_id,
+          state: { connected: this.connected, stale: isStale(existingSensor, now), ...existingSensor },
+        });
+      }
       return existingSensor;
     }
 
@@ -250,6 +345,7 @@ export class MatterThermostatClient extends EventEmitter {
       humidityPct: null,
       batteryLevel: null,
       lastUpdatedAt: null,
+      lastReportAt: null,
     };
 
     existing.thermostatEp = thermostatEp;
@@ -269,7 +365,8 @@ export class MatterThermostatClient extends EventEmitter {
     if (a[`${tPrefix}/4`] != null) existing.maxC = Number((a[`${tPrefix}/4`] / 100).toFixed(1));
     if (a[`${tPrefix}/28`] != null) existing.mode = SYSTEM_MODES[a[`${tPrefix}/28`]] ?? String(a[`${tPrefix}/28`]);
     if (a[`${hPrefix}/0`] != null) existing.humidityPct = Number((a[`${hPrefix}/0`] / 100).toFixed(2));
-    existing.lastUpdatedAt = Date.now();
+    existing.lastUpdatedAt = now;
+    if (node.available) existing.lastReportAt = now;
 
     this.nodes.set(node.node_id, existing);
     if (!this.nodes.has(this.nodeId)) this.nodeId = node.node_id;
@@ -302,6 +399,7 @@ export class MatterThermostatClient extends EventEmitter {
 
     if (attrPath === `${tPrefix}/0` && value != null) {
       const temp = Number((value / 100).toFixed(2));
+      st.lastReportAt = now;
       if (temp !== st.temperatureC) {
         st.temperatureC = temp;
         changed = true;
@@ -310,6 +408,7 @@ export class MatterThermostatClient extends EventEmitter {
       const target = Number((value / 100).toFixed(2));
       const prev = st.targetC;
       st.targetC = target;
+      st.lastReportAt = now;
       changed = true;
       if (prev != null && Math.abs(prev - target) >= 0.05 && !this.isRecentControllerWrite(nodeId, "target", target)) {
         this.emit("external_override", { nodeId, kind: "target", prev, value: target, ts: now });
@@ -318,18 +417,21 @@ export class MatterThermostatClient extends EventEmitter {
       const mode = SYSTEM_MODES[value] ?? String(value);
       const prev = st.mode;
       st.mode = mode;
+      st.lastReportAt = now;
       changed = true;
       if (prev != null && prev !== mode && !this.isRecentControllerWrite(nodeId, "mode", mode)) {
         this.emit("external_override", { nodeId, kind: "mode", prev, value: mode, ts: now });
       }
     } else if (attrPath === `${hPrefix}/0` && value != null) {
       const hum = Number((value / 100).toFixed(2));
+      st.lastReportAt = now;
       if (hum !== st.humidityPct) {
         st.humidityPct = hum;
         changed = true;
       }
     } else if (attrPath === "0/47/14" && value != null) {
       const lvl = BATTERY_LEVELS[value] ?? null;
+      st.lastReportAt = now;
       if (lvl !== st.batteryLevel) {
         st.batteryLevel = lvl;
         changed = true;
@@ -347,28 +449,45 @@ export class MatterThermostatClient extends EventEmitter {
   handleSensorAttributeUpdate(nodeId, attrPath, value) {
     const st = this.sensors.get(nodeId);
     if (!st) return;
+    const now = Date.now();
     let changed = false;
     if (attrPath === `${st.tempSensorEp}/1026/0` && value != null) {
       const temp = Number((value / 100).toFixed(2));
+      st.lastReportAt = now;
       if (temp !== st.temperatureC) { st.temperatureC = temp; changed = true; }
     } else if (attrPath === `${st.humidityEp}/1029/0` && value != null) {
       const hum = Number((value / 100).toFixed(2));
+      st.lastReportAt = now;
       if (hum !== st.humidityPct) { st.humidityPct = hum; changed = true; }
     } else if (attrPath === "0/47/14" && value != null) {
       const lvl = BATTERY_LEVELS[value] ?? null;
+      st.lastReportAt = now;
       if (lvl !== st.batteryLevel) { st.batteryLevel = lvl; changed = true; }
     }
     if (changed) {
       st.available = true;
-      st.lastUpdatedAt = Date.now();
-      this.emit("sensor_state", { nodeId, state: { connected: this.connected, ...st } });
+      st.lastUpdatedAt = now;
+      this.emit("sensor_state", {
+        nodeId,
+        state: { connected: this.connected, stale: isStale(st, now), ...st },
+      });
     }
   }
 
   async commissionWithCode(code, { networkOnly = true } = {}) {
-    const cleaned = String(code || "").replace(/[^0-9A-Za-z-]/g, "").trim();
-    if (!cleaned || cleaned.length < 11) {
-      throw new Error("Enter a valid 11-digit or 21-digit Matter pairing code");
+    const raw = String(code || "").trim();
+    let cleaned;
+    if (/^MT:/i.test(raw)) {
+      cleaned = raw.toUpperCase().replace(/[^0-9A-Z:.-]/g, "");
+      if (cleaned.length < 22) {
+        throw new Error("Enter a valid Matter QR code payload (MT:...) or 11/21-digit pairing code");
+      }
+    } else {
+      cleaned = raw.replace(/[^0-9-]/g, "").trim();
+      const digitsOnly = cleaned.replace(/-/g, "");
+      if (digitsOnly.length !== 11 && digitsOnly.length !== 21) {
+        throw new Error("Enter a valid 11-digit or 21-digit Matter pairing code or MT:... QR payload");
+      }
     }
     const node = await this.sendCommand(
       "commission_with_code",
@@ -387,6 +506,7 @@ export class MatterThermostatClient extends EventEmitter {
     const id = Number(nodeId);
     await this.sendCommand("remove_node", { node_id: id }, 30000);
     this.nodes.delete(id);
+    this.sensors.delete(id);
     if (this.nodeId === id && this.nodes.size > 0) {
       this.nodeId = Array.from(this.nodes.keys()).sort((a, b) => a - b)[0];
     }
@@ -486,6 +606,7 @@ export class MatterThermostatClient extends EventEmitter {
         connected: this.connected,
         nodeId: Number(nodeId),
         available: false,
+        stale: false,
         vendor: "Matter Thermostat",
         model: "No device paired",
         serial: null,
@@ -498,27 +619,31 @@ export class MatterThermostatClient extends EventEmitter {
         humidityPct: null,
         batteryLevel: null,
         lastUpdatedAt: null,
+        lastReportAt: null,
       };
     }
     return {
       connected: this.connected,
+      stale: isStale(st),
       ...st,
     };
   }
 
   getAllNodes() {
+    const now = Date.now();
     return Array.from(this.nodes.values())
       .sort((a, b) => a.nodeId - b.nodeId)
-      .map((st) => ({ connected: this.connected, ...st }));
+      .map((st) => ({ connected: this.connected, stale: isStale(st, now), ...st }));
   }
 
   getAllSensors() {
+    const now = Date.now();
     const list = [];
     for (const st of this.nodes.values()) {
-      list.push({ connected: this.connected, isPassiveSensor: false, ...st });
+      list.push({ connected: this.connected, stale: isStale(st, now), isPassiveSensor: false, ...st });
     }
     for (const st of this.sensors.values()) {
-      list.push({ connected: this.connected, isPassiveSensor: true, ...st });
+      list.push({ connected: this.connected, stale: isStale(st, now), isPassiveSensor: true, ...st });
     }
     return list.sort((a, b) => a.nodeId - b.nodeId);
   }

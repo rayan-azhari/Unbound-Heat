@@ -64,7 +64,7 @@
           </p>
           <div class="form-grid">
             <label>Room Name<input type="text" id="wizRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
-            <label>Matter Pairing Code<input type="text" id="wizMatterCode" placeholder="0000-000-0000" /></label>
+            <label>Matter Pairing Code or QR Payload<input type="text" id="wizMatterCode" placeholder="0000-000-0000 or MT:..." /></label>
           </div>
           <button class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
           <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
@@ -590,6 +590,10 @@
             <label class="toggle-row">
               <span>Thermal-Inertia Anti-Overshoot (Coast-In)</span>
               <input type="checkbox" id="cfgAntiOvershoot" />
+            </label>
+            <label class="toggle-row">
+              <span>Optimal Stop (Coast Before Setback)</span>
+              <input type="checkbox" id="cfgOptimalStop" />
             </label>
             <label class="toggle-row">
               <span>Dynamic Grid Carbon / Agile Thermal Shifting</span>
