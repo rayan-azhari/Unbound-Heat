@@ -99,7 +99,9 @@ export const DEFAULT_CONFIG = {
   },
   openWindow: {
     enabled: true,
-    dropThresholdC: 0.6,          // Trigger if temp drops >= 0.6°C within windowMinutes
+    dropThresholdC: 0.6,          // Pure-temp trigger if temp drops >= 0.6°C within windowMinutes
+    humidityDropTempC: 0.35,      // Sensor-fusion trigger: temp drop >= 0.35°C...
+    humidityShiftPct: 2.5,        // ...paired with simultaneous |ΔRH| >= 2.5% within windowMinutes
     windowMinutes: 6,             // Lookback window in minutes
     pauseMinutes: 20,             // Pause heating for 20 min (or until temp starts rising)
     minResumeRiseC: 0.15,         // Early resume if temp climbs back by >= 0.15°C after 5 min

@@ -93,8 +93,10 @@ $$w = \min\!\left(0.8,\; \frac{N_{\text{samples}}}{10}\right), \qquad R_{\text{e
 
 Open-window detection runs independently for every paired room (`Map<nodeId, Array>`), so opening a bedroom window only pauses that room's TRV without turning off the rest of the home:
 
-- Buffers 45 minutes of high-resolution (`0.01 °C`) readings in memory per room.
-- Triggers when indoor temperature drops by `>= dropThresholdC` (default `0.6 °C`) relative to the peak inside the last `windowMinutes` (default `6 min`) while `T_in - T_out >= 2.5 °C`.
+- Buffers 45 minutes of high-resolution (`0.01 °C` and `%` RH) readings in memory per room, seeded from the last 30 minutes of SQLite readings on startup so service restarts never create a blind spot.
+- Triggers when `T_in - T_out >= 2.5 °C` and **either**:
+  - **Pure temperature drop:** indoor temperature drops by `>= dropThresholdC` (default `0.60 °C`) within `windowMinutes` (default `6 min`), **or**
+  - **Temperature + Humidity sensor fusion:** indoor temperature drops by `>= 0.35 °C` (`humidityDropTempC`) **and** relative humidity shifts rapidly by `|ΔRH| >= 2.5%` (`humidityShiftPct`) within the same `6 min` window (catching fresh outdoor draughts 2 to 3 minutes earlier without false triggers during normal heating cycles).
 - Sets that room's thermostat `mode = off` for `pauseMinutes` (default `20 min`).
 - **Early Auto-Resume:** Tracks the minimum temperature seen during the pause; after 5 minutes, if temperature climbs back by `>= 0.15 °C`, heating resumes automatically.
 

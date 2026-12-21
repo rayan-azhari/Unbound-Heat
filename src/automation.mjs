@@ -293,7 +293,28 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
   }
 
+  seedTempBuffersFromDb(now = Date.now()) {
+    const sinceMs = now - 30 * 60 * 1000;
+    for (const id of this.getRoomIds()) {
+      const rows = this.db.getReadingsSince(sinceMs, 100, id);
+      if (!rows || rows.length === 0) continue;
+      const seeded = rows
+        .filter((r) => r.indoor_c != null)
+        .map((r) => ({
+          ts: r.ts,
+          tempC: r.indoor_c,
+          humidityPct: r.humidity_pct ?? null,
+          targetC: r.target_c ?? null,
+          mode: r.mode ?? null,
+        }));
+      if (seeded.length > 0) {
+        this.tempBuffers.set(id, seeded);
+      }
+    }
+  }
+
   start() {
+    this.seedTempBuffersFromDb();
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
     // Unlimited data retention: checkpoint WAL daily without pruning historical readings/events
@@ -787,34 +808,73 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     let peakTemp = -Infinity;
     let peakTs = now;
+    let peakHum = null;
     for (const s of recent) {
       if (s.tempC > peakTemp) {
         peakTemp = s.tempC;
         peakTs = s.ts;
+        peakHum = s.humidityPct ?? null;
       }
     }
 
     const dropC = Number((peakTemp - state.temperatureC).toFixed(2));
     const dtMin = (now - peakTs) / 60000;
-    if (dtMin >= 0.5 && dropC >= (owCfg.dropThresholdC ?? 0.6)) {
+
+    // Temperature + Humidity sensor fusion (detects draughts faster than temp alone)
+    let humidityDeltaPct = null;
+    if (state.humidityPct != null) {
+      let bestDelta = 0;
+      for (const s of recent) {
+        if (s.humidityPct == null) continue;
+        if ((now - s.ts) / 60000 < 0.5) continue;
+        const delta = state.humidityPct - s.humidityPct;
+        if (Math.abs(delta) > Math.abs(bestDelta)) {
+          bestDelta = delta;
+        }
+      }
+      if (bestDelta === 0 && peakHum != null) {
+        bestDelta = state.humidityPct - peakHum;
+      }
+      humidityDeltaPct = Number(bestDelta.toFixed(1));
+    }
+
+    const tempThresh = owCfg.dropThresholdC ?? 0.6;
+    const fusionTempThresh = Math.min(tempThresh, owCfg.humidityDropTempC ?? 0.35);
+    const fusionHumThresh = owCfg.humidityShiftPct ?? 2.5;
+
+    const tempOnlyTrigger = dtMin >= 0.5 && dropC >= tempThresh;
+    const fusionTrigger = Boolean(
+      dtMin >= 0.5 &&
+      dropC >= fusionTempThresh &&
+      humidityDeltaPct != null &&
+      Math.abs(humidityDeltaPct) >= fusionHumThresh
+    );
+
+    if (tempOnlyTrigger || fusionTrigger) {
       const pauseMin = owCfg.pauseMinutes ?? 20;
+      const triggerType = tempOnlyTrigger ? "temp_only" : "temp_humidity";
+      const rhTag = fusionTrigger && humidityDeltaPct != null
+        ? `, RH ${humidityDeltaPct > 0 ? "+" : ""}${humidityDeltaPct.toFixed(1)}%`
+        : "";
       ov.openWindow = {
         detectedAt: now,
         expiresAt: now + pauseMin * 60 * 1000,
         dropC,
+        humidityDeltaPct,
+        triggerType,
         triggerTempC: state.temperatureC,
         minTempSeenC: state.temperatureC,
       };
       this.persistRuntime();
       this.db.logEvent(
         "window",
-        `${room.name}: Open window detected (-${dropC.toFixed(2)}°C in ${Math.max(1, Math.round(dtMin))}m)`,
+        `${room.name}: Open window detected (-${dropC.toFixed(2)}°C${rhTag} in ${Math.max(1, Math.round(dtMin))}m)`,
         `Pausing heating for ${pauseMin} minutes`
       );
       this.notifications?.notify({
         eventType: "openWindow",
         title: `${room.name}: Open window detected`,
-        message: `Temperature dropped -${dropC.toFixed(2)}°C in ${Math.max(1, Math.round(dtMin))}m. Heating paused for ${pauseMin} minutes.`,
+        message: `Temperature dropped -${dropC.toFixed(2)}°C${rhTag} in ${Math.max(1, Math.round(dtMin))}m. Heating paused for ${pauseMin} minutes.`,
         severity: "warning",
         dedupeKey: `open_window:${id}`,
         cooldownMinutes: 15,

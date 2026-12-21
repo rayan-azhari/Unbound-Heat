@@ -540,6 +540,37 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     assert.equal(coldForecast.reasonCode, "preheat");
     assert.equal(coldForecast.desiredTargetC, 21.0);
   });
+
+  it("triggers Open Window early via Temperature + Humidity sensor fusion without false positives", () => {
+    const now = Date.now();
+    // Seed 3-minute-old baseline in buffer (21.11°C, 43.7% RH)
+    engine.tempBuffers.set(1, [
+      { ts: now - 3 * 60 * 1000, tempC: 21.11, humidityPct: 43.7, targetC: 21.0, mode: "heat" },
+    ]);
+
+    // 1. Moderate -0.45°C drop with stable humidity (43.5%) should NOT false-trigger
+    matter.state.temperatureC = 20.66;
+    matter.state.humidityPct = 43.5;
+    engine.checkOpenWindow(matter.state, 1);
+    assert.equal(engine.openWindow, null);
+
+    // 2. Same -0.45°C drop paired with sharp -3.4% RH drop (43.7% -> 40.3%) SHOULD trigger immediately
+    matter.state.humidityPct = 40.3;
+    engine.recordTempSample(matter.state, 1);
+    engine.checkOpenWindow(matter.state, 1);
+    assert.ok(engine.openWindow);
+    assert.equal(engine.openWindow.triggerType, "temp_humidity");
+    assert.equal(engine.openWindow.dropC, 0.45);
+    assert.ok(engine.openWindow.humidityDeltaPct <= -3.0);
+    assert.equal(engine.computeDecision(1).desiredMode, "off");
+
+    // 3. Startup seeding from SQLite restores recent buffer cleanly across restarts
+    db.insertReading({ ts: now - 2 * 60 * 1000, node_id: 1, indoor_c: 21.2, target_c: 21.0, humidity_pct: 45.0, mode: "heat", heating_inferred: 0, outdoor_c: 7.0 });
+    engine.tempBuffers.clear();
+    engine.seedTempBuffersFromDb(now);
+    assert.equal(engine.getTempBuffer(1).length, 1);
+    assert.equal(engine.getTempBuffer(1)[0].tempC, 21.2);
+  });
 });
 
 describe("Schedule Suggestions, Grid Carbon Shifting & Maintenance Reminders", () => {
