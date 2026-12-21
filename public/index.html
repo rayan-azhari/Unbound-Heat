@@ -313,13 +313,13 @@
           <div class="card-head">
             <span class="head-with-help">Climate &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Climate and Boiler Activity Chart">i</button></span>
             <div class="range-pills" id="rangePills">
-              <button data-range="today">Today</button>
+              <button data-range="today" class="active">Today</button>
               <button data-range="6">6h</button>
-              <button data-range="24" class="active">24h</button>
+              <button data-range="24">24h</button>
               <button data-range="168">7d</button>
             </div>
           </div>
-          <div class="day-nav-bar hidden" id="dayNavBar" role="group" aria-label="Select day">
+          <div class="day-nav-bar" id="dayNavBar" role="group" aria-label="Select day">
             <button type="button" class="day-nav-btn" id="btnPrevDay" aria-label="Previous day">‹</button>
             <button type="button" class="day-nav-label" id="dayNavLabel" title="Jump to Today">Today</button>
             <button type="button" class="day-nav-btn" id="btnNextDay" aria-label="Next day" disabled>›</button>

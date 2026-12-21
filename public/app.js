@@ -5,7 +5,7 @@ const dirtySections = new Set();
 let selectedNodeId = null;
 let lastHistoryNodeId = null;
 let activeSchedKey = "weekday";
-let historyRange = "24";
+let historyRange = "today";
 let selectedDayDate = null;
 let lastReadings = [];
 
@@ -1830,7 +1830,7 @@ document.querySelectorAll("#rangePills button").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll("#rangePills button").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    historyRange = btn.dataset.range || "24";
+    historyRange = btn.dataset.range || "today";
     if (historyRange === "today") {
       selectedDayDate = getLocalTodayDateStr();
     }
@@ -2918,6 +2918,7 @@ function initAuthModal() {
 
 initTheme();
 initChartSeriesToggles();
+syncDayNavBar();
 initHelpSystem();
 initAuthModal();
 initPwaInstall();
