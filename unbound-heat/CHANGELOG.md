@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.1
+- Added a **`Today`** (local midnight `00:00` to now, DST-safe) toggle alongside `6h`, `24h`, and `7d` on the **Climate & Boiler Activity** chart (`GET /api/history?range=today`), syncing the **Estimated Gas Cost & Savings** card with today's spend, `kWh`, and pro-rata standing charge.
+- Upgraded **Adaptive Pre-Heating** (daily schedule and dated Holiday return) to average Open-Meteo's upcoming hourly **forecast temperature** and **directional wind heat-loss multiplier** across the warm-up window instead of relying only on the current hour, and displayed the forecast temperature in the Control tab pre-heat strip.
+
 ## 2.3.0
 - Added **Contextual Help Icons & Bottom-Sheet Info Modal** across all 25 cards and controls in the mobile PWA so every metric, physics calculation, and setting is explained in plain English.
 - Switched SQLite telemetry storage to **unlimited retention** (daily passive WAL checkpoints with no automatic pruning) and added **1-click CSV Telemetry Export** (`GET /api/export/readings.csv`) plus full atomic **JSON Backup & Restore Migration** (`GET /api/backup`, `POST /api/backup/restore` with `X-Confirm-Restore: true`) for zero-data-loss Raspberry Pi or Proxmox moves.
