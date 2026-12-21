@@ -4,6 +4,12 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ---
 
+## Shipped (Batches 1 to 3, on `main`)
+
+- **Security, Safety & Operations (Batch 1):** Recursive prototype-pollution-safe `deepMerge()` + strict `validateConfigPatch()`, full 5-secret redaction, SSRF protection + persisted cooldowns on outbound notifications, Priority 0 `frost_guard` floor, `O(1)` `heating_totals` table + `PRAGMA quick_check` integrity checks, AES-256-GCM encrypted backup/restore, `HttpOnly; SameSite=Strict` HMAC session cookie auth + unlock modal, `Host` allowlist + CSP security headers, `GET /healthz`, `GET /metrics` (Prometheus), `GET /api/diagnostics`, streamed CSV export with formula-injection neutralisation, `USER node` Docker + `.dockerignore`, dropped Compose caps, and CI concurrency/version-parity checks.
+- **Heating Intelligence, Matter Client & Smart-Meter Accuracy (Batch 2):** Pre-heat latch, Optimal Stop, open-window `mode === "off"` guard + `openWindowClearedAt` + negative-RH spike filtering, 6 to 8 minute coast-in slope + hysteresis latch, overshoot learner transition fix, Follow-Me deadband/multi-mode/watchdog `controlTempC`, hardened Matter WS client (stale `close` guard, exponential backoff, handshake timeout, 45s `server_info` heartbeat, ghost pruning, `stale` flag, `MT:...` QR commissioning), split gas vs electricity tariffs + cached Octopus Agile/Cosy slots + Tracker validity window, outdoor dew-point Air Health advice, Glowmarkt `.cost` rejection + 7-day chunking, DHW vs space-heating gas disaggregation, `distinctDays >= 3` schedule suggestions, HDD performance (`kWh/HDD`), Tariff Replay, Summer Overheating / Night-Purge Advisor, and multi-room Hydraulic Balance.
+- **PWA Polish, HA Ingress, DCC Watermark & QA Gate (Batch 3):** Automatic UK DCC watermark trimming and aligned **Estimated vs Metered** reconciliation bars (zero-padded future slots ignored, standing charges pro-rated to covered hours, `Awaiting DCC` badge when pending), **Why Is It Heating?** step-by-step decision modal, **Tomorrow Override** one-day schedule swap, interactive **Boiler Flow Temp Simulator**, collapsible Settings accordions with non-clobbering dirty tracking and sticky Save/Discard bar, relative paths for Home Assistant Ingress, WCAG AA contrast & light-mode offline banner fixes, rotary dial `role="slider"` keyboard + 6px drag threshold, modal focus traps, SSE exponential backoff + `ping`, mocked Presence/Matter/Grid tests enforcing `>= 80%` `src/` line coverage in CI.
+
 ## Shipped in v2.4.0
 
 - **UK Smart Meter Integration (Hildebrand Bright / Glowmarkt DCC):** Half-hourly (`PT30M`) metered gas and electricity `kWh` sync (`src/smart-meter.mjs`, `POST /api/smart-meter/sync`), 3-band ToU electricity costing, automatic `boilerOutputKw` calibration, empirical flat Heat Transfer Coefficient (`HTC`, `W/K`), SQLite persistence + backup support, and Insights + Settings UI with password redaction.
@@ -43,9 +49,8 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 - **Shipped:** Hildebrand Bright / Glowmarkt DCC half-hourly gas & electricity sync (`src/smart-meter.mjs`), 3-band ToU electricity costing, automatic `boilerOutputKw` calibration, and empirical Home Heat Transfer Coefficient (`HTC`, `W/K`).
 - **Next:** Optional direct **Octopus Energy REST API** (for Octopus Home Mini / direct account sync) and **Hildebrand Glow Display & CAD (local MQTT)** for 100% local, zero-cloud real-time electricity (Watts every ~10s) and 30-minute gas updates.
 
-### 2. Psychrometric Outdoor Dew-Point Ventilation Advice
-- Pull `relative_humidity_2m` from Open-Meteo (free in the existing weather API request) strictly to compute **outdoor dew point** (`T_dew,out`).
-- Upgrade the **Air Health & Condensation Risk** card so it only recommends *"Open windows to purge moisture"* when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`), and advises *"Use extractor fan / dehumidifier (outdoor air is humid)"* on muggy shoulder-season days.
+### 2. Psychrometric Outdoor Dew-Point Ventilation Advice (Shipped)
+- Implemented on `main`: pulls `relative_humidity_2m` from Open-Meteo (free in the existing weather API request) to compute outdoor dew point (`T_dew,out`). The **Air Health & Condensation Risk** card only recommends opening windows when outdoor air is genuinely drier (`T_dew,out < T_dew,in - 1.5 °C`), and advises an extractor fan or dehumidifier on muggy days.
 
 ### 3. Boiler Flow & Return Pipe Temperature Monitoring (Condensing & ΔT Diagnostics)
 - Support external **flow and return pipe temperature probes** (`DS18B20` stainless probes strapped to 22 mm copper central heating pipes with thermal paste, aluminium foil tape, and foam pipe lagging):

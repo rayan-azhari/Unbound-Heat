@@ -58,7 +58,7 @@ docker compose up -d
 docker compose logs -f unbound-heat
 ```
 
-> Both containers use `network_mode: host` and mount `/run/dbus` and `/var/run/avahi-daemon` (read-only) so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` if you want optional Bearer token auth on `/api/*`.
+> Both containers use `network_mode: host`, run as non-root `USER node` with `cap_drop: [ALL]`, `cap_add: [NET_RAW]`, and `no-new-privileges:true`, and mount `/run/dbus` and `/var/run/avahi-daemon` (read-only) so mDNS, IPv6 Thread routing, and LAN ARP/ping presence work natively. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
 
 ### Home Assistant Add-on Store
 1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
@@ -115,7 +115,7 @@ Open the **Settings** tab in the PWA:
 2. **UK Smart Meters (Hildebrand Bright / Glowmarkt DCC):**
    - Works with any UK SMETS2 or SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware.
    - Install the free **Bright** mobile app, link your smart meters via the GUID printed on your in-home display, and wait for DCC verification to show half-hourly gas/electricity readings in Bright.
-   - In Unbound Heat **Settings → Smart Meters (UK Bright / DCC)**, enter your Bright email and password (stored strictly in local SQLite, redacted in API responses) and tap **Save & Sync Smart Meters Now**. Unbound Heat automatically discovers your gas and electricity resource IDs, prices electricity by your 3-band ToU tariff, auto-calibrates `boilerOutputKw`, and computes your empirical flat Heat Transfer Coefficient (`W/K`).
+   - In Unbound Heat **Settings → Smart Meters (UK Bright / DCC)**, enter your Bright email and password (stored strictly in local SQLite, redacted in API responses) and tap **Save & Sync Smart Meters Now**. Unbound Heat automatically discovers your gas and electricity resource IDs (skipping `.cost` resources), trims unpublished trailing zero-padded DCC slots, disaggregates space heating vs domestic hot water (DHW), aligns **Estimated vs Metered** reconciliation bars to the exact published window, auto-calibrates `boilerOutputKw`, and computes your empirical flat Heat Transfer Coefficient (`W/K`).
 3. **Push Notifications (Zero Dependencies):**
    - Enable **Push Notifications** and configure any combination of:
      - **ntfy.sh:** Install the free ntfy app on iOS/Android, pick a private topic name, and enter `https://ntfy.sh/<your-private-topic>` (plus optional Bearer token for self-hosted/protected servers).

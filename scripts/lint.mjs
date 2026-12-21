@@ -88,8 +88,8 @@ if (fs.existsSync(swPath)) {
   if (match) {
     const assetPaths = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     for (const a of assetPaths) {
-      if (a === "/") continue;
-      const diskPath = path.join(ROOT, "public", a.replace(/^\/+/, ""));
+      if (a === "/" || a === "./") continue;
+      const diskPath = path.join(ROOT, "public", a.replace(/^\.?\//, ""));
       if (!fs.existsSync(diskPath)) {
         errors.push(`[pwa] public/sw.js: Precached asset missing: ${a}`);
       }

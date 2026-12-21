@@ -9,10 +9,10 @@ import http from "node:http";
 import { DEFAULT_CONFIG, deepMerge, validateConfigPatch, redactConfigSecrets } from "../src/config.mjs";
 import { ThermostatDB, encryptBackupPayload, decryptBackupPayload } from "../src/db.mjs";
 import { computeFlatExposure, computeForecastWindowWeather } from "../src/weather.mjs";
-import { isMdnsMatchEligible } from "../src/presence.mjs";
+import { isMdnsMatchEligible, PresenceService } from "../src/presence.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
-import { computeGridShift } from "../src/grid.mjs";
+import { computeGridShift, GridCarbonService } from "../src/grid.mjs";
 import {
   computeScheduleSuggestions,
   applyScheduleSuggestion,
@@ -28,6 +28,7 @@ import {
   computeElectricityMeterCost,
   calibrateBoilerOutputKw,
   disaggregateGasUsage,
+  trimTrailingUnpublishedSlots,
   computeEmpiricalHTC,
   SmartMeterService,
 } from "../src/smart-meter.mjs";
@@ -1835,5 +1836,311 @@ describe("Batch 2 heating intelligence, Matter client, and smart-meter accuracy"
     });
     assert.equal(hyd.status, "check_suggested");
     assert.equal(hyd.rooms[1].flagged, true);
+  });
+});
+
+describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, and QA coverage", () => {
+  it("trims trailing unpublished DCC zeros, computes aligned reconciliation, and flags awaitingDcc", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-dcc-"));
+    const db = new ThermostatDB(path.join(tmpDir, "dcc.db"));
+    try {
+      const slotMs = 30 * 60 * 1000;
+      const baseSlot = Math.floor((Date.now() - 12 * 3600000) / slotMs) * slotMs;
+      const gasRaw = [
+        { ts: baseSlot, kwh: 1.5 },
+        { ts: baseSlot + slotMs, kwh: 2.0 },
+        { ts: baseSlot + 2 * slotMs, kwh: 0 },
+        { ts: baseSlot + 3 * slotMs, kwh: 0 },
+      ];
+      const elecRaw = [
+        { ts: baseSlot, kwh: 0.2 },
+        { ts: baseSlot + slotMs, kwh: 0.3 },
+        { ts: baseSlot + 2 * slotMs, kwh: 0 },
+        { ts: baseSlot + 3 * slotMs, kwh: 0 },
+      ];
+      const trimmed = trimTrailingUnpublishedSlots(gasRaw, elecRaw);
+      assert.equal(trimmed.gas.length, 2);
+      assert.equal(trimmed.electricity.length, 2);
+      assert.equal(trimmed.watermarkTs, baseSlot + slotMs);
+
+      // Verify pruneTrailingZeroMeterReadings removes stale zeros already stored in SQLite
+      db.upsertMeterReadings("gas", gasRaw, "glowmarkt");
+      db.upsertMeterReadings("electricity", elecRaw, "glowmarkt");
+      const pruned = db.pruneTrailingZeroMeterReadings();
+      assert.equal(pruned, 4);
+      assert.equal(db.getLatestNonZeroMeterTs(), baseSlot + slotMs);
+
+      // Add overlapping thermostat readings
+      for (let m = 0; m <= 58; m += 2) {
+        db.insertReading({
+          ts: baseSlot + m * 60000,
+          node_id: 1,
+          indoor_c: 20.5,
+          target_c: 21.0,
+          mode: "heat",
+          heating_inferred: m < 30 ? 1 : 0,
+        });
+      }
+
+      const cfg = deepMerge(DEFAULT_CONFIG, { smartMeter: { enabled: true }, energy: { boilerOutputKw: 5.5, unitRatePence: 8.65, standingChargePence: 30.2 } });
+      const energySvc = new EnergyCostService(() => cfg);
+      const smSvc = new SmartMeterService({ getConfig: () => cfg, saveConfig: () => {}, db, energyService: energySvc });
+
+      const recent = smSvc.getMeteredSummary({ sinceMs: Date.now() - 2 * 3600000, hours: 2, nodeId: 1 });
+      assert.equal(recent.awaitingDcc, true);
+      assert.equal(recent.gas.standingGbp, 0);
+      assert.equal(recent.electricity.standingGbp, 0);
+
+      const aligned = smSvc.getMeteredSummary({ sinceMs: baseSlot - 3600000, hours: 24, nodeId: 1 });
+      assert.equal(aligned.awaitingDcc, false);
+      assert.equal(aligned.gas.coveredHours, 1);
+      assert.ok(aligned.reconciliation);
+      assert.equal(aligned.reconciliation.meteredGasKwh, 3.5);
+      assert.ok(aligned.reconciliation.estGasKwh > 0);
+      assert.ok(aligned.reconciliation.buckets.length >= 2);
+      smSvc.stop();
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Tomorrow Schedule Override with auto-clear and populates decision explainSteps", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-tom-"));
+    const db = new ThermostatDB(path.join(tmpDir, "tom.db"));
+    const matter = new MockMatter({ temperatureC: 20.5, targetC: 21.0, mode: "heat", available: true, connected: true });
+    const weather = new MockWeather({ current: { tempC: 7.0, windKmh: 10, windDir: 0, directWm2: 0 } });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      await engine.setTomorrowOverride("wfh");
+      assert.equal(engine.getConfig().mode.tomorrowSchedule, "wfh");
+      assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(engine.getConfig().mode.tomorrowDate));
+
+      // On tomorrow's date, schedule evaluation selects "wfh"
+      const tomorrowNoon = new Date(Date.now() + 86400 * 1000);
+      const ev = engine.getScheduleEvaluation(tomorrowNoon);
+      assert.equal(ev.scheduleName, "wfh");
+
+      // After tomorrow passes, auto-clears override
+      const threeDaysLater = new Date(Date.now() + 3 * 86400 * 1000);
+      engine.getScheduleEvaluation(threeDaysLater);
+      assert.equal(engine.getConfig().mode.tomorrowSchedule, null);
+
+      const dec = engine.computeDecision(1);
+      assert.ok(Array.isArray(dec.details.explainSteps));
+      assert.ok(dec.details.explainSteps.length >= 8);
+      assert.ok(dec.details.explainSteps.some((s) => s.step === "Frost Guard"));
+      assert.ok(dec.details.explainSteps.some((s) => s.step === "Base Schedule"));
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tests PresenceService end-to-end with mocked ARP, ping, mDNS, scanLanDevices, and stop()", async () => {
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      presence: {
+        enabled: true,
+        awayGraceMinutes: 15,
+        devices: [
+          { id: "p1", name: "Phone 1", ip: "192.168.1.10", mac: "aa:bb:cc:dd:ee:01", mdnsMatch: "", enabled: true },
+          { id: "p2", name: "Phone 2", ip: "", mac: "aa:bb:cc:dd:ee:02", mdnsMatch: "pixel-9", enabled: true },
+          { id: "p3", name: "Phone 3", ip: "192.168.1.30", mac: "", mdnsMatch: "", enabled: true },
+        ],
+      },
+    });
+    const arpOutput = [
+      "192.168.1.10 dev wlan0 lladdr aa:bb:cc:dd:ee:01 REACHABLE",
+      "192.168.1.20 dev wlan0 lladdr aa:bb:cc:dd:ee:02 STALE",
+      "192.168.1.40 dev docker0 lladdr aa:bb:cc:dd:ee:99 REACHABLE",
+    ].join("\n");
+    const avahiOutput = [
+      "+ wlan0 IPv4 pixel-9 _airplay._tcp local",
+      "   hostname = [pixel-9.local]",
+      "   address = [192.168.1.20]",
+      "   txt = [\"model=Pixel\"]",
+    ].join("\n");
+
+    const svc = new PresenceService(() => cfg, {
+      udpNudgeImpl: async () => {},
+      execAsyncImpl: async (cmd, args) => {
+        if (cmd === "ip") return { ok: true, stdout: arpOutput };
+        if (cmd === "avahi-browse") return { ok: true, stdout: avahiOutput };
+        if (cmd === "ping" && args.includes("192.168.1.20")) return { ok: true, stdout: "" };
+        if (cmd === "ping" && args.includes("192.168.1.30")) return { ok: true, stdout: "" };
+        return { ok: false, stdout: "" };
+      },
+    });
+    const st = await svc.poll();
+    assert.equal(st.isHome, true);
+    assert.equal(st.devices[0].online, true);
+    assert.ok(st.devices[0].method.includes("arp-mac"));
+    assert.equal(st.devices[1].online, true);
+    assert.equal(st.devices[1].method, "arp-mac+ping");
+    assert.equal(st.devices[2].online, true);
+    assert.equal(st.devices[2].method, "ping");
+
+    // Concurrent LAN scans deduplicate into one promise
+    const [scan1, scan2] = await Promise.all([svc.scanLanDevices(), svc.scanLanDevices()]);
+    assert.equal(scan1.length, scan2.length);
+    assert.ok(scan1.every((d) => d.ip !== "192.168.1.40"));
+    assert.ok(scan1.some((d) => d.ip === "192.168.1.20" && d.names.includes("pixel-9")));
+
+    svc.start();
+    svc.stop();
+    assert.equal(svc.stopped, true);
+  });
+
+  it("tests MatterThermostatClient WebSocket lifecycle, ghost pruning, override detection, and stale close guard", async () => {
+    const sockets = [];
+    class FakeWebSocket extends EventEmitter {
+      static OPEN = 1;
+      constructor(url) {
+        super();
+        this.url = url;
+        this.readyState = 1;
+        this.sent = [];
+        this.closed = false;
+        sockets.push(this);
+      }
+      addEventListener(type, fn) { this.on(type, fn); }
+      send(data) {
+        const parsed = JSON.parse(data);
+        this.sent.push(parsed);
+        if (parsed.command === "start_listening") {
+          queueMicrotask(() => {
+            this.emit("message", {
+              data: JSON.stringify({
+                message_id: parsed.message_id,
+                result: [
+                  {
+                    node_id: 1,
+                    available: true,
+                    attributes: {
+                      "0/40/1": "tado",
+                      "0/40/3": "Sensor X",
+                      "1/513/0": 2050,
+                      "1/513/18": 2100,
+                      "1/513/28": 4,
+                      "2/1029/0": 4800,
+                    },
+                  },
+                  {
+                    node_id: 5,
+                    available: true,
+                    attributes: { "0/40/1": "Aqara", "1/1026/0": 1850, "2/1029/0": 5200 },
+                  },
+                ],
+              }),
+            });
+          });
+        } else if (parsed.command === "write_attribute") {
+          queueMicrotask(() => {
+            this.emit("message", { data: JSON.stringify({ message_id: parsed.message_id, result: { status: 0 } }) });
+          });
+        } else if (parsed.command === "server_info") {
+          queueMicrotask(() => {
+            this.emit("message", { data: JSON.stringify({ message_id: parsed.message_id, result: { fabric_id: 1 } }) });
+          });
+        }
+      }
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+        this.emit("close");
+      }
+    }
+
+    const client = new MatterThermostatClient({
+      wsUrl: "ws://fake.local/ws",
+      nodeId: 1,
+      WebSocketImpl: FakeWebSocket,
+      heartbeatMs: 50000,
+      handshakeTimeoutMs: 5000,
+      reconnectBaseMs: 5000,
+    });
+    // Seed ghost node 99 which should be pruned by start_listening
+    client.nodes.set(99, { nodeId: 99, thermostatEp: 1, humidityEp: 2, available: true });
+
+    let externalEvt = null;
+    client.on("external_override", (e) => { externalEvt = e; });
+
+    const readyP = new Promise((resolve) => client.once("ready", resolve));
+    client.start();
+    const ws1 = sockets[0];
+    ws1.emit("open");
+    ws1.emit("message", { data: JSON.stringify({ fabric_id: 1 }) });
+    await readyP;
+
+    assert.equal(client.nodes.has(99), false);
+    assert.equal(client.nodes.has(1), true);
+    assert.equal(client.sensors.has(5), true);
+    assert.equal(client.getState(1).temperatureC, 20.5);
+
+    // Controller write does NOT fire external_override
+    await client.setTargetTemperature(22.0, { nodeId: 1 });
+    ws1.emit("message", { data: JSON.stringify({ event: "attribute_updated", data: [1, "1/513/18", 2200] }) });
+    assert.equal(externalEvt, null);
+
+    // External wall adjustment DOES fire external_override
+    ws1.emit("message", { data: JSON.stringify({ event: "attribute_updated", data: [1, "1/513/18", 2350] }) });
+    assert.ok(externalEvt);
+    assert.equal(externalEvt.value, 23.5);
+
+    // Passive sensor update + mode switch
+    ws1.emit("message", { data: JSON.stringify({ event: "attribute_updated", data: [5, "1/1026/0", 1790] }) });
+    assert.equal(client.getAllSensors().find((s) => s.nodeId === 5).temperatureC, 17.9);
+    await client.setSystemMode("off", { nodeId: 1 });
+    assert.equal(client.getState(1).mode, "off");
+
+    // node_removed cleans up passive sensor
+    ws1.emit("message", { data: JSON.stringify({ event: "node_removed", data: 5 }) });
+    assert.equal(client.sensors.has(5), false);
+
+    // Stale close guard: reconnect, then emit close on old socket
+    client.connect();
+    const ws2 = sockets[1];
+    assert.notEqual(ws1, ws2);
+    ws1.emit("close");
+    assert.equal(client.ws, ws2);
+    client.stop();
+  });
+
+  it("fetches regional and forward 24h UK Grid Carbon Intensity in GridCarbonService", async () => {
+    const svc = new GridCarbonService(() => deepMerge(DEFAULT_CONFIG, { location: { postcode: "SW1A 1AA" } }));
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/regional/postcode/")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [{ shortname: "London", data: [{ intensity: { forecast: 112, index: "low" } }] }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          data: [
+            { intensity: { forecast: 100, index: "low" } },
+            { intensity: { forecast: 150, index: "moderate" } },
+            { intensity: { forecast: 260, index: "high" } },
+          ],
+        }),
+      };
+    };
+    try {
+      const data = await svc.refresh();
+      assert.equal(data.currentGco2, 112);
+      assert.equal(data.regionName, "London");
+      assert.equal(data.index, "low");
+      assert.equal(data.p30Gco2, 100);
+      assert.equal(data.p80Gco2, 260);
+      svc.stop();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

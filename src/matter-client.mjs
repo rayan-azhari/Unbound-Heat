@@ -36,10 +36,21 @@ function isStale(st, now = Date.now()) {
 }
 
 export class MatterThermostatClient extends EventEmitter {
-  constructor({ wsUrl = "ws://127.0.0.1:5580/ws", nodeId = 1 } = {}) {
+  constructor({
+    wsUrl = "ws://127.0.0.1:5580/ws",
+    nodeId = 1,
+    WebSocketImpl = null,
+    heartbeatMs = HEARTBEAT_INTERVAL_MS,
+    handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+    reconnectBaseMs = 5000,
+  } = {}) {
     super();
     this.wsUrl = wsUrl;
     this.nodeId = nodeId; // Primary/default thermostat node ID
+    this.WebSocketImpl = WebSocketImpl;
+    this.heartbeatMs = heartbeatMs;
+    this.handshakeTimeoutMs = handshakeTimeoutMs;
+    this.reconnectBaseMs = reconnectBaseMs;
     this.ws = null;
     this.connected = false;
     this.pending = new Map();
@@ -95,14 +106,14 @@ export class MatterThermostatClient extends EventEmitter {
     this.heartbeatTimer = setInterval(async () => {
       if (this.stopped || this.ws !== ws || !this.connected) return;
       try {
-        await this.sendCommand("server_info", {}, 10000);
+        await this.sendCommand("server_info", {}, Math.min(10000, Math.max(50, this.heartbeatMs)));
       } catch (err) {
         this.emit("error_log", `Matter WS heartbeat failed: ${err.message}`);
         if (this.ws === ws) {
           try { ws.close(); } catch {}
         }
       }
-    }, HEARTBEAT_INTERVAL_MS);
+    }, this.heartbeatMs);
     this.heartbeatTimer.unref?.();
   }
 
@@ -119,9 +130,10 @@ export class MatterThermostatClient extends EventEmitter {
       try { prev.close(); } catch {}
     }
 
+    const WsCtor = this.WebSocketImpl || globalThis.WebSocket;
     let ws;
     try {
-      ws = new WebSocket(this.wsUrl);
+      ws = new WsCtor(this.wsUrl);
     } catch (err) {
       this.emit("error_log", `WebSocket init failed: ${err.message}`);
       this.scheduleReconnect();
@@ -138,7 +150,7 @@ export class MatterThermostatClient extends EventEmitter {
         if (this.ws !== ws || this.stopped) return;
         this.emit("error_log", "Matter handshake/start_listening timed out; reconnecting");
         try { ws.close(); } catch {}
-      }, HANDSHAKE_TIMEOUT_MS);
+      }, this.handshakeTimeoutMs);
       this.handshakeTimer.unref?.();
     });
 
@@ -258,7 +270,7 @@ export class MatterThermostatClient extends EventEmitter {
 
   scheduleReconnect() {
     if (this.stopped || this.reconnectTimer) return;
-    const delayMs = Math.min(30000, 5000 * Math.pow(2, this.reconnectAttempts));
+    const delayMs = Math.min(30000, this.reconnectBaseMs * Math.pow(2, this.reconnectAttempts));
     this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 6);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -269,7 +281,8 @@ export class MatterThermostatClient extends EventEmitter {
 
   sendCommand(command, args = {}, timeoutMs = 25000) {
     return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      const openState = (this.WebSocketImpl || globalThis.WebSocket).OPEN ?? 1;
+      if (!this.ws || this.ws.readyState !== openState) {
         reject(new Error("Matter server not connected"));
         return;
       }

@@ -1,12 +1,51 @@
 let state = null;
+let lastServerConfig = null;
 let editConfig = null;
+const dirtySections = new Set();
 let selectedNodeId = null;
+let lastHistoryNodeId = null;
 let activeSchedKey = "weekday";
 let historyRange = "24";
 let lastReadings = [];
 let pendingTarget = null;
 let targetDebounce = null;
 let draggingDial = false;
+let dialPointerStart = null;
+let serverReachable = true;
+let sseRetryAttempt = 0;
+
+function apiUrl(p) {
+  return new URL(String(p || "").replace(/^\/+/, ""), window.location.href).toString();
+}
+
+function toLocalDateTimeInputValue(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function updateStickySaveBar() {
+  const bar = $("stickySaveBar");
+  if (!bar) return;
+  const hasDirty = dirtySections.size > 0;
+  bar.classList.toggle("hidden", !hasDirty);
+  const lbl = $("stickySaveLabel");
+  if (lbl && hasDirty) {
+    lbl.textContent = `Unsaved changes (${[...dirtySections].join(", ")})`;
+  }
+}
+
+function markSectionDirty(sec) {
+  dirtySections.add(sec);
+  updateStickySaveBar();
+}
+
+function clearDirtySections() {
+  dirtySections.clear();
+  updateStickySaveBar();
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -48,7 +87,7 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(apiUrl(url), {
       method,
       cache: "no-store",
       credentials: "same-origin",
@@ -59,6 +98,7 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
+    serverReachable = true;
     const text = await res.text();
     let data = {};
     if (text) {
@@ -88,7 +128,7 @@ async function downloadFileFromApi(url, fallbackName, { method = "GET", body = n
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(apiUrl(url), {
       method,
       cache: "no-store",
       credentials: "same-origin",
@@ -130,7 +170,7 @@ async function downloadFileFromApi(url, fallbackName, { method = "GET", body = n
 }
 
 function escapeHtml(str) {
-  return String(str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 function timeAgo(ts) {
@@ -347,9 +387,13 @@ function renderRoomTabs(s) {
 
   bar.querySelectorAll("[data-room-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (targetDebounce) { clearTimeout(targetDebounce); targetDebounce = null; }
       selectedNodeId = Number(btn.dataset.roomId);
       pendingTarget = null;
       if (state) renderStatus(state);
+      if (document.querySelector(".nav-btn[data-tab='history']")?.classList.contains("active")) {
+        loadHistory();
+      }
     });
   });
 }
@@ -493,8 +537,9 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
 function renderSmartMeterCard(sm, rangeLabel = "24h") {
   const card = $("smartMeterCard");
   if (!card) return;
+  const hasAnyPublished = Boolean(sm && sm.latestPublishedTs != null);
   const hasData = Boolean(sm && (sm.gas?.intervals > 0 || sm.electricity?.intervals > 0));
-  if (!sm || (!sm.enabled && !hasData)) {
+  if (!sm || (!sm.enabled && !hasData && !hasAnyPublished)) {
     card.classList.add("hidden");
     return;
   }
@@ -505,6 +550,9 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     if (sm.lastError) {
       badge.textContent = "SYNC ERROR";
       badge.className = "pill pill-danger";
+    } else if (sm.awaitingDcc && hasAnyPublished) {
+      badge.textContent = "AWAITING DCC";
+      badge.className = "pill pill-warn";
     } else if (hasData) {
       badge.textContent = sm.lastSyncAt ? `SYNCED ${timeAgo(sm.lastSyncAt).toUpperCase()}` : "METERED";
       badge.className = "pill pill-home";
@@ -519,18 +567,19 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
 
   if (sm.gas?.intervals > 0) {
     if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = `${cur}${sm.gas.unitCostGbp.toFixed(2)}`;
-    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${sm.gas.kwh.toFixed(1)} kWh (+${cur}${sm.gas.standingGbp.toFixed(2)} stand)`;
+    const hrsTag = sm.gas.coveredHours != null ? `${sm.gas.coveredHours}h · ` : "";
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${hrsTag}${sm.gas.kwh.toFixed(1)} kWh (+${cur}${sm.gas.standingGbp.toFixed(2)} stand)`;
   } else {
-    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = "--";
-    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = sm.hasGasResource ? "0 intervals" : "No gas meter";
+    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasGasResource ? "0 intervals" : "No gas meter");
   }
 
   if (sm.electricity?.intervals > 0) {
     if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = `${cur}${sm.electricity.unitCostGbp.toFixed(2)}`;
     if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${sm.electricity.kwh.toFixed(1)} kWh (${sm.electricity.avgRatePence.toFixed(1)}p avg)`;
   } else {
-    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = "--";
-    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = sm.hasElecResource ? "0 intervals" : "No elec meter";
+    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
+    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasElecResource ? "0 intervals" : "No elec meter");
   }
 
   if ($("kpiSmHtc")) {
@@ -544,21 +593,53 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
 
   const strip = $("smSummaryStrip");
   if (strip) {
+    const wmText = sm.publishedEndMs
+      ? `Data through ${new Date(sm.publishedEndMs).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}${sm.dccLagHours != null ? ` (DCC ~${Math.round(sm.dccLagHours)}h lag)` : ""}`
+      : "";
     if (sm.lastError) {
       strip.textContent = `Sync notice: ${sm.lastError}`;
+    } else if (sm.awaitingDcc && hasAnyPublished) {
+      strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
     } else if (hasData) {
       const b = sm.electricity?.bands;
       const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0)
-        ? `Elec bands: Green ${b.greenKwh} kWh · Amber ${b.amberKwh} kWh · Red ${b.redKwh} kWh`
+        ? `Elec bands: Green ${b.greenKwh} · Amber ${b.amberKwh} · Red ${b.redKwh} kWh`
         : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
       const combined = (sm.gas.totalGbp + sm.electricity.totalGbp).toFixed(2);
       const disagg = sm.disaggregation;
       const dhwPart = disagg && disagg.coveredSlots >= 4
-        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} kWh heat / ${disagg.dhwKwh.toFixed(1)} kWh DHW (${disagg.dhwPct}%)`
+        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} heat / ${disagg.dhwKwh.toFixed(1)} DHW kWh (${disagg.dhwPct}%)`
         : "";
-      strip.textContent = `${rangeLabel} combined inc. standing: ${cur}${combined} · ${bandPart}${dhwPart}`;
+      strip.textContent = `${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
     } else {
       strip.textContent = "Waiting for half-hourly DCC readings from Hildebrand Bright.";
+    }
+  }
+
+  // Aligned Est vs Metered Reconciliation Bars
+  const recBox = $("reconcileBox");
+  const recBars = $("reconcileBars");
+  const recMeta = $("reconcileMeta");
+  const rec = sm.reconciliation;
+  if (recBox && recBars && recMeta) {
+    if (rec && Array.isArray(rec.buckets) && rec.buckets.length > 0) {
+      recBox.classList.remove("hidden");
+      const sign = rec.deltaKwh > 0 ? "+" : "";
+      const pct = rec.deltaPct != null ? ` (${sign}${rec.deltaPct}%)` : "";
+      recMeta.textContent = `${rec.alignedHours}h overlap · Metered ${rec.meteredGasKwh} vs Est ${rec.estGasKwh} kWh${pct}`;
+      const maxVal = Math.max(0.5, ...rec.buckets.map((b) => Math.max(b.meteredKwh, b.estKwh)));
+      recBars.innerHTML = rec.buckets.map((b) => `
+        <div class="rec-row">
+          <span>${escapeHtml(b.label)}</span>
+          <div class="rec-track">
+            <div class="rec-bar metered" style="width:${Math.max(2, (b.meteredKwh / maxVal) * 100).toFixed(1)}%" title="Metered ${b.meteredKwh} kWh"></div>
+            <div class="rec-bar est" style="width:${Math.max(2, (b.estKwh / maxVal) * 100).toFixed(1)}%" title="Estimated ${b.estKwh} kWh"></div>
+          </div>
+          <span class="rec-vals">${b.meteredKwh.toFixed(1)} / ${b.estKwh.toFixed(1)}</span>
+        </div>
+      `).join("");
+    } else {
+      recBox.classList.add("hidden");
     }
   }
 
@@ -567,11 +648,49 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     if (sm.lastError) {
       setStrip.textContent = `Last error: ${sm.lastError}`;
     } else if (sm.lastSyncAt) {
-      setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${sm.gas.intervals} gas / ${sm.electricity.intervals} elec 24h slots).`;
+      setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${sm.gas.intervals} gas / ${sm.electricity.intervals} elec published slots in view).`;
     } else if (sm.configured) {
       setStrip.textContent = "Credentials saved locally. Tap Save & Sync Smart Meters Now once Bright verification finishes.";
     }
   }
+}
+
+function updateFlowSimulator(thermal = state?.thermal) {
+  const slider = $("flowSimSlider");
+  if (!slider || !thermal) return;
+  const simFlow = Number(slider.value || 58);
+  const curFlow = Number(thermal.boilerFlowTempC || 58);
+  if ($("flowSimVal")) $("flowSimVal").textContent = `${simFlow}°C`;
+  if ($("flowSimCurrentBadge")) $("flowSimCurrentBadge").textContent = `Current: ${curFlow}°C`;
+
+  const estRet = Math.round(simFlow - 14);
+  const effFromRet = (r) => (r <= 35 ? 94 : r <= 42 ? 92 : r <= 45 ? 91 : r <= 50 ? 88 : r <= 54 ? 86 : 84);
+  const simEff = effFromRet(estRet);
+  const curEff = effFromRet(Math.round(curFlow - 14));
+  const status = estRet <= 45 ? "Deep condensing" : estRet <= 53 ? "Condensing" : "Non-condensing";
+
+  const en442 = (tf) => {
+    const tr = Math.max(24, tf - 14);
+    const df = Math.max(2, tf - 20);
+    const dr = Math.max(1, tr - 20);
+    return Math.abs(df - dr) < 0.2 ? (df + dr) / 2 : (df - dr) / Math.log(df / dr);
+  };
+  const ratio = Math.pow(Math.max(0.3, en442(simFlow) / en442(curFlow)), 1.3);
+  const simRate = Number(((thermal.heatUpRateCPerHour || 1.8) * ratio).toFixed(2));
+  const fuelDeltaPct = Number((((curEff / simEff) - 1) * 100).toFixed(1));
+  const sign = fuelDeltaPct > 0 ? "+" : "";
+
+  const wkCost = state?.energy7d?.estCost || 0;
+  const monthlyDeltaGbp = wkCost > 0 ? Number((((wkCost * 4.33) * (curEff / simEff - 1))).toFixed(2)) : 0;
+  const mSign = monthlyDeltaGbp > 0 ? "+" : "";
+  const cur = state?.energy7d?.currency || "£";
+
+  if ($("simReturnC")) $("simReturnC").textContent = `~${estRet}°C`;
+  if ($("simCondenseStatus")) $("simCondenseStatus").textContent = status;
+  if ($("simEffPct")) $("simEffPct").textContent = `${simEff}%`;
+  if ($("simGasDelta")) $("simGasDelta").textContent = simFlow === curFlow ? "Current setting" : `${sign}${fuelDeltaPct}% gas`;
+  if ($("simHeatRate")) $("simHeatRate").textContent = `+${simRate}°/h`;
+  if ($("simMonthlyDelta")) $("simMonthlyDelta").textContent = wkCost > 0 ? `${mSign}${cur}${monthlyDeltaGbp.toFixed(2)}/mo` : "Est. / mo";
 }
 
 function renderGridAndMaintenance(s) {
@@ -674,9 +793,37 @@ function renderStatus(s) {
   renderRoomTabs(s);
 
   // Header & Connection
-  const isOnline = Boolean(th.connected && th.available);
+  const isOnline = Boolean(serverReachable && th.connected && th.available);
   $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
-  $("offlineBanner").classList.toggle("hidden", isOnline || s.needsSetup);
+  const offBanner = $("offlineBanner");
+  if (offBanner) {
+    if (!serverReachable) {
+      offBanner.textContent = "Unbound Heat server unreachable. Retrying connection...";
+      offBanner.classList.remove("hidden");
+    } else if (!isOnline && !s.needsSetup) {
+      offBanner.textContent = "Reconnecting to local Matter bridge...";
+      offBanner.classList.remove("hidden");
+    } else {
+      offBanner.classList.add("hidden");
+    }
+  }
+
+  // Summer Overheating / Night-Purge Advisor Banner
+  const ohCard = $("overheatingBanner");
+  if (ohCard) {
+    const oh = s.overheatingAdvisor;
+    if (oh?.active) {
+      ohCard.classList.remove("hidden");
+      if ($("overheatHeadline")) $("overheatHeadline").textContent = oh.headline || "Overheating Advisor";
+      if ($("overheatAdvice")) $("overheatAdvice").textContent = oh.advice || "";
+      if ($("overheatBadge")) {
+        $("overheatBadge").textContent = oh.level === "night_purge" ? "VENTILATE" : oh.level === "pre_shade" ? "PRE-SHADE" : "PEAK HEAT";
+        $("overheatBadge").className = `pill ${oh.level === "night_purge" ? "pill-away" : oh.level === "overheating" ? "pill-danger" : "pill-warn"}`;
+      }
+    } else {
+      ohCard.classList.add("hidden");
+    }
+  }
   $("topbarTitle").textContent = activeRoom.name || fp.roomName || "Unbound Heat";
   const floorLabel = fp.floor ? `${fp.floor}F${fp.isTopFloor ? " Top" : ""} · ` : "";
   $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || "Local Matter"} · Unbound Heat`;
@@ -707,6 +854,12 @@ function renderStatus(s) {
       : "AT TARGET";
   $("indoorTemp").textContent = indoor != null ? indoor.toFixed(1) : "--.-";
   $("targetTemp").textContent = isOff ? "Off" : `${Number(displayTarget).toFixed(1)}°C`;
+
+  const dialWrap = $("dialInteract");
+  if (dialWrap) {
+    dialWrap.setAttribute("aria-valuenow", String(Number(displayTarget).toFixed(1)));
+    dialWrap.setAttribute("aria-valuetext", isOff ? "Off" : `${Number(displayTarget).toFixed(1)} degrees Celsius`);
+  }
 
   // SVG Arc & Thumb
   const targetPt = polarPoint(displayTarget, 112);
@@ -768,6 +921,41 @@ function renderStatus(s) {
   if (s.smartMeter24h && historyRange === "24") {
     renderSmartMeterCard(s.smartMeter24h, "24h");
   }
+  // Tariff Replay & Hydraulic Balance & Flow Simulator
+  const trStrip = $("tariffReplayStrip");
+  if (trStrip) {
+    const tr = s.tariffReplay;
+    const parts = [];
+    if (tr?.electricity?.available) {
+      parts.push(`Elec best: ${tr.electricity.bestOption}${tr.electricity.potentialAnnualSavingGbp > 0 ? ` (save ~£${tr.electricity.potentialAnnualSavingGbp}/yr)` : ""}`);
+    }
+    if (tr?.gas?.available) {
+      const diff = tr.gas.diffGbp;
+      parts.push(`Gas vs Price Cap: ${diff <= 0 ? `£${Math.abs(diff).toFixed(2)} below` : `£${diff.toFixed(2)} above`} (7d)`);
+    }
+    if (parts.length > 0) {
+      trStrip.textContent = `Tariff replay: ${parts.join(" · ")}`;
+      trStrip.classList.remove("hidden");
+    } else {
+      trStrip.classList.add("hidden");
+    }
+  }
+  const hydStrip = $("hydraulicStrip");
+  if (hydStrip) {
+    const hb = s.hydraulicBalance;
+    if (hb && hb.status !== "single_zone") {
+      hydStrip.textContent = `Radiator balance: ${hb.summary}`;
+      hydStrip.classList.remove("hidden");
+    } else {
+      hydStrip.classList.add("hidden");
+    }
+  }
+  const simSlider = $("flowSimSlider");
+  if (simSlider && document.activeElement !== simSlider && s.thermal?.boilerFlowTempC && !simSlider.dataset.touched) {
+    simSlider.value = String(Math.round(s.thermal.boilerFlowTempC));
+  }
+  if (s.thermal) updateFlowSimulator(s.thermal);
+
   renderAirHealth(activeRoom.airHealth || s.airHealth);
 
   // Boost meta
@@ -779,13 +967,17 @@ function renderStatus(s) {
     b.classList.toggle("active", b.dataset.mode === activeMode);
   });
   $("wfhToggle").checked = Boolean(s.config?.mode?.wfhToday);
+  const tomSel = $("tomorrowSelect");
+  if (tomSel && document.activeElement !== tomSel) {
+    tomSel.value = s.config?.mode?.tomorrowSchedule || "";
+  }
   const holBox = $("holidayReturnBox");
   if (holBox) {
     holBox.classList.toggle("hidden", activeMode !== "holiday");
     const retIso = s.config?.mode?.holidayReturnAt;
     const inp = $("holidayReturnInput");
     if (inp && document.activeElement !== inp) {
-      inp.value = retIso ? new Date(retIso).toISOString().slice(0, 16) : "";
+      inp.value = toLocalDateTimeInputValue(retIso);
     }
   }
 
@@ -877,12 +1069,16 @@ function renderStatus(s) {
     b.classList.toggle("active", b.dataset.presence === forceVal);
   });
 
-  // Sync editConfig across devices whenever user is not actively typing in Schedule or Settings
+  // Non-clobbering config sync: never overwrite dirty Schedule or Settings sections
   const activeInput = document.activeElement;
-  const editingForm = Boolean(activeInput && activeInput.closest("#tab-schedule, #tab-settings"));
-  if (s.config && (!editConfig || (!editingForm && JSON.stringify(editConfig) !== JSON.stringify(s.config)))) {
-    editConfig = structuredClone(s.config);
-    populateForms();
+  if (s.config) {
+    lastServerConfig = structuredClone(s.config);
+    const anyDirty = dirtySections.size > 0;
+    const editingForm = Boolean(activeInput && activeInput.closest("#tab-schedule, #tab-settings"));
+    if (!editConfig || (!anyDirty && !editingForm && JSON.stringify(editConfig) !== JSON.stringify(s.config))) {
+      editConfig = structuredClone(s.config);
+      populateForms();
+    }
   }
   if (!activeInput?.closest("#roomsEditor")) {
     renderRoomsEditor(s);
@@ -924,13 +1120,14 @@ $("btnPairDevice")?.addEventListener("click", () =>
 
 // --- Interactive Rotary Dial & Step Buttons ---
 function commitTargetDebounced(val) {
+  const targetNodeId = selectedNodeId;
   pendingTarget = val;
   if (state) renderStatus(state);
   clearTimeout(targetDebounce);
   targetDebounce = setTimeout(async () => {
     const sendVal = pendingTarget;
     try {
-      const updated = await api("POST", "/api/target", { targetC: sendVal, nodeId: selectedNodeId });
+      const updated = await api("POST", "/api/target", { targetC: sendVal, nodeId: targetNodeId });
       pendingTarget = null;
       renderStatus(updated);
       showToast(`Target set to ${sendVal.toFixed(1)}°C`);
@@ -976,20 +1173,52 @@ function updateDialFromPointer(evt) {
 
 const dialEl = $("dialInteract");
 dialEl.addEventListener("pointerdown", (e) => {
-  draggingDial = true;
+  dialPointerStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+  draggingDial = false;
   dialEl.setPointerCapture(e.pointerId);
-  updateDialFromPointer(e);
 });
 dialEl.addEventListener("pointermove", (e) => {
-  if (draggingDial) updateDialFromPointer(e);
+  if (!dialPointerStart) return;
+  if (!draggingDial) {
+    if (Math.hypot(e.clientX - dialPointerStart.x, e.clientY - dialPointerStart.y) < 6) return;
+    draggingDial = true;
+  }
+  updateDialFromPointer(e);
 });
 dialEl.addEventListener("pointerup", () => {
   if (draggingDial && pendingTarget != null) {
     commitTargetDebounced(pendingTarget);
   }
   draggingDial = false;
+  dialPointerStart = null;
 });
-dialEl.addEventListener("pointercancel", () => { draggingDial = false; });
+dialEl.addEventListener("pointercancel", () => {
+  draggingDial = false;
+  dialPointerStart = null;
+  pendingTarget = null;
+  if (state) renderStatus(state);
+});
+dialEl.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+    e.preventDefault();
+    adjustTarget(0.5);
+  } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
+    e.preventDefault();
+    adjustTarget(-0.5);
+  } else if (e.key === "PageUp") {
+    e.preventDefault();
+    adjustTarget(2.0);
+  } else if (e.key === "PageDown") {
+    e.preventDefault();
+    adjustTarget(-2.0);
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    commitTargetDebounced(5.0);
+  } else if (e.key === "End") {
+    e.preventDefault();
+    commitTargetDebounced(30.0);
+  }
+});
 
 $("btnMinus").addEventListener("click", () => adjustTarget(-0.5));
 $("btnPlus").addEventListener("click", () => adjustTarget(+0.5));
@@ -1026,6 +1255,19 @@ $("wfhToggle").addEventListener("change", async (e) => {
     renderStatus(await api("POST", "/api/wfh", { enabled: e.target.checked }));
     showToast(e.target.checked ? "WFH schedule active" : "Normal schedule active");
   } catch (err) { showToast(err.message); }
+});
+
+$("tomorrowSelect")?.addEventListener("change", async (e) => {
+  const val = e.target.value || null;
+  try {
+    renderStatus(await api("POST", "/api/tomorrow", { schedule: val }));
+    showToast(val ? `Tomorrow set to ${val.toUpperCase()} schedule` : "Tomorrow override cleared");
+  } catch (err) { showToast(err.message); }
+});
+
+$("flowSimSlider")?.addEventListener("input", () => {
+  $("flowSimSlider").dataset.touched = "1";
+  updateFlowSimulator(state?.thermal);
 });
 
 document.querySelectorAll("#presenceSegmented button").forEach((btn) => {
@@ -1095,6 +1337,7 @@ async function loadHistory() {
   try {
     const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
     const qRange = historyRange === "today" ? "range=today" : `hours=${Number(historyRange) || 24}`;
+    lastHistoryNodeId = selectedNodeId;
     const data = await api("GET", `/api/history?${qRange}${qNode}`);
     lastReadings = data.readings || [];
     if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
@@ -1103,7 +1346,7 @@ async function loadHistory() {
     drawTempChart(lastReadings);
     const lbl = historyRange === "today" ? "Today" : historyRange === "168" ? "7d" : `${historyRange}h`;
     if (data.energy) {
-      renderEnergyCard(data.energy, state?.energy7d, lbl);
+      renderEnergyCard(data.energy, state?.energy7d, lbl, state?.hddPerformance);
     }
     if (data.smartMeter) {
       renderSmartMeterCard(data.smartMeter, lbl);
@@ -1504,7 +1747,7 @@ function populateForms() {
     : "shared-secret";
   $("cfgArrivalHold").value = editConfig.presence?.arrivalHoldMinutes ?? 45;
   if ($("arrivalWebhookUrl")) {
-    $("arrivalWebhookUrl").value = `${window.location.origin}/api/presence/arriving`;
+    $("arrivalWebhookUrl").value = apiUrl("/api/presence/arriving");
   }
 
   const wd = editConfig.watchdog || {};
@@ -1880,6 +2123,8 @@ async function persistAllSettings({ silent = false } = {}) {
     notifications: editConfig.notifications,
   });
   editConfig = structuredClone(res.config);
+  lastServerConfig = structuredClone(res.config);
+  clearDirtySections();
   renderStatus(res.status);
   if (!silent) showToast("All settings saved");
   return res;
@@ -1889,6 +2134,34 @@ $("btnSaveSettings").addEventListener("click", async () => {
   try {
     await persistAllSettings();
   } catch (e) { showToast(e.message); }
+});
+
+$("btnSaveSettingsSticky")?.addEventListener("click", async () => {
+  try {
+    await persistAllSettings();
+  } catch (e) { showToast(e.message); }
+});
+
+$("btnDiscardSettings")?.addEventListener("click", () => {
+  if (lastServerConfig) {
+    editConfig = structuredClone(lastServerConfig);
+    populateForms();
+  }
+  clearDirtySections();
+  showToast("Discarded unsaved changes");
+});
+
+$("tab-settings")?.addEventListener("input", (e) => {
+  if (e.target.closest?.("input, select, textarea")) markSectionDirty("settings");
+});
+$("tab-settings")?.addEventListener("change", (e) => {
+  if (e.target.closest?.("input, select, textarea")) markSectionDirty("settings");
+});
+$("tab-schedule")?.addEventListener("input", (e) => {
+  if (e.target.closest?.("input, select, textarea")) markSectionDirty("schedule");
+});
+$("tab-schedule")?.addEventListener("change", (e) => {
+  if (e.target.closest?.("input, select, textarea")) markSectionDirty("schedule");
 });
 
 $("btnSyncSmartMeter")?.addEventListener("click", async () => {
@@ -1931,7 +2204,9 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
     if (tab === "history") {
-      loadHistory();
+      if (lastHistoryNodeId !== selectedNodeId || lastReadings.length === 0) {
+        loadHistory();
+      }
       loadActivity();
     } else if (tab === "schedule") {
       renderScheduleTimeline();
@@ -1956,11 +2231,17 @@ function refreshStatusNow() {
   statusRefreshInFlight = true;
   return api("GET", "/api/status", undefined, {}, 8000)
     .then((s) => {
+      serverReachable = true;
+      sseRetryAttempt = 0;
       lastServerMessageAt = Date.now();
       renderStatus(s);
       return s;
     })
-    .catch(() => null)
+    .catch(() => {
+      serverReachable = false;
+      if (state) renderStatus(state);
+      return null;
+    })
     .finally(() => {
       statusRefreshInFlight = false;
     });
@@ -1969,21 +2250,31 @@ function refreshStatusNow() {
 function connectSSE() {
   if (document.hidden || authBlocked) return;
   disconnectSSE();
-  const es = new EventSource("/api/events");
+  const es = new EventSource(apiUrl("/api/events"));
   activeEventSource = es;
+  es.addEventListener("ping", () => {
+    lastServerMessageAt = Date.now();
+    serverReachable = true;
+  });
   es.onmessage = (evt) => {
     try {
+      serverReachable = true;
+      sseRetryAttempt = 0;
       lastServerMessageAt = Date.now();
       renderStatus(JSON.parse(evt.data));
     } catch {}
   };
   es.onerror = () => {
     disconnectSSE();
+    serverReachable = false;
+    if (state) renderStatus(state);
     if (!document.hidden && !authBlocked) {
+      const delay = Math.min(30000, 3000 * Math.pow(2, sseRetryAttempt));
+      sseRetryAttempt = Math.min(sseRetryAttempt + 1, 5);
       sseReconnectTimer = setTimeout(() => {
         refreshStatusNow();
         connectSSE();
-      }, 3000);
+      }, delay);
     }
   };
 }
@@ -2168,12 +2459,40 @@ const HELP_TOPICS = {
     body: "Works with any UK SMETS2 or SMETS1 smart meter supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware. Sign up in the free Bright mobile app, verify your meters via the GUID printed on your in-home display, then enter your Bright email and password here.",
     tip: "Your Bright password is stored strictly in your local SQLite database (never exposed in API status or Git) and Gas / Electricity resource IDs are discovered automatically on first sync.",
   },
+  flowSim: {
+    title: "Boiler Flow Temperature Simulator",
+    body: "Drag the slider between 45°C and 75°C to compare estimated return temperature, condensing efficiency, heat-up speed (BS EN 442), and projected monthly gas difference versus your current boiler setting.",
+    tip: "Most UK combi boilers achieve deep condensing below ~58°C flow (~44°C return). If you lower the flow temp on your boiler, update the setting here too so thermal learning tracks the new flow regime.",
+  },
+  tomorrowOverride: {
+    title: "Tomorrow Schedule Override",
+    body: "Queue a one-day schedule swap for tomorrow (for example, WFH on a Friday or Weekend on a bank holiday Monday). It applies automatically at midnight and clears after tomorrow ends.",
+    tip: "Does not change today's active schedule or your permanent Weekday / Weekend / WFH templates.",
+  },
 };
+
+let lastFocusedEl = null;
+
+function trapModalFocus(modal, e) {
+  if (e.key !== "Tab" || !modal || modal.classList.contains("hidden")) return;
+  const focusables = [...modal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')];
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 
 function openHelpModal(topicKey) {
   const info = HELP_TOPICS[topicKey];
   const modal = $("helpModal");
   if (!info || !modal) return;
+  lastFocusedEl = document.activeElement;
   $("helpModalTitle").textContent = info.title;
   $("helpModalBody").textContent = info.body;
   const tipEl = $("helpModalTip");
@@ -2184,10 +2503,47 @@ function openHelpModal(topicKey) {
     tipEl.classList.add("hidden");
   }
   modal.classList.remove("hidden");
+  setTimeout(() => $("btnCloseHelp")?.focus(), 20);
 }
 
 function closeHelpModal() {
   $("helpModal")?.classList.add("hidden");
+  if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+    lastFocusedEl.focus();
+    lastFocusedEl = null;
+  }
+}
+
+function openWhyModal() {
+  const modal = $("whyModal");
+  const list = $("whyStepsList");
+  if (!modal || !list || !state) return;
+  lastFocusedEl = document.activeElement;
+  const activeRoom = getActiveRoom(state);
+  const steps = activeRoom.decision?.details?.explainSteps || [];
+  if (steps.length === 0) {
+    list.innerHTML = `<div class="muted">${escapeHtml(activeRoom.decision?.reasonText || "No decision breakdown available yet.")}</div>`;
+  } else {
+    list.innerHTML = steps.map((st) => `
+      <div class="why-step ${st.active ? "active" : ""}">
+        <div class="why-step-top">
+          <span>${escapeHtml(st.step)}</span>
+          <span class="muted">${escapeHtml(st.impact)}</span>
+        </div>
+        <div class="why-step-detail">${escapeHtml(st.detail)}</div>
+      </div>
+    `).join("");
+  }
+  modal.classList.remove("hidden");
+  setTimeout(() => $("btnCloseWhy")?.focus(), 20);
+}
+
+function closeWhyModal() {
+  $("whyModal")?.classList.add("hidden");
+  if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+    lastFocusedEl.focus();
+    lastFocusedEl = null;
+  }
 }
 
 function initHelpSystem() {
@@ -2201,8 +2557,19 @@ function initHelpSystem() {
   $("helpBackdrop")?.addEventListener("click", closeHelpModal);
   $("btnCloseHelp")?.addEventListener("click", closeHelpModal);
   $("btnGotItHelp")?.addEventListener("click", closeHelpModal);
+  $("btnWhyHeating")?.addEventListener("click", openWhyModal);
+  $("whyBackdrop")?.addEventListener("click", closeWhyModal);
+  $("btnCloseWhy")?.addEventListener("click", closeWhyModal);
+  $("btnGotItWhy")?.addEventListener("click", closeWhyModal);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeHelpModal();
+    if (e.key === "Escape") {
+      if (!$("helpModal")?.classList.contains("hidden")) closeHelpModal();
+      if (!$("whyModal")?.classList.contains("hidden")) closeWhyModal();
+    } else if (e.key === "Tab") {
+      trapModalFocus($("helpModal"), e);
+      trapModalFocus($("whyModal"), e);
+      trapModalFocus($("authModal"), e);
+    }
   });
 }
 
@@ -2240,17 +2607,19 @@ initAuthModal();
 initPwaInstall();
 initDialTicks();
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 refreshStatusNow().then((s) => {
   if (!s) return;
-  // Support Android PWA app-icon shortcut (?action=boost)
+  // Support Android PWA app-icon shortcut (?action=boost) with explicit confirmation
   const params = new URLSearchParams(window.location.search);
   if (params.get("action") === "boost") {
-    history.replaceState({}, "", "/");
-    api("POST", "/api/boost", { deltaC: 1, minutes: 30 })
-      .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
-      .catch(() => {});
+    history.replaceState({}, "", window.location.pathname || "./");
+    if (window.confirm("Start a quick +1°C Boost for 30 minutes?")) {
+      api("POST", "/api/boost", { deltaC: 1, minutes: 30 })
+        .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
+        .catch(() => {});
+    }
   }
 });
 connectSSE();

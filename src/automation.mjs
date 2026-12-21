@@ -702,6 +702,30 @@ export class HeatingAutomationEngine extends EventEmitter {
     await this.evaluateAndApply("wfh_toggle");
   }
 
+  async setTomorrowOverride(scheduleKey = null) {
+    const clean = scheduleKey == null || scheduleKey === "" ? null : String(scheduleKey).toLowerCase();
+    if (clean !== null && !["weekday", "weekend", "wfh"].includes(clean)) {
+      throw new Error(`Invalid tomorrow schedule: ${scheduleKey}`);
+    }
+    const tz = this.config.location?.timezone || "Europe/London";
+    const tomorrowStr = getLocalNow(tz, new Date(Date.now() + 86400 * 1000)).dateStr;
+    this.config = this.db.saveConfig(
+      deepMerge(this.config, {
+        mode: {
+          tomorrowSchedule: clean,
+          tomorrowDate: clean ? tomorrowStr : null,
+        },
+      })
+    );
+    this.db.logEvent(
+      "schedule",
+      clean ? `Tomorrow set to ${clean.toUpperCase()} schedule` : "Tomorrow schedule override cleared",
+      clean ? `Applies automatically on ${tomorrowStr}` : ""
+    );
+    await this.evaluateAndApply("tomorrow_override");
+    return this.config.mode;
+  }
+
   async setPresenceOverride(forceState) {
     const val = forceState === "home" || forceState === "away" ? forceState : null;
     this.config = this.db.saveConfig(deepMerge(this.config, { presence: { forceState: val } }));
@@ -1210,11 +1234,26 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.db.logEvent("schedule", "WFH schedule auto-reset at midnight", "");
     }
 
+    // Automatically clear expired Tomorrow Override after its target date passes
+    if (this.config.mode?.tomorrowDate && nowLocal.dateStr > this.config.mode.tomorrowDate) {
+      this.config = this.db.saveConfig(
+        deepMerge(this.config, { mode: { tomorrowSchedule: null, tomorrowDate: null } })
+      );
+      this.db.logEvent("schedule", "Tomorrow schedule override cleared after date passed", "");
+    }
+
+    const tomorrowActive = Boolean(
+      this.config.mode?.tomorrowSchedule &&
+      this.config.mode?.tomorrowDate === nowLocal.dateStr
+    );
+
     const schedName = this.config.mode?.wfhToday
       ? "wfh"
-      : nowLocal.isWeekend
-        ? "weekend"
-        : "weekday";
+      : tomorrowActive
+        ? this.config.mode.tomorrowSchedule
+        : nowLocal.isWeekend
+          ? "weekend"
+          : "weekday";
 
     const rawBlocks = this.config.schedules?.[schedName] || this.config.schedules.weekday || [];
     const blocks = [...rawBlocks]
@@ -1256,15 +1295,138 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
   }
 
+  buildExplainSteps(decision, room, pState) {
+    const d = decision.details || {};
+    const rc = decision.reasonCode;
+    const sched = d.sched;
+    const fm = d.followMe;
+    const activeMode = this.config.mode?.activeMode || "auto";
+    const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
+    const steps = [];
+
+    steps.push({
+      step: "Frost Guard",
+      active: rc === "frost_guard",
+      impact: rc === "frost_guard" ? `Floor ${frostC.toFixed(1)}°C` : "Standby",
+      detail: rc === "frost_guard"
+        ? `Indoor temperature dropped to or below ${frostC.toFixed(1)}°C safety floor.`
+        : `Safety floor armed at ${frostC.toFixed(1)}°C (overrides Off mode).`,
+    });
+
+    steps.push({
+      step: "Operating Mode",
+      active: activeMode !== "auto",
+      impact: activeMode.toUpperCase(),
+      detail: activeMode === "auto"
+        ? "Following automatic schedule and smart optimisations."
+        : `Manual system mode set to ${activeMode.toUpperCase()}.`,
+    });
+
+    steps.push({
+      step: "Open Window",
+      active: rc === "open_window",
+      impact: rc === "open_window" ? "Paused (Off)" : "Clear",
+      detail: d.openWindow
+        ? `Rapid drop (-${d.openWindow.dropC}°C) paused heating.`
+        : "No draught or open window detected.",
+    });
+
+    steps.push({
+      step: "Boost / Manual Hold",
+      active: rc === "boost" || rc === "manual_hold",
+      impact: rc === "boost" ? `${decision.desiredTargetC.toFixed(1)}°C` : rc === "manual_hold" ? `${decision.desiredTargetC.toFixed(1)}°C` : "None",
+      detail: d.boost
+        ? `Quick boost active: ${d.boost.label || `${d.boost.targetC}°C`}.`
+        : d.manualHold
+          ? `Manual hold from ${d.manualHold.source || "user"}.`
+          : "No active manual override.",
+    });
+
+    steps.push({
+      step: "Presence / Pre-Arrival",
+      active: rc === "away" || Boolean(d.preArrivalActive),
+      impact: rc === "away" ? "Away setback" : d.preArrivalActive ? "Pre-warming" : (pState?.isHome ? "Home" : "Ignored"),
+      detail: d.preArrivalActive
+        ? "Pre-arrival warm-up overriding Auto-Away."
+        : rc === "away"
+          ? "No tracked phones on Wi-Fi beyond grace window."
+          : pState?.isHome ? "Household detected at home." : "Presence automation disabled or overridden.",
+    });
+
+    if (sched?.currentBlock) {
+      const offTag = room.offsetC !== 0 ? ` (${room.offsetC > 0 ? "+" : ""}${room.offsetC}°C room offset)` : "";
+      steps.push({
+        step: "Base Schedule",
+        active: rc === "schedule" || rc === "preheat" || rc === "optimal_stop" || rc === "solar_trim" || rc === "coast_in" || rc === "grid_preheat" || rc === "grid_coast",
+        impact: `${sched.currentBlock.targetC.toFixed(1)}°C`,
+        detail: `${sched.scheduleName.toUpperCase()} · ${sched.currentBlock.label} (${sched.currentBlock.start})${offTag}.`,
+      });
+    }
+
+    steps.push({
+      step: "Pre-Heat / Optimal Stop",
+      active: rc === "preheat" || rc === "optimal_stop",
+      impact: rc === "preheat" ? `${d.preheatInfo?.nextTargetC?.toFixed?.(1) ?? decision.desiredTargetC.toFixed(1)}°C` : rc === "optimal_stop" ? "Coasting" : "Idle",
+      detail: rc === "preheat" && d.preheatInfo
+        ? `Warming ${d.preheatInfo.requiredLeadMin}m ahead for ${d.preheatInfo.nextStart} (${d.preheatInfo.weatherSource} ${d.preheatInfo.forecastTempC}°C).`
+        : rc === "optimal_stop"
+          ? "Coasting early into upcoming lower setback."
+          : d.preheatInfo
+            ? `Next block ${d.preheatInfo.nextStart} needs ~${d.preheatInfo.requiredLeadMin}m lead.`
+            : "No transition trigger active right now.",
+    });
+
+    steps.push({
+      step: "West Solar Trim",
+      active: Boolean(d.solarTrimmed),
+      impact: d.solarTrimmed ? "Trimmed" : "None",
+      detail: d.solarTrimmed ? "Afternoon direct solar gain trimmed target to prevent overheating." : "No solar trim applied.",
+    });
+
+    steps.push({
+      step: "Grid / ToU Shift",
+      active: Boolean(d.gridShift && d.gridShift.deltaC !== 0),
+      impact: d.gridShift?.deltaC ? `${d.gridShift.deltaC > 0 ? "+" : ""}${d.gridShift.deltaC}°C` : "Neutral",
+      detail: d.gridShift?.reason || "Grid carbon / tariff shifting inactive or neutral.",
+    });
+
+    steps.push({
+      step: "Coast-In Anti-Overshoot",
+      active: Boolean(d.coastInActive),
+      impact: d.coastInActive ? "-0.5°C" : "Idle",
+      detail: d.coastInActive ? "Rising briskly near target; trimming early to damp thermal inertia." : "Not approaching target rapidly.",
+    });
+
+    steps.push({
+      step: "Follow-Me Sensor",
+      active: Boolean(fm?.active && fm.compensationC !== 0),
+      impact: fm?.active && fm.compensationC ? `${fm.compensationC > 0 ? "+" : ""}${fm.compensationC.toFixed(1)}°C` : "Off",
+      detail: fm?.active
+        ? `Steering toward ${(fm.activeSensors || []).map((s) => s.name).join(" + ")} (${fm.controlTempC?.toFixed?.(1)}°C).`
+        : "Using primary thermostat sensor directly.",
+    });
+
+    return steps;
+  }
+
   computeDecision(nodeId = null, nowOverride = null) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const room = this.getRoomConfig(id);
+    const pState = this.presence.getState();
+    const dec = this._computeDecisionCore(id, nowOverride, room, pState);
+    dec.details = {
+      ...(dec.details || {}),
+      explainSteps: this.buildExplainSteps(dec, room, pState),
+    };
+    return dec;
+  }
+
+  _computeDecisionCore(id, nowOverride, room, pState) {
     const now = nowOverride ?? Date.now();
     const dateObj = new Date(now);
     const mState = this.getRoomState(id);
-    const room = this.getRoomConfig(id);
     const ov = this.getRoomOverrides(id);
     const wData = this.weather.getData();
-    const pState = this.presence.getState();
     const thermal = this.getEffectiveThermalRates();
     const sched = this.getScheduleEvaluation(dateObj);
     const followMe = this.getFollowMeCompensation(id, dateObj);

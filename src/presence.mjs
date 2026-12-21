@@ -38,14 +38,14 @@ function udpNudge(ip, port = 5353) {
   });
 }
 
-async function pingHost(ip) {
+async function pingHost(ip, execFn = execAsync) {
   if (!ip || !net.isIPv4(ip)) return false;
-  const res = await execAsync("ping", ["-c", "1", "-W", "1", "--", ip], 2500);
+  const res = await execFn("ping", ["-c", "1", "-W", "1", "--", ip], 2500);
   return res.ok;
 }
 
-async function readArpTable() {
-  const res = await execAsync("ip", ["-4", "neigh", "show"], 3000);
+async function readArpTable(execFn = execAsync) {
+  const res = await execFn("ip", ["-4", "neigh", "show"], 3000);
   const entries = [];
   for (const line of res.stdout.split("\n")) {
     const trimmed = line.trim();
@@ -64,8 +64,8 @@ async function readArpTable() {
   return entries;
 }
 
-async function scanMdnsNames() {
-  const res = await execAsync("avahi-browse", ["-a", "-t", "-r"], 4500);
+async function scanMdnsNames(execFn = execAsync) {
+  const res = await execFn("avahi-browse", ["-a", "-t", "-r"], 4500);
   const items = [];
   let current = null;
   for (const line of res.stdout.split("\n")) {
@@ -105,9 +105,11 @@ export function isMdnsMatchEligible({ match, dev, arp = [] }) {
 }
 
 export class PresenceService extends EventEmitter {
-  constructor(getConfig) {
+  constructor(getConfig, { execAsyncImpl = null, udpNudgeImpl = null } = {}) {
     super();
     this.getConfig = getConfig;
+    this.execAsync = execAsyncImpl || execAsync;
+    this.udpNudge = udpNudgeImpl || udpNudge;
     this.timer = null;
     this.stopped = false;
     this.scanning = false;
@@ -169,18 +171,18 @@ export class PresenceService extends EventEmitter {
       }
       await Promise.all(
         [...probeIps].map(async (ip) => {
-          await udpNudge(ip, 5353);
-          await udpNudge(ip, 62078);
-          await pingHost(ip);
+          await this.udpNudge(ip, 5353);
+          await this.udpNudge(ip, 62078);
+          await pingHost(ip, this.execAsync);
         })
       );
 
       // 2. Read kernel ARP table
-      const arp = await readArpTable();
+      const arp = await readArpTable(this.execAsync);
 
       // 3. Scan mDNS if any enabled device uses mdnsMatch
       const needsMdns = devices.some((d) => d.enabled && d.mdnsMatch);
-      const mdns = needsMdns ? await scanMdnsNames() : [];
+      const mdns = needsMdns ? await scanMdnsNames(this.execAsync) : [];
 
       const activeStatuses = [];
       let anyOnlineNow = false;
@@ -212,7 +214,7 @@ export class PresenceService extends EventEmitter {
               seenIp = match.ip;
               seenMac = match.mac;
             } else if (match && ["STALE", "PROBE"].includes(match.state)) {
-              if (await pingHost(match.ip)) {
+              if (await pingHost(match.ip, this.execAsync)) {
                 seenNow = true;
                 method = "arp-mac+ping";
                 seenIp = match.ip;
@@ -231,7 +233,7 @@ export class PresenceService extends EventEmitter {
                 method = `arp-ip (${match.state})`;
                 seenIp = match.ip;
                 seenMac = match.mac;
-              } else if (await pingHost(dev.ip)) {
+              } else if (await pingHost(dev.ip, this.execAsync)) {
                 seenNow = true;
                 method = "ping";
                 seenIp = dev.ip;
@@ -253,7 +255,7 @@ export class PresenceService extends EventEmitter {
               if (!match.ip) continue;
               const arpEntry = arp.find((a) => a.ip === match.ip);
               const arpLive = Boolean(arpEntry && ["REACHABLE", "DELAY"].includes(arpEntry.state));
-              const pingLive = arpLive || (await pingHost(match.ip));
+              const pingLive = arpLive || (await pingHost(match.ip, this.execAsync));
               if (pingLive) {
                 seenNow = true;
                 method = arpLive ? "mdns+arp" : "mdns+ping";
@@ -342,7 +344,7 @@ export class PresenceService extends EventEmitter {
   scanLanDevices() {
     if (this.scanPromise) return this.scanPromise;
     this.scanPromise = (async () => {
-      const [arp, mdns] = await Promise.all([readArpTable(), scanMdnsNames()]);
+      const [arp, mdns] = await Promise.all([readArpTable(this.execAsync), scanMdnsNames(this.execAsync)]);
       const byIp = new Map();
 
       for (const a of arp) {

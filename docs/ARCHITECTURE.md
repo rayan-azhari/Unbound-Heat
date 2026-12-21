@@ -24,7 +24,8 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 | `0/47/14` | Power Source (`0x002F`) | `BatChargeLevel` | `0` = OK, `1` = Warning, `2` = Critical (battery watchdog) |
 
 ### Commissioning, Write Queue & External Override Detection
-- **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric.
+- **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread (supporting 11/21-digit pairing codes and `MT:...` QR payloads) and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric and clears room overrides.
+- **Connection Resilience:** Guarded socket listeners (`this.ws !== ws`), exponential reconnect backoff (`5s` to `30s`), 15s handshake/`start_listening` wedge timeout, 45s `server_info` heartbeat, ghost node pruning on `start_listening`, and `lastReportAt` / `stale` (`> 60m`) tracking.
 - **Serialised Write Queue:** All Matter attribute writes pass through `enqueueWrite()` and are skipped if the target is already within `0.05 °C` (or mode matches), protecting battery-powered Thread thermostats from redundant radio traffic.
 - **Per-Node Override Detection:** Every controller write is recorded in a 35-second per-node echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override` for that specific `nodeId`. The automation engine activates a timed **Manual Hold** for that room so physical button presses or vendor-app changes are respected rather than overwritten.
 
@@ -36,7 +37,9 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 
 ```mermaid
 flowchart TD
-  A["Trigger: tick / Matter / presence / weather / UI"] --> B{"1. Mode == OFF?"}
+  A["Trigger: tick / Matter / presence / weather / UI"] --> B0{"0. Frost Guard?"}
+  B0 -- Yes --> R0["Mode: HEAT · frostMinC Floor"]
+  B0 -- No --> B{"1. Mode == OFF?"}
   B -- Yes --> R1["Mode: OFF"]
   B -- No --> C{"2. Open Window Active?"}
   C -- Yes --> R2["Mode: OFF (20m pause or early rebound)"]
@@ -50,7 +53,7 @@ flowchart TD
   G -- Yes --> R6["Mode: HEAT · Away Temp"]
   G -- No --> H{"7. Mode == ECO?"}
   H -- Yes --> R7["Mode: HEAT · Eco Temp"]
-  H -- No --> R8["8. Schedule Block\n+ Adaptive Pre-Heat\n+ West Solar Trim"]
+  H -- No --> R8["8. Schedule / Tomorrow Override\n+ Pre-Heat Latch / Optimal Stop\n+ Solar Trim + Grid Shift + Coast-In\n+ Follow-Me"]
 ```
 
 All evaluations execute sequentially through `evalChain` so concurrent events (e.g., startup + weather update + presence scan) never race or issue duplicate Matter writes.
@@ -67,7 +70,8 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`).
-- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC and preserved in JSON backups.
+- **`heating_totals`**: Running `O(1)` per-node heating runtime totals maintained on insert and rebuilt during migrations/restores.
+- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (trimmed to the latest non-zero DCC watermark) and preserved in JSON backups.
 
 > **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
@@ -78,12 +82,20 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers and strict `path.relative` traversal containment.
 - Live SSE streams (`/api/events`) send 25-second keep-alive comments, paired with client-side `AbortController` fetch timeouts, `online` / `navigator.connection` listeners, and a stale-socket watchdog in `public/app.js` so mobile PWAs recover automatically across Wi-Fi to 5G/4G handoffs.
 - All mutating endpoints (`POST`, `PUT`, `DELETE`) enforce same-origin checks (`Sec-Fetch-Site` and `Origin` vs `Host`) to block cross-site CSRF requests.
-- Setting `UNBOUND_HEAT_TOKEN` (or Home Assistant add-on option `api_token`) enables constant-time Bearer token authentication across `/api/*` (`Authorization: Bearer <token>`, or `?token=` for SSE).
-- Destructive node unpairing (`DELETE /api/matter/nodes/:id`) requires `X-Confirm-Unpair: true`.
+- Setting `UNBOUND_HEAT_TOKEN` (or Home Assistant add-on option `api_token`) enables `HttpOnly; SameSite=Strict` HMAC session-cookie login (`POST /api/auth/login`) and constant-time Bearer token auth across `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated).
+- Destructive node unpairing (`DELETE /api/matter/nodes/:id`) requires `X-Confirm-Unpair: true`; backups support optional AES-256-GCM passphrase encryption (`POST /api/backup`, `POST /api/backup/restore`).
+- Relative asset and API paths (`./...`) support Home Assistant Ingress sub-paths natively.
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `watchdog`, `energy24h`, `energy7d`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
+| `GET` | `/healthz` | None | Unauthenticated liveness probe (`ok`, `uptimeSec`, `matterConnected`, `dbIntegrity`) |
+| `GET` | `/metrics` | None | Prometheus text exposition metrics (auth-gated when `api_token` set) |
+| `GET` | `/api/diagnostics` | None | Redacted support bundle (versions, DB stats, integrity, recent events) |
+| `GET` | `/api/auth/status` | None | Returns `{ authRequired, authenticated }` session status |
+| `POST` | `/api/auth/login` | `{ token }` | Exchanges access token for an `HttpOnly` session cookie (rate-limited) |
+| `POST` | `/api/auth/logout` | None | Clears the session cookie |
+| `POST` | `/api/tomorrow` | `{ schedule }` | Sets or clears Tomorrow Override (`weekday`, `weekend`, `wfh`, or `null`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
 | `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |

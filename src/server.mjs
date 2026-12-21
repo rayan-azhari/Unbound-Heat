@@ -936,6 +936,13 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, 200, engine.getFullStatus());
       }
 
+      if (req.method === "POST" && pathname === "/api/tomorrow") {
+        const body = await readJsonBody(req);
+        const sched = body.schedule == null || body.schedule === "" ? null : String(body.schedule).trim().toLowerCase();
+        await engine.setTomorrowOverride(sched);
+        return sendJson(res, 200, engine.getFullStatus());
+      }
+
       if (req.method === "POST" && pathname === "/api/presence/override") {
         const body = await readJsonBody(req);
         await engine.setPresenceOverride(body.forceState ?? null);

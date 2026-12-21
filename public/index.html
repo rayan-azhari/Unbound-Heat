@@ -9,10 +9,10 @@
   <meta name="apple-mobile-web-app-title" content="Unbound Heat" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Unbound Heat</title>
-  <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" href="/icon-192.png" type="image/png" />
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon-192.png" type="image/png" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
   <script>
     (function () {
       var pref = localStorage.getItem("unbound-heat-theme") || "system";
@@ -23,7 +23,7 @@
       if (m) m.setAttribute("content", isLight ? "#f3f6fb" : "#090c12");
     })();
   </script>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -79,6 +79,15 @@
           <div id="watchdogList" class="watchdog-list"></div>
         </div>
 
+        <!-- Summer Overheating / Night-Purge Advisor -->
+        <div class="card hidden" id="overheatingBanner" role="status">
+          <div class="card-head">
+            <span id="overheatHeadline">Overheating Advisor</span>
+            <span class="pill pill-warn" id="overheatBadge">ADVISORY</span>
+          </div>
+          <div class="reason-text" id="overheatAdvice" style="text-align:left;"></div>
+        </div>
+
         <!-- Multi-Room Switcher (shown automatically when 2+ thermostats/TRVs are paired) -->
         <div class="room-strip hidden" id="roomTabs"></div>
 
@@ -91,7 +100,7 @@
             <span class="badge-chip subtle" id="humidityChip">Humidity --%</span>
           </div>
 
-          <div class="dial-wrap" id="dialInteract" title="Drag around the arc to set temperature">
+          <div class="dial-wrap" id="dialInteract" tabindex="0" role="slider" aria-label="Target temperature" aria-valuemin="5" aria-valuemax="30" aria-valuenow="21" title="Drag around the arc or use arrow keys to set temperature">
             <svg viewBox="0 0 280 280" class="dial-svg" aria-label="Interactive thermostat dial">
               <defs>
                 <linearGradient id="arcHeat" x1="0%" y1="100%" x2="100%" y2="0%">
@@ -141,7 +150,10 @@
             <button class="step-btn" id="btnMinus" aria-label="Decrease target">−</button>
             <div class="reason-box">
               <div class="reason-text" id="reasonText">Initialising controller…</div>
-              <button class="btn-resume hidden" id="btnResume">Resume Auto</button>
+              <div class="reason-actions">
+                <button type="button" class="btn-why" id="btnWhyHeating">Why?</button>
+                <button type="button" class="btn-resume hidden" id="btnResume">Resume Auto</button>
+              </div>
             </div>
             <button class="step-btn" id="btnPlus" aria-label="Increase target">+</button>
           </div>
@@ -203,6 +215,15 @@
             <button data-mode="eco">Eco</button>
             <button data-mode="holiday">Holiday</button>
             <button data-mode="off">Off</button>
+          </div>
+          <div class="tomorrow-row">
+            <span class="head-with-help">Tomorrow Override <button type="button" class="help-btn sm" data-help="tomorrowOverride" aria-label="About Tomorrow Override">i</button></span>
+            <select id="tomorrowSelect" aria-label="Override schedule for tomorrow">
+              <option value="">Auto (normal)</option>
+              <option value="wfh">WFH schedule</option>
+              <option value="weekend">Weekend schedule</option>
+              <option value="weekday">Weekday schedule</option>
+            </select>
           </div>
           <div id="holidayReturnBox" class="holiday-box hidden">
             <div class="muted" style="margin-bottom:6px;">Schedule automatic return pre-heating (warms flat before you arrive):</div>
@@ -362,6 +383,14 @@
             </div>
           </div>
           <div class="info-strip" id="smSummaryStrip">Waiting for first half-hourly DCC sync from Hildebrand Bright.</div>
+          <div class="reconcile-box hidden" id="reconcileBox">
+            <div class="reconcile-head">
+              <strong>Estimated vs Metered Gas (Aligned)</strong>
+              <span class="muted" id="reconcileMeta">--</span>
+            </div>
+            <div class="reconcile-bars" id="reconcileBars"></div>
+          </div>
+          <div class="info-strip hidden" id="tariffReplayStrip"></div>
         </div>
 
         <div class="card">
@@ -383,6 +412,39 @@
               <div class="metric-label">Indoor Range</div>
               <div class="metric-val" id="kpiRange">--</div>
               <div class="metric-sub" id="kpiAvg">Avg --°</div>
+            </div>
+          </div>
+          <div class="info-strip hidden" id="hydraulicStrip"></div>
+        </div>
+
+        <div class="card" id="flowSimCard">
+          <div class="card-head">
+            <span class="head-with-help">Boiler Flow Temp Simulator <button type="button" class="help-btn" data-help="flowSim" aria-label="About Boiler Flow Temperature Simulator">i</button></span>
+            <span class="muted" id="flowSimCurrentBadge">Current: --°C</span>
+          </div>
+          <div class="flow-sim-wrap">
+            <div class="flow-sim-slider-row">
+              <span class="muted">45°C</span>
+              <input type="range" id="flowSimSlider" min="45" max="75" step="1" value="58" aria-label="Simulated boiler flow temperature" />
+              <span class="muted">75°C</span>
+              <span class="flow-sim-badge" id="flowSimVal">58°C</span>
+            </div>
+            <div class="metrics-grid">
+              <div class="metric">
+                <div class="metric-label">Est. Return</div>
+                <div class="metric-val accent-blue" id="simReturnC">--°C</div>
+                <div class="metric-sub" id="simCondenseStatus">Condensing</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label">Efficiency</div>
+                <div class="metric-val accent-green" id="simEffPct">--%</div>
+                <div class="metric-sub" id="simGasDelta">vs current</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label">Warm-Up</div>
+                <div class="metric-val accent-amber" id="simHeatRate">--°/h</div>
+                <div class="metric-sub" id="simMonthlyDelta">est. / mo</div>
+              </div>
             </div>
           </div>
         </div>
@@ -476,11 +538,12 @@
 
       <!-- TAB 4: SETTINGS -->
       <section id="tab-settings" class="tab-panel">
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section" open>
+          <summary class="card-head">
             <span class="head-with-help">Rooms &amp; Matter Thermostats <button type="button" class="help-btn" data-help="roomsMatter" aria-label="About Rooms and Follow-Me Sensors">i</button></span>
             <span class="muted" id="roomsCountBadge">0 paired</span>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div id="roomsEditor" class="phones-editor"></div>
           <div class="pair-box">
             <div class="muted" style="margin-bottom: 8px;">Add another Matter thermostat or radiator valve (TRV):</div>
@@ -508,16 +571,18 @@
             </div>
             <div class="info-strip" id="sensorsInventoryStrip">Discovered sensors: checking...</div>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section" open>
+          <summary class="card-head">
             <span class="head-with-help">Wi-Fi Presence Phones <button type="button" class="help-btn" data-help="presencePhones" aria-label="About Wi-Fi Presence and Pre-Arrival GPS Webhook">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgPresenceEnabled" />
               <span>Enabled</span>
             </label>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div class="form-grid single">
             <label>Away Grace Period (minutes after leaving Wi-Fi)
               <input type="number" min="2" max="60" id="cfgGraceMin" />
@@ -540,12 +605,14 @@
               <button class="btn-secondary" id="btnCopyWebhook">Copy</button>
             </div>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="head-with-help">Location &amp; Weather Station <button type="button" class="help-btn" data-help="location" aria-label="About Location and Weather Station">i</button></span>
           </div>
+        </details>
+
+        <details class="card settings-section">
+          <summary class="card-head">
+            <span class="head-with-help">Location &amp; Weather Station <button type="button" class="help-btn" data-help="location" aria-label="About Location and Weather Station">i</button></span>
+          </summary>
+          <div class="settings-body">
           <div class="lookup-row">
             <input type="text" id="cfgLocQuery" placeholder="UK postcode or city (e.g. SW1A 1AA)" />
             <button class="btn-secondary" id="btnLookupLoc">Lookup</button>
@@ -556,28 +623,32 @@
             <label>Latitude<input type="number" step="0.0001" id="cfgLat" /></label>
             <label>Longitude<input type="number" step="0.0001" id="cfgLon" /></label>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span class="head-with-help">Open Window &amp; Manual Hold <button type="button" class="help-btn" data-help="openWindow" aria-label="About Open Window Detection and Manual Hold">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgWindowEnabled" />
               <span>Open Window</span>
             </label>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div class="form-grid">
             <label>Drop Threshold (°C)<input type="number" step="0.1" min="0.2" max="3" id="cfgWinDrop" /></label>
             <label>Lookback (min)<input type="number" min="2" max="20" id="cfgWinLookback" /></label>
             <label>Pause Duration (min)<input type="number" min="5" max="60" id="cfgWinPause" /></label>
             <label>Manual Hold (min)<input type="number" min="15" max="480" id="cfgManualHold" /></label>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="head-with-help">Home Thermal Profile &amp; Boiler <button type="button" class="help-btn" data-help="thermalBoiler" aria-label="About Thermal Profile, Coast-In and Grid Shifting">i</button></span>
           </div>
+        </details>
+
+        <details class="card settings-section">
+          <summary class="card-head">
+            <span class="head-with-help">Home Thermal Profile &amp; Boiler <button type="button" class="help-btn" data-help="thermalBoiler" aria-label="About Thermal Profile, Coast-In and Grid Shifting">i</button></span>
+          </summary>
+          <div class="settings-body">
           <div class="toggle-list">
             <label class="toggle-row">
               <span>Adaptive Pre-Heating & Wind Compensation</span>
@@ -606,16 +677,18 @@
             <label>Max Pre-Heat (min)<input type="number" min="15" max="150" id="cfgMaxPreheat" /></label>
             <label>Solar Trim (°C)<input type="number" step="0.5" min="0.5" max="2" id="cfgSolarTrim" /></label>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span class="head-with-help">Gas Tariff &amp; Boiler Watchdog <button type="button" class="help-btn" data-help="tariffWatchdog" aria-label="About Gas Tariff, Boiler Watchdog and Maintenance">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgWatchdogEnabled" />
               <span>Watchdog</span>
             </label>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div class="form-grid">
             <label>Tariff Mode
               <select id="cfgTariffMode">
@@ -652,16 +725,18 @@
               <label>Red Peak End<input type="time" id="cfgTouRedEnd" /></label>
             </div>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span class="head-with-help">Smart Meters (UK Bright / DCC) <button type="button" class="help-btn" data-help="smartMeterSettings" aria-label="About UK Smart Meter Integration">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgSmEnabled" />
               <span>Enabled</span>
             </label>
-          </div>
+          </summary>
+          <div class="settings-body">
           <p class="muted" style="margin:0 0 10px;">Pull half-hourly UK SMETS2/SMETS1 gas &amp; electricity readings via the free Hildebrand Bright app (Glowmarkt DCC API). Works with EDF, British Gas, E.ON, Octopus, and all UK suppliers. Credentials stay strictly in your local SQLite database.</p>
           <div class="form-grid">
             <label>Bright Email<input type="email" id="cfgSmUsername" placeholder="you@example.com" autocomplete="username" /></label>
@@ -677,16 +752,18 @@
           </div>
           <div class="info-strip" id="smSettingsStatus" style="margin-top:8px;">Sign up in the free Bright app, verify your meters, then enter your login and tap Sync Now.</div>
           <button class="btn-secondary full" id="btnSyncSmartMeter" style="margin-top:10px;">Save &amp; Sync Smart Meters Now</button>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span class="head-with-help">Push Notifications <button type="button" class="help-btn" data-help="notifications" aria-label="About Push Notifications">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgNotifEnabled" />
               <span>Enabled</span>
             </label>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div class="toggle-list">
             <label class="toggle-row">
               <span>ntfy.sh (iOS / Android / Desktop)</span>
@@ -727,13 +804,15 @@
             <button class="btn-secondary" id="btnTestNotif">Send Test Alert</button>
             <button class="btn-primary" id="btnSaveSettings">Save All Settings</button>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span class="head-with-help">Data Backup &amp; Migration <button type="button" class="help-btn" data-help="backupMigration" aria-label="About Data Backup and Migration">i</button></span>
             <span class="muted">Unlimited retention</span>
-          </div>
+          </summary>
+          <div class="settings-body">
           <p class="tip-text" style="margin-bottom: 10px;">
             Export a full JSON backup (all settings, schedules, learned thermal runs, and unlimited telemetry history) to migrate to a Raspberry Pi or Proxmox server without starting from scratch.
           </p>
@@ -744,37 +823,52 @@
             <button class="btn-secondary" id="btnExportDiagnostics">Diagnostics</button>
             <input type="file" id="importBackupFile" accept=".json,application/json" class="hidden" />
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card">
-          <div class="card-head">
+        <details class="card settings-section">
+          <summary class="card-head">
             <span>Appearance</span>
             <span class="muted" id="themeStatusLabel">Follows device</span>
-          </div>
+          </summary>
+          <div class="settings-body">
           <div class="segmented small" id="themeSegmented" style="margin-top:0;">
             <button data-theme-pref="system" class="active">System</button>
             <button data-theme-pref="light">Light</button>
             <button data-theme-pref="dark">Dark</button>
           </div>
-        </div>
+          </div>
+        </details>
 
-        <div class="card" id="installCard">
-          <div class="card-head">
+        <details class="card settings-section" id="installCard">
+          <summary class="card-head">
             <span>Install as Standalone App</span>
             <span class="muted" id="pwaStateBadge">Browser</span>
-          </div>
+          </summary>
+          <div class="settings-body">
           <p class="tip-text" id="pwaInstallHint">
             Install Unbound Heat on your phone so it opens full-screen without a browser bar.
           </p>
           <button class="btn-primary full hidden" id="btnInstallPwa">Install Unbound Heat App</button>
-        </div>
+          </div>
+        </details>
 
-        <div class="card muted-card">
-          <div class="card-head"><span>tado° App Integration</span></div>
+        <details class="card muted-card settings-section">
+          <summary class="card-head"><span>tado° App Integration</span></summary>
+          <div class="settings-body">
           <p class="tip-text">
             Keep tado°'s <em>Manual control on tado° device</em> set to <strong>Until ended by user</strong> so schedules stay unified.
           </p>
+          </div>
+        </details>
+      <div class="sticky-save-bar hidden" id="stickySaveBar" role="status">
+        <span class="muted" id="stickySaveLabel">Unsaved changes</span>
+        <div class="sticky-save-actions">
+          <button type="button" class="btn-secondary" id="btnDiscardSettings">Discard</button>
+          <button type="button" class="btn-primary" id="btnSaveSettingsSticky">Save</button>
         </div>
+      </div>
+
       </section>
     </main>
 
@@ -811,6 +905,18 @@
     </div>
   </div>
 
+  <div id="whyModal" class="help-modal hidden" role="dialog" aria-modal="true" aria-labelledby="whyModalTitle">
+    <div class="help-backdrop" id="whyBackdrop"></div>
+    <div class="help-sheet">
+      <div class="help-sheet-head">
+        <strong id="whyModalTitle">Why Is It Heating?</strong>
+        <button type="button" class="help-close" id="btnCloseWhy" aria-label="Close explanation">×</button>
+      </div>
+      <div class="why-steps-list" id="whyStepsList"></div>
+      <button type="button" class="btn-primary full" id="btnGotItWhy">Close</button>
+    </div>
+  </div>
+
   <div id="authModal" class="help-modal hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
     <div class="help-backdrop"></div>
     <div class="help-sheet">
@@ -830,6 +936,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>

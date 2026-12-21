@@ -593,6 +593,18 @@ export class ThermostatDB {
     `).all(String(fuel), Number(sinceMs || 0));
   }
 
+  getLatestNonZeroMeterTs() {
+    const row = this.db.prepare("SELECT MAX(ts) as ts FROM meter_readings WHERE kwh > 0").get();
+    return row?.ts != null ? Number(row.ts) : null;
+  }
+
+  pruneTrailingZeroMeterReadings() {
+    const watermark = this.getLatestNonZeroMeterTs();
+    if (watermark == null) return 0;
+    const res = this.db.prepare("DELETE FROM meter_readings WHERE ts > ? AND kwh <= 0").run(watermark);
+    return Number(res?.changes || 0);
+  }
+
   getMeterSummary(sinceMs) {
     const gas = this.db.prepare(`
       SELECT COALESCE(SUM(kwh), 0) as total_kwh, COUNT(*) as n, MAX(ts) as latest_ts

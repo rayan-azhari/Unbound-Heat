@@ -62,6 +62,30 @@ export function parseGlowmarktReadings(payload) {
   return parsed;
 }
 
+export function trimTrailingUnpublishedSlots(gasItems = [], elecItems = []) {
+  const maxNonZero = (arr) => {
+    let maxTs = null;
+    for (const r of arr) {
+      if (r && Number(r.kwh) > 0 && Number.isFinite(Number(r.ts))) {
+        const ts = Number(r.ts);
+        if (maxTs === null || ts > maxTs) maxTs = ts;
+      }
+    }
+    return maxTs;
+  };
+  const latestGas = maxNonZero(gasItems);
+  const latestElec = maxNonZero(elecItems);
+  const watermarkTs = Math.max(latestGas || 0, latestElec || 0) || null;
+  if (watermarkTs === null) {
+    return { gas: [], electricity: [], watermarkTs: null };
+  }
+  return {
+    gas: gasItems.filter((r) => Number(r?.ts) <= watermarkTs),
+    electricity: elecItems.filter((r) => Number(r?.ts) <= watermarkTs),
+    watermarkTs,
+  };
+}
+
 export function computeElectricityMeterCost({ readings = [], energyService = null, energyCfg = {}, days = 1 }) {
   const tou = energyCfg?.tou || {};
   const fallbackRatePence = Number(tou.amberRatePence ?? 25.0);
@@ -93,7 +117,7 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
   }
 
   const unitCostGbp = Number((unitCostPence / 100).toFixed(2));
-  const standingGbp = Number(((standingPencePerDay * Math.max(0.25, days)) / 100).toFixed(2));
+  const standingGbp = Number(days) > 0 ? Number(((standingPencePerDay * Number(days)) / 100).toFixed(2)) : 0;
   const totalGbp = Number((unitCostGbp + standingGbp).toFixed(2));
   const avgRatePence = totalKwh > 0 ? Number((unitCostPence / totalKwh).toFixed(2)) : fallbackRatePence;
 
@@ -313,6 +337,7 @@ export class SmartMeterService extends EventEmitter {
   }
 
   start() {
+    this.db.pruneTrailingZeroMeterReadings?.();
     const cfg = this.getConfig().smartMeter || {};
     if (cfg.enabled && cfg.username && cfg.password) {
       this.syncNow().catch(() => {});
@@ -443,23 +468,26 @@ export class SmartMeterService extends EventEmitter {
         windows.push({ fromMs: wStart, toMs: Math.min(nowMs, wStart + CHUNK_MS) });
       }
 
-      let gasCount = 0;
-      let elecCount = 0;
+      const rawGas = [];
+      const rawElec = [];
       for (const win of windows) {
         const fromStr = formatGlowmarktUtc(win.fromMs);
         const toStr = formatGlowmarktUtc(win.toMs);
         const qs = `from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}&period=PT30M&offset=0&function=sum`;
         if (gasId) {
           const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm);
-          const gasItems = parseGlowmarktReadings(gasJson);
-          gasCount += this.db.upsertMeterReadings("gas", gasItems, "glowmarkt");
+          rawGas.push(...parseGlowmarktReadings(gasJson));
         }
         if (elecId) {
           const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm);
-          const elecItems = parseGlowmarktReadings(elecJson);
-          elecCount += this.db.upsertMeterReadings("electricity", elecItems, "glowmarkt");
+          rawElec.push(...parseGlowmarktReadings(elecJson));
         }
       }
+
+      const trimmed = trimTrailingUnpublishedSlots(rawGas, rawElec);
+      const gasCount = gasId ? this.db.upsertMeterReadings("gas", trimmed.gas, "glowmarkt") : 0;
+      const elecCount = elecId ? this.db.upsertMeterReadings("electricity", trimmed.electricity, "glowmarkt") : 0;
+      this.db.pruneTrailingZeroMeterReadings?.();
 
       // Auto-calibrate energy.boilerOutputKw when enough clean heating intervals exist
       let calibratedKw = null;
@@ -507,10 +535,21 @@ export class SmartMeterService extends EventEmitter {
     const sm = cfg.smartMeter || {};
     const eCfg = cfg.energy || {};
     const currency = eCfg.currencySymbol || "£";
-    const days = Math.max(0.25, Number(hours || 24) / 24);
+    const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
 
-    const gasReadings = this.db.getMeterReadingsSince("gas", sinceMs);
-    const elecReadings = this.db.getMeterReadingsSince("electricity", sinceMs);
+    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
+    const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + 30 * 60 * 1000 : null;
+    const dccLagHours = publishedEndMs != null
+      ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
+      : null;
+
+    const filterPublished = (rows) => rows.filter((r) => (latestPublishedTs != null ? r.ts <= latestPublishedTs : Number(r.kwh) > 0));
+    const gasReadings = filterPublished(this.db.getMeterReadingsSince("gas", sinceMs));
+    const elecReadings = filterPublished(this.db.getMeterReadingsSince("electricity", sinceMs));
+
+    const awaitingDcc = gasReadings.length === 0 && elecReadings.length === 0;
+    const gasCoveredHours = Number((gasReadings.length * 0.5).toFixed(1));
+    const elecCoveredHours = Number((elecReadings.length * 0.5).toFixed(1));
 
     const gasKwh = Number(gasReadings.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
     const { unitRatePence } = this.energyService?.getActiveGasUnitRatePence
@@ -520,25 +559,89 @@ export class SmartMeterService extends EventEmitter {
         : { unitRatePence: Number(eCfg.unitRatePence ?? 6.24) };
     const gasStandingPence = Math.max(0, Number(eCfg.standingChargePence ?? 31.6));
     const gasUnitCostGbp = Number(((gasKwh * unitRatePence) / 100).toFixed(2));
-    const gasStandingGbp = Number(((gasStandingPence * days) / 100).toFixed(2));
+    const gasStandingGbp = gasReadings.length > 0 ? Number(((gasStandingPence * (gasCoveredHours / 24)) / 100).toFixed(2)) : 0;
     const gasTotalGbp = Number((gasUnitCostGbp + gasStandingGbp).toFixed(2));
 
     const elec = computeElectricityMeterCost({
       readings: elecReadings,
       energyService: this.energyService,
       energyCfg: eCfg,
-      days,
+      days: elecReadings.length > 0 ? elecCoveredHours / 24 : 0,
     });
 
-    const thWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId) : [];
+    const rawThWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId) : [];
+    const thWindow = publishedEndMs != null ? rawThWindow.filter((r) => r.ts <= publishedEndMs) : rawThWindow;
     const disaggregation = gasReadings.length > 0
       ? disaggregateGasUsage({ gasMeterReadings: gasReadings, thermostatReadings: thWindow })
       : null;
 
-    // 7-day rolling calibration & empirical HTC
+    // Build exact overlapping Est vs Metered reconciliation (up to 8 time buckets)
+    let reconciliation = null;
+    if (gasReadings.length > 0 && publishedEndMs != null) {
+      const alignedStartMs = Math.max(sinceMs, gasReadings[0].ts);
+      const alignedEndMs = Math.min(publishedEndMs, gasReadings.at(-1).ts + 30 * 60 * 1000);
+      const alignedHours = Number(Math.max(0.5, (alignedEndMs - alignedStartMs) / 3600000).toFixed(1));
+      const thAligned = thWindow.filter((r) => r.ts >= alignedStartMs && r.ts <= alignedEndMs);
+      let estGasKwh = 0;
+      const estBySlot = new Map();
+      const slotMs = 30 * 60 * 1000;
+      for (let i = 1; i < thAligned.length; i++) {
+        const prev = thAligned[i - 1];
+        const cur = thAligned[i];
+        if (!cur?.heating_inferred) continue;
+        const dtHr = Math.min(cur.ts - prev.ts, 5 * 60 * 1000) / 3600000;
+        if (dtHr <= 0) continue;
+        const k = dtHr * boilerKw;
+        estGasKwh += k;
+        const sKey = Math.floor(cur.ts / slotMs) * slotMs;
+        estBySlot.set(sKey, (estBySlot.get(sKey) || 0) + k);
+      }
+      estGasKwh = Number(estGasKwh.toFixed(2));
+      const bucketCount = Math.min(8, Math.max(1, gasReadings.length));
+      const bucketSpanMs = (alignedEndMs - alignedStartMs) / bucketCount;
+      const buckets = [];
+      for (let b = 0; b < bucketCount; b++) {
+        const bStart = alignedStartMs + b * bucketSpanMs;
+        const bEnd = b === bucketCount - 1 ? alignedEndMs + 1 : alignedStartMs + (b + 1) * bucketSpanMs;
+        let mKwh = 0;
+        let eKwh = 0;
+        for (const r of gasReadings) {
+          if (r.ts >= bStart && r.ts < bEnd) {
+            mKwh += Number(r.kwh) || 0;
+            const sKey = Math.floor(r.ts / slotMs) * slotMs;
+            eKwh += estBySlot.get(sKey) || 0;
+          }
+        }
+        const d = new Date(bStart);
+        const label = hours > 36
+          ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })
+          : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+        buckets.push({
+          ts: Math.round(bStart),
+          label,
+          meteredKwh: Number(mKwh.toFixed(2)),
+          estKwh: Number(eKwh.toFixed(2)),
+        });
+      }
+      const deltaKwh = Number((gasKwh - estGasKwh).toFixed(2));
+      const deltaPct = estGasKwh > 0 ? Number(((deltaKwh / estGasKwh) * 100).toFixed(1)) : null;
+      reconciliation = {
+        alignedStartMs,
+        alignedEndMs,
+        alignedHours,
+        meteredGasKwh: gasKwh,
+        estGasKwh,
+        deltaKwh,
+        deltaPct,
+        buckets,
+      };
+    }
+
+    // 7-day rolling calibration & empirical HTC aligned to published DCC watermark
     const since7d = Date.now() - 7 * 86400 * 1000;
-    const gas7d = this.db.getMeterReadingsSince("gas", since7d);
-    const th7d = gas7d.length >= 3 ? this.db.getReadingsSince(since7d, 5000, nodeId) : [];
+    const gas7d = filterPublished(this.db.getMeterReadingsSince("gas", since7d));
+    const rawTh7d = gas7d.length >= 3 ? this.db.getReadingsSince(since7d, 5000, nodeId) : [];
+    const th7d = publishedEndMs != null ? rawTh7d.filter((r) => r.ts <= publishedEndMs) : rawTh7d;
     const calibration = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
     const disagg7d = gas7d.length >= 24 ? disaggregateGasUsage({ gasMeterReadings: gas7d, thermostatReadings: th7d }) : null;
     const htc = computeEmpiricalHTC({
@@ -556,17 +659,26 @@ export class SmartMeterService extends EventEmitter {
       hasElecResource: Boolean(sm.elecResourceId),
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
+      awaitingDcc,
+      latestPublishedTs,
+      publishedEndMs,
+      dccLagHours,
       currency,
       gas: {
         kwh: gasKwh,
         intervals: gasReadings.length,
+        coveredHours: gasCoveredHours,
         latestTs: gasReadings.at(-1)?.ts || null,
         unitCostGbp: gasUnitCostGbp,
         standingGbp: gasStandingGbp,
         totalGbp: gasTotalGbp,
       },
-      electricity: elec,
+      electricity: {
+        ...elec,
+        coveredHours: elecCoveredHours,
+      },
       disaggregation,
+      reconciliation,
       calibration,
       htc,
     };

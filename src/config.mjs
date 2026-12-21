@@ -49,6 +49,8 @@ export const DEFAULT_CONFIG = {
     activeMode: "auto",
     wfhToday: false,
     wfhDate: null,                // YYYY-MM-DD local date for automatic midnight reset
+    tomorrowSchedule: null,       // Optional one-day override for tomorrow: null | "weekday" | "weekend" | "wfh"
+    tomorrowDate: null,           // YYYY-MM-DD local date when tomorrowSchedule applies
     manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or tado app
     holidayReturnAt: null,        // Optional ISO datetime for automatic Holiday return pre-heating
   },
@@ -322,6 +324,18 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
   if (isPlainObject(clean.mode)) {
     if ("manualHoldMinutes" in clean.mode) {
       clean.mode.manualHoldMinutes = Math.round(clampFinite(clean.mode.manualHoldMinutes, 5, 1440, "mode.manualHoldMinutes"));
+    }
+    if ("tomorrowSchedule" in clean.mode) {
+      const ts = clean.mode.tomorrowSchedule;
+      if (ts !== null && !["weekday", "weekend", "wfh"].includes(ts)) {
+        throw new Error("Invalid config: mode.tomorrowSchedule must be null, weekday, weekend, or wfh");
+      }
+    }
+    if ("tomorrowDate" in clean.mode) {
+      const td = clean.mode.tomorrowDate;
+      if (td !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(td))) {
+        throw new Error("Invalid config: mode.tomorrowDate must be null or YYYY-MM-DD");
+      }
     }
   }
 
