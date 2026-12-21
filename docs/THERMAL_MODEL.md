@@ -237,10 +237,10 @@ flowchart LR
 
 If a naive linear regression fits `rate / ΔT` against `wind` across all cooldown samples indiscriminately, wind rising later in the night while the fast air transient decays can produce a physically invalid **negative** wind slope. `learnEnvelopeDynamics()` eliminates this confounding:
 
-1. **Episode Grouping:** Groups `cooldown` samples (`delta_t_c >= 4.0 °C`) into continuous episodes separated by gaps `> 2.5 h`.
+1. **Episode Grouping:** Groups nighttime `cooldown` samples (`delta_t_c >= 4.0 °C`, `solar_wm2 <= 25 W/m²` so daytime sun does not bias envelope loss) into continuous episodes separated by gaps `> 4.0 h`.
 2. **Phase 1 (`initial_air`):** Takes sample index `0` from each episode, normalizes to $\Delta T = 13\,^\circ\text{C}$, and shrinks toward `1.15 × priorCool` to produce `initialCoolRateCPerHr` — feeding **Optimal Stop** so 15–30 minute coast-offs match actual room-air cooling rather than slow overnight masonry decay.
-3. **Phase 2 (`settled_envelope`):** Retains only samples with `idx >= 2` or elapsed time `>= 90 min` from episode start. Computes effective directional wind exposure $x_i = \frac{v_i \cdot f_{\text{height}}}{10} \cdot \overline{\text{directionalFactor}}$ (averaged over 8 compass bearings for the home's `exposedWalls` and `floor`) and normalized decay constant $y_i = \text{rate}_i / \Delta T_i\ [\text{h}^{-1}]$, weighted with a 21-day exponential recency half-life $w_{\text{age}} = e^{-\text{ageDays}/21}$.
-4. **2-Iteration Huber-IRLS Bayesian Ridge MAP:** Fits $y_i = b_0 + b_1 x_i$ anchored to `flatProfile` priors ($b_{0,\text{prior}} = 0.72\,R_{\text{cool,prior}}/13$, $b_{1,\text{prior}} = b_{0,\text{prior}} \cdot s_{\text{wind,prior}}$, ridge weights $\lambda_0 = 4.0$, $\lambda_1 = 8.0$):
+3. **Phase 2 (`settled_envelope`):** Retains only samples with `idx >= 2` or elapsed time `>= 90 min` from episode start. Applies an internal-gains correction ($Q_{\text{int}} = 3.5\text{ W/m}^2$ per CIBSE Guide A / SAP 10.2), computes actual directional wind exposure $x_i$ using each sample's persisted `wind_dir` bearing (falling back to isotropic compass average only when `wind_dir` is absent) and normalized decay constant $y_i = \text{rate}_i / \Delta T_i\ [\text{h}^{-1}]$, weighted with an exponential recency decay time constant of 21 days ($w_{\text{age}} = e^{-\text{ageDays}/21}$, half-life $21\ln 2 \approx 14.6\text{ days}$).
+4. **8-Iteration MAD-Huber IRLS Bayesian Ridge MAP:** Fits $y_i = b_0 + b_1 x_i$ anchored to `flatProfile` priors ($b_{0,\text{prior}} = 0.72\,R_{\text{cool,prior}}/13$, $b_{1,\text{prior}} = b_{0,\text{prior}} \cdot s_{\text{wind,prior}}$, ridge weights $\lambda_0 = 4.0$, $\lambda_1 = 8.0$), requiring parameter significance ($t\text{-stat} \ge 1.2$) before overriding the wind prior:
 
 $$\begin{bmatrix} \sum w_i + \lambda_0 & \sum w_i x_i \\ \sum w_i x_i & \sum w_i x_i^2 + \lambda_1 \end{bmatrix} \begin{bmatrix} b_0 \\ b_1 \end{bmatrix} = \begin{bmatrix} \sum w_i y_i + \lambda_0 b_{0,\text{prior}} \\ \sum w_i x_i y_i + \lambda_1 b_{1,\text{prior}} \end{bmatrix}$$
 
@@ -271,9 +271,11 @@ Each stage in `runRecursiveCalibration()` depends only on upstream physical regi
 | **6. `energy.learned.nonHeating*KwhPerDay`** | Daily DHW + gas hob/oven baseline (overall, weekday, weekend) | 15% trimmed mean of 1-hour disaggregated non-heating daily totals (`>= 16 h` coverage/day) | Gain `0.30` (`0.20` for single weekend day), max `±1.2 kWh/d` | `[0.5, 25.0]` kWh/d |
 | **7. `energy.learned.residualGain`** | Final bounded systemic trim (pipe losses / calorific drift) | Engaged only when `>= 30` slots and `|rawBias| > 7%`; relaxes 15% toward `1.0` once physical parameters converge | Gain `0.25`, max `±0.04` | `[0.85, 1.15]×` |
 
-### 10.4 Convergence Confidence Tiers & Diagnostics
+### 10.4 Convergence Confidence Tiers, Watermark Gate & Honest Prequential Diagnostics
 
-After every pass, `runRecursiveCalibration()` computes 1-hour energy-balance **Model Fidelity** (`accuracyPct = clamp(100 − ∑|actual − pred| / ∑actual × 100, 0, 100)`), equivalent per-slot **MAE** (`maeKwhPerSlot`), and signed **Bias %** (`biasPct`), assigning a convergence badge displayed in **Insights → Learned Flat Thermal Physics**:
+To guarantee zero parameter drift on static smart-meter history, `runRecursiveCalibration()` tracks `energy.learned.calibrationWatermarkTs` and skips routine re-updates until at least **6 hours** of new gas meter data arrive (`skippedStaticBatch: true`; manual `force: true` uses idempotent prior-anchored estimates).
+
+Before applying parameter updates, `runRecursiveCalibration()` scores the **previous** model's out-of-sample (prequential) fidelity on the incoming data — reporting honest **`outOfSampleAccuracyPct`**, true 30-minute **`maeKwhPerSlot`**, 1-hour **`maeKwhPerHour`**, and signed **`biasPct`** — assigning a convergence badge displayed in **Insights → Learned Flat Thermal Physics**:
 
 - **`prior`:** Fewer than 6 evaluated smart-meter slots and fewer than 6 settled cooldown samples; BS EN 442 and datasheet priors govern control.
 - **`learning`:** `>= 6` evaluated slots or `>= 6` settled cooldown samples; 2-node air/envelope rates and initial parameters are active.

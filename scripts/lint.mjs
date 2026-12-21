@@ -42,6 +42,7 @@ for (const file of files) {
     const src = fs.readFileSync(file, "utf8");
     const lines = src.split("\n");
     const isSelf = rel === "scripts/lint.mjs";
+    const usesChildProcess = /\bnode:child_process\b|\bchild_process\b/.test(src);
 
     lines.forEach((line, idx) => {
       const ln = idx + 1;
@@ -54,7 +55,7 @@ for (const file of files) {
       if (!isSelf && /\bnew\s+Function\s*\(/.test(line)) {
         errors.push(`[security] ${rel}:${ln}: Avoid new Function()`);
       }
-      if (!isSelf && /\bchild_process\b/.test(line) && /\bexec\s*\(/.test(src) && /\bexec\s*\(/.test(line) && !/\bexecFile\s*\(/.test(line)) {
+      if (!isSelf && usesChildProcess && /(?:^|[^.\w])exec(?:Sync)?\s*\(/.test(line)) {
         errors.push(`[security] ${rel}:${ln}: Prefer execFile() over shell exec()`);
       }
       if (/[ \t]+$/.test(line)) {
@@ -70,13 +71,22 @@ for (const file of files) {
   }
 }
 
-// 2. Shell script syntax check
+// 2. Shell script syntax checks
 const startSh = path.join(ROOT, "start.sh");
 if (fs.existsSync(startSh)) {
   try {
     execFileSync("bash", ["-n", startSh], { stdio: "pipe" });
   } catch (err) {
     errors.push(`[shell] start.sh: ${err.stderr?.toString().trim() || err.message}`);
+  }
+}
+
+const entrypointSh = path.join(ROOT, "docker-entrypoint.sh");
+if (fs.existsSync(entrypointSh)) {
+  try {
+    execFileSync("sh", ["-n", entrypointSh], { stdio: "pipe" });
+  } catch (err) {
+    errors.push(`[shell] docker-entrypoint.sh: ${err.stderr?.toString().trim() || err.message}`);
   }
 }
 

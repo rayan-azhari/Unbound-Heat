@@ -1,9 +1,16 @@
-const CACHE_NAME = "unbound-heat-v27";
+const CACHE_NAME = "unbound-heat-v28";
 const ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
+  "./theme-init.js",
   "./app.js",
+  "./js/storage.mjs",
+  "./js/time.mjs",
+  "./js/timeline.mjs",
+  "./js/dial.mjs",
+  "./js/chart.mjs",
+  "./js/modal.mjs",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
@@ -12,31 +19,70 @@ const ASSETS = [
   "./apple-touch-icon.png",
 ];
 
+function fetchWithTimeout(req, ms = 5000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return fetch(req, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(
+        ASSETS.map((asset) =>
+          cache.add(new Request(asset, { cache: "reload" }))
+        )
+      )
+    )
+  );
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
-  if (event.request.url.includes("/api/") || event.request.url.includes("/healthz") || event.request.url.includes("/metrics")) return;
+  const req = event.request;
+  if (req.method !== "GET") return;
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+  // Never intercept cross-origin requests or API / probe / metrics endpoints
+  if (url.origin !== self.location.origin) return;
+  if (
+    url.pathname.includes("/api/") ||
+    url.pathname.endsWith("/healthz") ||
+    url.pathname.endsWith("/metrics")
+  ) {
+    return;
+  }
+
   event.respondWith(
-    fetch(event.request)
+    fetchWithTimeout(req, 5000)
       .then((res) => {
-        if (res.ok && event.request.method === "GET") {
+        if (res.ok && res.type === "basic") {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(event.request).then((m) => m || caches.match("./index.html")))
+      .catch(async () => {
+        const matched = await caches.match(req, { ignoreSearch: url.pathname.endsWith("/") });
+        if (matched) return matched;
+        // Only fall back to index.html for document navigations (never serve HTML for missing JS/CSS!)
+        if (req.mode === "navigate") {
+          return caches.match("./index.html");
+        }
+        return new Response("Offline", { status: 503, statusText: "Offline" });
+      })
   );
 });
