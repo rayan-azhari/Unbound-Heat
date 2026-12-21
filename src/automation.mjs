@@ -1102,6 +1102,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       outdoorC,
       outdoorHumidityPct: w?.current?.humidityPct ?? null,
       isTopFloor: Boolean(this.config.flatProfile?.isTopFloor),
+      wallConstruction: this.config.flatProfile?.wallConstruction || "insulated",
     });
     const outdoorMuchMoreHumid = Boolean(
       airCheck?.outdoorDewPointC != null && airCheck.outdoorDewPointC >= airCheck.dewPointC + 1.5
@@ -1335,6 +1336,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       derivedHtcWPerK: rcParams.htcWPerK,
       thermalCapKwhPerK: rcParams.thermalCapKwhPerK,
       htcSource: rcParams.htcSource,
+      wallConstruction: rcParams.wallConstruction,
+      wallLabel: rcParams.wallLabel,
       adaptiveModel: {
         confidence: adaptiveConfidence,
         accuracyPct: learnedCfg.accuracyPct ?? null,
@@ -2233,6 +2236,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       outdoorC,
       outdoorHumidityPct: wData?.current?.humidityPct ?? null,
       isTopFloor,
+      wallConstruction: this.config.flatProfile?.wallConstruction || "insulated",
     });
     if (airHealth?.riskLevel === "high") {
       this.notifications?.notify({
@@ -2488,6 +2492,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const outdoorC = wData?.current?.tempC ?? null;
     const outdoorHumidityPct = wData?.current?.humidityPct ?? null;
     const isTopFloor = Boolean(this.config.flatProfile?.isTopFloor);
+    const wallConstruction = this.config.flatProfile?.wallConstruction || "insulated";
 
     const airHealth = computeAirHealth({
       indoorC: mState.temperatureC,
@@ -2495,6 +2500,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       outdoorC,
       outdoorHumidityPct,
       isTopFloor,
+      wallConstruction,
     });
     const watchdog = this.getWatchdogStatus(now);
     const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
@@ -2572,6 +2578,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           outdoorC,
           outdoorHumidityPct,
           isTopFloor,
+          wallConstruction,
         }),
         decision: dec,
         boost: ov.boost,

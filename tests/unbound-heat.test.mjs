@@ -2747,4 +2747,37 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("adapts Air Health fRsi, thermal capacitance C_th, HTC priors, and MAP wind priors by wallConstruction", () => {
+    assert.throws(
+      () => validateConfigPatch({ flatProfile: { wallConstruction: "straw_bale" } }),
+      /insulated, solid_brick, or uninsulated_concrete/
+    );
+    const validPatch = validateConfigPatch({ flatProfile: { wallConstruction: "uninsulated_concrete" } });
+    assert.equal(validPatch.flatProfile.wallConstruction, "uninsulated_concrete");
+
+    // 1. Bare uninsulated concrete corners run colder (lower fRsi) and higher wall RH than insulated walls
+    const airIns = computeAirHealth({ indoorC: 20.5, humidityPct: 56, outdoorC: 2.0, isTopFloor: true, wallConstruction: "insulated" });
+    const airBrick = computeAirHealth({ indoorC: 20.5, humidityPct: 56, outdoorC: 2.0, isTopFloor: true, wallConstruction: "solid_brick" });
+    const airConc = computeAirHealth({ indoorC: 20.5, humidityPct: 56, outdoorC: 2.0, isTopFloor: true, wallConstruction: "uninsulated_concrete" });
+    assert.equal(airIns.fRsi, 0.72);
+    assert.equal(airBrick.fRsi, 0.66);
+    assert.equal(airConc.fRsi, 0.62);
+    assert.ok(airConc.estWallTempC < airBrick.estWallTempC && airBrick.estWallTempC < airIns.estWallTempC);
+    assert.ok(airConc.wallRhPct > airIns.wallRhPct);
+    assert.equal(airConc.wallLabel, "Concrete corner");
+
+    // 2. Uninsulated solid concrete carries higher structural capacitance C_th and higher day-one HTC prior
+    const rcIns = deriveHomeThermalParams({
+      flatProfile: { floorAreaM2: 60, boilerFlowTempC: 55, wallConstruction: "insulated" },
+      energyCfg: { boilerOutputKw: 5.5, boiler: { preset: "worcester_greenstar_4000_25" } },
+    });
+    const rcConc = deriveHomeThermalParams({
+      flatProfile: { floorAreaM2: 60, boilerFlowTempC: 55, wallConstruction: "uninsulated_concrete" },
+      energyCfg: { boilerOutputKw: 5.5, boiler: { preset: "worcester_greenstar_4000_25" } },
+    });
+    assert.ok(rcConc.thermalCapKwhPerK > rcIns.thermalCapKwhPerK, `Expected concrete C_th (${rcConc.thermalCapKwhPerK}) > insulated (${rcIns.thermalCapKwhPerK})`);
+    assert.ok(rcConc.htcWPerK > rcIns.htcWPerK, `Expected concrete HTC prior (${rcConc.htcWPerK}) > insulated (${rcIns.htcWPerK})`);
+    assert.equal(rcConc.wallConstruction, "uninsulated_concrete");
+  });
 });

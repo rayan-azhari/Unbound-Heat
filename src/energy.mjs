@@ -4,8 +4,15 @@
  * Supports fixed p/kWh tariffs, 3-band static Time-of-Use electricity tariffs,
  * live Octopus Energy UK Tracker gas, and cached half-hourly Agile / Cosy electricity slots.
  */
-import { BOILER_PRESETS } from "./config.mjs";
+import { BOILER_PRESETS, WALL_CONSTRUCTION_PRESETS } from "./config.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
+
+export function resolveWallConstruction(wallConstruction = "insulated") {
+  const key = wallConstruction && wallConstruction in WALL_CONSTRUCTION_PRESETS
+    ? wallConstruction
+    : "insulated";
+  return { key, ...WALL_CONSTRUCTION_PRESETS[key] };
+}
 
 const MAGNUS_A = 17.625;
 const MAGNUS_B = 243.04;
@@ -17,7 +24,14 @@ function calcDewPointC(tempC, humidityPct) {
 }
 
 // Alduchov & Eskridge (1996) Magnus saturation vapour pressure & dew-point calculation
-export function computeAirHealth({ indoorC, humidityPct, outdoorC, outdoorHumidityPct = null, isTopFloor = true }) {
+export function computeAirHealth({
+  indoorC,
+  humidityPct,
+  outdoorC,
+  outdoorHumidityPct = null,
+  isTopFloor = true,
+  wallConstruction = "insulated",
+}) {
   if (!Number.isFinite(indoorC) || !Number.isFinite(humidityPct)) {
     return null;
   }
@@ -33,9 +47,10 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, outdoorHumidi
     : null;
 
   // Estimate cold external corner surface temperature via BS EN ISO 13788 / BRE IP 1/06 temperature factor (fRsi).
-  // Statutory UK dwelling minimum is 0.75; 0.72 is a conservative exposed-corner proxy for top-floor junctions.
+  // Adjusts for wall construction & thermal bridging (0.72/0.78 insulated -> 0.66/0.71 solid brick -> 0.62/0.66 bare concrete).
   const outC = Number.isFinite(outdoorC) ? outdoorC : indoorC - 12;
-  const fRsi = isTopFloor ? 0.72 : 0.78;
+  const wall = resolveWallConstruction(wallConstruction);
+  const fRsi = isTopFloor ? wall.fRsiTopFloor : wall.fRsiMidFloor;
   const estWallTempC = Number((outC + fRsi * (indoorC - outC)).toFixed(1));
 
   // Relative humidity at the cold wall surface (BS EN ISO 13788: sustained >= 80% surface RH risks mould growth)
@@ -76,6 +91,9 @@ export function computeAirHealth({ indoorC, humidityPct, outdoorC, outdoorHumidi
     outdoorDewPointC,
     outdoorDrier,
     estWallTempC,
+    fRsi,
+    wallConstruction: wall.key,
+    wallLabel: wall.shortLabel,
     wallRhPct,
     marginToDewC,
     riskLevel,
@@ -218,6 +236,7 @@ export function computeBoilerCondensingEfficiency(
 // Closed-form first-order RC building thermal parameters (H in W/K and C_th in kWh/K)
 export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, thermal = null } = {}) {
   const specs = resolveBoilerSpecs(energyCfg);
+  const wall = resolveWallConstruction(flatProfile?.wallConstruction);
   const flowC = Number(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? thermal?.floorAreaM2 ?? 60));
   const nominalEffPct = computeBoilerCondensingEfficiency(flowC);
@@ -234,9 +253,10 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
   const refDeltaT = Math.max(6, Number(thermal?.heatupRefDeltaT ?? 13));
 
   // C_th * (R_heat + R_cool) = P_warmup,net  =>  C_th [kWh/K], H = C_th * R_cool / ΔT_ref [kW/K]
-  const rawCTh = warmupNetKw / (rHeat + rCool);
-  const minCTh = Math.max(0.8, areaM2 * 0.025);
-  const maxCTh = Math.max(2.5, areaM2 * 0.095);
+  // Scaled by wall construction thermal mass (bare concrete / solid masonry store significantly more heat per K)
+  const rawCTh = (warmupNetKw / (rHeat + rCool)) * wall.cThScale;
+  const minCTh = Math.max(0.8, areaM2 * wall.minCThPerM2);
+  const maxCTh = Math.max(2.5, areaM2 * wall.maxCThPerM2);
   const thermalCapKwhPerK = Number(Math.max(minCTh, Math.min(maxCTh, rawCTh)).toFixed(2));
 
   let htcWPerK;
@@ -245,11 +265,14 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
     htcWPerK = specs.calibratedHtcWPerK;
     htcSource = "smart_meter_calibrated";
   } else {
-    const rawHtc = (thermalCapKwhPerK * rCool * 1000) / refDeltaT;
-    const minHtc = Math.round(areaM2 * 0.9);
-    const maxHtc = Math.round(areaM2 * 3.6);
-    htcWPerK = Math.round(Math.max(minHtc, Math.min(maxHtc, rawHtc)));
+    const rawRcHtc = (thermalCapKwhPerK * rCool * 1000) / refDeltaT;
     const hasLearned = (Number(thermal?.heatupSamples || 0) + Number(thermal?.cooldownSamples || 0)) >= 4;
+    const blendedHtc = !hasLearned && wall.key !== "insulated"
+      ? rawRcHtc * 0.45 + (areaM2 * wall.priorHtcPerM2) * 0.55
+      : rawRcHtc;
+    const minHtc = Math.round(areaM2 * Math.max(0.9, wall.minHtcPerM2));
+    const maxHtc = Math.round(areaM2 * Math.min(4.5, wall.maxHtcPerM2));
+    htcWPerK = Math.round(Math.max(minHtc, Math.min(maxHtc, blendedHtc)));
     htcSource = hasLearned ? "rc_learned" : "physics_prior";
   }
 
@@ -257,6 +280,8 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
     htcWPerK,
     thermalCapKwhPerK,
     htcSource,
+    wallConstruction: wall.key,
+    wallLabel: wall.label,
     warmupNetKw,
     nominalEffPct: Math.round(nominalEffPct),
     boilerSpecs: specs,

@@ -7,6 +7,48 @@
  * gitignored `data/thermostat.db` and editable anytime from the PWA Settings tab.
  */
 
+export const WALL_CONSTRUCTION_PRESETS = {
+  insulated: {
+    label: "Insulated / Modern Cavity",
+    shortLabel: "North / external",
+    fRsiTopFloor: 0.72,
+    fRsiMidFloor: 0.78,
+    minCThPerM2: 0.025,
+    maxCThPerM2: 0.095,
+    cThScale: 1.0,
+    minHtcPerM2: 0.75,
+    maxHtcPerM2: 3.8,
+    priorHtcPerM2: 1.15,
+    priorWindSens: 0.14,
+  },
+  solid_brick: {
+    label: "Solid Brick / Uninsulated Cavity",
+    shortLabel: "Solid brick corner",
+    fRsiTopFloor: 0.66,
+    fRsiMidFloor: 0.71,
+    minCThPerM2: 0.035,
+    maxCThPerM2: 0.11,
+    cThScale: 1.12,
+    minHtcPerM2: 0.95,
+    maxHtcPerM2: 4.2,
+    priorHtcPerM2: 1.65,
+    priorWindSens: 0.125,
+  },
+  uninsulated_concrete: {
+    label: "Uninsulated Solid Concrete",
+    shortLabel: "Concrete corner",
+    fRsiTopFloor: 0.62,
+    fRsiMidFloor: 0.66,
+    minCThPerM2: 0.045,
+    maxCThPerM2: 0.125,
+    cThScale: 1.25,
+    minHtcPerM2: 1.1,
+    maxHtcPerM2: 4.5,
+    priorHtcPerM2: 1.95,
+    priorWindSens: 0.115,
+  },
+};
+
 export const BOILER_PRESETS = {
   worcester_greenstar_4000_25: {
     label: "Worcester Bosch Greenstar 4000 25kW Combi",
@@ -95,6 +137,7 @@ export const DEFAULT_CONFIG = {
     floor: 1,
     isTopFloor: false,
     floorAreaM2: 60,
+    wallConstruction: "insulated", // "insulated" | "solid_brick" | "uninsulated_concrete"
     boilerFlowTempC: 58,          // Boiler CH flow temperature (°C)
     exposedWalls: ["West (long)", "North (narrow)"],
     // Base physics priors at 60°C reference flow (auto-scaled by boilerFlowTempC & refined from SQLite)
@@ -453,6 +496,13 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     }
     if ("floorAreaM2" in clean.flatProfile) {
       clean.flatProfile.floorAreaM2 = clampFinite(clean.flatProfile.floorAreaM2, 15, 500, "flatProfile.floorAreaM2");
+    }
+    if ("wallConstruction" in clean.flatProfile) {
+      const wc = String(clean.flatProfile.wallConstruction || "insulated").trim();
+      if (!(wc in WALL_CONSTRUCTION_PRESETS)) {
+        throw new Error("Invalid config: flatProfile.wallConstruction must be insulated, solid_brick, or uninsulated_concrete");
+      }
+      clean.flatProfile.wallConstruction = wc;
     }
     if ("maxPreheatMinutes" in clean.flatProfile) {
       clean.flatProfile.maxPreheatMinutes = Math.round(clampFinite(clean.flatProfile.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));

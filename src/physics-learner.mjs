@@ -22,6 +22,7 @@
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
 import {
   resolveBoilerSpecs,
+  resolveWallConstruction,
   deriveHomeThermalParams,
   computeBoilerCondensingEfficiency,
   simulateModulatingBoiler,
@@ -135,8 +136,13 @@ function computeAvgWindGeometry(flatProfile = {}) {
  * yielding calm envelope time constant τ_env = 1/b0 [h] and wind sensitivity s = b1/b0.
  */
 export function learnEnvelopeDynamics({ thermalSamples = [], flatProfile = {} } = {}) {
+  const wall = resolveWallConstruction(flatProfile?.wallConstruction);
   const priorCoolAt13 = clamp(Number(flatProfile?.coolDownRateCPerHour ?? 0.48), 0.15, 1.5);
-  const priorSens = clamp(Number(flatProfile?.windLossSensitivity ?? 0.14), 0.03, 0.35);
+  const configuredSens = finiteOrNull(flatProfile?.windLossSensitivity);
+  const rawPriorSens = wall.key !== "insulated" && (configuredSens === null || configuredSens === 0.14)
+    ? wall.priorWindSens
+    : (configuredSens ?? wall.priorWindSens);
+  const priorSens = clamp(rawPriorSens, 0.03, 0.35);
 
   const cool = (Array.isArray(thermalSamples) ? thermalSamples : [])
     .filter((s) =>
@@ -609,14 +615,15 @@ export function runRecursiveCalibration({
 
   // --- Stage 4: Direct Maintenance-Slot Calm-Base HTC (calibratedHtcWPerK) ---
   specs = resolveBoilerSpecs(makeWorkingEnergy(1.0));
+  const wall = resolveWallConstruction(effectiveFlatProfile?.wallConstruction);
   const rcPrior = deriveHomeThermalParams({
     flatProfile: effectiveFlatProfile,
     energyCfg: makeWorkingEnergy(1.0),
     thermal,
   });
   const cTh = rcPrior.thermalCapKwhPerK;
-  const minHtcBound = Math.round(areaM2 * 0.75);
-  const maxHtcBound = Math.round(areaM2 * 3.8);
+  const minHtcBound = Math.round(areaM2 * wall.minHtcPerM2);
+  const maxHtcBound = Math.round(areaM2 * wall.maxHtcPerM2);
 
   const isCleanMaint = ({ g, s }) =>
     s.coveredMin >= 20 &&

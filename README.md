@@ -35,7 +35,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides (`>= 3` distinct days) to propose 1-tap schedule refinements (protecting cooler Night setback blocks and never silently rewriting your schedule), tracks annual Gas Safe boiler service dates and cumulative runtime radiator checks, and offers an opt-in monthly **Summer TRV Anti-Seize Valve Exercise**.
 - **UK Smart Meter Integration (Hildebrand Bright / DCC), 3-Regime Boiler Modulation & Closed-Loop Adaptive Physics:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API (30-minute auto-sync plus direct **Sync Now** and **Recalibrate** buttons in Insights) to pull half-hourly metered gas and electricity `kWh`, model **3-regime condensing boiler modulation** (datasheet presets for Worcester Bosch Greenstar 4000/8000, Vaillant ecoTEC, Viessmann Vitodens, Ideal Logic, Baxi 800; Relay TPI vs OpenTherm/EMS; cold-start ramp, TPI warm-up, and RC steady-state maintenance), display **Green / Amber / Red ToU electricity stacked bars** and aligned **Metered vs Estimated Gas** reconciliation bars, disaggregate space heating vs DHW & gas hob/oven, and run a **7-stage recursive physics learner (`src/physics-learner.mjs`)** with 2-node cooldown Bayesian MAP wind regression, 1-hour anti-aliased calm HTC calibration, cold-start ramp & TPI band adaptation, weekday/weekend non-heating baselines, and live model convergence telemetry.
 - **Open Window Detection (Temperature + Humidity Fusion):** Combines rapid temperature drops with simultaneous negative humidity shifts (`>= 0.35 °C` + `ΔRH <= -2.5%`, filtering out rising bathroom/kettle steam, or `0.60 °C` pure drop) to pause the boiler in 2 to 3 minutes, seeded from SQLite across restarts and newly discovered rooms, and resumes early once the room stabilises and warms back up.
-- **Boiler Fault Watchdog & Psychrometric Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), calculates real-time indoor and outdoor dew points (Alduchov & Eskridge 1996) plus cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06), and only recommends opening windows when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`).
+- **Boiler Fault Watchdog & Psychrometric Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), calculates real-time indoor and outdoor dew points (Alduchov & Eskridge 1996) plus cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06) adapted to your **Wall Construction** (`Insulated`, `Solid Brick`, or `Uninsulated Solid Concrete`), and only recommends opening windows when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`).
 - **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
 - **Manual Override Respect & Restart Resilience:** Detects when someone adjusts the wall thermostat or vendor app, holds cleanly without fighting back, and persists active Boost, Manual Hold, and Open Window timers in SQLite across restarts.
 - **Zero External npm Dependencies:** Built entirely on Node.js 22 native modules (`node:http`, `node:sqlite`, native `WebSocket`, `fetch`, `node:test`).
@@ -152,7 +152,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, mocked I/O, and HTTP integration suite (71 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, mocked I/O, and HTTP integration suite (72 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -177,7 +177,7 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene checks
-npm test              # Unit and integration tests (node:test, 71 tests)
+npm test              # Unit and integration tests (node:test, 72 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line coverage across src/*.mjs
 npm run check         # Both lint and test
 ```

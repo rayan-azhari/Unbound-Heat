@@ -560,6 +560,10 @@ function renderAirHealth(air) {
   $("airDewPoint").textContent = `${air.dewPointC.toFixed(1)}°C`;
   $("airMargin").textContent = `Margin +${air.marginToDewC.toFixed(1)}°`;
   $("airWallTemp").textContent = `${air.estWallTempC.toFixed(1)}°C`;
+  if ($("airWallSub")) {
+    const lbl = air.wallLabel || "North / external";
+    $("airWallSub").textContent = air.fRsi != null ? `${lbl} (fRsi ${air.fRsi})` : lbl;
+  }
   $("airWallRh").textContent = `${air.wallRhPct}%`;
   $("airAdviceStrip").textContent = air.advice;
 }
@@ -1992,6 +1996,7 @@ function populateForms() {
   $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
   $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
   if ($("cfgFloor")) $("cfgFloor").value = editConfig.flatProfile.floor ?? 1;
+  if ($("cfgWallConstruction")) $("cfgWallConstruction").value = editConfig.flatProfile.wallConstruction || "insulated";
   if ($("cfgTopFloor")) $("cfgTopFloor").checked = Boolean(editConfig.flatProfile.isTopFloor);
   $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
   $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
@@ -2283,6 +2288,7 @@ function collectSettingsIntoEditConfig() {
   editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
   editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
   if ($("cfgFloor")) editConfig.flatProfile.floor = Math.round(numOr("cfgFloor", editConfig.flatProfile.floor ?? 1));
+  if ($("cfgWallConstruction")) editConfig.flatProfile.wallConstruction = $("cfgWallConstruction").value || "insulated";
   if ($("cfgTopFloor")) editConfig.flatProfile.isTopFloor = Boolean($("cfgTopFloor").checked);
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
   editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
@@ -2671,8 +2677,8 @@ const HELP_TOPICS = {
   },
   airHealth: {
     title: "Air Health, Dew Point & Condensation Risk",
-    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates the interior temperature of your coldest external wall corner using the UK building-physics surface factor (fRsi, BS EN ISO 13788 / BRE IP 1/06).",
-    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. If risk climbs to High, opening a window for 5 minutes purges moist air quickly.",
+    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates the interior temperature of your coldest external wall corner using BS EN ISO 13788 / BRE IP 1/06 surface temperature factors (fRsi) adapted to your Wall Construction (0.72/0.78 insulated, 0.66/0.71 solid brick, 0.62/0.66 uninsulated concrete).",
+    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. Bare concrete corners run 2–3°C colder than insulated walls in winter — select Uninsulated Solid Concrete in Settings if your flat has bare concrete walls.",
   },
   presence: {
     title: "Local Wi-Fi Presence & Pre-Arrival",
@@ -2740,8 +2746,8 @@ const HELP_TOPICS = {
     tip: "Manual Hold sets how long a physical wall-sensor or dashboard adjustment stays active before returning to automatic schedule control.",
   },
   thermalBoiler: {
-    title: "Thermal Profile, Coast-In & Grid Shifting",
-    body: "Configures your home's floor area, boiler central-heating flow temperature, adaptive pre-heating cap, West-wall solar anti-overshoot, Thermal-Inertia Coast-In (trims -0.5°C when rising briskly just below target to stop radiator overshoot), and optional Grid Carbon / Agile thermal shifting.",
+    title: "Thermal Profile, Wall Construction, Coast-In & Grid Shifting",
+    body: "Configures your home's floor area, wall construction (Insulated / Modern Cavity, Solid Brick, or Uninsulated Solid Concrete — feeding thermal capacitance C_th, HTC/wind priors, and cold-corner fRsi condensation physics), boiler central-heating flow temperature, adaptive pre-heating cap, West-wall solar anti-overshoot, Thermal-Inertia Coast-In, and optional Grid Carbon / Agile thermal shifting.",
     tip: "Keep Boiler Flow Temp matched to the actual central-heating dial on your boiler for accurate condensing efficiency and pre-heat timing.",
   },
   tariffWatchdog: {

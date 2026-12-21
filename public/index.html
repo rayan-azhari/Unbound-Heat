@@ -277,7 +277,7 @@
             <div class="metric">
               <div class="metric-label">Cold Wall Est.</div>
               <div class="metric-val accent-blue" id="airWallTemp">--°C</div>
-              <div class="metric-sub">North / external</div>
+              <div class="metric-sub" id="airWallSub">North / external</div>
             </div>
             <div class="metric">
               <div class="metric-label">Wall Surface RH</div>
@@ -707,6 +707,13 @@
             <label>Flat Area (m²)<input type="number" min="20" max="300" id="cfgAreaM2" /></label>
             <label>Boiler Flow Temp (°C)<input type="number" min="40" max="80" id="cfgBoilerFlow" /></label>
             <label>Storey / Floor<input type="number" min="0" max="80" id="cfgFloor" /></label>
+            <label>Wall Construction
+              <select id="cfgWallConstruction">
+                <option value="insulated">Insulated / Modern Cavity</option>
+                <option value="solid_brick">Solid Brick / Uninsulated Cavity</option>
+                <option value="uninsulated_concrete">Uninsulated Solid Concrete</option>
+              </select>
+            </label>
             <label>Max Pre-Heat (min)<input type="number" min="15" max="150" id="cfgMaxPreheat" /></label>
             <label>Solar Trim (°C)<input type="number" step="0.5" min="0.5" max="2" id="cfgSolarTrim" /></label>
           </div>
