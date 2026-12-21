@@ -2260,6 +2260,23 @@ $("tab-schedule")?.addEventListener("change", (e) => {
   if (e.target.closest?.("input, select, textarea")) markSectionDirty("schedule");
 });
 
+$("btnSyncSmCard")?.addEventListener("click", async () => {
+  const btn = $("btnSyncSmCard");
+  btn.disabled = true;
+  btn.textContent = "Syncing...";
+  try {
+    const res = await api("POST", "/api/smart-meter/sync", {}, {}, 25000);
+    if (res.status) renderStatus(res.status);
+    await loadHistory();
+    showToast(`Synced ${res.gasIntervals || 0} gas & ${res.elecIntervals || 0} elec intervals`);
+  } catch (e) {
+    showToast(e.message || "Smart meter sync failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Sync Now";
+  }
+});
+
 $("btnSyncSmartMeter")?.addEventListener("click", async () => {
   const btn = $("btnSyncSmartMeter");
   btn.disabled = true;

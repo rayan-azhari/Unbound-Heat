@@ -368,7 +368,10 @@
         <div class="card hidden" id="smartMeterCard">
           <div class="card-head">
             <span class="head-with-help">Smart Meter (UK DCC / Bright) <button type="button" class="help-btn" data-help="smartMeter" aria-label="About Smart Meter Data">i</button></span>
-            <span class="pill pill-away" id="smSyncBadge">Pending</span>
+            <div class="sm-head-actions">
+              <button type="button" class="link-btn" id="btnSyncSmCard" title="Sync latest half-hourly readings from Glowmarkt Bright">Sync Now</button>
+              <span class="pill pill-away" id="smSyncBadge">Pending</span>
+            </div>
           </div>
           <div class="metrics-grid">
             <div class="metric">
