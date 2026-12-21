@@ -22,6 +22,26 @@ import {
   openConfirmModal,
   openPassphraseModal,
 } from "./js/modal.mjs";
+import {
+  renderPredictiveTimelineCanvas,
+  summarizePredictiveTimeline,
+} from "./js/predictive-timeline.mjs";
+import {
+  buildRoomCardsModel,
+  renderRoomGridHtml,
+  renderFddDisaggHtml,
+} from "./js/room-grid.mjs";
+import {
+  resolveUiExperienceState,
+  persistUiMode,
+  persistKioskMode,
+  isNightDimHour,
+  applyExperienceClasses,
+} from "./js/kiosk.mjs";
+import {
+  isBarcodeDetectorSupported,
+  startMatterQrScanner,
+} from "./js/qr-scanner.mjs";
 
 let state = null;
 let lastServerConfig = null;
@@ -1351,6 +1371,7 @@ function renderStatus(s) {
   if (!activeInput?.closest("#roomsEditor")) {
     renderRoomsEditor(s);
   }
+  renderV3Panels(s);
 }
 
 // --- Matter Pairing Wizard & Settings Pairing ---
@@ -1648,6 +1669,7 @@ async function loadHistory() {
       $("humToggleLabel").textContent = "Humidity";
     }
     drawTempChart(lastReadings);
+    drawPredictiveTimeline();
     if (data.energy) {
       renderEnergyCard(data.energy, state?.energy7d, lbl, state?.hddPerformance);
     }
@@ -2971,6 +2993,357 @@ $("btnDismissLanNotice")?.addEventListener("click", () => {
   $("lanNoticeBanner")?.classList.add("hidden");
 });
 
+// --- v3.0.0 Pillar 8: Everyday vs Thermal Lab, Kiosk, Predictive Timeline, Room Grid, FDD, What-If & QR ---
+let uiExperience = resolveUiExperienceState({ search: window.location.search });
+let lastEmpcPlanData = null;
+let whatIfDebounce = null;
+let activeQrScanner = null;
+let activeQrTargetId = null;
+
+function syncExperienceUi() {
+  const hr = new Date().getHours();
+  applyExperienceClasses(document.body, {
+    mode: uiExperience.mode,
+    kiosk: uiExperience.kiosk,
+    nightDim: isNightDimHour(hr),
+  });
+  if ($("uiModeLabel")) {
+    $("uiModeLabel").textContent = uiExperience.mode === "lab" ? "Thermal Lab" : "Everyday";
+  }
+  if ($("btnUiMode")) {
+    $("btnUiMode").setAttribute("aria-pressed", uiExperience.mode === "lab" ? "true" : "false");
+  }
+  if ($("btnKioskToggle")) {
+    $("btnKioskToggle").setAttribute("aria-pressed", uiExperience.kiosk ? "true" : "false");
+  }
+}
+
+async function fetchEmpcPlanIfNeeded(force = false) {
+  if (authBlocked) return;
+  if (!force && lastEmpcPlanData && (Date.now() - (lastEmpcPlanData._fetchedAt || 0) < 60000)) {
+    drawPredictiveTimeline();
+    return;
+  }
+  try {
+    const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
+    const plan = await api("GET", `/api/empc/plan?hours=24${qNode}`);
+    lastEmpcPlanData = { ...plan, _fetchedAt: Date.now() };
+    drawPredictiveTimeline();
+  } catch {}
+}
+
+function drawPredictiveTimeline() {
+  const canvas = $("predictiveCanvas");
+  if (!canvas) return;
+  const plan = lastEmpcPlanData || state?.empc?.latestPlan;
+  const isDark = document.documentElement.dataset.theme !== "light";
+  renderPredictiveTimelineCanvas(canvas, {
+    historyReadings: lastReadings,
+    trajectory: plan?.trajectory || [],
+    nowMs: state?.now || Date.now(),
+    isDark,
+    tz: getHomeTz(),
+  });
+  const sum = summarizePredictiveTimeline(plan, state?.config?.energy?.currency || "£");
+  if ($("predSummaryStrip")) {
+    $("predSummaryStrip").textContent = sum.ready
+      ? `${sum.headline} · ${sum.savingsText}`
+      : sum.headline;
+  }
+}
+
+function renderV3Panels(s) {
+  if (!s) return;
+  const cur = s.config?.energy?.currency || "£";
+  const wCur = s.weather?.current;
+  const hygro = s.hygrothermal;
+  const ekf = s.ekf;
+  const empc = s.empc;
+  const fdd = s.fdd;
+  const occ = s.occupancy;
+
+  // 1. Everyday Summary Card
+  if ($("evOutTemp")) $("evOutTemp").textContent = wCur?.tempC != null ? `${wCur.tempC.toFixed(1)}°C` : "--°C";
+  if ($("evOutCond")) $("evOutCond").textContent = wCur?.condition || "-";
+  if ($("evCost24h") && s.energy24h) {
+    $("evCost24h").textContent = `${cur}${Number(s.energy24h.estCost || 0).toFixed(2)}`;
+  }
+  if ($("evEffSub") && s.energy24h) {
+    $("evEffSub").textContent = `${s.energy24h.effectiveEfficiencyPct ?? s.energy24h.condensingEfficiencyPct ?? "--"}% eff`;
+  }
+  const nextBlk = s.schedule?.nextBlock;
+  if ($("evNextTarget")) $("evNextTarget").textContent = nextBlk?.targetC != null ? `${nextBlk.targetC.toFixed(1)}°` : "--°";
+  if ($("evNextTime")) $("evNextTime").textContent = nextBlk?.start ? `at ${nextBlk.start}` : "Schedule";
+  if ($("evMouldBadge") && hygro) {
+    const lvl = hygro.mouldRiskLevel || "safe";
+    $("evMouldBadge").textContent = lvl === "safe" ? "Air Safe" : (lvl === "high" ? "Mould Risk" : "Watch Moisture");
+    $("evMouldBadge").className = `pill ${lvl === "safe" ? "pill-home" : (lvl === "high" ? "pill-danger" : "pill-warn")}`;
+  }
+  if ($("evSummaryLine")) {
+    const fddNote = fdd && !fdd.healthy ? `${fdd.incidentCount} boiler/TRV notice · ` : "";
+    $("evSummaryLine").textContent = `${fddNote}${s.decision?.reasonText || "Running automatically"}`;
+  }
+
+  // 2. Whole-Home Room Grid
+  const cards = buildRoomCardsModel(s);
+  const gridCard = $("homeRoomGridCard");
+  const gridEl = $("homeRoomGrid");
+  if (gridCard && gridEl) {
+    gridCard.classList.toggle("hidden", cards.length === 0);
+    if (cards.length > 0) {
+      gridEl.innerHTML = renderRoomGridHtml(cards, selectedNodeId ?? s.primaryNodeId);
+      gridEl.querySelectorAll("[data-room-select]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const nid = Number(btn.dataset.roomSelect);
+          if (Number.isFinite(nid)) {
+            selectedNodeId = nid;
+            pendingTarget = null;
+            renderStatus(state);
+            if ($("tab-history")?.classList.contains("active")) loadHistory();
+          }
+        });
+      });
+    }
+  }
+
+  // 3. eMPC Strategy Badge, Presets & Carbon Weight
+  if (empc) {
+    const strat = empc.strategy || "priority_rules";
+    if ($("empcStrategyBadge")) {
+      $("empcStrategyBadge").textContent = strat === "empc_active" ? "eMPC Active" : (strat === "empc_shadow" ? "eMPC Shadow" : "Rules");
+      $("empcStrategyBadge").className = `pill ${strat === "empc_active" ? "pill-home" : "pill-away"}`;
+    }
+    document.querySelectorAll("#empcPresetSeg button").forEach((b) => {
+      const on = b.dataset.empcPreset === (empc.preset || "balanced");
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    const cwPct = Math.round(Number(empc.carbonWeight ?? 0.15) * 100);
+    if ($("empcCarbonSlider") && document.activeElement !== $("empcCarbonSlider")) {
+      $("empcCarbonSlider").value = String(cwPct);
+    }
+    if ($("empcCarbonVal")) $("empcCarbonVal").textContent = `${cwPct}%`;
+    if ($("btnEmpcPromote")) {
+      $("btnEmpcPromote").textContent = strat === "empc_active" ? "Revert to Rules" : "Promote Active eMPC";
+    }
+    if (empc.latestPlan && !lastEmpcPlanData) {
+      lastEmpcPlanData = { ...empc.latestPlan, _fetchedAt: Date.now() };
+    }
+  }
+
+  // 4. 2R2C EKF Twin, VTT Mould Index & Occupancy Lab Card
+  if (ekf && $("ekfTwinTemps")) {
+    const airStr = ekf.tAirC != null ? ekf.tAirC.toFixed(1) : "--";
+    const envStr = ekf.tEnvC != null ? ekf.tEnvC.toFixed(1) : "--";
+    $("ekfTwinTemps").textContent = `${airStr}° / ${envStr}°`;
+    if ($("ekfHtcVal")) $("ekfHtcVal").textContent = ekf.htcWPerK != null ? `${ekf.htcWPerK} W/K` : "-- W/K";
+    if ($("ekfHtcCi")) $("ekfHtcCi").textContent = ekf.htcCi95WPerK != null ? `95% CI ±${ekf.htcCi95WPerK} W/K` : "Calibrating…";
+  }
+  if (hygro && $("vttIndexVal")) {
+    const idx = Number(hygro.vttMouldIndex || 0);
+    $("vttIndexVal").textContent = idx.toFixed(2);
+    if ($("vttRiskBadge")) {
+      $("vttRiskBadge").textContent = `VTT ${idx.toFixed(2)} (${hygro.mouldRiskLevel || "safe"})`;
+      $("vttRiskBadge").className = `pill ${hygro.mouldRiskLevel === "safe" ? "pill-home" : (hygro.mouldRiskLevel === "high" ? "pill-danger" : "pill-warn")}`;
+    }
+    if ($("vttWallSub")) {
+      $("vttWallSub").textContent = `Wall ${hygro.tSurfC ?? "--"}°C · ${hygro.rhSurfPct ?? "--"}% RH`;
+    }
+    if ($("ekfOpTempSub") && hygro.operative?.tOpC != null) {
+      $("ekfOpTempSub").textContent = `Operative ${hygro.operative.tOpC}°C`;
+    }
+  }
+  if ($("cfgOperativeBoost") && document.activeElement !== $("cfgOperativeBoost")) {
+    $("cfgOperativeBoost").checked = Boolean(s.config?.comfort?.operativeBoostEnabled);
+  }
+  if ($("cfgPredictiveOcc") && document.activeElement !== $("cfgPredictiveOcc")) {
+    $("cfgPredictiveOcc").checked = Boolean(s.config?.occupancy?.predictivePreheatEnabled);
+  }
+  if ($("occToggleLabel") && occ) {
+    const days = occ.histogramSummary?.distinctDays ?? 0;
+    $("occToggleLabel").textContent = occ.ready
+      ? `Predictive Occupancy Pre-Heat (${days}d learned)`
+      : `Predictive Occupancy Pre-Heat (${days}/14d learning)`;
+  }
+
+  // 5. FDD & Multi-Fuel Disaggregation Card
+  if (fdd && $("fddContent")) {
+    $("fddContent").innerHTML = renderFddDisaggHtml(fdd);
+    if ($("fddHealthBadge")) {
+      $("fddHealthBadge").textContent = fdd.healthy ? "Healthy" : `${fdd.incidentCount} Notice${fdd.incidentCount === 1 ? "" : "s"}`;
+      $("fddHealthBadge").className = `pill ${fdd.healthy ? "pill-home" : "pill-warn"}`;
+    }
+  }
+
+  // Redraw predictive canvas if Insights tab is visible
+  if ($("tab-history")?.classList.contains("active")) {
+    drawPredictiveTimeline();
+  }
+}
+
+async function runWhatIfReplay() {
+  if (authBlocked) return;
+  const deltaTargetC = Number($("whatIfTempSlider")?.value ?? 0);
+  const flowTempC = Number($("whatIfFlowSlider")?.value ?? 58);
+  const awaySetbackC = Number($("whatIfAwaySlider")?.value ?? 16);
+  if ($("whatIfTempVal")) $("whatIfTempVal").textContent = `${deltaTargetC >= 0 ? "+" : ""}${deltaTargetC.toFixed(1)}°C`;
+  if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${flowTempC}°C`;
+  if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${awaySetbackC.toFixed(1)}°C`;
+  try {
+    const res = await api("POST", "/api/simulate/what-if", { deltaTargetC, flowTempC, awaySetbackC });
+    if ($("whatIfSummaryStrip")) $("whatIfSummaryStrip").textContent = res.summary || "No replay data";
+    if ($("whatIfDeltaBadge")) {
+      const m = Number(res.deltaMonthlyGbp || 0);
+      $("whatIfDeltaBadge").textContent = res.available
+        ? `${m <= 0 ? "-" : "+"}${res.currency || "£"}${Math.abs(m).toFixed(2)}/mo`
+        : "--";
+      $("whatIfDeltaBadge").className = `pill ${m < -0.2 ? "pill-home" : (m > 0.2 ? "pill-warn" : "pill-away")}`;
+    }
+  } catch {}
+}
+
+function scheduleWhatIfReplay() {
+  clearTimeout(whatIfDebounce);
+  whatIfDebounce = setTimeout(runWhatIfReplay, 200);
+}
+
+function closeQrScanModal() {
+  if (activeQrScanner) {
+    activeQrScanner.stop();
+    activeQrScanner = null;
+  }
+  activeQrTargetId = null;
+  const modal = $("qrScanModal");
+  if (modal) closeModalElement(modal);
+}
+
+async function openQrScanModal(targetInputId) {
+  const modal = $("qrScanModal");
+  if (!modal) return;
+  activeQrTargetId = targetInputId;
+  openModalElement(modal, $("btnCloseQrScan"));
+  if ($("qrScanStatus")) $("qrScanStatus").textContent = "Starting camera… point at Matter QR code.";
+  activeQrScanner = await startMatterQrScanner({
+    videoEl: $("qrVideo"),
+    onDetected: (payload) => {
+      if (activeQrTargetId && $(activeQrTargetId)) {
+        $(activeQrTargetId).value = payload;
+      }
+      closeQrScanModal();
+      showToast("Matter QR code scanned!");
+    },
+    onError: (msg) => {
+      if ($("qrScanStatus")) $("qrScanStatus").textContent = msg;
+    },
+  });
+}
+
+function initV3Experience() {
+  syncExperienceUi();
+  setInterval(syncExperienceUi, 5 * 60 * 1000);
+
+  $("btnUiMode")?.addEventListener("click", () => {
+    uiExperience.mode = persistUiMode(uiExperience.mode === "lab" ? "everyday" : "lab");
+    syncExperienceUi();
+    if ($("tab-history")?.classList.contains("active")) drawPredictiveTimeline();
+    showToast(uiExperience.mode === "lab" ? "Thermal Lab enabled" : "Calm Everyday Mode enabled");
+  });
+
+  $("btnKioskToggle")?.addEventListener("click", () => {
+    uiExperience.kiosk = persistKioskMode(!uiExperience.kiosk);
+    syncExperienceUi();
+    if ($("tab-history")?.classList.contains("active")) drawPredictiveTimeline();
+    showToast(uiExperience.kiosk ? "Wall-Tablet Kiosk Mode on" : "Kiosk Mode off");
+  });
+
+  // eMPC strategy & preset controls
+  document.querySelectorAll("#empcPresetSeg button").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/empc/strategy", { empcPreset: btn.dataset.empcPreset });
+        if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
+        if (res.status) renderStatus(res.status);
+        drawPredictiveTimeline();
+        showToast(`eMPC preset: ${btn.textContent}`);
+      } catch (e) { showToast(e.message); }
+    });
+  });
+
+  $("empcCarbonSlider")?.addEventListener("input", () => {
+    if ($("empcCarbonVal")) $("empcCarbonVal").textContent = `${$("empcCarbonSlider").value}%`;
+  });
+  $("empcCarbonSlider")?.addEventListener("change", async () => {
+    try {
+      const w = Number($("empcCarbonSlider").value) / 100;
+      const res = await api("POST", "/api/empc/strategy", { empcCarbonWeight: w });
+      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
+      if (res.status) renderStatus(res.status);
+      drawPredictiveTimeline();
+    } catch (e) { showToast(e.message); }
+  });
+
+  $("btnEmpcShadow")?.addEventListener("click", async () => {
+    try {
+      const res = await api("POST", "/api/empc/strategy", { strategy: "empc_shadow" });
+      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
+      if (res.status) renderStatus(res.status);
+      drawPredictiveTimeline();
+      showToast("eMPC running in Shadow Mode");
+    } catch (e) { showToast(e.message); }
+  });
+
+  $("btnEmpcPromote")?.addEventListener("click", async () => {
+    const cur = state?.empc?.strategy || "priority_rules";
+    const next = cur === "empc_active" ? "priority_rules" : "empc_active";
+    try {
+      const res = await api("POST", "/api/empc/strategy", { strategy: next });
+      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
+      if (res.status) renderStatus(res.status);
+      drawPredictiveTimeline();
+      showToast(next === "empc_active" ? "eMPC Active optimization enabled" : "Reverted to Priority Rules");
+    } catch (e) { showToast(e.message); }
+  });
+
+  // Lab toggles: Operative Cold-Wall Boost & Predictive Occupancy Pre-Heat
+  $("cfgOperativeBoost")?.addEventListener("change", async (e) => {
+    try {
+      const res = await api("POST", "/api/config", { comfort: { operativeBoostEnabled: e.target.checked } });
+      if (res.status) renderStatus(res.status);
+      showToast(e.target.checked ? "Operative cold-wall boost enabled (max +0.5°C)" : "Operative boost disabled");
+    } catch (err) { showToast(err.message); }
+  });
+
+  $("cfgPredictiveOcc")?.addEventListener("change", async (e) => {
+    try {
+      const res = await api("POST", "/api/config", { occupancy: { predictivePreheatEnabled: e.target.checked } });
+      if (res.status) renderStatus(res.status);
+      showToast(e.target.checked ? "Predictive arrival pre-heat enabled" : "Predictive arrival pre-heat disabled");
+    } catch (err) { showToast(err.message); }
+  });
+
+  // 30-Day What-If Replay sliders
+  ["whatIfTempSlider", "whatIfFlowSlider", "whatIfAwaySlider"].forEach((id) => {
+    $(id)?.addEventListener("input", scheduleWhatIfReplay);
+  });
+
+  // Native BarcodeDetector QR Scan buttons (shown only when supported!)
+  if (isBarcodeDetectorSupported()) {
+    document.querySelectorAll(".qr-scan-btn").forEach((btn) => {
+      btn.classList.remove("hidden");
+      btn.addEventListener("click", () => openQrScanModal(btn.dataset.qrTarget));
+    });
+  }
+  $("btnCloseQrScan")?.addEventListener("click", closeQrScanModal);
+  $("btnCancelQrScan")?.addEventListener("click", closeQrScanModal);
+  $("qrScanBackdrop")?.addEventListener("click", closeQrScanModal);
+
+  // Trigger eMPC plan + What-If replay when switching to Insights tab
+  document.querySelector('.nav-btn[data-tab="history"]')?.addEventListener("click", () => {
+    fetchEmpcPlanIfNeeded(false);
+    runWhatIfReplay();
+  });
+}
+
 // --- App Bootstrap ---
 initTheme();
 initChartSeriesToggles();
@@ -2979,6 +3352,7 @@ initHelpSystem();
 initAuthModal();
 initPwaInstall();
 initDialTicks();
+initV3Experience();
 
 // Register Service Worker ONLY outside Home Assistant Supervisor Ingress paths
 const isHaIngressPath = window.location.pathname.includes("/api/hassio_ingress/");

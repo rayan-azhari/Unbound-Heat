@@ -582,3 +582,118 @@ export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map(
       : "All active rooms are warming in balance.",
   };
 }
+
+/**
+ * Unbound Heat v3.0.0 (Pillar 8): 30-Day What-If Replay Coach
+ * Replays stored telemetry under counterfactual schedule offset, boiler flow temp, and away setback
+ * to quantify realistic monthly £ savings before changing settings.
+ */
+export function computeWhatIfReplay({
+  readings = [],
+  flatProfile = {},
+  energyCfg = {},
+  deltaTargetC = 0,
+  simFlowTempC = null,
+  awaySetbackC = null,
+} = {}) {
+  const list = Array.isArray(readings) ? readings : [];
+  const dTarget = Math.max(-3.0, Math.min(2.0, Number(deltaTargetC) || 0));
+  const baseFlowC = Number(flatProfile?.boilerFlowTempC ?? 58);
+  const flowC = Number.isFinite(Number(simFlowTempC))
+    ? Math.max(40, Math.min(80, Number(simFlowTempC)))
+    : baseFlowC;
+  const baseAwayC = Number(energyCfg?.awayC ?? 16);
+  const simAwayC = Number.isFinite(Number(awaySetbackC))
+    ? Math.max(10, Math.min(20, Number(awaySetbackC)))
+    : baseAwayC;
+  const gasRateP = Math.max(1, Number(energyCfg?.unitRatePence ?? 6.24));
+  const currency = energyCfg?.currency || "£";
+  const htcWPerK = Math.max(30, Number(energyCfg?.learned?.ekfHtcWPerK ?? energyCfg?.learned?.htcWPerK ?? 115));
+
+  const effAt = (fC) => {
+    // Condensing curve aligned with energy.mjs (return ~ fC - 11°C)
+    const ret = fC - 11;
+    if (ret <= 35) return 0.96;
+    if (ret <= 54) return 0.96 - ((ret - 35) / 19) * 0.08;
+    return Math.max(0.81, 0.88 - ((ret - 54) / 20) * 0.06);
+  };
+  const baseEff = effAt(baseFlowC);
+  const simEff = effAt(flowC);
+
+  if (list.length < 4) {
+    return {
+      available: false,
+      daysCovered: 0,
+      currency,
+      baselineKwh: 0,
+      simKwh: 0,
+      baselineCostGbp: 0,
+      simCostGbp: 0,
+      deltaMonthlyGbp: 0,
+      deltaPct: 0,
+      simEffPct: Math.round(simEff * 100),
+      summary: "Need at least a few hours of telemetry to replay What-If scenarios.",
+    };
+  }
+
+  const sorted = [...list].filter((r) => Number.isFinite(r?.ts)).sort((a, b) => a.ts - b.ts);
+  let baseNetKwh = 0;
+  let simNetKwh = 0;
+  let coveredHours = 0;
+
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const cur = sorted[i];
+    const dtHr = Math.min(0.5, Math.max(0, (cur.ts - prev.ts) / 3600000));
+    if (dtHr <= 0) continue;
+    coveredHours += dtHr;
+
+    const outC = Number.isFinite(cur.outdoor_c) ? cur.outdoor_c : 8.0;
+    const baseT = Number.isFinite(cur.indoor_c) ? cur.indoor_c : 19.5;
+    const isAway = cur.presence_home === 0;
+    const simT = isAway
+      ? Math.max(8, Math.min(baseT, simAwayC))
+      : Math.max(8, baseT + dTarget);
+
+    // Steady-state fabric loss net of ~0.22 kW internal gains when heating is active or target > outdoor + 2
+    const baseLossKw = Math.max(0, (htcWPerK * Math.max(0, baseT - outC)) / 1000 - 0.22);
+    const simLossKw = Math.max(0, (htcWPerK * Math.max(0, simT - outC)) / 1000 - 0.22);
+
+    const activeWeight = (cur.heating_inferred || (Number(cur.target_c ?? baseT) > outC + 2)) ? 1 : 0.25;
+    baseNetKwh += baseLossKw * dtHr * activeWeight;
+    simNetKwh += simLossKw * dtHr * activeWeight;
+  }
+
+  const daysCovered = Math.max(0.25, coveredHours / 24);
+  const baselineKwh = baseNetKwh / baseEff;
+  const simKwh = simNetKwh / simEff;
+  const baselineCostGbp = (baselineKwh * gasRateP) / 100;
+  const simCostGbp = (simKwh * gasRateP) / 100;
+  const deltaCostGbp = simCostGbp - baselineCostGbp;
+  const deltaMonthlyGbp = (deltaCostGbp / daysCovered) * 30;
+  const deltaPct = baselineKwh > 0.1 ? ((simKwh - baselineKwh) / baselineKwh) * 100 : 0;
+
+  const verb = deltaMonthlyGbp <= -0.2
+    ? `Save ~${currency}${Math.abs(deltaMonthlyGbp).toFixed(2)}/mo (${Math.abs(deltaPct).toFixed(1)}%)`
+    : deltaMonthlyGbp >= 0.2
+      ? `Add ~${currency}${deltaMonthlyGbp.toFixed(2)}/mo (+${deltaPct.toFixed(1)}%)`
+      : "Roughly cost-neutral (~£0/mo)";
+
+  return {
+    available: true,
+    daysCovered: Number(daysCovered.toFixed(1)),
+    currency,
+    deltaTargetC: dTarget,
+    simFlowTempC: flowC,
+    awaySetbackC: simAwayC,
+    baselineKwh: Number(baselineKwh.toFixed(1)),
+    simKwh: Number(simKwh.toFixed(1)),
+    baselineCostGbp: Number(baselineCostGbp.toFixed(2)),
+    simCostGbp: Number(simCostGbp.toFixed(2)),
+    deltaCostGbp: Number(deltaCostGbp.toFixed(2)),
+    deltaMonthlyGbp: Number(deltaMonthlyGbp.toFixed(2)),
+    deltaPct: Number(deltaPct.toFixed(1)),
+    simEffPct: Math.round(simEff * 100),
+    summary: `${verb} over last ${daysCovered.toFixed(1)}d replay (${Math.round(simEff * 100)}% est. condensing eff).`,
+  };
+}

@@ -17,6 +17,7 @@ import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
 import { EnergyCostService, simulateFlowTemperature } from "./energy.mjs";
+import { computeWhatIfReplay } from "./insights.mjs";
 import { GridCarbonService } from "./grid.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
@@ -928,6 +929,27 @@ export function createAppServer({
           roomTempC: Number.isFinite(roomTempParam) ? roomTempParam : (primaryState?.temperatureC ?? 20),
         });
         return sendJson(res, 200, sim);
+      }
+
+      // v3.0.0 Pillar 8: 30-Day What-If Replay Coach
+      if ((req.method === "GET" || req.method === "POST") && pathname === "/api/simulate/what-if") {
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+        const pick = (k) => (req.method === "POST" ? body[k] : url.searchParams.get(k));
+        const deltaTargetC = finiteNumberOrNull(pick("deltaTargetC")) ?? 0;
+        const simFlowTempC = finiteNumberOrNull(pick("flowTempC"));
+        const awaySetbackC = finiteNumberOrNull(pick("awaySetbackC"));
+        const cfg = engine.getConfig();
+        const primaryId = engine.getPrimaryNodeId();
+        const readings30d = db.getReadingsSince(Date.now() - 30 * 86400000, 15000, primaryId);
+        const replay = computeWhatIfReplay({
+          readings: readings30d,
+          flatProfile: engine.getEffectiveFlatProfile(),
+          energyCfg: { ...cfg.energy, awayC: cfg.temperatures?.awayC ?? 16 },
+          deltaTargetC,
+          simFlowTempC,
+          awaySetbackC,
+        });
+        return sendJson(res, 200, replay);
       }
 
       if (req.method === "GET" && pathname === "/api/matter/nodes") {
