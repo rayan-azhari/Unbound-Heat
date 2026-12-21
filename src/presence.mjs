@@ -15,15 +15,25 @@ function execAsync(cmd, args, timeout = 5000) {
 function udpNudge(ip, port = 5353) {
   if (!ip || !net.isIPv4(ip)) return Promise.resolve();
   return new Promise((resolve) => {
-    try {
-      const sock = dgram.createSocket("udp4");
-      const buf = Buffer.from([0x00]);
-      sock.send(buf, port, ip, () => {
-        try { sock.close(); } catch {}
-        resolve();
-      });
-    } catch {
+    let settled = false;
+    let sock = null;
+    let timer = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { sock?.close(); } catch {}
       resolve();
+    };
+    try {
+      sock = dgram.createSocket("udp4");
+      sock.on("error", done);
+      timer = setTimeout(done, 1500);
+      timer.unref?.();
+      const buf = Buffer.from([0x00]);
+      sock.send(buf, port, ip, done);
+    } catch {
+      done();
     }
   });
 }
@@ -99,7 +109,9 @@ export class PresenceService extends EventEmitter {
     super();
     this.getConfig = getConfig;
     this.timer = null;
+    this.stopped = false;
     this.scanning = false;
+    this.scanPromise = null;
     this.mdnsCounter = 0;
 
     // Map<deviceId, { online, lastSeenAt, lastIp, lastMac, method }>
@@ -117,19 +129,26 @@ export class PresenceService extends EventEmitter {
   }
 
   start() {
+    this.stopped = false;
     this.poll();
     const scheduleNext = () => {
+      if (this.stopped) return;
       const sec = Math.max(15, this.getConfig().presence?.pollIntervalSeconds || 45);
       this.timer = setTimeout(async () => {
+        if (this.stopped) return;
         await this.poll();
-        scheduleNext();
+        if (!this.stopped) scheduleNext();
       }, sec * 1000);
     };
     scheduleNext();
   }
 
   stop() {
-    if (this.timer) clearTimeout(this.timer);
+    this.stopped = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
   async poll() {
@@ -320,39 +339,45 @@ export class PresenceService extends EventEmitter {
   }
 
   // Live LAN scanner for the Settings UI device picker
-  async scanLanDevices() {
-    const [arp, mdns] = await Promise.all([readArpTable(), scanMdnsNames()]);
-    const byIp = new Map();
+  scanLanDevices() {
+    if (this.scanPromise) return this.scanPromise;
+    this.scanPromise = (async () => {
+      const [arp, mdns] = await Promise.all([readArpTable(), scanMdnsNames()]);
+      const byIp = new Map();
 
-    for (const a of arp) {
-      if (a.iface === "docker0" || a.iface === "tailscale0") continue;
-      byIp.set(a.ip, {
-        ip: a.ip,
-        mac: a.mac,
-        state: a.state,
-        names: [],
-      });
-    }
+      for (const a of arp) {
+        if (a.iface === "docker0" || a.iface === "tailscale0") continue;
+        byIp.set(a.ip, {
+          ip: a.ip,
+          mac: a.mac,
+          state: a.state,
+          names: [],
+        });
+      }
 
-    for (const m of mdns) {
-      if (m.ip && byIp.has(m.ip)) {
-        const entry = byIp.get(m.ip);
-        const label = m.serviceName || m.hostname;
-        if (label && !entry.names.includes(label)) entry.names.push(label);
-      } else if (m.serviceName && /galaxy|iphone|pixel|phone|android|samsung|oneplus/i.test(m.serviceName + " " + m.txt)) {
-        const key = m.ip || `mdns:${m.serviceName}`;
-        if (!byIp.has(key)) {
-          byIp.set(key, {
-            ip: m.ip || "",
-            mac: "",
-            state: "mDNS",
-            names: [m.serviceName],
-          });
+      for (const m of mdns) {
+        if (m.ip && byIp.has(m.ip)) {
+          const entry = byIp.get(m.ip);
+          const label = m.serviceName || m.hostname;
+          if (label && !entry.names.includes(label)) entry.names.push(label);
+        } else if (m.serviceName && /galaxy|iphone|pixel|phone|android|samsung|oneplus/i.test(m.serviceName + " " + m.txt)) {
+          const key = m.ip || `mdns:${m.serviceName}`;
+          if (!byIp.has(key)) {
+            byIp.set(key, {
+              ip: m.ip || "",
+              mac: "",
+              state: "mDNS",
+              names: [m.serviceName],
+            });
+          }
         }
       }
-    }
 
-    return Array.from(byIp.values()).sort((a, b) => (a.ip || "z").localeCompare(b.ip || "z"));
+      return Array.from(byIp.values()).sort((a, b) => (a.ip || "z").localeCompare(b.ip || "z"));
+    })().finally(() => {
+      this.scanPromise = null;
+    });
+    return this.scanPromise;
   }
 
   getState() {

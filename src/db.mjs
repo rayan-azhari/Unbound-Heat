@@ -1,14 +1,74 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
-import { DEFAULT_CONFIG, deepMerge } from "./config.mjs";
+import { DEFAULT_CONFIG, deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
+
+function finiteNumOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function encryptBackupPayload(backupObj, passphrase) {
+  const pw = String(passphrase || "");
+  if (pw.length < 8) {
+    throw new Error("Backup passphrase must be at least 8 characters");
+  }
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(pw, salt, 32);
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(backupObj), "utf8"));
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(gz), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    format: "unbound-heat-encrypted-backup",
+    version: 1,
+    alg: "aes-256-gcm",
+    kdf: "scrypt",
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: tag.toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+  };
+}
+
+export function decryptBackupPayload(envelope, passphrase) {
+  if (!envelope || envelope.format !== "unbound-heat-encrypted-backup" || envelope.version !== 1) {
+    throw new Error("Invalid encrypted backup envelope");
+  }
+  const pw = String(passphrase || "");
+  if (!pw) {
+    throw new Error("Passphrase required to decrypt backup");
+  }
+  const salt = Buffer.from(String(envelope.salt || ""), "base64");
+  const iv = Buffer.from(String(envelope.iv || ""), "base64");
+  const tag = Buffer.from(String(envelope.tag || ""), "base64");
+  const ciphertext = Buffer.from(String(envelope.ciphertext || ""), "base64");
+  const key = crypto.scryptSync(pw, salt, 32);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  let gz;
+  try {
+    gz = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    throw new Error("Incorrect backup passphrase or corrupted backup file");
+  }
+  const jsonText = zlib.gunzipSync(gz, { maxOutputLength: 200 * 1024 * 1024 }).toString("utf8");
+  return JSON.parse(jsonText);
+}
 
 export class ThermostatDB {
   constructor(dbPath) {
+    this.dbPath = dbPath;
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA journal_size_limit = 16777216;");
     this.initSchema();
   }
 
@@ -66,13 +126,36 @@ export class ThermostatDB {
         source TEXT DEFAULT 'glowmarkt',
         PRIMARY KEY (fuel, ts)
       );
-      CREATE INDEX IF NOT EXISTS idx_meter_fuel_ts ON meter_readings(fuel, ts);
+
+      CREATE TABLE IF NOT EXISTS heating_totals (
+        node_id INTEGER PRIMARY KEY,
+        heating_ms INTEGER NOT NULL DEFAULT 0,
+        last_ts INTEGER,
+        last_heating INTEGER NOT NULL DEFAULT 0
+      );
     `);
 
     // Safe forward-compatible migrations for existing databases
     this.ensureColumn("readings", "node_id", "INTEGER DEFAULT 1");
     this.ensureColumn("thermal_samples", "boiler_flow_c", "REAL");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);");
+    // Drop redundant duplicate index on meter_readings (already covered by PRIMARY KEY (fuel, ts))
+    this.db.exec("DROP INDEX IF EXISTS idx_meter_fuel_ts;");
+
+    const verRow = this.db.prepare("PRAGMA user_version;").get();
+    const userVersion = Number(verRow?.user_version || 0);
+    if (userVersion < 1) {
+      this.db.exec("BEGIN");
+      try {
+        this.db.exec("UPDATE readings SET node_id = 1 WHERE node_id IS NULL;");
+        this.rebuildHeatingTotals();
+        this.db.exec("PRAGMA user_version = 1;");
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+        throw err;
+      }
+    }
   }
 
   ensureColumn(table, col, colDef) {
@@ -84,8 +167,29 @@ export class ThermostatDB {
 
   close() {
     try {
+      this.checkpoint();
+    } catch {}
+    try {
       this.db.close();
     } catch {}
+  }
+
+  getRawEntry(key) {
+    const row = this.db.prepare("SELECT value FROM config WHERE key = ?").get(String(key));
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value);
+    } catch {
+      return null;
+    }
+  }
+
+  saveRawEntry(key, val) {
+    this.db.prepare(`
+      INSERT INTO config (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(String(key), JSON.stringify(val), Date.now());
   }
 
   getConfig() {
@@ -130,19 +234,22 @@ export class ThermostatDB {
   }
 
   insertReading(r) {
+    const ts = Number.isFinite(Number(r.ts)) ? Math.round(Number(r.ts)) : Date.now();
+    const nodeId = Math.max(1, Math.floor(Number(r.node_id || 1)));
+    const heating = r.heating_inferred ? 1 : 0;
     this.db.prepare(`
       INSERT INTO readings (
         ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
         outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      r.ts ?? Date.now(),
-      r.node_id ?? 1,
+      ts,
+      nodeId,
       r.indoor_c ?? null,
       r.target_c ?? null,
       r.humidity_pct ?? null,
       r.mode ?? null,
-      r.heating_inferred ? 1 : 0,
+      heating,
       r.outdoor_c ?? null,
       r.apparent_c ?? null,
       r.wind_kmh ?? null,
@@ -151,16 +258,54 @@ export class ThermostatDB {
       r.presence_home == null ? null : (r.presence_home ? 1 : 0),
       r.reason ?? null
     );
+    this.updateHeatingTotalOnInsert(nodeId, ts, heating);
+  }
+
+  updateHeatingTotalOnInsert(nodeId, ts, heating) {
+    const cur = this.db.prepare("SELECT heating_ms, last_ts FROM heating_totals WHERE node_id = ?").get(nodeId);
+    if (!cur) {
+      this.db.prepare("INSERT INTO heating_totals (node_id, heating_ms, last_ts, last_heating) VALUES (?, 0, ?, ?)").run(nodeId, ts, heating);
+      return;
+    }
+    if (cur.last_ts != null && ts >= cur.last_ts) {
+      const dt = heating ? Math.min(ts - cur.last_ts, 5 * 60 * 1000) : 0;
+      const nextMs = cur.heating_ms + (dt > 0 ? dt : 0);
+      this.db.prepare("UPDATE heating_totals SET heating_ms = ?, last_ts = ?, last_heating = ? WHERE node_id = ?").run(nextMs, ts, heating, nodeId);
+    }
+  }
+
+  rebuildHeatingTotals() {
+    this.db.exec("DELETE FROM heating_totals;");
+    const nodeRows = this.db.prepare("SELECT DISTINCT node_id FROM readings WHERE node_id IS NOT NULL").all();
+    const ins = this.db.prepare("INSERT INTO heating_totals (node_id, heating_ms, last_ts, last_heating) VALUES (?, ?, ?, ?)");
+    const sel = this.db.prepare("SELECT ts, heating_inferred FROM readings WHERE node_id = ? ORDER BY ts ASC");
+    for (const nr of nodeRows) {
+      const nid = Math.max(1, Math.floor(Number(nr.node_id || 1)));
+      let heatingMs = 0;
+      let prevTs = null;
+      let lastHeating = 0;
+      for (const row of sel.iterate(nid)) {
+        const h = row.heating_inferred ? 1 : 0;
+        if (prevTs != null && h) {
+          const dt = Math.min(row.ts - prevTs, 5 * 60 * 1000);
+          if (dt > 0) heatingMs += dt;
+        }
+        prevTs = row.ts;
+        lastHeating = h;
+      }
+      ins.run(nid, heatingMs, prevTs, lastHeating);
+    }
   }
 
   getReadingsSince(sinceMs, maxPoints = 600, nodeId = 1) {
+    const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
     const rows = this.db.prepare(`
       SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
              outdoor_c, apparent_c, wind_kmh, solar_wm2, presence_home, reason
       FROM readings
-      WHERE ts >= ? AND (node_id = ? OR (node_id IS NULL AND ? = 1))
+      WHERE node_id = ? AND ts >= ?
       ORDER BY ts ASC
-    `).all(sinceMs, nodeId, nodeId);
+    `).all(nid, sinceMs);
 
     if (rows.length <= maxPoints) return rows;
     const step = Math.ceil(rows.length / maxPoints);
@@ -202,20 +347,15 @@ export class ThermostatDB {
   }
 
   getTotalHeatingHours(nodeId = 1) {
-    const rows = this.db.prepare(`
-      SELECT ts, heating_inferred
-      FROM readings
-      WHERE (node_id = ? OR (node_id IS NULL AND ? = 1))
-      ORDER BY ts ASC
-    `).all(nodeId, nodeId);
-    let heatingMs = 0;
-    for (let i = 1; i < rows.length; i++) {
-      if (rows[i].heating_inferred) {
-        const dt = Math.min(rows[i].ts - rows[i - 1].ts, 5 * 60 * 1000);
-        if (dt > 0) heatingMs += dt;
-      }
+    const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
+    let row = this.db.prepare("SELECT heating_ms FROM heating_totals WHERE node_id = ?").get(nid);
+    if (!row) {
+      const hasAny = this.db.prepare("SELECT 1 FROM readings WHERE node_id = ? LIMIT 1").get(nid);
+      if (!hasAny) return 0;
+      this.rebuildHeatingTotals();
+      row = this.db.prepare("SELECT heating_ms FROM heating_totals WHERE node_id = ?").get(nid);
     }
-    return Number((heatingMs / 3600000).toFixed(2));
+    return Number(((row?.heating_ms || 0) / 3600000).toFixed(2));
   }
 
   addThermalSample(kind, rateCPerHr, deltaTC, windKmh, solarWm2, boilerFlowC = null) {
@@ -263,12 +403,13 @@ export class ThermostatDB {
   }
 
   getDailySummary(sinceMs, nodeId = 1) {
+    const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
     const rows = this.db.prepare(`
       SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred, outdoor_c, presence_home, reason
       FROM readings
-      WHERE ts >= ? AND (node_id = ? OR (node_id IS NULL AND ? = 1))
+      WHERE node_id = ? AND ts >= ?
       ORDER BY ts ASC
-    `).all(sinceMs, nodeId, nodeId);
+    `).all(nid, sinceMs);
 
     if (rows.length === 0) {
       return { samples: 0, heatingMinutes: 0, avgIndoorC: null, minIndoorC: null, maxIndoorC: null, avgOutdoorC: null, avgHumidityPct: null, comfortScore: null };
@@ -339,8 +480,54 @@ export class ThermostatDB {
 
   checkpoint() {
     try {
-      this.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch {}
+  }
+
+  runIntegrityCheck() {
+    const checkedAt = Date.now();
+    try {
+      const rows = this.db.prepare("PRAGMA quick_check;").all();
+      const details = rows.map((r) => Object.values(r)[0]).filter(Boolean);
+      const ok = details.length === 1 && String(details[0]).toLowerCase() === "ok";
+      return { ok, detail: details.join("; ") || "ok", checkedAt };
+    } catch (err) {
+      return { ok: false, detail: err.message, checkedAt };
+    }
+  }
+
+  getDbStats() {
+    let dbBytes = 0;
+    let walBytes = 0;
+    try {
+      if (this.dbPath && fs.existsSync(this.dbPath)) dbBytes = fs.statSync(this.dbPath).size;
+      const walPath = `${this.dbPath}-wal`;
+      if (this.dbPath && fs.existsSync(walPath)) walBytes = fs.statSync(walPath).size;
+    } catch {}
+    const readingsCount = this.db.prepare("SELECT COUNT(*) as n FROM readings").get()?.n || 0;
+    const eventsCount = this.db.prepare("SELECT COUNT(*) as n FROM events").get()?.n || 0;
+    const thermalSamplesCount = this.db.prepare("SELECT COUNT(*) as n FROM thermal_samples").get()?.n || 0;
+    const meterReadingsCount = this.db.prepare("SELECT COUNT(*) as n FROM meter_readings").get()?.n || 0;
+    return { dbBytes, walBytes, readingsCount, eventsCount, thermalSamplesCount, meterReadingsCount };
+  }
+
+  iterateAllReadings(nodeId = null) {
+    if (nodeId != null) {
+      const nid = Math.max(1, Math.floor(Number(nodeId)));
+      return this.db.prepare(`
+        SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+               outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+        FROM readings
+        WHERE node_id = ?
+        ORDER BY ts ASC
+      `).iterate(nid);
+    }
+    return this.db.prepare(`
+      SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+             outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+      FROM readings
+      ORDER BY ts ASC
+    `).iterate();
   }
 
   upsertMeterReadings(fuel, items = [], source = "glowmarkt") {
@@ -400,13 +587,14 @@ export class ThermostatDB {
 
   getAllReadings(nodeId = null) {
     if (nodeId != null) {
+      const nid = Math.max(1, Math.floor(Number(nodeId)));
       return this.db.prepare(`
         SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
                outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
         FROM readings
-        WHERE node_id = ? OR (node_id IS NULL AND ? = 1)
+        WHERE node_id = ?
         ORDER BY ts ASC
-      `).all(nodeId, nodeId);
+      `).all(nid);
     }
     return this.db.prepare(`
       SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
@@ -416,12 +604,14 @@ export class ThermostatDB {
     `).all();
   }
 
-  exportBackup() {
+  exportBackup({ includeSecrets = false } = {}) {
+    const cfg = includeSecrets ? this.getConfig() : redactConfigSecrets(this.getConfig(), { includeFlags: false });
     return {
       format: "unbound-heat-backup",
       version: 1,
       exportedAt: new Date().toISOString(),
-      config: this.getConfig(),
+      includesSecrets: Boolean(includeSecrets),
+      config: cfg,
       runtime: this.getRuntimeState(),
       readings: this.getAllReadings(),
       events: this.db.prepare("SELECT ts, category, title, detail FROM events ORDER BY ts ASC").all(),
@@ -435,19 +625,53 @@ export class ThermostatDB {
   }
 
   importBackup(payload) {
-    if (!payload || payload.format !== "unbound-heat-backup" || typeof payload.config !== "object") {
+    if (
+      !payload ||
+      payload.format !== "unbound-heat-backup" ||
+      payload.version !== 1 ||
+      !payload.config ||
+      typeof payload.config !== "object" ||
+      Array.isArray(payload.config)
+    ) {
       throw new Error("Invalid Unbound Heat backup file");
     }
+    const existingCfg = this.getConfig();
+    const cleanPatch = validateConfigPatch(payload.config, { currentConfig: existingCfg, allowWsUrl: false });
+
+    // Preserve existing local secrets if restoring a redacted backup
+    if (cleanPatch.smartMeter && !cleanPatch.smartMeter.password && existingCfg.smartMeter?.password) {
+      cleanPatch.smartMeter.password = existingCfg.smartMeter.password;
+    }
+    if (cleanPatch.presence && !cleanPatch.presence.arrivalWebhookSecret && existingCfg.presence?.arrivalWebhookSecret) {
+      cleanPatch.presence.arrivalWebhookSecret = existingCfg.presence.arrivalWebhookSecret;
+    }
+    if (cleanPatch.notifications?.ntfy && !cleanPatch.notifications.ntfy.token && existingCfg.notifications?.ntfy?.token) {
+      cleanPatch.notifications.ntfy.token = existingCfg.notifications.ntfy.token;
+    }
+    if (cleanPatch.notifications?.telegram && !cleanPatch.notifications.telegram.botToken && existingCfg.notifications?.telegram?.botToken) {
+      cleanPatch.notifications.telegram.botToken = existingCfg.notifications.telegram.botToken;
+    }
+    if (cleanPatch.notifications?.webhook && !cleanPatch.notifications.webhook.url && existingCfg.notifications?.webhook?.url) {
+      cleanPatch.notifications.webhook.url = existingCfg.notifications.webhook.url;
+    }
+
     const readings = Array.isArray(payload.readings) ? payload.readings : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const samples = Array.isArray(payload.thermal_samples) ? payload.thermal_samples : [];
     const meterReadings = Array.isArray(payload.meter_readings) ? payload.meter_readings : [];
 
+    let insertedReadings = 0;
+    let insertedEvents = 0;
+    let insertedSamples = 0;
+    let insertedMeter = 0;
+
     this.db.exec("BEGIN");
     try {
-      this.saveConfig(payload.config);
-      if (payload.runtime && typeof payload.runtime === "object") {
+      this.saveConfig(deepMerge(existingCfg, cleanPatch));
+      if (payload.runtime && typeof payload.runtime === "object" && !Array.isArray(payload.runtime)) {
         this.saveRuntimeState(payload.runtime);
+      } else {
+        this.saveRuntimeState({ boost: null, manualHold: null, openWindow: null });
       }
       this.db.exec("DELETE FROM readings; DELETE FROM events; DELETE FROM thermal_samples; DELETE FROM meter_readings;");
 
@@ -458,29 +682,34 @@ export class ThermostatDB {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const r of readings) {
-        if (!Number.isFinite(Number(r.ts))) continue;
+        const ts = finiteNumOrNull(r?.ts);
+        if (ts === null) continue;
+        const nid = finiteNumOrNull(r?.node_id);
         insR.run(
-          Number(r.ts),
-          r.node_id ?? 1,
-          r.indoor_c ?? null,
-          r.target_c ?? null,
-          r.humidity_pct ?? null,
-          r.mode ?? null,
-          r.heating_inferred ? 1 : 0,
-          r.outdoor_c ?? null,
-          r.apparent_c ?? null,
-          r.wind_kmh ?? null,
-          r.wind_dir ?? null,
-          r.solar_wm2 ?? null,
-          r.presence_home == null ? null : (r.presence_home ? 1 : 0),
-          r.reason ?? null
+          Math.round(ts),
+          nid !== null && nid > 0 ? Math.floor(nid) : 1,
+          finiteNumOrNull(r?.indoor_c),
+          finiteNumOrNull(r?.target_c),
+          finiteNumOrNull(r?.humidity_pct),
+          r?.mode != null ? String(r.mode) : null,
+          r?.heating_inferred ? 1 : 0,
+          finiteNumOrNull(r?.outdoor_c),
+          finiteNumOrNull(r?.apparent_c),
+          finiteNumOrNull(r?.wind_kmh),
+          finiteNumOrNull(r?.wind_dir),
+          finiteNumOrNull(r?.solar_wm2),
+          r?.presence_home == null ? null : (r.presence_home ? 1 : 0),
+          r?.reason != null ? String(r.reason) : null
         );
+        insertedReadings++;
       }
 
       const insE = this.db.prepare("INSERT INTO events (ts, category, title, detail) VALUES (?, ?, ?, ?)");
       for (const e of events) {
-        if (!Number.isFinite(Number(e.ts))) continue;
-        insE.run(Number(e.ts), String(e.category || "info"), String(e.title || ""), String(e.detail || ""));
+        const ts = finiteNumOrNull(e?.ts);
+        if (ts === null) continue;
+        insE.run(Math.round(ts), String(e.category || "info"), String(e.title || ""), String(e.detail || ""));
+        insertedEvents++;
       }
 
       const insS = this.db.prepare(`
@@ -488,16 +717,19 @@ export class ThermostatDB {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
       for (const s of samples) {
-        if (!Number.isFinite(Number(s.ts)) || !Number.isFinite(Number(s.rate_c_per_hr))) continue;
+        const ts = finiteNumOrNull(s?.ts);
+        const rate = finiteNumOrNull(s?.rate_c_per_hr);
+        if (ts === null || rate === null) continue;
         insS.run(
-          Number(s.ts),
+          Math.round(ts),
           String(s.kind || "heatup"),
-          Number(s.rate_c_per_hr),
-          Number(s.delta_t_c ?? 0),
-          s.wind_kmh ?? null,
-          s.solar_wm2 ?? null,
-          s.boiler_flow_c ?? null
+          rate,
+          finiteNumOrNull(s?.delta_t_c) ?? 0,
+          finiteNumOrNull(s?.wind_kmh),
+          finiteNumOrNull(s?.solar_wm2),
+          finiteNumOrNull(s?.boiler_flow_c)
         );
+        insertedSamples++;
       }
 
       const insM = this.db.prepare(`
@@ -506,10 +738,14 @@ export class ThermostatDB {
         ON CONFLICT(fuel, ts) DO UPDATE SET kwh = excluded.kwh, source = excluded.source
       `);
       for (const m of meterReadings) {
-        if (!m?.fuel || !Number.isFinite(Number(m.ts)) || !Number.isFinite(Number(m.kwh))) continue;
-        insM.run(String(m.fuel), Math.round(Number(m.ts)), Number(m.kwh), String(m.source || "glowmarkt"));
+        const ts = finiteNumOrNull(m?.ts);
+        const kwh = finiteNumOrNull(m?.kwh);
+        if (!m?.fuel || ts === null || kwh === null || kwh < 0) continue;
+        insM.run(String(m.fuel), Math.round(ts), kwh, String(m.source || "glowmarkt"));
+        insertedMeter++;
       }
 
+      this.rebuildHeatingTotals();
       this.db.exec("COMMIT");
     } catch (err) {
       try { this.db.exec("ROLLBACK"); } catch {}
@@ -517,10 +753,10 @@ export class ThermostatDB {
     }
     this.checkpoint();
     return {
-      readings: readings.length,
-      events: events.length,
-      thermalSamples: samples.length,
-      meterReadings: meterReadings.length,
+      readings: insertedReadings,
+      events: insertedEvents,
+      thermalSamples: insertedSamples,
+      meterReadings: insertedMeter,
     };
   }
 }

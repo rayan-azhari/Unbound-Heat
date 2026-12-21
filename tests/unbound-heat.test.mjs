@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 
-import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
-import { ThermostatDB } from "../src/db.mjs";
+import http from "node:http";
+import { DEFAULT_CONFIG, deepMerge, validateConfigPatch, redactConfigSecrets } from "../src/config.mjs";
+import { ThermostatDB, encryptBackupPayload, decryptBackupPayload } from "../src/db.mjs";
 import { computeFlatExposure, computeForecastWindowWeather } from "../src/weather.mjs";
 import { isMdnsMatchEligible } from "../src/presence.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
@@ -206,6 +207,7 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
 
   afterEach(() => {
     engine.stop();
+    db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -574,13 +576,13 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
   });
 
   it("rejects cross-device mDNS matches when ARP maps the IP to another phone's MAC", () => {
-    const arp = [{ ip: "192.168.8.122", mac: "aa:bb:cc:dd:ee:02", state: "REACHABLE" }];
+    const arp = [{ ip: "192.168.1.20", mac: "aa:bb:cc:dd:ee:02", state: "REACHABLE" }];
     const phone1 = { mac: "aa:bb:cc:dd:ee:01", mdnsMatch: "Galaxy S25" };
     const phone2 = { mac: "aa:bb:cc:dd:ee:02", mdnsMatch: "Galaxy S25" };
 
-    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.122" }, dev: phone1, arp }), false);
-    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.122" }, dev: phone2, arp }), true);
-    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.8.149" }, dev: phone1, arp }), true);
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.1.20" }, dev: phone1, arp }), false);
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.1.20" }, dev: phone2, arp }), true);
+    assert.equal(isMdnsMatchEligible({ match: { ip: "192.168.1.10" }, dev: phone1, arp }), true);
   });
 });
 
@@ -702,7 +704,9 @@ describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () =>
 
   it("enforces disabled checks, channel validation, and cooldown deduplication in NotificationService", async () => {
     let cfg = deepMerge(DEFAULT_CONFIG, { notifications: { enabled: false } });
-    const svc = new NotificationService(() => cfg, null);
+    const svc = new NotificationService(() => cfg, null, {
+      lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
 
     const skippedDisabled = await svc.notify({ eventType: "boilerFault", title: "Test", message: "Msg" });
     assert.equal(skippedDisabled.skipped, "disabled");
@@ -1068,7 +1072,7 @@ describe("HTTP API Integration & Security", () => {
   });
 
   it("exports readings as CSV and round-trips full JSON backup & restore cleanly", async () => {
-    db.insertReading({ ts: Date.now() - 60000, node_id: 1, indoor_c: 20.6, target_c: 21.0, humidity_pct: 48, mode: "heat", heating_inferred: 1, outdoor_c: 7.2 });
+    db.insertReading({ ts: Date.now(), node_id: 1, indoor_c: 20.6, target_c: 21.0, humidity_pct: 48, mode: "heat", heating_inferred: 1, outdoor_c: 7.2 });
     db.addThermalSample("heatup", 1.75, 13.4, 15, 0, 58);
 
     const csvRes = await fetch(`${baseUrl}/api/export/readings.csv`, {
@@ -1133,5 +1137,296 @@ describe("HTTP API Integration & Security", () => {
     assert.ok(todayJson.sinceMs <= Date.now());
     assert.equal(todayJson.readings.length, 1);
     assert.equal(todayJson.readings[0].indoor_c, 20.6);
+  });
+
+  it("handles malformed Host header, /healthz, /metrics, /api/diagnostics, and session cookie auth", async () => {
+    // 1. Malformed Host header returns 400 without crashing the server
+    const badHostStatus = await new Promise((resolve, reject) => {
+      const u = new URL(baseUrl);
+      const req = http.request({ hostname: u.hostname, port: u.port, path: "/healthz", headers: { Host: "bad:port" } }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badHostStatus, 400);
+
+    // 2. /healthz is unauthenticated and reports ok
+    const hz = await fetch(`${baseUrl}/healthz`);
+    assert.equal(hz.status, 200);
+    const hzJson = await hz.json();
+    assert.equal(hzJson.ok, true);
+    assert.equal(typeof hzJson.uptimeSec, "number");
+
+    // 3. /metrics is auth-gated and returns Prometheus exposition text
+    assert.equal((await fetch(`${baseUrl}/metrics`)).status, 401);
+    const metRes = await fetch(`${baseUrl}/metrics`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(metRes.status, 200);
+    const metText = await metRes.text();
+    assert.ok(metText.includes("unbound_heat_uptime_seconds"));
+
+    // 4. /api/auth/login issues HttpOnly session cookie, works on /api/diagnostics with secrets redacted
+    const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "wrong" }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    engine.updateConfig({
+      notifications: {
+        ntfy: { token: "ntfy-secret-123" },
+        telegram: { botToken: "tg-secret-456" },
+        webhook: { url: "https://discord.com/api/webhooks/123/abc" },
+      },
+      presence: { arrivalWebhookSecret: "hook-secret-789" },
+      smartMeter: { password: "sm-password-000" },
+    });
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: "secret-test-token" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookie = loginRes.headers.get("set-cookie") || "";
+    assert.ok(setCookie.includes("uh_session="));
+    assert.ok(setCookie.includes("HttpOnly"));
+    const cookiePair = setCookie.split(";")[0];
+
+    const diagRes = await fetch(`${baseUrl}/api/diagnostics`, { headers: { Cookie: cookiePair } });
+    assert.equal(diagRes.status, 200);
+    const diagJson = await diagRes.json();
+    assert.equal(diagJson.config.notifications.ntfy.token, "");
+    assert.equal(diagJson.config.notifications.ntfy.hasToken, true);
+    assert.equal(diagJson.config.notifications.telegram.botToken, "");
+    assert.equal(diagJson.config.notifications.telegram.hasBotToken, true);
+    assert.equal(diagJson.config.notifications.webhook.url, "");
+    assert.equal(diagJson.config.notifications.webhook.hasUrl, true);
+    assert.equal(diagJson.config.presence.arrivalWebhookSecret, "");
+    assert.equal(diagJson.config.presence.hasArrivalWebhookSecret, true);
+    assert.equal(diagJson.config.smartMeter.password, "");
+    assert.equal(diagJson.config.smartMeter.hasPassword, true);
+
+    // Blank PUT /api/config preserves saved secrets
+    const keepRes = await fetch(`${baseUrl}/api/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: cookiePair },
+      body: JSON.stringify({
+        notifications: { ntfy: { token: "" }, telegram: { botToken: "" }, webhook: { url: "" } },
+        presence: { arrivalWebhookSecret: "" },
+        smartMeter: { password: "" },
+      }),
+    });
+    assert.equal(keepRes.status, 200);
+    assert.equal(engine.getConfig().notifications.ntfy.token, "ntfy-secret-123");
+    assert.equal(engine.getConfig().presence.arrivalWebhookSecret, "hook-secret-789");
+
+    // 5. Logout clears session
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, { method: "POST" });
+    assert.equal(logoutRes.status, 200);
+    assert.ok((logoutRes.headers.get("set-cookie") || "").includes("Max-Age=0"));
+  });
+
+  it("neutralises CSV formula injection and round-trips AES-256-GCM encrypted backup over HTTP", async () => {
+    db.insertReading({
+      ts: Date.now(),
+      node_id: 1,
+      indoor_c: 20.5,
+      target_c: 21.0,
+      humidity_pct: 48,
+      mode: "heat",
+      heating_inferred: 1,
+      reason: "=SUM(1,2)",
+    });
+
+    const csvRes = await fetch(`${baseUrl}/api/export/readings.csv`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes("'=SUM(1,2)"));
+
+    const encRes = await fetch(`${baseUrl}/api/backup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ includeSecrets: true, passphrase: "super-strong-passphrase" }),
+    });
+    assert.equal(encRes.status, 200);
+    const env = await encRes.json();
+    assert.equal(env.format, "unbound-heat-encrypted-backup");
+
+    // Wrong passphrase -> 400
+    const badDec = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-test-token",
+        "X-Confirm-Restore": "true",
+        "X-Backup-Passphrase": "wrong-passphrase",
+      },
+      body: JSON.stringify(env),
+    });
+    assert.equal(badDec.status, 400);
+
+    // Correct passphrase -> 200
+    const okDec = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-test-token",
+        "X-Confirm-Restore": "true",
+        "X-Backup-Passphrase": "super-strong-passphrase",
+      },
+      body: JSON.stringify(env),
+    });
+    assert.equal(okDec.status, 200);
+    const okJson = await okDec.json();
+    assert.equal(okJson.restored.readings, 1);
+  });
+});
+
+describe("Batch 1 safety, security, and persistence hardening", () => {
+  it("validates config patches, rejects prototype pollution and non-RFC1918 IPs, and redacts secrets", () => {
+    const base = deepMerge(DEFAULT_CONFIG, null);
+    assert.equal(base.temperatures.dayC, DEFAULT_CONFIG.temperatures.dayC);
+
+    const safe = validateConfigPatch({
+      matter: { wsUrl: "ws://evil.example/ws", nodeId: 1 },
+      presence: { devices: [{ id: "p1", name: "Phone", ip: "192.168.1.42", mac: "", enabled: true }] },
+      temperatures: { frostMinC: 10, awayC: 6 },
+      mode: { manualHoldMinutes: 9999 },
+    });
+    assert.equal("wsUrl" in safe.matter, false);
+    assert.equal(safe.temperatures.awayC, 10);
+    assert.equal(safe.mode.manualHoldMinutes, 1440);
+
+    assert.throws(() => validateConfigPatch({
+      presence: { devices: [{ id: "p1", name: "Bad", ip: "8.8.8.8", enabled: true }] },
+    }), /private LAN IPv4/);
+
+    const redacted = redactConfigSecrets(deepMerge(DEFAULT_CONFIG, {
+      smartMeter: { password: "pw" },
+      presence: { arrivalWebhookSecret: "sec" },
+      notifications: { ntfy: { token: "tok" }, telegram: { botToken: "bot" }, webhook: { url: "https://x" } },
+    }));
+    assert.equal(redacted.smartMeter.password, "");
+    assert.equal(redacted.smartMeter.hasPassword, true);
+    assert.equal(redacted.presence.arrivalWebhookSecret, "");
+    assert.equal(redacted.presence.hasArrivalWebhookSecret, true);
+    assert.equal(redacted.notifications.ntfy.token, "");
+    assert.equal(redacted.notifications.ntfy.hasToken, true);
+    assert.equal(redacted.notifications.telegram.botToken, "");
+    assert.equal(redacted.notifications.telegram.hasBotToken, true);
+    assert.equal(redacted.notifications.webhook.url, "");
+    assert.equal(redacted.notifications.webhook.hasUrl, true);
+  });
+
+  it("enforces Priority 0 frost guard even in System Off mode with hysteresis", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-frost-"));
+    const db = new ThermostatDB(path.join(tmpDir, "frost.db"));
+    const matter = new MockMatter({ temperatureC: 7.5, targetC: 21.0, mode: "off", available: true, connected: true });
+    const weather = new MockWeather({ current: { tempC: 0.0, windKmh: 10, windDir: 0, directWm2: 0 } });
+    const presence = new MockPresence(true);
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    try {
+      engine.updateConfig({ mode: { activeMode: "off" }, temperatures: { frostMinC: 8.0 } });
+      const d1 = engine.computeDecision(1);
+      assert.equal(d1.reasonCode, "frost_guard");
+      assert.equal(d1.desiredMode, "heat");
+      assert.equal(d1.desiredTargetC, 8.0);
+
+      // Hysteresis: still active at 8.3°C
+      matter.state.temperatureC = 8.3;
+      assert.equal(engine.computeDecision(1).reasonCode, "frost_guard");
+
+      // Clears at 8.6°C (>= frostMinC + 0.5)
+      matter.state.temperatureC = 8.6;
+      assert.equal(engine.computeDecision(1).reasonCode, "system_off");
+    } finally {
+      engine.stop();
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("maintains O(1) heating_totals, passes quick_check, avoids TEMP B-TREE, and rejects invalid backup config", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-db-"));
+    const db = new ThermostatDB(path.join(tmpDir, "db.db"));
+    try {
+      const t0 = Date.now() - 3 * 3600 * 1000;
+      db.insertReading({ ts: t0, node_id: 1, indoor_c: 19.0, target_c: 21.0, mode: "heat", heating_inferred: 0 });
+      db.insertReading({ ts: t0 + 5 * 60 * 1000, node_id: 1, indoor_c: 19.2, target_c: 21.0, mode: "heat", heating_inferred: 1 });
+      db.insertReading({ ts: t0 + 10 * 60 * 1000, node_id: 1, indoor_c: 19.4, target_c: 21.0, mode: "heat", heating_inferred: 1 });
+      db.insertReading({ ts: t0 + 15 * 60 * 1000, node_id: 1, indoor_c: 19.6, target_c: 21.0, mode: "heat", heating_inferred: 1 });
+      assert.equal(db.getTotalHeatingHours(1), 0.25);
+
+      const plan = db.db.prepare("EXPLAIN QUERY PLAN SELECT * FROM readings WHERE node_id = ? AND ts >= ? ORDER BY ts ASC").all(1, t0);
+      const planText = plan.map((r) => r.detail).join(" ");
+      assert.ok(!planText.includes("TEMP B-TREE"), `Unexpected TEMP B-TREE in query plan: ${planText}`);
+
+      assert.equal(db.runIntegrityCheck().ok, true);
+      assert.throws(() => db.importBackup({ format: "unbound-heat-backup", version: 1, config: [] }), /Invalid Unbound Heat backup file/i);
+
+      const env = encryptBackupPayload({ hello: "world" }, "correct-horse-battery");
+      assert.deepEqual(decryptBackupPayload(env, "correct-horse-battery"), { hello: "world" });
+      assert.throws(() => decryptBackupPayload(env, "wrong-pass"), /passphrase/i);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks SSRF private/metadata destinations, encodes UTF-8 ntfy headers, and persists cooldowns", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-notif-"));
+    const db = new ThermostatDB(path.join(tmpDir, "notif.db"));
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      notifications: {
+        enabled: true,
+        ntfy: { enabled: true, topicUrl: "https://ntfy.sh/test-topic", token: "" },
+      },
+    });
+    const origFetch = globalThis.fetch;
+    let capturedHeaders = null;
+    let fetchCalls = 0;
+    globalThis.fetch = async (_url, opts) => {
+      fetchCalls++;
+      capturedHeaders = opts.headers;
+      assert.equal(opts.redirect, "error");
+      return { ok: true, status: 200 };
+    };
+    try {
+      const blockedSvc = new NotificationService(
+        () => deepMerge(DEFAULT_CONFIG, { notifications: { enabled: true, webhook: { enabled: true, url: "http://169.254.169.254/latest/meta-data/" } } }),
+        db,
+        { lookupImpl: async () => [{ address: "169.254.169.254", family: 4 }] }
+      );
+      const blockedRes = await blockedSvc.notify({ eventType: "boilerFault", title: "SSRF", message: "test", force: true });
+      assert.equal(blockedRes.sent, false);
+      assert.equal(fetchCalls, 0);
+
+      const svc1 = new NotificationService(() => cfg, db, {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      const r1 = await svc1.notify({ eventType: "boilerFault", title: "Boiler Alert 🔥", message: "Check", cooldownMinutes: 60, dedupeKey: "persist-test" });
+      assert.equal(r1.sent, true);
+      assert.equal(fetchCalls, 1);
+      assert.ok(String(capturedHeaders.Title || "").startsWith("=?UTF-8?B?"));
+
+      // Fresh instance backed by same SQLite DB honours persisted cooldown
+      const svc2 = new NotificationService(() => cfg, db, {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+      const r2 = await svc2.notify({ eventType: "boilerFault", title: "Boiler Alert 🔥", message: "Check", cooldownMinutes: 60, dedupeKey: "persist-test" });
+      assert.equal(r2.skipped, "cooldown");
+      assert.equal(fetchCalls, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

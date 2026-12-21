@@ -18,6 +18,12 @@ services:
     container_name: unbound-heat
     restart: unless-stopped
     network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - matter-server
     environment:

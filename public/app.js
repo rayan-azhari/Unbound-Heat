@@ -18,6 +18,32 @@ function showToast(msg) {
   showToast._t = setTimeout(() => t.classList.add("hidden"), 2600);
 }
 
+let authBlocked = false;
+
+function openAuthModal(errMsg = "") {
+  const modal = $("authModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  const errEl = $("authError");
+  if (errEl) {
+    errEl.textContent = errMsg;
+    errEl.classList.toggle("hidden", !errMsg);
+  }
+  setTimeout(() => $("authTokenInput")?.focus(), 50);
+}
+
+function closeAuthModal() {
+  $("authModal")?.classList.add("hidden");
+  const errEl = $("authError");
+  if (errEl) errEl.classList.add("hidden");
+}
+
+function handleAuthRequired() {
+  authBlocked = true;
+  if (typeof disconnectSSE === "function") disconnectSSE();
+  openAuthModal();
+}
+
 async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -25,6 +51,7 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
     const res = await fetch(url, {
       method,
       cache: "no-store",
+      credentials: "same-origin",
       signal: ctrl.signal,
       headers: {
         ...(body ? { "Content-Type": "application/json" } : {}),
@@ -32,9 +59,71 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const data = await res.json();
+    const text = await res.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text.slice(0, 160) };
+      }
+    }
+    if (res.status === 401 && !url.startsWith("/api/auth/")) {
+      handleAuthRequired();
+      throw new Error(data.error || "Authentication required");
+    }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("Request timed out");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function downloadFileFromApi(url, fallbackName, { method = "GET", body = null, timeoutMs = 60000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method,
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: ctrl.signal,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (res.status === 401) {
+      handleAuthRequired();
+      throw new Error("Authentication required");
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        if (j?.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    const disp = res.headers.get("content-disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : fallbackName;
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    return filename;
+  } catch (err) {
+    if (err?.name === "AbortError") throw new Error("Download timed out");
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -315,7 +404,7 @@ function renderRoomsEditor(s) {
       const rname = btn.dataset.rname || `Node ${nodeId}`;
       if (!window.confirm(`Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`)) return;
       try {
-        const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" });
+        const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000);
         if (selectedNodeId === nodeId) selectedNodeId = null;
         renderStatus(res.status);
         showToast(`Unpaired ${rname}`);
@@ -805,7 +894,7 @@ async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnE
   statusEl?.classList.remove("hidden");
   if (statusEl) statusEl.textContent = "Commissioning over local IPv6/Thread (takes ~20 to 40s)...";
   try {
-    const res = await api("POST", "/api/matter/commission", { code, roomName });
+    const res = await api("POST", "/api/matter/commission", { code, roomName }, {}, 100000);
     if ($(codeInputId)) $(codeInputId).value = "";
     if (res.node?.nodeId) selectedNodeId = res.node.nodeId;
     renderStatus(res.status);
@@ -951,7 +1040,7 @@ $("btnPollPresence").addEventListener("click", async () => {
 
 $("btnHeadingHome")?.addEventListener("click", async () => {
   try {
-    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" });
+    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" }, { "X-Dashboard-Request": "1" });
     renderStatus(res.status);
     showToast("Pre-arrival warm-up started");
   } catch (e) { showToast(e.message); }
@@ -1254,15 +1343,50 @@ document.querySelectorAll("#rangePills button").forEach((btn) => {
   });
 });
 $("btnRefreshActivity").addEventListener("click", loadActivity);
-$("btnExportCsv")?.addEventListener("click", () => {
+$("btnExportCsv")?.addEventListener("click", async () => {
   const qNode = selectedNodeId ? `?nodeId=${selectedNodeId}` : "";
-  window.location.href = `/api/export/readings.csv${qNode}`;
-  showToast("Downloading CSV telemetry...");
+  try {
+    showToast("Preparing CSV telemetry...");
+    const fname = await downloadFileFromApi(`/api/export/readings.csv${qNode}`, "unbound-heat-readings.csv");
+    showToast(`Downloaded ${fname}`);
+  } catch (err) {
+    showToast(`CSV export failed: ${err.message}`);
+  }
 });
 
-$("btnExportBackup")?.addEventListener("click", () => {
-  window.location.href = "/api/backup";
-  showToast("Downloading full JSON backup...");
+$("btnExportBackup")?.addEventListener("click", async () => {
+  try {
+    showToast("Preparing backup...");
+    const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup.json");
+    showToast(`Downloaded ${fname}`);
+  } catch (err) {
+    showToast(`Backup failed: ${err.message}`);
+  }
+});
+
+$("btnExportEncryptedBackup")?.addEventListener("click", async () => {
+  const passphrase = window.prompt("Enter a passphrase (minimum 8 characters) to encrypt this backup (includes secrets):");
+  if (passphrase === null) return;
+  if (passphrase.length < 8) return showToast("Passphrase must be at least 8 characters");
+  try {
+    showToast("Encrypting backup...");
+    const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup-encrypted.json", {
+      method: "POST",
+      body: { includeSecrets: true, passphrase },
+    });
+    showToast(`Downloaded ${fname}`);
+  } catch (err) {
+    showToast(`Encrypted backup failed: ${err.message}`);
+  }
+});
+
+$("btnExportDiagnostics")?.addEventListener("click", async () => {
+  try {
+    const fname = await downloadFileFromApi("/api/diagnostics", "unbound-heat-diagnostics.json");
+    showToast(`Downloaded ${fname}`);
+  } catch (err) {
+    showToast(`Diagnostics failed: ${err.message}`);
+  }
 });
 
 $("btnImportBackup")?.addEventListener("click", () => {
@@ -1279,7 +1403,13 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
   try {
     const text = await file.text();
     const payload = JSON.parse(text);
-    const res = await api("POST", "/api/backup/restore", payload, { "X-Confirm-Restore": "true" });
+    const headers = { "X-Confirm-Restore": "true" };
+    if (payload?.format === "unbound-heat-encrypted-backup") {
+      const passphrase = window.prompt("This backup is encrypted. Enter its passphrase:");
+      if (!passphrase) return;
+      headers["X-Backup-Passphrase"] = passphrase;
+    }
+    const res = await api("POST", "/api/backup/restore", payload, headers, 60000);
     editConfig = structuredClone(res.status.config);
     renderStatus(res.status);
     populateForms();
@@ -1360,13 +1490,13 @@ function populateForms() {
   $("cfgDaySensors").value = (sc.daySensorIds || []).join(", ");
   $("cfgNightSensors").value = (sc.nightSensorIds || []).join(", ");
 
-  $("cfgArrivalSecret").value = editConfig.presence?.arrivalWebhookSecret || "";
+  $("cfgArrivalSecret").value = "";
+  $("cfgArrivalSecret").placeholder = editConfig.presence?.hasArrivalWebhookSecret
+    ? "Saved locally (leave blank to keep)"
+    : "shared-secret";
   $("cfgArrivalHold").value = editConfig.presence?.arrivalHoldMinutes ?? 45;
-  const secretParam = editConfig.presence?.arrivalWebhookSecret
-    ? `?secret=${encodeURIComponent(editConfig.presence.arrivalWebhookSecret)}`
-    : "";
   if ($("arrivalWebhookUrl")) {
-    $("arrivalWebhookUrl").value = `${window.location.origin}/api/presence/arriving${secretParam}`;
+    $("arrivalWebhookUrl").value = `${window.location.origin}/api/presence/arriving`;
   }
 
   const wd = editConfig.watchdog || {};
@@ -1412,12 +1542,15 @@ function populateForms() {
   $("cfgNotifEnabled").checked = Boolean(nf.enabled);
   $("cfgNtfyEnabled").checked = Boolean(nf.ntfy?.enabled);
   $("cfgNtfyUrl").value = nf.ntfy?.topicUrl || "";
-  $("cfgNtfyToken").value = nf.ntfy?.token || "";
+  $("cfgNtfyToken").value = "";
+  $("cfgNtfyToken").placeholder = nf.ntfy?.hasToken ? "Saved locally (leave blank to keep)" : "tk_...";
   $("cfgTgEnabled").checked = Boolean(nf.telegram?.enabled);
-  $("cfgTgToken").value = nf.telegram?.botToken || "";
+  $("cfgTgToken").value = "";
+  $("cfgTgToken").placeholder = nf.telegram?.hasBotToken ? "Saved locally (leave blank to keep)" : "123456:ABC...";
   $("cfgTgChat").value = nf.telegram?.chatId || "";
   $("cfgWhEnabled").checked = Boolean(nf.webhook?.enabled);
-  $("cfgWhUrl").value = nf.webhook?.url || "";
+  $("cfgWhUrl").value = "";
+  $("cfgWhUrl").placeholder = nf.webhook?.hasUrl ? "Saved locally (leave blank to keep)" : "https://discord.com/api/webhooks/...";
   $("cfgEvtBoiler").checked = nf.events?.boilerFault !== false;
   $("cfgEvtWindow").checked = nf.events?.openWindow !== false;
   $("cfgEvtMould").checked = nf.events?.condensationRisk !== false;
@@ -1825,7 +1958,7 @@ function refreshStatusNow() {
 }
 
 function connectSSE() {
-  if (document.hidden) return;
+  if (document.hidden || authBlocked) return;
   disconnectSSE();
   const es = new EventSource("/api/events");
   activeEventSource = es;
@@ -1837,7 +1970,7 @@ function connectSSE() {
   };
   es.onerror = () => {
     disconnectSSE();
-    if (!document.hidden) {
+    if (!document.hidden && !authBlocked) {
       sseReconnectTimer = setTimeout(() => {
         refreshStatusNow();
         connectSSE();
@@ -2064,9 +2197,37 @@ function initHelpSystem() {
   });
 }
 
+function initAuthModal() {
+  $("authForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const token = $("authTokenInput")?.value.trim() || "";
+    const btn = $("authSubmitBtn");
+    const errEl = $("authError");
+    if (!token) return;
+    if (btn) btn.disabled = true;
+    try {
+      await api("POST", "/api/auth/login", { token });
+      authBlocked = false;
+      if ($("authTokenInput")) $("authTokenInput").value = "";
+      closeAuthModal();
+      const s = await refreshStatusNow();
+      if (s) connectSSE();
+      showToast("Unlocked");
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message || "Invalid access token";
+        errEl.classList.remove("hidden");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
 initTheme();
 initChartSeriesToggles();
 initHelpSystem();
+initAuthModal();
 initPwaInstall();
 initDialTicks();
 if ("serviceWorker" in navigator) {

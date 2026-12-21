@@ -192,25 +192,218 @@ export const DEFAULT_CONFIG = {
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+const OBJECT_SECTIONS = new Set([
+  "location", "flatProfile", "temperatures", "mode", "schedules",
+  "presence", "openWindow", "watchdog", "energy", "smartMeter",
+  "notifications", "sensorControl", "gridOpt", "maintenance", "matter", "rooms",
+]);
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function cloneClean(val) {
+  if (Array.isArray(val)) return val.map((item) => cloneClean(item));
+  if (!isPlainObject(val)) return val;
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (FORBIDDEN_KEYS.has(k)) continue;
+    out[k] = cloneClean(v);
+  }
+  return out;
+}
+
+function isRfc1918Ipv4(ip) {
+  const m = String(ip || "").trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((o) => o < 0 || o > 255)) return false;
+  const [a, b] = octets;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function clampFinite(v, min, max, label) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error(`Invalid config: ${label} must be a finite number`);
+  return Math.max(min, Math.min(max, n));
+}
+
 export function deepMerge(base, patch) {
-  if (patch === null || patch === undefined) return base;
-  if (Array.isArray(patch)) return patch;
-  if (typeof base !== "object" || typeof patch !== "object") return patch;
-  const out = { ...base };
+  const safeBase = isPlainObject(base) ? cloneClean(base) : {};
+  if (patch === null || patch === undefined) return safeBase;
+  if (Array.isArray(patch)) return cloneClean(patch);
+  if (typeof patch !== "object") return cloneClean(patch);
+  const out = { ...safeBase };
   for (const [k, v] of Object.entries(patch)) {
     if (FORBIDDEN_KEYS.has(k)) continue;
-    if (
-      v !== undefined &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      base[k] &&
-      typeof base[k] === "object" &&
-      !Array.isArray(base[k])
-    ) {
-      out[k] = deepMerge(base[k], v);
-    } else if (v !== undefined) {
-      out[k] = v;
+    if (v === undefined) continue;
+    if (isPlainObject(v) && isPlainObject(safeBase[k])) {
+      out[k] = deepMerge(safeBase[k], v);
+    } else {
+      out[k] = cloneClean(v);
     }
   }
   return out;
+}
+
+export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, allowWsUrl = false } = {}) {
+  if (!isPlainObject(patch)) {
+    throw new Error("Invalid config: JSON object required");
+  }
+  const clean = cloneClean(patch);
+
+  for (const sec of OBJECT_SECTIONS) {
+    if (sec in clean && !isPlainObject(clean[sec])) {
+      throw new Error(`Invalid config: "${sec}" must be an object`);
+    }
+  }
+
+  // Prevent hijacking matter.wsUrl via HTTP config updates or restored backups
+  if (isPlainObject(clean.matter) && !allowWsUrl) {
+    delete clean.matter.wsUrl;
+  }
+
+  // Remove helper redaction flags if echoed back from the UI
+  if (isPlainObject(clean.smartMeter)) {
+    delete clean.smartMeter.hasPassword;
+  }
+  if (isPlainObject(clean.presence)) {
+    delete clean.presence.hasArrivalWebhookSecret;
+  }
+  if (isPlainObject(clean.notifications)) {
+    if (isPlainObject(clean.notifications.ntfy)) delete clean.notifications.ntfy.hasToken;
+    if (isPlainObject(clean.notifications.telegram)) delete clean.notifications.telegram.hasBotToken;
+    if (isPlainObject(clean.notifications.webhook)) delete clean.notifications.webhook.hasUrl;
+  }
+
+  if (isPlainObject(clean.presence) && "devices" in clean.presence) {
+    if (!Array.isArray(clean.presence.devices)) {
+      throw new Error("Invalid config: presence.devices must be an array");
+    }
+    clean.presence.devices = clean.presence.devices.map((d, idx) => {
+      if (!isPlainObject(d)) {
+        throw new Error(`Invalid config: presence.devices[${idx}] must be an object`);
+      }
+      const ip = String(d.ip || "").trim();
+      if (ip && !isRfc1918Ipv4(ip)) {
+        throw new Error(`Invalid config: presence.devices[${idx}].ip must be a private LAN IPv4 address`);
+      }
+      return {
+        ...d,
+        id: String(d.id || `phone-${idx + 1}`).slice(0, 48),
+        name: String(d.name || `Phone ${idx + 1}`).slice(0, 64),
+        ip,
+        mac: String(d.mac || "").trim().toLowerCase().slice(0, 24),
+        mdnsMatch: String(d.mdnsMatch || "").trim().slice(0, 64),
+        enabled: Boolean(d.enabled !== false),
+      };
+    });
+  }
+
+  if (isPlainObject(clean.temperatures)) {
+    const t = clean.temperatures;
+    const baseFrost = currentConfig?.temperatures?.frostMinC ?? 8;
+    const frostMinC = "frostMinC" in t
+      ? clampFinite(t.frostMinC, 5, 12, "temperatures.frostMinC")
+      : Math.max(5, Math.min(12, Number(baseFrost) || 8));
+    t.frostMinC = frostMinC;
+    for (const k of ["awayC", "holidayC", "ecoC", "dayC", "nightC"]) {
+      if (k in t) {
+        t[k] = clampFinite(t[k], frostMinC, 28, `temperatures.${k}`);
+      }
+    }
+  }
+
+  if (isPlainObject(clean.mode)) {
+    if ("manualHoldMinutes" in clean.mode) {
+      clean.mode.manualHoldMinutes = Math.round(clampFinite(clean.mode.manualHoldMinutes, 5, 1440, "mode.manualHoldMinutes"));
+    }
+  }
+
+  if (isPlainObject(clean.flatProfile)) {
+    if ("boilerFlowTempC" in clean.flatProfile) {
+      clean.flatProfile.boilerFlowTempC = clampFinite(clean.flatProfile.boilerFlowTempC, 30, 80, "flatProfile.boilerFlowTempC");
+    }
+    if ("maxPreheatMinutes" in clean.flatProfile) {
+      clean.flatProfile.maxPreheatMinutes = Math.round(clampFinite(clean.flatProfile.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));
+    }
+    if ("roomName" in clean.flatProfile) {
+      clean.flatProfile.roomName = String(clean.flatProfile.roomName || "Living Room").trim().slice(0, 64);
+    }
+  }
+
+  if (isPlainObject(clean.schedules)) {
+    for (const key of ["weekday", "weekend", "wfh"]) {
+      if (!(key in clean.schedules)) continue;
+      if (!Array.isArray(clean.schedules[key])) {
+        throw new Error(`Invalid config: schedules.${key} must be an array`);
+      }
+      clean.schedules[key] = clean.schedules[key].map((blk, idx) => {
+        if (!isPlainObject(blk)) {
+          throw new Error(`Invalid config: schedules.${key}[${idx}] must be an object`);
+        }
+        const start = String(blk.start || "").trim();
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)) {
+          throw new Error(`Invalid config: schedules.${key}[${idx}].start must be HH:MM`);
+        }
+        const targetC = clampFinite(blk.targetC, 5, 28, `schedules.${key}[${idx}].targetC`);
+        const label = String(blk.label || "").trim().slice(0, 48);
+        return { start, targetC, label };
+      });
+    }
+  }
+
+  if (isPlainObject(clean.rooms)) {
+    const outRooms = {};
+    for (const [k, r] of Object.entries(clean.rooms)) {
+      if (!/^\d+$/.test(k)) {
+        throw new Error(`Invalid config: rooms key "${k}" must be a positive integer`);
+      }
+      if (!isPlainObject(r)) {
+        throw new Error(`Invalid config: rooms.${k} must be an object`);
+      }
+      const next = {};
+      if ("name" in r) next.name = String(r.name || "").trim().slice(0, 64);
+      if ("offsetC" in r) next.offsetC = clampFinite(r.offsetC, -5, 5, `rooms.${k}.offsetC`);
+      outRooms[k] = next;
+    }
+    clean.rooms = outRooms;
+  }
+
+  return clean;
+}
+
+export function redactConfigSecrets(cfg, { includeFlags = true } = {}) {
+  const pub = cloneClean(cfg || DEFAULT_CONFIG);
+  if (isPlainObject(pub.smartMeter)) {
+    const has = Boolean(pub.smartMeter.password);
+    pub.smartMeter.password = "";
+    if (includeFlags) pub.smartMeter.hasPassword = has;
+  }
+  if (isPlainObject(pub.presence)) {
+    const has = Boolean(pub.presence.arrivalWebhookSecret);
+    pub.presence.arrivalWebhookSecret = "";
+    if (includeFlags) pub.presence.hasArrivalWebhookSecret = has;
+  }
+  if (isPlainObject(pub.notifications)) {
+    if (isPlainObject(pub.notifications.ntfy)) {
+      const has = Boolean(pub.notifications.ntfy.token);
+      pub.notifications.ntfy.token = "";
+      if (includeFlags) pub.notifications.ntfy.hasToken = has;
+    }
+    if (isPlainObject(pub.notifications.telegram)) {
+      const has = Boolean(pub.notifications.telegram.botToken);
+      pub.notifications.telegram.botToken = "";
+      if (includeFlags) pub.notifications.telegram.hasBotToken = has;
+    }
+    if (isPlainObject(pub.notifications.webhook)) {
+      const has = Boolean(pub.notifications.webhook.url);
+      pub.notifications.webhook.url = "";
+      if (includeFlags) pub.notifications.webhook.hasUrl = has;
+    }
+  }
+  return pub;
 }

@@ -733,9 +733,11 @@
           <p class="tip-text" style="margin-bottom: 10px;">
             Export a full JSON backup (all settings, schedules, learned thermal runs, and unlimited telemetry history) to migrate to a Raspberry Pi or Proxmox server without starting from scratch.
           </p>
-          <div class="btn-row">
+          <div class="btn-row" style="flex-wrap: wrap;">
             <button class="btn-secondary" id="btnExportBackup">Export Full Backup</button>
+            <button class="btn-secondary" id="btnExportEncryptedBackup">Export Encrypted</button>
             <button class="btn-secondary" id="btnImportBackup">Import Backup</button>
+            <button class="btn-secondary" id="btnExportDiagnostics">Diagnostics</button>
             <input type="file" id="importBackupFile" accept=".json,application/json" class="hidden" />
           </div>
         </div>
@@ -802,6 +804,24 @@
       <p class="help-body" id="helpModalBody"></p>
       <div class="help-tip hidden" id="helpModalTip"></div>
       <button type="button" class="btn-primary full" id="btnGotItHelp">Got it</button>
+    </div>
+  </div>
+
+  <div id="authModal" class="help-modal hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="help-backdrop"></div>
+    <div class="help-sheet">
+      <div class="help-sheet-head">
+        <strong id="authModalTitle">Unlock Unbound Heat</strong>
+      </div>
+      <p class="help-body">This controller is protected by an access token. Enter it once to sign in on this device.</p>
+      <form id="authForm" autocomplete="off">
+        <label style="display:block;margin-bottom:10px;">
+          Access Token
+          <input type="password" id="authTokenInput" placeholder="Enter UNBOUND_HEAT_TOKEN" required style="width:100%;margin-top:6px;" />
+        </label>
+        <p id="authError" class="tip-text hidden" style="color:#ef4444;margin-bottom:10px;"></p>
+        <button type="submit" class="btn-primary full" id="authSubmitBtn">Unlock</button>
+      </form>
     </div>
   </div>
 

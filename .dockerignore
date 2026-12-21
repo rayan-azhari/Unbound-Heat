@@ -1,0 +1,11 @@
+.git
+.github
+data
+matter-data
+tests
+docs
+unbound-heat
+node_modules
+*.log
+.env
+.env.*

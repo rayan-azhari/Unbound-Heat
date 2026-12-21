@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
     name: Lint & Test (Node 22)
@@ -25,6 +29,20 @@ jobs:
 
       - name: Run linter and hygiene checks
         run: npm run lint
+
+      - name: Check version parity (package.json vs HA add-on)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const yaml = fs.readFileSync("unbound-heat/config.yaml", "utf8");
+            const m = yaml.match(/^version:\s*"([^"]+)"/m);
+            if (!m || m[1] !== pkg) {
+              console.error(`Version mismatch: package.json=${pkg}, unbound-heat/config.yaml=${m ? m[1] : "missing"}`);
+              process.exit(1);
+            }
+            console.log(`Version parity OK: ${pkg}`);
+          '
 
       - name: Run unit and integration tests
         run: npm test
