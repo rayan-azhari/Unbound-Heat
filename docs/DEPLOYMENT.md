@@ -112,7 +112,11 @@ Open the **Settings** tab in the PWA:
    - Enable the **3-Band Time-of-Use Electricity Tariff (Green / Amber / Red)** section to display a live colour-coded electricity band banner in **Insights** (showing active rate and next band transition, useful for shifting high-draw appliances out of peak hours; for flat-rate gas boilers, keep **UK Grid Carbon / Tariff Shifting** disabled).
    - Adjust **Modulated Output (kW)** to match your boiler's typical space-heating modulation (`4.5–6.5 kW` is typical for a 1 to 2 bedroom flat; `8–12 kW` for a larger house).
    - Set **Fault Watchdog (min)** (default `45`) and **Offline Alert (min)** (default `15`).
-2. **Push Notifications (Zero Dependencies):**
+2. **UK Smart Meters (Hildebrand Bright / Glowmarkt DCC):**
+   - Works with any UK SMETS2 or SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware.
+   - Install the free **Bright** mobile app, link your smart meters via the GUID printed on your in-home display, and wait for DCC verification to show half-hourly gas/electricity readings in Bright.
+   - In Unbound Heat **Settings → Smart Meters (UK Bright / DCC)**, enter your Bright email and password (stored strictly in local SQLite, redacted in API responses) and tap **Save & Sync Smart Meters Now**. Unbound Heat automatically discovers your gas and electricity resource IDs, prices electricity by your 3-band ToU tariff, auto-calibrates `boilerOutputKw`, and computes your empirical flat Heat Transfer Coefficient (`W/K`).
+3. **Push Notifications (Zero Dependencies):**
    - Enable **Push Notifications** and configure any combination of:
      - **ntfy.sh:** Install the free ntfy app on iOS/Android, pick a private topic name, and enter `https://ntfy.sh/<your-private-topic>` (plus optional Bearer token for self-hosted/protected servers).
      - **Telegram Bot:** Create a bot via `@BotFather`, enter the Bot Token and your numeric Chat ID.

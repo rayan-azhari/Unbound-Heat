@@ -339,6 +339,31 @@
           <div class="info-strip" id="energyWeekStrip">7-day estimate: calculating...</div>
         </div>
 
+        <div class="card hidden" id="smartMeterCard">
+          <div class="card-head">
+            <span class="head-with-help">Smart Meter (UK DCC / Bright) <button type="button" class="help-btn" data-help="smartMeter" aria-label="About Smart Meter Data">i</button></span>
+            <span class="pill pill-away" id="smSyncBadge">Pending</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label" id="smGasLabel">24h Metered Gas</div>
+              <div class="metric-val accent-amber" id="kpiSmGasCost">--</div>
+              <div class="metric-sub" id="kpiSmGasKwh">No intervals yet</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label" id="smElecLabel">24h Metered Elec</div>
+              <div class="metric-val accent-blue" id="kpiSmElecCost">--</div>
+              <div class="metric-sub" id="kpiSmElecKwh">No intervals yet</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Flat Heat Loss</div>
+              <div class="metric-val accent-green" id="kpiSmHtc">-- W/K</div>
+              <div class="metric-sub" id="kpiSmCalKw">Calibrating kW...</div>
+            </div>
+          </div>
+          <div class="info-strip" id="smSummaryStrip">Waiting for first half-hourly DCC sync from Hildebrand Bright.</div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <span class="head-with-help">Learned Flat Thermal Physics <button type="button" class="help-btn" data-help="learnedPhysics" aria-label="About Learned Thermal Physics">i</button></span>
@@ -623,6 +648,31 @@
               <label>Red Peak End<input type="time" id="cfgTouRedEnd" /></label>
             </div>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="head-with-help">Smart Meters (UK Bright / DCC) <button type="button" class="help-btn" data-help="smartMeterSettings" aria-label="About UK Smart Meter Integration">i</button></span>
+            <label class="inline-switch">
+              <input type="checkbox" id="cfgSmEnabled" />
+              <span>Enabled</span>
+            </label>
+          </div>
+          <p class="muted" style="margin:0 0 10px;">Pull half-hourly UK SMETS2/SMETS1 gas &amp; electricity readings via the free Hildebrand Bright app (Glowmarkt DCC API). Works with EDF, British Gas, E.ON, Octopus, and all UK suppliers. Credentials stay strictly in your local SQLite database.</p>
+          <div class="form-grid">
+            <label>Bright Email<input type="email" id="cfgSmUsername" placeholder="you@example.com" autocomplete="username" /></label>
+            <label>Bright Password<input type="password" id="cfgSmPassword" placeholder="Enter Bright password" autocomplete="current-password" /></label>
+            <label>Gas Resource ID<input type="text" id="cfgSmGasId" placeholder="Auto-discovered on sync" /></label>
+            <label>Elec Resource ID<input type="text" id="cfgSmElecId" placeholder="Auto-discovered on sync" /></label>
+          </div>
+          <div class="toggle-list" style="margin-top:8px;">
+            <label class="toggle-row">
+              <span>Auto-calibrate Boiler Output (kW) from metered gas</span>
+              <input type="checkbox" id="cfgSmAutoCal" />
+            </label>
+          </div>
+          <div class="info-strip" id="smSettingsStatus" style="margin-top:8px;">Sign up in the free Bright app, verify your meters, then enter your login and tap Sync Now.</div>
+          <button class="btn-secondary full" id="btnSyncSmartMeter" style="margin-top:10px;">Save &amp; Sync Smart Meters Now</button>
         </div>
 
         <div class="card">

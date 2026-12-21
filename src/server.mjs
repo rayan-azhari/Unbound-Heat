@@ -11,6 +11,7 @@ import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
 import { EnergyCostService } from "./energy.mjs";
 import { GridCarbonService } from "./grid.mjs";
+import { SmartMeterService } from "./smart-meter.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -128,9 +129,10 @@ function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
   return utcGuess - (guessAsUtc - utcGuess);
 }
 
-export function createAppServer({ db, matter, weather, presence, engine, notifications = null, grid = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
+export function createAppServer({ db, matter, weather, presence, engine, notifications = null, grid = null, smartMeter = null, publicDir = DEFAULT_PUBLIC_DIR, apiToken = "" }) {
   const notifService = notifications || engine.notifications || null;
   const gridService = grid || engine.grid || null;
+  const smartMeterService = smartMeter || engine.smartMeter || null;
   const resolvedPublicDir = path.resolve(publicDir);
   const sseClients = new Set();
   let broadcastTimer = null;
@@ -155,6 +157,7 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
   presence.on("update", scheduleBroadcast);
   weather.on("update", scheduleBroadcast);
   gridService?.on?.("update", scheduleBroadcast);
+  smartMeterService?.on?.("update", scheduleBroadcast);
 
   function serveStatic(reqPath, res, headOnly = false) {
     let decoded;
@@ -277,8 +280,8 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 
       if (req.method === "PUT" && pathname === "/api/config") {
         const body = await readJsonBody(req);
-        const updated = engine.updateConfig(body);
-        return sendJson(res, 200, { config: updated, status: engine.getFullStatus() });
+        engine.updateConfig(body);
+        return sendJson(res, 200, { config: engine.getPublicConfig(), status: engine.getFullStatus() });
       }
 
       if (req.method === "GET" && pathname === "/api/history") {
@@ -303,6 +306,10 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         const energy = typeof engine.getEnergySummary === "function"
           ? engine.getEnergySummary(hours, nodeId, { readings, summary })
           : null;
+        const thermal = typeof engine.getEffectiveThermalRates === "function"
+          ? engine.getEffectiveThermalRates()
+          : null;
+        const smartMeterData = smartMeterService?.getMeteredSummary?.({ sinceMs, hours, nodeId, thermal }) || null;
         return sendJson(res, 200, {
           range: isToday ? "today" : `${hours}h`,
           hours,
@@ -310,8 +317,21 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
           nodeId,
           summary,
           energy,
+          smartMeter: smartMeterData,
           readings,
         });
+      }
+
+      if (req.method === "POST" && pathname === "/api/smart-meter/sync") {
+        if (!smartMeterService) {
+          return sendJson(res, 400, { error: "Smart meter service not initialised" });
+        }
+        const body = await readJsonBody(req);
+        const days = finiteNumberOrNull(body.days);
+        const result = await smartMeterService.syncNow({
+          days: Number.isFinite(days) && days > 0 ? Math.min(14, days) : null,
+        });
+        return sendJson(res, result.ok ? 200 : 400, { ...result, status: engine.getFullStatus() });
       }
 
       if (req.method === "POST" && pathname === "/api/notifications/test") {
@@ -604,19 +624,27 @@ if (isMain) {
   const notifications = new NotificationService(getConfig, db);
   const energy = new EnergyCostService(getConfig);
   const grid = new GridCarbonService(getConfig);
-  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy, grid });
+  const smartMeter = new SmartMeterService({
+    getConfig,
+    saveConfig: (patch) => (engine ? engine.saveSmartMeterPatch(patch) : db.saveConfig(patch)),
+    db,
+    energyService: energy,
+  });
+  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy, grid, smartMeter });
 
   matter.on("log", (m) => console.log(`[matter] ${m}`));
   matter.on("error_log", (m) => console.error(`[matter] ${m}`));
   weather.on("error_log", (m) => console.error(`[weather] ${m}`));
+  smartMeter.on("error_log", (m) => console.error(`[smart-meter] ${m}`));
 
-  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, grid, apiToken: API_TOKEN });
+  const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine, notifications, grid, smartMeter, apiToken: API_TOKEN });
 
   matter.start();
   weather.start();
   presence.start();
   energy.start();
   grid.start();
+  smartMeter.start();
   engine.start();
 
   server.listen(PORT, HOST, () => {
@@ -626,6 +654,7 @@ if (isMain) {
   function shutdown() {
     console.log("[unbound-heat] Shutting down...");
     engine.stop();
+    smartMeter.stop();
     grid.stop();
     energy.stop();
     presence.stop();

@@ -12,6 +12,14 @@ import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
 import { computeGridShift } from "../src/grid.mjs";
 import { computeScheduleSuggestions, computeMaintenanceStatus } from "../src/insights.mjs";
+import {
+  extractGlowmarktResources,
+  parseGlowmarktReadings,
+  computeElectricityMeterCost,
+  calibrateBoilerOutputKw,
+  computeEmpiricalHTC,
+  SmartMeterService,
+} from "../src/smart-meter.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
 
@@ -680,6 +688,165 @@ describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () =>
       assert.equal(fetchCalls, 1);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("parses Glowmarkt Bright readings, prices 3-band ToU electricity, calibrates boiler kW, and computes HTC", () => {
+    const resIds = extractGlowmarktResources([
+      {
+        resources: [
+          { resourceId: "gas-res-123", classifier: "gas.consumption", name: "gas consumption" },
+          { resourceId: "elec-res-456", classifier: "electricity.consumption", name: "electricity consumption" },
+        ],
+      },
+    ]);
+    assert.equal(resIds.gasResourceId, "gas-res-123");
+    assert.equal(resIds.elecResourceId, "elec-res-456");
+
+    const parsed = parseGlowmarktReadings({
+      data: [
+        [1797811200, 1.5],
+        ["2026-12-21T07:30:00Z", 2.25],
+        ["bad", -1],
+      ],
+    });
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].ts, 1797811200000);
+    assert.equal(parsed[1].kwh, 2.25);
+
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      energy: {
+        tou: {
+          enabled: true,
+          standingChargePence: 36.06,
+          greenStart: "23:00",
+          greenEnd: "06:00",
+          greenRatePence: 16.85,
+          amberRatePence: 24.65,
+          redStart: "16:00",
+          redEnd: "19:00",
+          redRatePence: 45.85,
+        },
+      },
+    });
+    const energySvc = new EnergyCostService(() => cfg);
+    const elecCost = computeElectricityMeterCost({
+      readings: [
+        { ts: Date.parse("2026-12-21T02:00:00Z"), kwh: 2.0 }, // Green: 33.70p
+        { ts: Date.parse("2026-12-21T12:00:00Z"), kwh: 2.0 }, // Amber: 49.30p
+        { ts: Date.parse("2026-12-21T17:30:00Z"), kwh: 1.0 }, // Red: 45.85p
+      ],
+      energyService: energySvc,
+      energyCfg: cfg.energy,
+      days: 1,
+    });
+    assert.equal(elecCost.kwh, 5.0);
+    assert.equal(elecCost.bands.greenKwh, 2.0);
+    assert.equal(elecCost.bands.amberKwh, 2.0);
+    assert.equal(elecCost.bands.redKwh, 1.0);
+    assert.equal(elecCost.unitCostGbp, 1.29);
+    assert.equal(elecCost.standingGbp, 0.36);
+
+    // Boiler output calibration: 4 clean ~5.0 kW slots + 1 hot-water outlier (12 kW) -> median ~5.0 kW
+    const baseSlot = Math.floor(Date.parse("2026-12-21T06:00:00Z") / 1800000) * 1800000;
+    const thReadings = [];
+    const gasMeter = [];
+    const slotKwhs = [2.4, 2.5, 2.6, 2.5, 6.0];
+    for (let s = 0; s < slotKwhs.length; s++) {
+      const slotStart = baseSlot + s * 1800000;
+      gasMeter.push({ ts: slotStart, kwh: slotKwhs[s] });
+      for (let m = 0; m <= 30; m += 2) {
+        thReadings.push({ ts: slotStart + m * 60000, indoor_c: 20.5, outdoor_c: 6.5, heating_inferred: 1 });
+      }
+    }
+    const cal = calibrateBoilerOutputKw({ gasMeterReadings: gasMeter, thermostatReadings: thReadings });
+    assert.equal(cal.sampleIntervals, 5);
+    assert.equal(cal.calibratedKw, 5.0);
+
+    // Empirical HTC across 24 hours (48 half-hour slots)
+    const htcBase = Date.parse("2026-12-20T00:00:00Z");
+    const htcGas = [];
+    const htcTh = [];
+    for (let i = 0; i < 48; i++) {
+      htcGas.push({ ts: htcBase + i * 1800000, kwh: 0.55 });
+    }
+    for (let m = 0; m <= 24 * 60; m += 5) {
+      htcTh.push({ ts: htcBase + m * 60000, indoor_c: 20.5, outdoor_c: 6.5, heating_inferred: 0 });
+    }
+    const htc = computeEmpiricalHTC({ gasMeterReadings: htcGas, thermostatReadings: htcTh, boilerEfficiencyPct: 91 });
+    assert.ok(htc.htcWPerK >= 50 && htc.htcWPerK <= 85);
+    assert.equal(htc.avgDeltaTC, 14.0);
+  });
+
+  it("syncs Glowmarkt Bright readings, persists resource IDs, and redacts password in public config", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-heat-sm-"));
+    const db = new ThermostatDB(path.join(tmpDir, "test.db"));
+    try {
+      const matter = new MockMatter();
+      const weather = new MockWeather();
+      const presence = new MockPresence();
+      const mockFetch = async (url) => {
+        const u = String(url);
+        if (u.endsWith("/auth")) {
+          return { ok: true, status: 200, json: async () => ({ token: "jwt-abc", exp: Math.floor(Date.now() / 1000) + 3600 }) };
+        }
+        if (u.endsWith("/virtualentity")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{
+              resources: [
+                { resourceId: "gas-id-1", classifier: "gas.consumption", name: "gas consumption" },
+                { resourceId: "elec-id-2", classifier: "electricity.consumption", name: "electricity consumption" },
+              ],
+            }],
+          };
+        }
+        if (u.includes("/resource/gas-id-1/readings")) {
+          return { ok: true, status: 200, json: async () => ({ data: [[Math.floor((Date.now() - 3600000) / 1000), 1.8]] }) };
+        }
+        if (u.includes("/resource/elec-id-2/readings")) {
+          return { ok: true, status: 200, json: async () => ({ data: [[Math.floor((Date.now() - 3600000) / 1000), 0.7]] }) };
+        }
+        return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+      };
+
+      const energy = new EnergyCostService(() => db.getConfig());
+      let engine;
+      const sm = new SmartMeterService({
+        getConfig: () => engine.getConfig(),
+        saveConfig: (p) => engine.saveSmartMeterPatch(p),
+        db,
+        energyService: energy,
+        fetchImpl: mockFetch,
+      });
+      engine = new HeatingAutomationEngine({ db, matter, weather, presence, energy, smartMeter: sm });
+
+      engine.updateConfig({
+        smartMeter: { enabled: true, username: "user@example.com", password: "super-secret-password" },
+      });
+
+      const pub = engine.getFullStatus();
+      assert.equal(pub.config.smartMeter.password, "");
+      assert.equal(pub.config.smartMeter.hasPassword, true);
+
+      // Saving unrelated smartMeter field with blank password preserves stored secret
+      engine.updateConfig({ smartMeter: { enabled: true, username: "user@example.com", password: "" } });
+      assert.equal(engine.getConfig().smartMeter.password, "super-secret-password");
+
+      const res = await sm.syncNow({ days: 1 });
+      assert.equal(res.ok, true);
+      assert.equal(res.gasIntervals, 1);
+      assert.equal(res.elecIntervals, 1);
+      assert.equal(engine.getConfig().smartMeter.gasResourceId, "gas-id-1");
+      assert.equal(engine.getConfig().smartMeter.elecResourceId, "elec-id-2");
+
+      const status = engine.getFullStatus();
+      assert.equal(status.smartMeter24h.gas.kwh, 1.8);
+      assert.equal(status.smartMeter24h.electricity.kwh, 0.7);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

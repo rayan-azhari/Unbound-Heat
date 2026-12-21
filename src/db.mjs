@@ -58,6 +58,15 @@ export class ThermostatDB {
         boiler_flow_c REAL
       );
       CREATE INDEX IF NOT EXISTS idx_thermal_ts ON thermal_samples(ts);
+
+      CREATE TABLE IF NOT EXISTS meter_readings (
+        fuel TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        kwh REAL NOT NULL,
+        source TEXT DEFAULT 'glowmarkt',
+        PRIMARY KEY (fuel, ts)
+      );
+      CREATE INDEX IF NOT EXISTS idx_meter_fuel_ts ON meter_readings(fuel, ts);
     `);
 
     // Safe forward-compatible migrations for existing databases
@@ -334,6 +343,61 @@ export class ThermostatDB {
     } catch {}
   }
 
+  upsertMeterReadings(fuel, items = [], source = "glowmarkt") {
+    if (!fuel || !Array.isArray(items) || items.length === 0) return 0;
+    const stmt = this.db.prepare(`
+      INSERT INTO meter_readings (fuel, ts, kwh, source)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(fuel, ts) DO UPDATE SET kwh = excluded.kwh, source = excluded.source
+    `);
+    let count = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const item of items) {
+        const ts = Number(item.ts);
+        const kwh = Number(item.kwh);
+        if (!Number.isFinite(ts) || !Number.isFinite(kwh) || kwh < 0) continue;
+        stmt.run(String(fuel), Math.round(ts), Number(kwh.toFixed(4)), String(source || "glowmarkt"));
+        count++;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
+    return count;
+  }
+
+  getMeterReadingsSince(fuel, sinceMs) {
+    return this.db.prepare(`
+      SELECT ts, kwh, source
+      FROM meter_readings
+      WHERE fuel = ? AND ts >= ?
+      ORDER BY ts ASC
+    `).all(String(fuel), Number(sinceMs || 0));
+  }
+
+  getMeterSummary(sinceMs) {
+    const gas = this.db.prepare(`
+      SELECT COALESCE(SUM(kwh), 0) as total_kwh, COUNT(*) as n, MAX(ts) as latest_ts
+      FROM meter_readings
+      WHERE fuel = 'gas' AND ts >= ?
+    `).get(Number(sinceMs || 0));
+    const elec = this.db.prepare(`
+      SELECT COALESCE(SUM(kwh), 0) as total_kwh, COUNT(*) as n, MAX(ts) as latest_ts
+      FROM meter_readings
+      WHERE fuel = 'electricity' AND ts >= ?
+    `).get(Number(sinceMs || 0));
+    return {
+      gasKwh: Number((gas?.total_kwh || 0).toFixed(2)),
+      gasIntervals: gas?.n || 0,
+      gasLatestTs: gas?.latest_ts || null,
+      elecKwh: Number((elec?.total_kwh || 0).toFixed(2)),
+      elecIntervals: elec?.n || 0,
+      elecLatestTs: elec?.latest_ts || null,
+    };
+  }
+
   getAllReadings(nodeId = null) {
     if (nodeId != null) {
       return this.db.prepare(`
@@ -364,6 +428,9 @@ export class ThermostatDB {
       thermal_samples: this.db.prepare(
         "SELECT ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c FROM thermal_samples ORDER BY ts ASC"
       ).all(),
+      meter_readings: this.db.prepare(
+        "SELECT fuel, ts, kwh, source FROM meter_readings ORDER BY fuel ASC, ts ASC"
+      ).all(),
     };
   }
 
@@ -374,6 +441,7 @@ export class ThermostatDB {
     const readings = Array.isArray(payload.readings) ? payload.readings : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const samples = Array.isArray(payload.thermal_samples) ? payload.thermal_samples : [];
+    const meterReadings = Array.isArray(payload.meter_readings) ? payload.meter_readings : [];
 
     this.db.exec("BEGIN");
     try {
@@ -381,7 +449,7 @@ export class ThermostatDB {
       if (payload.runtime && typeof payload.runtime === "object") {
         this.saveRuntimeState(payload.runtime);
       }
-      this.db.exec("DELETE FROM readings; DELETE FROM events; DELETE FROM thermal_samples;");
+      this.db.exec("DELETE FROM readings; DELETE FROM events; DELETE FROM thermal_samples; DELETE FROM meter_readings;");
 
       const insR = this.db.prepare(`
         INSERT INTO readings (
@@ -432,6 +500,16 @@ export class ThermostatDB {
         );
       }
 
+      const insM = this.db.prepare(`
+        INSERT INTO meter_readings (fuel, ts, kwh, source)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(fuel, ts) DO UPDATE SET kwh = excluded.kwh, source = excluded.source
+      `);
+      for (const m of meterReadings) {
+        if (!m?.fuel || !Number.isFinite(Number(m.ts)) || !Number.isFinite(Number(m.kwh))) continue;
+        insM.run(String(m.fuel), Math.round(Number(m.ts)), Number(m.kwh), String(m.source || "glowmarkt"));
+      }
+
       this.db.exec("COMMIT");
     } catch (err) {
       try { this.db.exec("ROLLBACK"); } catch {}
@@ -442,6 +520,7 @@ export class ThermostatDB {
       readings: readings.length,
       events: events.length,
       thermalSamples: samples.length,
+      meterReadings: meterReadings.length,
     };
   }
 }

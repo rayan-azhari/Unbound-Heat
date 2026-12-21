@@ -33,13 +33,9 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ## Planned Features (Future Releases)
 
-### 1. UK Smart Meter Integration (Gas & Electricity Metered kWh)
-- Pull real half-hourly metered gas and electricity consumption (`kWh`) and standing charges to replace inferred runtime estimates:
-  - **Octopus Energy REST API** (and optional Octopus Home Mini) for Octopus customers.
-  - **Hildebrand Bright / Glowmarkt DCC API** (free, works with any UK SMETS2/SMETS1 supplier over the national DCC network with zero extra hardware).
-  - **Hildebrand Glow Display & CAD (local MQTT)** for 100% local, zero-cloud real-time electricity (Watts every ~10s) and 30-minute gas updates.
-- Automatically calibrate `boilerOutputKw` by comparing metered gas `kWh` during heating windows against inferred boiler firing time.
-- Compute the home's real empirical **Heat Transfer Coefficient (HTC, W/K)** from metered space-heating energy and logged indoor-outdoor `ΔT` degree-hours.
+### 1. Additional UK Smart Meter Bridges (Octopus API & Local Glow CAD MQTT)
+- **Shipped:** Hildebrand Bright / Glowmarkt DCC half-hourly gas & electricity sync (`src/smart-meter.mjs`), 3-band ToU electricity costing, automatic `boilerOutputKw` calibration, and empirical Home Heat Transfer Coefficient (`HTC`, `W/K`).
+- **Next:** Optional direct **Octopus Energy REST API** (for Octopus Home Mini / direct account sync) and **Hildebrand Glow Display & CAD (local MQTT)** for 100% local, zero-cloud real-time electricity (Watts every ~10s) and 30-minute gas updates.
 
 ### 2. Psychrometric Outdoor Dew-Point Ventilation Advice
 - Pull `relative_humidity_2m` from Open-Meteo (free in the existing weather API request) strictly to compute **outdoor dew point** (`T_dew,out`).

@@ -131,6 +131,16 @@ export const DEFAULT_CONFIG = {
       redRatePence: 45.0,
     },
   },
+  smartMeter: {
+    enabled: false,
+    provider: "glowmarkt",        // "glowmarkt" (Hildebrand Bright UK DCC API)
+    username: "",                 // Bright account email (stored locally in SQLite)
+    password: "",                 // Bright account password (stored locally in SQLite, redacted in API status)
+    gasResourceId: "",            // Auto-discovered from /virtualentity (gas.consumption)
+    elecResourceId: "",           // Auto-discovered from /virtualentity (electricity.consumption)
+    autoCalibrateBoilerKw: true,  // Auto-calibrate boilerOutputKw from metered gas vs firing time
+    pollIntervalMinutes: 30,
+  },
   notifications: {
     enabled: false,
     ntfy: { enabled: false, topicUrl: "", token: "" },

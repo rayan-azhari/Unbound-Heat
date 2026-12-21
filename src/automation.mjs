@@ -4,6 +4,7 @@ import { computeAirHealth, EnergyCostService } from "./energy.mjs";
 import { computeGridShift } from "./grid.mjs";
 import { computeScheduleSuggestions, applyScheduleSuggestion, computeMaintenanceStatus } from "./insights.mjs";
 import { computeForecastWindowWeather } from "./weather.mjs";
+import { SmartMeterService } from "./smart-meter.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -58,7 +59,7 @@ function parseHHMM(str) {
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
-  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null }) {
+  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null, smartMeter = null }) {
     super();
     this.db = db;
     this.matter = matter;
@@ -69,6 +70,12 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.config = this.db.getConfig();
     this.energy = energy || new EnergyCostService(() => this.config);
+    this.smartMeter = smartMeter || new SmartMeterService({
+      getConfig: () => this.config,
+      saveConfig: (patch) => this.saveSmartMeterPatch(patch),
+      db: this.db,
+      energyService: this.energy,
+    });
     this.timer = null;
     this.logTimer = null;
 
@@ -309,13 +316,58 @@ export class HeatingAutomationEngine extends EventEmitter {
     return this.config;
   }
 
-  updateConfig(patch) {
+  getPublicConfig() {
+    const pub = structuredClone(this.config);
+    if (pub.smartMeter) {
+      pub.smartMeter.hasPassword = Boolean(pub.smartMeter.password);
+      pub.smartMeter.password = "";
+    }
+    return pub;
+  }
+
+  saveSmartMeterPatch(patch) {
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
+    this.emit("update");
+    return this.config;
+  }
+
+  updateConfig(patch) {
+    const cleanPatch = structuredClone(patch || {});
+    const smPatch = cleanPatch.smartMeter;
+    let credentialsChanged = false;
+    if (smPatch && typeof smPatch === "object") {
+      const prevSm = this.config.smartMeter || {};
+      const clearPw = Boolean(smPatch.clearPassword);
+      delete smPatch.clearPassword;
+      delete smPatch.hasPassword;
+      if (clearPw) {
+        smPatch.password = "";
+        credentialsChanged = true;
+      } else if (smPatch.password === "" || smPatch.password == null) {
+        smPatch.password = prevSm.password || "";
+      } else if (smPatch.password !== prevSm.password) {
+        credentialsChanged = true;
+      }
+      if (smPatch.username != null && smPatch.username !== prevSm.username) {
+        credentialsChanged = true;
+        // Clear cached resource IDs if switching Bright accounts
+        if (!smPatch.gasResourceId) smPatch.gasResourceId = "";
+        if (!smPatch.elecResourceId) smPatch.elecResourceId = "";
+      }
+    }
+
+    this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
     this.db.logEvent("config", "Settings updated", "Configuration saved from dashboard");
     this.weather.refresh();
     this.presence.poll();
     this.energy?.refreshTariff?.();
     this.grid?.refresh?.();
+    if (credentialsChanged) {
+      this.smartMeter?.invalidateToken?.();
+    }
+    if (smPatch && this.config.smartMeter?.enabled && this.config.smartMeter.username && this.config.smartMeter.password) {
+      this.smartMeter?.syncNow?.().catch(() => {});
+    }
     this.evaluateAndApply("config_update");
     return this.config;
   }
@@ -1633,6 +1685,18 @@ export class HeatingAutomationEngine extends EventEmitter {
     const watchdog = this.getWatchdogStatus(now);
     const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h });
     const energy7d = this.getEnergySummary(168, primaryId);
+    const smartMeter24h = this.smartMeter?.getMeteredSummary?.({
+      sinceMs: now - 24 * 60 * 60 * 1000,
+      hours: 24,
+      nodeId: primaryId,
+      thermal,
+    }) || null;
+    const smartMeter7d = this.smartMeter?.getMeteredSummary?.({
+      sinceMs: now - 168 * 60 * 60 * 1000,
+      hours: 168,
+      nodeId: primaryId,
+      thermal,
+    }) || null;
     const followMe = this.getFollowMeCompensation(primaryId, new Date(now));
     const sensors = typeof this.matter.getAllSensors === "function"
       ? this.matter.getAllSensors().map((s) => ({
@@ -1700,10 +1764,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       watchdog,
       energy24h,
       energy7d,
+      smartMeter24h,
+      smartMeter7d,
       suggestions,
       maintenance,
       summary24h,
-      config: this.config,
+      config: this.getPublicConfig(),
     };
   }
 }

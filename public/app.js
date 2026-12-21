@@ -398,6 +398,86 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h") {
   }
 }
 
+function renderSmartMeterCard(sm, rangeLabel = "24h") {
+  const card = $("smartMeterCard");
+  if (!card) return;
+  const hasData = Boolean(sm && (sm.gas?.intervals > 0 || sm.electricity?.intervals > 0));
+  if (!sm || (!sm.enabled && !hasData)) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  const cur = sm.currency || "£";
+  const badge = $("smSyncBadge");
+  if (badge) {
+    if (sm.lastError) {
+      badge.textContent = "SYNC ERROR";
+      badge.className = "pill pill-danger";
+    } else if (hasData) {
+      badge.textContent = sm.lastSyncAt ? `SYNCED ${timeAgo(sm.lastSyncAt).toUpperCase()}` : "METERED";
+      badge.className = "pill pill-home";
+    } else {
+      badge.textContent = sm.configured ? "WAITING DCC" : "SETUP";
+      badge.className = "pill pill-away";
+    }
+  }
+
+  if ($("smGasLabel")) $("smGasLabel").textContent = `${rangeLabel} Metered Gas`;
+  if ($("smElecLabel")) $("smElecLabel").textContent = `${rangeLabel} Metered Elec`;
+
+  if (sm.gas?.intervals > 0) {
+    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = `${cur}${sm.gas.unitCostGbp.toFixed(2)}`;
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${sm.gas.kwh.toFixed(1)} kWh (+${cur}${sm.gas.standingGbp.toFixed(2)} stand)`;
+  } else {
+    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = "--";
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = sm.hasGasResource ? "0 intervals" : "No gas meter";
+  }
+
+  if (sm.electricity?.intervals > 0) {
+    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = `${cur}${sm.electricity.unitCostGbp.toFixed(2)}`;
+    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${sm.electricity.kwh.toFixed(1)} kWh (${sm.electricity.avgRatePence.toFixed(1)}p avg)`;
+  } else {
+    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = "--";
+    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = sm.hasElecResource ? "0 intervals" : "No elec meter";
+  }
+
+  if ($("kpiSmHtc")) {
+    $("kpiSmHtc").textContent = sm.htc?.htcWPerK != null ? `${sm.htc.htcWPerK} W/K` : "-- W/K";
+  }
+  if ($("kpiSmCalKw")) {
+    $("kpiSmCalKw").textContent = sm.calibration?.calibratedKw != null
+      ? `Boiler ~${sm.calibration.calibratedKw} kW (${sm.calibration.sampleIntervals} runs)`
+      : `Need 3+ heating slots (${sm.calibration?.sampleIntervals || 0}/3)`;
+  }
+
+  const strip = $("smSummaryStrip");
+  if (strip) {
+    if (sm.lastError) {
+      strip.textContent = `Sync notice: ${sm.lastError}`;
+    } else if (hasData) {
+      const b = sm.electricity?.bands;
+      const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0)
+        ? `Elec bands: Green ${b.greenKwh} kWh · Amber ${b.amberKwh} kWh · Red ${b.redKwh} kWh`
+        : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
+      const combined = (sm.gas.totalGbp + sm.electricity.totalGbp).toFixed(2);
+      strip.textContent = `${rangeLabel} combined inc. standing: ${cur}${combined} · ${bandPart}`;
+    } else {
+      strip.textContent = "Waiting for half-hourly DCC readings from Hildebrand Bright.";
+    }
+  }
+
+  const setStrip = $("smSettingsStatus");
+  if (setStrip) {
+    if (sm.lastError) {
+      setStrip.textContent = `Last error: ${sm.lastError}`;
+    } else if (sm.lastSyncAt) {
+      setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${sm.gas.intervals} gas / ${sm.electricity.intervals} elec 24h slots).`;
+    } else if (sm.configured) {
+      setStrip.textContent = "Credentials saved locally. Tap Save & Sync Smart Meters Now once Bright verification finishes.";
+    }
+  }
+}
+
 function renderGridAndMaintenance(s) {
   const g = s.grid;
   const badge = $("gridIndexBadge");
@@ -586,7 +666,11 @@ function renderStatus(s) {
     }
     if (historyRange === "24") {
       renderEnergyCard(s.energy24h, s.energy7d, "24h");
+      if (s.smartMeter24h) renderSmartMeterCard(s.smartMeter24h, "24h");
     }
+  }
+  if (s.smartMeter24h && historyRange === "24") {
+    renderSmartMeterCard(s.smartMeter24h, "24h");
   }
   renderAirHealth(activeRoom.airHealth || s.airHealth);
 
@@ -921,9 +1005,12 @@ async function loadHistory() {
       $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
     }
     drawTempChart(lastReadings);
+    const lbl = historyRange === "today" ? "Today" : historyRange === "168" ? "7d" : `${historyRange}h`;
     if (data.energy) {
-      const lbl = historyRange === "today" ? "Today" : historyRange === "168" ? "7d" : `${historyRange}h`;
       renderEnergyCard(data.energy, state?.energy7d, lbl);
+    }
+    if (data.smartMeter) {
+      renderSmartMeterCard(data.smartMeter, lbl);
     }
   } catch {}
 }
@@ -1310,6 +1397,17 @@ function populateForms() {
   $("cfgLastServiceDate").value = mt.lastServiceDate || "";
   $("cfgBleedHours").value = mt.bleedCheckHours ?? 500;
 
+  const sm = editConfig.smartMeter || {};
+  if ($("cfgSmEnabled")) $("cfgSmEnabled").checked = Boolean(sm.enabled);
+  if ($("cfgSmUsername")) $("cfgSmUsername").value = sm.username || "";
+  if ($("cfgSmPassword")) {
+    $("cfgSmPassword").value = "";
+    $("cfgSmPassword").placeholder = sm.hasPassword ? "Saved locally (leave blank to keep)" : "Enter Bright password";
+  }
+  if ($("cfgSmGasId")) $("cfgSmGasId").value = sm.gasResourceId || "";
+  if ($("cfgSmElecId")) $("cfgSmElecId").value = sm.elecResourceId || "";
+  if ($("cfgSmAutoCal")) $("cfgSmAutoCal").checked = sm.autoCalibrateBoilerKw !== false;
+
   const nf = editConfig.notifications || {};
   $("cfgNotifEnabled").checked = Boolean(nf.enabled);
   $("cfgNtfyEnabled").checked = Boolean(nf.ntfy?.enabled);
@@ -1583,6 +1681,17 @@ function collectSettingsIntoEditConfig() {
     },
   };
 
+  editConfig.smartMeter = {
+    ...(editConfig.smartMeter || {}),
+    enabled: Boolean($("cfgSmEnabled")?.checked),
+    provider: "glowmarkt",
+    username: $("cfgSmUsername")?.value.trim() || "",
+    password: $("cfgSmPassword")?.value || "",
+    gasResourceId: $("cfgSmGasId")?.value.trim() || "",
+    elecResourceId: $("cfgSmElecId")?.value.trim() || "",
+    autoCalibrateBoilerKw: Boolean($("cfgSmAutoCal")?.checked),
+  };
+
   editConfig.notifications = {
     enabled: $("cfgNotifEnabled").checked,
     ntfy: {
@@ -1625,6 +1734,7 @@ async function persistAllSettings({ silent = false } = {}) {
     maintenance: editConfig.maintenance,
     watchdog: editConfig.watchdog,
     energy: editConfig.energy,
+    smartMeter: editConfig.smartMeter,
     notifications: editConfig.notifications,
   });
   editConfig = structuredClone(res.config);
@@ -1637,6 +1747,25 @@ $("btnSaveSettings").addEventListener("click", async () => {
   try {
     await persistAllSettings();
   } catch (e) { showToast(e.message); }
+});
+
+$("btnSyncSmartMeter")?.addEventListener("click", async () => {
+  const btn = $("btnSyncSmartMeter");
+  btn.disabled = true;
+  btn.textContent = "Syncing with Glowmarkt DCC...";
+  try {
+    if ($("cfgSmEnabled")) $("cfgSmEnabled").checked = true;
+    await persistAllSettings({ silent: true });
+    const res = await api("POST", "/api/smart-meter/sync", {}, {}, 25000);
+    if (res.status) renderStatus(res.status);
+    loadHistory();
+    showToast(`Synced ${res.gasIntervals || 0} gas & ${res.elecIntervals || 0} elec intervals`);
+  } catch (e) {
+    showToast(e.message || "Smart meter sync failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save & Sync Smart Meters Now";
+  }
 });
 
 $("btnTestNotif")?.addEventListener("click", async () => {
@@ -1886,6 +2015,16 @@ const HELP_TOPICS = {
     title: "Data Backup & Server Migration",
     body: "Exports a single JSON file containing all settings, schedules, learned heat-up/cool-down/overshoot samples, and your entire unlimited telemetry and event history. Importing it on a new Raspberry Pi or Proxmox server restores everything immediately so the thermal learner does not start from scratch.",
     tip: "To avoid re-pairing your Matter thermostat on a new host, stop the old server and copy the matter-data/ folder alongside your backup (or re-pair once via the setup wizard and import your JSON backup).",
+  },
+  smartMeter: {
+    title: "UK Smart Meter Telemetry (DCC / Bright)",
+    body: "Displays real half-hourly metered gas and electricity kWh pulled from the UK national DCC network via Hildebrand Bright. Electricity kWh are automatically priced by your 3-band Green / Amber / Red Time-of-Use tariff when enabled, while metered gas kWh are compared against boiler firing minutes to calibrate your true modulated boiler kW and empirical flat Heat Transfer Coefficient (HTC in W/K).",
+    tip: "DCC half-hourly readings typically arrive with a 30 to 60 minute delay and are stored permanently in your local SQLite database.",
+  },
+  smartMeterSettings: {
+    title: "Connecting Hildebrand Bright (UK Smart Meters)",
+    body: "Works with any UK SMETS2 or SMETS1 smart meter supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware. Sign up in the free Bright mobile app, verify your meters via the GUID printed on your in-home display, then enter your Bright email and password here.",
+    tip: "Your Bright password is stored strictly in your local SQLite database (never exposed in API status or Git) and Gas / Electricity resource IDs are discovered automatically on first sync.",
   },
 };
 
