@@ -2892,6 +2892,31 @@ const HELP_TOPICS = {
     body: "Queue a one-day schedule swap for tomorrow (WFH, Weekend, or Weekday). Applies automatically at midnight using DST-safe calendar arithmetic.",
     tip: "Does not alter today's active schedule or permanent templates.",
   },
+  empcPlan: {
+    title: "Past 12h → Next 24h Predictive Plan (eMPC)",
+    body: "Economic Model Predictive Control (eMPC) uses your learned 2R2C thermal twin (room air T_air + building wall fabric T_env) to plan the cheapest, smoothest 24-hour heating trajectory across your schedule, outdoor weather, and tariff bands. The shaded orange ribbon shows the 95% EKF forecast confidence band, and the bars along the bottom show planned burner modulation.",
+    tip: "Shadow Mode computes and logs what eMPC would do alongside your normal Priority Rules without touching your thermostat. Tap Promote Active eMPC when you want it driving the setpoint — deterministic Frost Guard, Open Window, and Dwell Guards always wrap it unconditionally, and any EKF sensor anomaly reverts automatically to Priority Rules.",
+  },
+  empcPresets: {
+    title: "eMPC Presets & Carbon Weight",
+    body: "Eco Saver allows indoor air to coast up to 0.6°C below target (coasting earlier before night setback and trimming peaks) for maximum bill savings. Balanced holds within 0.3°C of schedule while eliminating burner sawtoothing and overshoot. Comfort First enforces a strict 0.0°C dip floor — pre-heating earlier so rooms hit target right on time.",
+    tip: "Carbon Weight shifts heating into greener UK National Grid windows for heat pumps and electric tariffs. For gas boilers it is safely ignored so the controller never wastes gas chasing electricity grid carbon.",
+  },
+  ekfLab: {
+    title: "2R2C Thermal Twin & VTT Hygrothermal Lab",
+    body: "Tracks both fast room air temperature (T_air) and the slower thermal mass of your walls/fabric (T_env), estimating whole-home heat loss (HTC in W/K) with a 95% credible interval. The VTT Mould Index (0–6) models real moisture accumulation on your coldest external wall corner so brief shower spikes never cause false alarms.",
+    tip: "Operative Cold-Wall Boost gently raises the air setpoint (capped at +0.5°C) when walls are chilly after a cold snap so the room feels equally warm. Predictive Occupancy learns your weekday/weekend home habits passively and only offers pre-heating after 14+ days at ≥75% confidence.",
+  },
+  fddCard: {
+    title: "Boiler Health & Multi-Fuel Breakdown",
+    body: "Continuously runs 5 CUSUM statistical fault detectors: boiler short-cycling, passing/stuck-open TRV valves, radiator sludge/airlocks, boiler efficiency scale drift, and envelope draught leaks. When connected to Bright smart meters, it also splits 7-day gas into Space Heating, Hot Water (DHW), Gas Hob/Oven (via electricity co-occurrence), and Boiler Standby Trickle.",
+    tip: "Only acute hardware faults (short-cycling or a stuck-open radiator valve) trigger immediate push alerts; gradual drift findings are summarized cleanly in your Weekly Digest.",
+  },
+  whatIfCoach: {
+    title: "30-Day What-If Savings Coach",
+    body: "Replays up to 30 days of your actual indoor/outdoor temperature history and learned home heat loss (HTC) under different schedule offsets, boiler flow temperatures, and away setbacks — showing the realistic monthly £ impact before you touch a single setting.",
+    tip: "Try lowering Boiler Flow Temp to 50–55°C alongside a -0.5°C schedule trim to see the combined condensing + fabric-loss savings.",
+  },
 };
 
 function openHelpModal(topicKey) {
@@ -2996,9 +3021,16 @@ $("btnDismissLanNotice")?.addEventListener("click", () => {
 // --- v3.0.0 Pillar 8: Everyday vs Thermal Lab, Kiosk, Predictive Timeline, Room Grid, FDD, What-If & QR ---
 let uiExperience = resolveUiExperienceState({ search: window.location.search });
 let lastEmpcPlanData = null;
+let last12hReadings = [];
 let whatIfDebounce = null;
 let activeQrScanner = null;
 let activeQrTargetId = null;
+
+const EMPC_PRESET_HINTS = {
+  eco: "Eco Saver: allows up to 0.6°C dip/coast below target to cut fuel use and coast early into setbacks.",
+  balanced: "Balanced: keeps within 0.3°C of schedule while smoothing burner cycles and trimming overshoot.",
+  comfort: "Comfort First: strict 0.0°C dip floor — pre-heats earlier and holds tightly at target.",
+};
 
 function syncExperienceUi() {
   const hr = new Date().getHours();
@@ -3020,14 +3052,16 @@ function syncExperienceUi() {
 
 async function fetchEmpcPlanIfNeeded(force = false) {
   if (authBlocked) return;
-  if (!force && lastEmpcPlanData && (Date.now() - (lastEmpcPlanData._fetchedAt || 0) < 60000)) {
-    drawPredictiveTimeline();
-    return;
-  }
+  const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
+  const needPlan = force || !lastEmpcPlanData || (Date.now() - (lastEmpcPlanData._fetchedAt || 0) >= 60000);
+  const needHist = force || last12hReadings.length === 0;
   try {
-    const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
-    const plan = await api("GET", `/api/empc/plan?hours=24${qNode}`);
-    lastEmpcPlanData = { ...plan, _fetchedAt: Date.now() };
+    const [plan, hist] = await Promise.all([
+      needPlan ? api("GET", `/api/empc/plan?hours=24${qNode}`) : Promise.resolve(null),
+      needHist ? api("GET", `/api/history?hours=12${qNode}`) : Promise.resolve(null),
+    ]);
+    if (plan) lastEmpcPlanData = { ...plan, _fetchedAt: Date.now() };
+    if (hist?.readings) last12hReadings = hist.readings;
     drawPredictiveTimeline();
   } catch {}
 }
@@ -3037,8 +3071,9 @@ function drawPredictiveTimeline() {
   if (!canvas) return;
   const plan = lastEmpcPlanData || state?.empc?.latestPlan;
   const isDark = document.documentElement.dataset.theme !== "light";
+  const histSource = last12hReadings.length >= 2 ? last12hReadings : lastReadings;
   renderPredictiveTimelineCanvas(canvas, {
-    historyReadings: lastReadings,
+    historyReadings: histSource,
     trajectory: plan?.trajectory || [],
     nowMs: state?.now || Date.now(),
     isDark,
@@ -3113,11 +3148,15 @@ function renderV3Panels(s) {
       $("empcStrategyBadge").textContent = strat === "empc_active" ? "eMPC Active" : (strat === "empc_shadow" ? "eMPC Shadow" : "Rules");
       $("empcStrategyBadge").className = `pill ${strat === "empc_active" ? "pill-home" : "pill-away"}`;
     }
+    const presetKey = empc.preset || "balanced";
     document.querySelectorAll("#empcPresetSeg button").forEach((b) => {
-      const on = b.dataset.empcPreset === (empc.preset || "balanced");
+      const on = b.dataset.empcPreset === presetKey;
       b.classList.toggle("active", on);
       b.setAttribute("aria-checked", on ? "true" : "false");
     });
+    if ($("empcPresetHint")) {
+      $("empcPresetHint").textContent = EMPC_PRESET_HINTS[presetKey] || EMPC_PRESET_HINTS.balanced;
+    }
     const cwPct = Math.round(Number(empc.carbonWeight ?? 0.15) * 100);
     if ($("empcCarbonSlider") && document.activeElement !== $("empcCarbonSlider")) {
       $("empcCarbonSlider").value = String(cwPct);
@@ -3307,7 +3346,7 @@ function initV3Experience() {
   // Lab toggles: Operative Cold-Wall Boost & Predictive Occupancy Pre-Heat
   $("cfgOperativeBoost")?.addEventListener("change", async (e) => {
     try {
-      const res = await api("POST", "/api/config", { comfort: { operativeBoostEnabled: e.target.checked } });
+      const res = await api("PUT", "/api/config", { comfort: { operativeBoostEnabled: e.target.checked } });
       if (res.status) renderStatus(res.status);
       showToast(e.target.checked ? "Operative cold-wall boost enabled (max +0.5°C)" : "Operative boost disabled");
     } catch (err) { showToast(err.message); }
@@ -3315,7 +3354,7 @@ function initV3Experience() {
 
   $("cfgPredictiveOcc")?.addEventListener("change", async (e) => {
     try {
-      const res = await api("POST", "/api/config", { occupancy: { predictivePreheatEnabled: e.target.checked } });
+      const res = await api("PUT", "/api/config", { occupancy: { predictivePreheatEnabled: e.target.checked } });
       if (res.status) renderStatus(res.status);
       showToast(e.target.checked ? "Predictive arrival pre-heat enabled" : "Predictive arrival pre-heat disabled");
     } catch (err) { showToast(err.message); }

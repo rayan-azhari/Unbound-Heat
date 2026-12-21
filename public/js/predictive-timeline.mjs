@@ -56,9 +56,13 @@ export function summarizePredictiveTimeline(plan, currency = "£") {
   }
   const costGbp = (Number(plan.projectedCostPence || 0) / 100).toFixed(2);
   const savP = Number(plan.counterfactualSavingsPence || 0);
-  const savingsText = savP >= 2
-    ? `Est. ${savP.toFixed(0)}p (${Number(plan.counterfactualSavingsPct || 0).toFixed(0)}%) cheaper than reactive rules`
-    : "Tracking schedule with minimum burner cycling";
+  const savPct = Number(plan.counterfactualSavingsPct || 0);
+  let savingsText = "Tracking schedule with smooth burner modulation";
+  if (savP >= 2) {
+    savingsText = `Est. ${savP.toFixed(0)}p (${savPct.toFixed(0)}%) cheaper than reactive rules`;
+  } else if (savP <= -2) {
+    savingsText = `Est. +${Math.abs(savP).toFixed(0)}p (+${Math.abs(savPct).toFixed(0)}%) for tighter comfort`;
+  }
   const touNote = (maxPrice - minPrice) >= 4
     ? ` · Shifting away from ${maxPrice.toFixed(0)}p peak`
     : "";

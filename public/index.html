@@ -355,7 +355,7 @@
         <!-- v3.0.0 Pillar 2 & 8: Continuous Past 12h -> Next 24h Predictive Timeline & eMPC Control -->
         <div class="card" id="predictiveTimelineCard">
           <div class="card-head">
-            <span>Past 12h → Next 24h Predictive Plan</span>
+            <span class="head-with-help">Past 12h → Next 24h Predictive Plan <button type="button" class="help-btn" data-help="empcPlan" aria-label="About Predictive Plan and eMPC">i</button></span>
             <span class="pill pill-away" id="empcStrategyBadge">Rules</span>
           </div>
           <div class="pred-legend">
@@ -369,12 +369,13 @@
           <div class="info-strip" id="predSummaryStrip">Computing 24h 2R2C thermal trajectory…</div>
           <div class="empc-controls lab-only" id="empcControlsBox">
             <div class="empc-row">
-              <span class="muted">eMPC Preset</span>
+              <span class="head-with-help muted">eMPC Preset <button type="button" class="help-btn sm" data-help="empcPresets" aria-label="About eMPC Presets and Carbon Weight">i</button></span>
               <div class="segmented small" id="empcPresetSeg" role="radiogroup" aria-label="eMPC optimization preset">
                 <button type="button" role="radio" aria-checked="false" data-empc-preset="eco">Eco Saver</button>
                 <button type="button" role="radio" aria-checked="true" data-empc-preset="balanced" class="active">Balanced</button>
                 <button type="button" role="radio" aria-checked="false" data-empc-preset="comfort">Comfort First</button>
               </div>
+              <div class="muted" id="empcPresetHint" style="font-size:11.5px;margin-top:2px;">Balanced: keeps within 0.3°C of schedule while smoothing burner cycles.</div>
             </div>
             <div class="flow-sim-slider-row" style="margin-top:8px;">
               <span class="muted" style="font-size:12px;">Carbon Weight</span>
@@ -391,7 +392,7 @@
         <!-- v3.0.0 Pillar 1, 6 & 7: 2R2C Digital Twin, VTT Mould Index & Occupancy Learner (Thermal Lab) -->
         <div class="card lab-only" id="ekfLabCard">
           <div class="card-head">
-            <span>2R2C Thermal Twin &amp; VTT Hygrothermal Lab</span>
+            <span class="head-with-help">2R2C Thermal Twin &amp; VTT Hygrothermal Lab <button type="button" class="help-btn" data-help="ekfLab" aria-label="About 2R2C Thermal Twin and VTT Mould Index">i</button></span>
             <span class="pill pill-home" id="vttRiskBadge">VTT 0.00</span>
           </div>
           <div class="metrics-grid">
@@ -426,7 +427,7 @@
         <!-- v3.0.0 Pillar 5: Multi-Fuel Gas Disaggregation & CUSUM Fault Diagnostics -->
         <div class="card" id="fddCard">
           <div class="card-head">
-            <span>Boiler Health &amp; Multi-Fuel Breakdown</span>
+            <span class="head-with-help">Boiler Health &amp; Multi-Fuel Breakdown <button type="button" class="help-btn" data-help="fddCard" aria-label="About Boiler Health and Multi-Fuel Breakdown">i</button></span>
             <span class="pill pill-home" id="fddHealthBadge">Healthy</span>
           </div>
           <div id="fddContent"></div>
@@ -435,7 +436,7 @@
         <!-- v3.0.0 Pillar 8: 30-Day What-If Replay Coach -->
         <div class="card" id="whatIfCard">
           <div class="card-head">
-            <span>30-Day What-If Savings Coach</span>
+            <span class="head-with-help">30-Day What-If Savings Coach <button type="button" class="help-btn" data-help="whatIfCoach" aria-label="About 30-Day What-If Savings Coach">i</button></span>
             <span class="pill pill-away" id="whatIfDeltaBadge">--</span>
           </div>
           <div class="flow-sim-wrap">

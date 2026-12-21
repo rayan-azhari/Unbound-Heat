@@ -30,26 +30,29 @@ const STEP_HR = STEP_MIN / 60;
 export const EMPC_PRESETS = {
   eco: {
     label: "Eco Saver",
+    description: "Allows up to 0.6°C dip/coast below target to cut gas/electricity use and coast early into setbacks.",
     lowerTolC: 0.6,
     upperTolC: 1.4,
-    comfortLowWeight: 26,
-    comfortHighWeight: 10,
-    switchWeight: 4.5,
+    comfortLowWeight: 22,
+    comfortHighWeight: 12,
+    switchWeight: 5.0,
   },
   balanced: {
     label: "Balanced",
+    description: "Keeps temperature within 0.3°C of schedule while smoothing burner cycles and trimming overshoot.",
     lowerTolC: 0.3,
-    upperTolC: 1.2,
-    comfortLowWeight: 55,
-    comfortHighWeight: 14,
-    switchWeight: 5.5,
+    upperTolC: 1.0,
+    comfortLowWeight: 60,
+    comfortHighWeight: 18,
+    switchWeight: 6.0,
   },
   comfort: {
     label: "Comfort First",
+    description: "Strict 0.0°C dip floor — pre-heats earlier and holds tightly at or slightly above your schedule target.",
     lowerTolC: 0.0,
-    upperTolC: 1.0,
-    comfortLowWeight: 140,
-    comfortHighWeight: 20,
+    upperTolC: 0.8,
+    comfortLowWeight: 180,
+    comfortHighWeight: 25,
     switchWeight: 6.5,
   },
 };
@@ -270,27 +273,21 @@ export function solveRecedingHorizonEmpc({
   // Warm-start from reactive baseline so we never do worse than baseline!
   const baseline = simulateReactiveBaseline(model, x0, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
   const u = Float64Array.from(baseline.u);
-  const y = Float64Array.from(u);
-  const uPrev = Float64Array.from(u);
+  const uTrial = new Float64Array(H);
   const grad = new Float64Array(H);
 
-  let bestU = Float64Array.from(u);
-  let bestSim = baseline;
-
-  // Compute safe Lipschitz step size scaled to horizon sensitivity
-  const stepScale = 1 / Math.max(40, presetCfg.comfortLowWeight * 1.4 + presetCfg.switchWeight * 4);
-  const nIter = Math.max(12, Math.min(80, Math.round(Number(iterations) || 40)));
+  let curSim = baseline;
+  const nIter = Math.max(15, Math.min(80, Math.round(Number(iterations) || 45)));
+  let alpha = 0.28; // Max per-step u adjustment (normalized by max|grad| with Armijo backtracking)
 
   for (let it = 0; it < nIter; it++) {
-    // 1. Forward pass on Nesterov lookahead point y
-    const simY = simulateControlSequence(model, x0, y, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
-
-    // 2. Exact adjoint backward pass: compute dJ/dx_{k+1} = [lam0, lam1] and dJ/du_k
+    // 1. Exact adjoint backward pass at current u: compute dJ/dx_{k+1} = [lam0, lam1] and dJ/du_k
     let lam0 = 0;
     let lam1 = 0;
+    let maxGrad = 0;
     for (let k = H - 1; k >= 0; k--) {
       const m = model[k];
-      const tAirNext = simY.xAir[k + 1];
+      const tAirNext = curSim.xAir[k + 1];
       const tMin = m.targetC - presetCfg.lowerTolC;
       const tMax = m.targetC + presetCfg.upperTolC;
 
@@ -307,32 +304,48 @@ export function solveRecedingHorizonEmpc({
       const effUnitPence = m.unitPence + cWeight * 0.04 * m.gco2;
       const dCostDU = ((pMaxNetKw * STEP_HR) / m.eff) * effUnitPence;
 
-      const duLeft = y[k] - (k === 0 ? prevU0 : y[k - 1]);
-      const duRight = k + 1 < H ? (y[k + 1] - y[k]) : 0;
+      const duLeft = u[k] - (k === 0 ? prevU0 : u[k - 1]);
+      const duRight = k + 1 < H ? (u[k + 1] - u[k]) : 0;
       const dSwDU = 2 * presetCfg.switchWeight * (duLeft - duRight);
 
-      grad[k] = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
+      const gk = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
+      grad[k] = gk;
+      const ag = Math.abs(gk);
+      if (ag > maxGrad) maxGrad = ag;
 
       // Propagate adjoint backward: lam_prev = Phi_k^T * [adj0, adj1]
       lam0 = m.phi[0][0] * adj0 + m.phi[1][0] * adj1;
       lam1 = m.phi[0][1] * adj0 + m.phi[1][1] * adj1;
     }
 
-    // 3. Projected gradient step + Nesterov momentum
-    const beta = (it / (it + 3)) * 0.75;
-    for (let k = 0; k < H; k++) {
-      uPrev[k] = u[k];
-      const nextUk = clamp(y[k] - stepScale * grad[k], 0, 1);
-      u[k] = nextUk;
-      y[k] = clamp(nextUk + beta * (nextUk - uPrev[k]), 0, 1);
-    }
+    if (maxGrad < 1e-4) break;
 
-    const simU = simulateControlSequence(model, x0, u, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
-    if (simU.totalObj < bestSim.totalObj) {
-      bestSim = simU;
-      bestU = Float64Array.from(u);
+    // 2. Normalized Projected Gradient Descent with Armijo Backtracking (guaranteed monotonic descent)
+    let accepted = false;
+    let tryAlpha = alpha;
+    for (let ls = 0; ls < 6; ls++) {
+      const step = tryAlpha / maxGrad;
+      for (let k = 0; k < H; k++) {
+        uTrial[k] = clamp(u[k] - step * grad[k], 0, 1);
+      }
+      const simTrial = simulateControlSequence(model, x0, uTrial, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
+      if (simTrial.totalObj < curSim.totalObj - 1e-4) {
+        u.set(uTrial);
+        curSim = simTrial;
+        alpha = Math.min(0.45, tryAlpha * 1.2);
+        accepted = true;
+        break;
+      }
+      tryAlpha *= 0.45;
+    }
+    if (!accepted) {
+      alpha *= 0.4;
+      if (alpha < 1e-4) break;
     }
   }
+
+  const bestU = u;
+  const bestSim = curSim;
 
   // Translate optimal immediate action bestU[0] into a safe quantized Matter thermostat target
   const u0 = bestU[0];
