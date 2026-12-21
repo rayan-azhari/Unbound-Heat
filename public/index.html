@@ -29,6 +29,12 @@
         </div>
       </div>
       <div class="topbar-right">
+        <button id="btnUiMode" class="mode-pill-btn" title="Switch between calm Everyday Mode and Thermal Lab" aria-label="Toggle Everyday or Thermal Lab mode">
+          <span id="uiModeLabel">Everyday</span>
+        </button>
+        <button id="btnKioskToggle" class="icon-pill-btn" title="Toggle Wall-Tablet Kiosk Mode" aria-label="Toggle Wall-Tablet Kiosk Mode">
+          <span aria-hidden="true">⊞</span>
+        </button>
         <button id="btnThemeQuick" class="icon-pill-btn" title="Switch theme (System / Light / Dark)" aria-label="Switch theme">
           <span id="themeQuickIcon" aria-hidden="true">◐</span>
         </button>
@@ -65,7 +71,12 @@
           </p>
           <div class="form-grid">
             <label>Room Name<input type="text" id="wizRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
-            <label>Matter Pairing Code or QR Payload<input type="text" id="wizMatterCode" placeholder="0000-000-0000 or MT:..." /></label>
+            <label>Matter Pairing Code or QR Payload
+              <div class="secret-row">
+                <input type="text" id="wizMatterCode" placeholder="0000-000-0000 or MT:..." />
+                <button type="button" class="btn-secondary qr-scan-btn hidden" id="btnWizScanQr" data-qr-target="wizMatterCode" style="flex:0 0 auto;padding:8px 10px;">Scan QR</button>
+              </div>
+            </label>
           </div>
           <button class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
           <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
@@ -156,8 +167,43 @@
           </div>
         </div>
 
-        <!-- Efficiency & Comfort Score Hero Strip -->
-        <div class="score-strip">
+        <!-- Calm Everyday Smart Status Card (compact summary in Everyday mode) -->
+        <div class="card everyday-only" id="everydaySummaryCard">
+          <div class="card-head">
+            <span>Home At a Glance</span>
+            <span class="pill pill-home" id="evMouldBadge">Air Safe</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Outdoor</div>
+              <div class="metric-val" id="evOutTemp">--°C</div>
+              <div class="metric-sub" id="evOutCond">-</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">24h Est. Cost</div>
+              <div class="metric-val accent-amber" id="evCost24h">£0.00</div>
+              <div class="metric-sub" id="evEffSub">Condensing</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Next Change</div>
+              <div class="metric-val" id="evNextTarget">--°</div>
+              <div class="metric-sub" id="evNextTime">Schedule</div>
+            </div>
+          </div>
+          <div class="info-strip" id="evSummaryLine">Monitoring home comfort and efficiency…</div>
+        </div>
+
+        <!-- Whole-Home Room Grid (shown when 1+ Matter rooms paired) -->
+        <div class="card hidden" id="homeRoomGridCard">
+          <div class="card-head">
+            <span>Rooms</span>
+            <span class="muted" id="roomGridMeta">Tap a room to control</span>
+          </div>
+          <div id="homeRoomGrid" class="room-grid"></div>
+        </div>
+
+        <!-- Efficiency & Comfort Score Hero Strip (Thermal Lab) -->
+        <div class="score-strip lab-only">
           <div class="score-tile">
             <div class="score-head">
               <div class="score-label">Boiler Efficiency</div>
@@ -232,8 +278,8 @@
           </div>
         </div>
 
-        <!-- Weather & Thermal Physics Card -->
-        <div class="card">
+        <!-- Weather & Thermal Physics Card (Thermal Lab) -->
+        <div class="card lab-only">
           <div class="card-head">
             <span class="head-with-help"><span id="weatherCardTitle">Local Weather &amp; Thermal Model</span> <button type="button" class="help-btn" data-help="weatherModel" aria-label="About Local Weather and Thermal Model">i</button></span>
             <span class="muted" id="weatherCond">-</span>
@@ -259,8 +305,8 @@
           <div class="info-strip" id="boilerStrip">Boiler flow advisor: -</div>
         </div>
 
-        <!-- Air Health & Dew-Point Condensation Monitor -->
-        <div class="card">
+        <!-- Air Health & Dew-Point Condensation Monitor (Thermal Lab) -->
+        <div class="card lab-only">
           <div class="card-head">
             <span class="head-with-help">Air Health &amp; Condensation Risk <button type="button" class="help-btn" data-help="airHealth" aria-label="About Air Health and Dew Point">i</button></span>
             <span class="pill pill-home" id="airRiskBadge">Healthy air</span>
@@ -285,8 +331,8 @@
           <div class="info-strip" id="airAdviceStrip">Calculating indoor moisture margin...</div>
         </div>
 
-        <!-- Presence Card -->
-        <div class="card">
+        <!-- Presence Card (Thermal Lab) -->
+        <div class="card lab-only">
           <div class="card-head">
             <span class="head-with-help">Wi-Fi Presence <button type="button" class="help-btn" data-help="presence" aria-label="About Wi-Fi Presence">i</button></span>
             <div style="display:flex;gap:12px;align-items:center;">
@@ -306,6 +352,112 @@
 
       <!-- TAB 2: INSIGHTS & HISTORY -->
       <section id="tab-history" class="tab-panel" role="tabpanel" aria-label="Insights">
+        <!-- v3.0.0 Pillar 2 & 8: Continuous Past 12h -> Next 24h Predictive Timeline & eMPC Control -->
+        <div class="card" id="predictiveTimelineCard">
+          <div class="card-head">
+            <span>Past 12h → Next 24h Predictive Plan</span>
+            <span class="pill pill-away" id="empcStrategyBadge">Rules</span>
+          </div>
+          <div class="pred-legend">
+            <span><i class="dot amber"></i>Air Temp (Actual / Forecast)</span>
+            <span><i class="dot blue"></i>Wall Fabric (T_env)</span>
+            <span><i class="dot white"></i>Target</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="predictiveCanvas" height="215" role="img" aria-label="Past 12 hours and next 24 hours predicted temperature and tariff timeline"></canvas>
+          </div>
+          <div class="info-strip" id="predSummaryStrip">Computing 24h 2R2C thermal trajectory…</div>
+          <div class="empc-controls lab-only" id="empcControlsBox">
+            <div class="empc-row">
+              <span class="muted">eMPC Preset</span>
+              <div class="segmented small" id="empcPresetSeg" role="radiogroup" aria-label="eMPC optimization preset">
+                <button type="button" role="radio" aria-checked="false" data-empc-preset="eco">Eco Saver</button>
+                <button type="button" role="radio" aria-checked="true" data-empc-preset="balanced" class="active">Balanced</button>
+                <button type="button" role="radio" aria-checked="false" data-empc-preset="comfort">Comfort First</button>
+              </div>
+            </div>
+            <div class="flow-sim-slider-row" style="margin-top:8px;">
+              <span class="muted" style="font-size:12px;">Carbon Weight</span>
+              <input type="range" id="empcCarbonSlider" min="0" max="100" step="5" value="15" aria-label="eMPC carbon intensity weight percentage" />
+              <span class="flow-sim-badge" id="empcCarbonVal" style="font-size:13px;">15%</span>
+            </div>
+            <div class="btn-row" style="margin-top:8px;">
+              <button type="button" class="btn-secondary" id="btnEmpcShadow">Shadow Mode</button>
+              <button type="button" class="btn-primary" id="btnEmpcPromote">Promote Active eMPC</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- v3.0.0 Pillar 1, 6 & 7: 2R2C Digital Twin, VTT Mould Index & Occupancy Learner (Thermal Lab) -->
+        <div class="card lab-only" id="ekfLabCard">
+          <div class="card-head">
+            <span>2R2C Thermal Twin &amp; VTT Hygrothermal Lab</span>
+            <span class="pill pill-home" id="vttRiskBadge">VTT 0.00</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric">
+              <div class="metric-label">Air vs Fabric</div>
+              <div class="metric-val accent-blue" id="ekfTwinTemps">-- / --°</div>
+              <div class="metric-sub" id="ekfOpTempSub">Operative --°C</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">EKF Heat Loss</div>
+              <div class="metric-val accent-green" id="ekfHtcVal">-- W/K</div>
+              <div class="metric-sub" id="ekfHtcCi">95% CI ±--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">VTT Mould Index</div>
+              <div class="metric-val" id="vttIndexVal">0.00</div>
+              <div class="metric-sub" id="vttWallSub">Wall --°C · --% RH</div>
+            </div>
+          </div>
+          <div class="toggle-list" style="margin-top:10px;">
+            <label class="toggle-row">
+              <span>Operative Cold-Wall Comfort Boost (max +0.5°C)</span>
+              <input type="checkbox" id="cfgOperativeBoost" />
+            </label>
+            <label class="toggle-row">
+              <span id="occToggleLabel">Predictive Occupancy Pre-Heat (learning…)</span>
+              <input type="checkbox" id="cfgPredictiveOcc" />
+            </label>
+          </div>
+        </div>
+
+        <!-- v3.0.0 Pillar 5: Multi-Fuel Gas Disaggregation & CUSUM Fault Diagnostics -->
+        <div class="card" id="fddCard">
+          <div class="card-head">
+            <span>Boiler Health &amp; Multi-Fuel Breakdown</span>
+            <span class="pill pill-home" id="fddHealthBadge">Healthy</span>
+          </div>
+          <div id="fddContent"></div>
+        </div>
+
+        <!-- v3.0.0 Pillar 8: 30-Day What-If Replay Coach -->
+        <div class="card" id="whatIfCard">
+          <div class="card-head">
+            <span>30-Day What-If Savings Coach</span>
+            <span class="pill pill-away" id="whatIfDeltaBadge">--</span>
+          </div>
+          <div class="flow-sim-wrap">
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Schedule Temp</span>
+              <input type="range" id="whatIfTempSlider" min="-2" max="1" step="0.5" value="-0.5" aria-label="What-If schedule temperature offset" />
+              <span class="flow-sim-badge" id="whatIfTempVal" style="font-size:13px;">-0.5°C</span>
+            </div>
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Flow Temp</span>
+              <input type="range" id="whatIfFlowSlider" min="45" max="75" step="1" value="55" aria-label="What-If boiler flow temperature" />
+              <span class="flow-sim-badge" id="whatIfFlowVal" style="font-size:13px;">55°C</span>
+            </div>
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Away Setback</span>
+              <input type="range" id="whatIfAwaySlider" min="12" max="19" step="0.5" value="15.5" aria-label="What-If away setback temperature" />
+              <span class="flow-sim-badge" id="whatIfAwayVal" style="font-size:13px;">15.5°C</span>
+            </div>
+            <div class="info-strip" id="whatIfSummaryStrip">Adjust sliders to replay your last 30 days of actual telemetry.</div>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <span class="head-with-help">Climate &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Climate and Boiler Activity Chart">i</button></span>
@@ -579,7 +731,12 @@
             <div class="muted" style="margin-bottom: 8px;">Add another Matter thermostat or radiator valve (TRV):</div>
             <div class="form-grid">
               <label>Room Name<input type="text" id="addRoomName" placeholder="e.g. Bedroom" /></label>
-              <label>Matter Pairing Code<input type="text" id="addMatterCode" placeholder="11 or 21 digits or MT:..." /></label>
+              <label>Matter Pairing Code
+                <div class="secret-row">
+                  <input type="text" id="addMatterCode" placeholder="11 or 21 digits or MT:..." />
+                  <button type="button" class="btn-secondary qr-scan-btn hidden" id="btnAddScanQr" data-qr-target="addMatterCode" style="flex:0 0 auto;padding:8px 10px;">Scan QR</button>
+                </div>
+              </label>
             </div>
             <button type="button" class="btn-secondary full" id="btnPairDevice" style="margin-top: 8px;">+ Pair Matter Thermostat / TRV</button>
             <div class="info-strip hidden" id="pairStatusMsg">Commissioning over local IPv6/Thread...</div>
@@ -1088,6 +1245,21 @@
         <p id="authError" class="tip-text hidden" style="color:var(--red);margin-bottom:10px;"></p>
         <button type="submit" class="btn-primary full" id="authSubmitBtn">Unlock</button>
       </form>
+    </div>
+  </div>
+
+  <div id="qrScanModal" class="help-modal hidden" role="dialog" aria-modal="true" aria-labelledby="qrScanTitle">
+    <div class="help-backdrop" id="qrScanBackdrop"></div>
+    <div class="help-sheet">
+      <div class="help-sheet-head">
+        <strong id="qrScanTitle">Scan Matter QR Code</strong>
+        <button type="button" class="help-close" id="btnCloseQrScan" aria-label="Close QR scanner">×</button>
+      </div>
+      <div class="qr-video-wrap">
+        <video id="qrVideo" playsinline muted></video>
+      </div>
+      <p class="tip-text" id="qrScanStatus" style="margin-top:10px;">Point your camera at the Matter QR code on your thermostat or tado° X screen.</p>
+      <button type="button" class="btn-secondary full" id="btnCancelQrScan" style="margin-top:10px;">Cancel</button>
     </div>
   </div>
 

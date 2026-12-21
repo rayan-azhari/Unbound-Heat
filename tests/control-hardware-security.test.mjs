@@ -888,11 +888,11 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
     raw.prepare("INSERT INTO config (key, value, updated_at) VALUES ('main', ?, ?)").run(JSON.stringify(driftedCfg), Date.now());
     raw.close();
 
-    // Open with ThermostatDB -> triggers user_version=2 one-time reset
+    // Open with ThermostatDB -> triggers v1->v2 one-time reset of drifted v2.5.0 priors, then additive v2->v3 schema bump
     const db = new ThermostatDB(dbPath);
     try {
       const migrated = db.getConfig();
-      assert.equal(migrated.energy.learned.physicsModelVersion, 2);
+      assert.equal(migrated.energy.learned.physicsModelVersion, 3);
       assert.equal(migrated.energy.learned.confidence, "prior");
       assert.equal(migrated.energy.boiler.calibratedHtcWPerK, null);
 

@@ -9,7 +9,7 @@
   "display_override": ["standalone", "minimal-ui"],
   "background_color": "#090c12",
   "theme_color": "#090c12",
-  "orientation": "portrait",
+  "orientation": "any",
   "categories": ["utilities", "lifestyle"],
   "icons": [
     {

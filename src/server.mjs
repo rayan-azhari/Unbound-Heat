@@ -17,6 +17,7 @@ import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
 import { EnergyCostService, simulateFlowTemperature } from "./energy.mjs";
+import { computeWhatIfReplay } from "./insights.mjs";
 import { GridCarbonService } from "./grid.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
@@ -930,6 +931,27 @@ export function createAppServer({
         return sendJson(res, 200, sim);
       }
 
+      // v3.0.0 Pillar 8: 30-Day What-If Replay Coach
+      if ((req.method === "GET" || req.method === "POST") && pathname === "/api/simulate/what-if") {
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+        const pick = (k) => (req.method === "POST" ? body[k] : url.searchParams.get(k));
+        const deltaTargetC = finiteNumberOrNull(pick("deltaTargetC")) ?? 0;
+        const simFlowTempC = finiteNumberOrNull(pick("flowTempC"));
+        const awaySetbackC = finiteNumberOrNull(pick("awaySetbackC"));
+        const cfg = engine.getConfig();
+        const primaryId = engine.getPrimaryNodeId();
+        const readings30d = db.getReadingsSince(Date.now() - 30 * 86400000, 15000, primaryId);
+        const replay = computeWhatIfReplay({
+          readings: readings30d,
+          flatProfile: engine.getEffectiveFlatProfile(),
+          energyCfg: { ...cfg.energy, awayC: cfg.temperatures?.awayC ?? 16 },
+          deltaTargetC,
+          simFlowTempC,
+          awaySetbackC,
+        });
+        return sendJson(res, 200, replay);
+      }
+
       if (req.method === "GET" && pathname === "/api/matter/nodes") {
         return sendJson(res, 200, { connected: matter.connected, nodes: matter.getAllNodes() });
       }
@@ -1052,6 +1074,46 @@ export function createAppServer({
         const body = await readJsonBody(req);
         const result = engine.runPhysicsCalibration({ force: Boolean(body.force) });
         return sendJson(res, 200, { ...result, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "GET" && pathname === "/api/empc/plan") {
+        const rawHours = Number(url.searchParams.get("hours") || 24);
+        const horizonHours = Number.isFinite(rawHours) ? Math.min(24, Math.max(4, rawHours)) : 24;
+        const plan = engine.computeEmpcPlan(engine.getPrimaryNodeId(), { horizonHours, persistShadow: false });
+        return sendJson(res, 200, plan);
+      }
+
+      if (req.method === "POST" && pathname === "/api/empc/strategy") {
+        const body = await readJsonBody(req);
+        const carbonWeight = body.empcCarbonWeight != null ? finiteNumberOrNull(body.empcCarbonWeight) : null;
+        if (Number.isNaN(carbonWeight)) {
+          return sendJson(res, 400, { error: "Invalid empcCarbonWeight" });
+        }
+        const plan = await engine.setEmpcStrategy({
+          strategy: body.strategy,
+          empcPreset: body.empcPreset,
+          empcCarbonWeight: carbonWeight,
+        });
+        return sendJson(res, 200, { ok: true, plan, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "GET" && pathname === "/api/fdd") {
+        const report = engine.evaluateFddDiagnostics(Date.now(), { force: true, notifyAcute: false });
+        return sendJson(res, 200, report);
+      }
+
+      if (req.method === "GET" && pathname === "/api/bridges/status") {
+        return sendJson(res, 200, engine.getBridgesStatus());
+      }
+
+      if (req.method === "POST" && pathname === "/api/bridges/boiler/flow") {
+        const body = await readJsonBody(req);
+        const flowTempC = finiteNumberOrNull(body.flowTempC);
+        if (flowTempC === null || Number.isNaN(flowTempC) || flowTempC < 30 || flowTempC > 80) {
+          return sendJson(res, 400, { error: "flowTempC must be between 30 and 80" });
+        }
+        const out = await engine.boilerBus.setFlowTemperature(flowTempC);
+        return sendJson(res, out.ok ? 200 : 400, out);
       }
 
       if (req.method === "POST" && pathname === "/api/notifications/test") {
