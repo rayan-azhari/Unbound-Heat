@@ -811,9 +811,10 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         const rawNode = Number(url.searchParams.get("nodeId") || engine.getPrimaryNodeId());
         const nodeId = Number.isFinite(rawNode) && rawNode > 0 ? Math.floor(rawNode) : engine.getPrimaryNodeId();
         const readings = db.getReadingsSince(sinceMs, 500, nodeId, untilMs);
+        const energyReadings = hours > 36 ? db.getReadingsSince(sinceMs, 2500, nodeId, untilMs) : readings;
         const summary = db.getDailySummary(sinceMs, nodeId, untilMs);
         const energy = typeof engine.getEnergySummary === "function"
-          ? engine.getEnergySummary(hours, nodeId, { readings, summary })
+          ? engine.getEnergySummary(hours, nodeId, { readings: energyReadings, summary })
           : null;
         const thermal = typeof engine.getEffectiveThermalRates === "function"
           ? engine.getEffectiveThermalRates()

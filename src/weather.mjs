@@ -83,13 +83,22 @@ export function computeWindHeatLossMultiplier(windKmh = 0, windDir = 0, flatProf
     directionalFactor = Math.max(directionalFactor, align * w.weight);
   }
 
+  // Urban atmospheric boundary-layer height profile (CIBSE Guide A / BS EN 12831):
+  // Scales 10 m station wind speed to upper high-rise storeys (floor >= 4, z ≈ floor * 3 m).
+  const floorNum = Math.max(1, Number(flatProfile?.floor ?? 1) || 1);
+  const heightFactor = floorNum >= 4
+    ? Math.min(1.35, Math.pow((floorNum * 3) / 10, 0.22))
+    : 1.0;
+
   const sensitivity = flatProfile?.windLossSensitivity ?? 0.14;
+  const localWindKmh = Math.max(0, Number(windKmh) || 0) * heightFactor;
   const windHeatLossMultiplier = Number(
-    (1 + (Math.max(0, Number(windKmh) || 0) / 10) * sensitivity * directionalFactor).toFixed(2)
+    (1 + (localWindKmh / 10) * sensitivity * directionalFactor).toFixed(2)
   );
 
   return {
     directionalFactor: Number(directionalFactor.toFixed(2)),
+    heightFactor: Number(heightFactor.toFixed(2)),
     windHeatLossMultiplier,
     walls,
   };

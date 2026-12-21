@@ -362,6 +362,7 @@
               <div class="metric-sub" id="kpiAutoSaved">Away + Window</div>
             </div>
           </div>
+          <div class="info-strip hidden" id="energyRegimeStrip"></div>
           <div class="info-strip" id="energyWeekStrip">7-day estimate: calculating...</div>
         </div>
 
@@ -694,15 +695,20 @@
           <div class="form-grid">
             <label>Flat Area (m²)<input type="number" min="20" max="300" id="cfgAreaM2" /></label>
             <label>Boiler Flow Temp (°C)<input type="number" min="40" max="80" id="cfgBoilerFlow" /></label>
+            <label>Storey / Floor<input type="number" min="0" max="80" id="cfgFloor" /></label>
             <label>Max Pre-Heat (min)<input type="number" min="15" max="150" id="cfgMaxPreheat" /></label>
             <label>Solar Trim (°C)<input type="number" step="0.5" min="0.5" max="2" id="cfgSolarTrim" /></label>
           </div>
+          <label class="toggle-row" style="margin-top:8px;">
+            <span>Top-Floor Flat (Exposed Roof Envelope)</span>
+            <input type="checkbox" id="cfgTopFloor" />
+          </label>
           </div>
         </details>
 
         <details class="card settings-section">
           <summary class="card-head">
-            <span class="head-with-help">Gas Tariff &amp; Boiler Watchdog <button type="button" class="help-btn" data-help="tariffWatchdog" aria-label="About Gas Tariff, Boiler Watchdog and Maintenance">i</button></span>
+            <span class="head-with-help">Boiler Specs, Gas Tariff &amp; Watchdog <button type="button" class="help-btn" data-help="tariffWatchdog" aria-label="About Boiler Specs, Gas Tariff, Watchdog and Maintenance">i</button></span>
             <label class="inline-switch">
               <input type="checkbox" id="cfgWatchdogEnabled" />
               <span>Watchdog</span>
@@ -710,6 +716,27 @@
           </summary>
           <div class="settings-body">
           <div class="form-grid">
+            <label>Boiler Model Preset
+              <select id="cfgBoilerPreset">
+                <option value="worcester_greenstar_4000_25">Worcester Bosch Greenstar 4000 25kW</option>
+                <option value="worcester_greenstar_4000_30">Worcester Bosch Greenstar 4000 30kW</option>
+                <option value="worcester_greenstar_8000_30">Worcester Bosch Greenstar 8000+ 30kW</option>
+                <option value="vaillant_ecotec_plus_26">Vaillant ecoTEC plus 826 (26kW)</option>
+                <option value="viessmann_vitodens_100w_26">Viessmann Vitodens 100-W 26kW</option>
+                <option value="ideal_logic_max_c24">Ideal Logic Max Combi2 C24</option>
+                <option value="baxi_800_25">Baxi 800 Combi 2 25kW</option>
+                <option value="custom">Custom Condensing Boiler</option>
+              </select>
+            </label>
+            <label>Thermostat Wiring
+              <select id="cfgBoilerControl">
+                <option value="relay_tpi">Relay On/Off (TPI Switched Live)</option>
+                <option value="modulating">Digital Modulating (OpenTherm / EMS)</option>
+              </select>
+            </label>
+            <label>Min CH Output (kW)<input type="number" step="0.1" min="1.5" max="18" id="cfgBoilerMinKw" /></label>
+            <label>Max CH Output (kW)<input type="number" step="0.5" min="4" max="45" id="cfgBoilerMaxKw" /></label>
+            <label>Warm-Up Input (kW)<input type="number" step="0.5" min="2" max="30" id="cfgBoilerKw" /></label>
             <label>Tariff Mode
               <select id="cfgTariffMode">
                 <option value="fixed">Fixed p/kWh</option>
@@ -721,13 +748,16 @@
             </label>
             <label>Gas Rate (p/kWh)<input type="number" step="0.01" min="1" max="50" id="cfgUnitRate" /></label>
             <label>Gas Standing (p/day)<input type="number" step="0.01" min="0" max="150" id="cfgGasStanding" /></label>
-            <label>Modulated Output (kW)<input type="number" step="0.5" min="2" max="30" id="cfgBoilerKw" /></label>
             <label>Octopus Region (A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
             <label>Fault Watchdog (min)<input type="number" min="15" max="180" id="cfgWdHeatMin" /></label>
             <label>Offline Alert (min)<input type="number" min="5" max="120" id="cfgWdOffMin" /></label>
             <label>Last Boiler Service<input type="date" id="cfgLastServiceDate" /></label>
             <label>Radiator Check (hrs)<input type="number" min="100" max="2000" id="cfgBleedHours" /></label>
           </div>
+          <label class="toggle-row" style="margin-top:8px;">
+            <span>Gas Hob / Gas Oven Shares Smart Meter</span>
+            <input type="checkbox" id="cfgGasHob" />
+          </label>
           <label class="toggle-row" style="margin-top:8px;">
             <span>Summer TRV Anti-Seize Valve Exercise (3m stroke after 30d idle)</span>
             <input type="checkbox" id="cfgValveExerciseEnabled" />

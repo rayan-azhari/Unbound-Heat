@@ -6,11 +6,18 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 
 import http from "node:http";
-import { DEFAULT_CONFIG, deepMerge, validateConfigPatch, redactConfigSecrets } from "../src/config.mjs";
+import { DEFAULT_CONFIG, BOILER_PRESETS, deepMerge, validateConfigPatch, redactConfigSecrets } from "../src/config.mjs";
 import { ThermostatDB, encryptBackupPayload, decryptBackupPayload } from "../src/db.mjs";
-import { computeFlatExposure, computeForecastWindowWeather, computeSolarFacadeAzimuth } from "../src/weather.mjs";
+import { computeFlatExposure, computeForecastWindowWeather, computeSolarFacadeAzimuth, computeWindHeatLossMultiplier } from "../src/weather.mjs";
 import { isMdnsMatchEligible, PresenceService } from "../src/presence.mjs";
-import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
+import {
+  computeAirHealth,
+  EnergyCostService,
+  resolveBoilerSpecs,
+  computeBoilerCondensingEfficiency,
+  deriveHomeThermalParams,
+  simulateModulatingBoiler,
+} from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
 import { computeGridShift, GridCarbonService } from "../src/grid.mjs";
 import {
@@ -2309,6 +2316,137 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
       // After 4 minutes, valve exercise expires cleanly back to schedule
       const postDec = engine.computeDecision(1, now + 4 * 60000);
       assert.notEqual(postDec.reasonCode, "valve_exercise");
+      engine.stop();
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("models 3-regime Worcester Bosch modulation, TPI steady-state maintenance, high-rise wind, and DHW/hob disaggregation", async () => {
+    // 1. Boiler preset specs & validation
+    assert.equal(BOILER_PRESETS.worcester_greenstar_4000_25.minChKw, 3.0);
+    assert.equal(BOILER_PRESETS.worcester_greenstar_4000_25.maxChKw, 24.0);
+    const specs = resolveBoilerSpecs({
+      boilerOutputKw: 5.5,
+      boiler: { preset: "worcester_greenstar_4000_30", controlType: "relay_tpi", hasGasHobOrOven: true },
+    });
+    assert.equal(specs.minChKw, 3.0);
+    assert.equal(specs.maxChKw, 24.0);
+    assert.equal(specs.maxDhwKw, 30.0);
+    assert.equal(specs.modulationRatio, "1:10");
+    assert.equal(specs.hasGasHobOrOven, true);
+    assert.ok(specs.nonHeatingBaseKwhPerDay > specs.dhwBaselineKwhPerDay);
+
+    assert.throws(
+      () => validateConfigPatch({ energy: { boiler: { controlType: "invalid_bus" } } }),
+      /relay_tpi or modulating/
+    );
+    const cleanBoilerPatch = validateConfigPatch({
+      flatProfile: { floor: 12, floorAreaM2: 60 },
+      energy: { boiler: { preset: "worcester_greenstar_4000_25", minChKw: 3.0, maxChKw: 24.0, hasGasHobOrOven: true, calibratedHtcWPerK: 112 } },
+    });
+    assert.equal(cleanBoilerPatch.flatProfile.floor, 12);
+    assert.equal(cleanBoilerPatch.energy.boiler.calibratedHtcWPerK, 112);
+
+    // 2. High-rise 12th-floor boundary-layer wind factor exceeds 1st-floor baseline
+    const lowFloorWind = computeWindHeatLossMultiplier(25, 270, { floor: 1, isTopFloor: true, exposedWalls: ["West (long)"] });
+    const highFloorWind = computeWindHeatLossMultiplier(25, 270, { floor: 12, isTopFloor: true, exposedWalls: ["West (long)"] });
+    assert.equal(lowFloorWind.heightFactor, 1.0);
+    assert.ok(highFloorWind.heightFactor >= 1.3);
+    assert.ok(highFloorWind.windHeatLossMultiplier > lowFloorWind.windHeatLossMultiplier);
+
+    // 3. Condensing efficiency smooth curve & Relay TPI vs Modulating part-load adjustment
+    assert.equal(Math.round(computeBoilerCondensingEfficiency(70)), 84);
+    assert.equal(Math.round(computeBoilerCondensingEfficiency(58)), 91);
+    assert.equal(Math.round(computeBoilerCondensingEfficiency(55)), 92);
+    const effRelayMaint = computeBoilerCondensingEfficiency(55, { controlType: "relay_tpi", regime: "tpi_maintenance", loadRatio: 0.5 });
+    const effModMaint = computeBoilerCondensingEfficiency(55, { controlType: "modulating", regime: "tpi_maintenance", loadRatio: 0.5 });
+    assert.ok(effModMaint > effRelayMaint);
+
+    // 4. 3-regime simulation captures morning cold-start ramp + heat-up AND steady-state TPI maintenance
+    // even when indoor_c sits tightly at 21.05°C (where binary heating_inferred is 0!)
+    const flatProfile = { floor: 12, isTopFloor: true, floorAreaM2: 60, boilerFlowTempC: 55, windLossSensitivity: 0.18, exposedWalls: ["West (long)"] };
+    const energyCfg = {
+      unitRatePence: 8.65,
+      standingChargePence: 30.2,
+      boilerOutputKw: 5.5,
+      boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi", minChKw: 3.0, maxChKw: 24.0, hasGasHobOrOven: true, calibratedHtcWPerK: 110 },
+    };
+    const rc = deriveHomeThermalParams({ flatProfile, energyCfg });
+    assert.equal(rc.htcWPerK, 110);
+    assert.equal(rc.htcSource, "smart_meter_calibrated");
+
+    const dayStart = Date.parse("2026-12-19T06:00:00Z");
+    const simReadings = [];
+    const simGas = [];
+    // 06:00-06:30: night setback (target 17.5, indoor 19.0) + 1.6 kWh DHW pre-heat draw
+    for (let m = 0; m < 30; m += 2) {
+      simReadings.push({ ts: dayStart + m * 60000, indoor_c: 19.0, target_c: 17.5, mode: "heat", heating_inferred: 0, outdoor_c: 7.5, wind_kmh: 14, wind_dir: 270 });
+    }
+    simGas.push({ ts: dayStart, kwh: 1.6 });
+
+    // 06:30-08:00: morning pre-heat & warm-up from 19.0°C -> 21.0°C
+    for (let m = 30; m < 120; m += 2) {
+      const frac = (m - 30) / 90;
+      const inC = Number((19.0 + frac * 2.0).toFixed(2));
+      simReadings.push({ ts: dayStart + m * 60000, indoor_c: inC, target_c: 21.0, mode: "heat", heating_inferred: inC <= 20.85 ? 1 : 0, outdoor_c: 7.5, wind_kmh: 14, wind_dir: 270 });
+    }
+    simGas.push({ ts: dayStart + 30 * 60000, kwh: 3.4 });
+    simGas.push({ ts: dayStart + 60 * 60000, kwh: 2.7 });
+    simGas.push({ ts: dayStart + 90 * 60000, kwh: 2.1 });
+
+    // 08:00-14:00 (12 slots): steady-state TPI maintenance at 21.05°C (heating_inferred = 0!) + one 3.4 kWh shower/hob spike at 12:00
+    for (let m = 120; m <= 480; m += 2) {
+      simReadings.push({ ts: dayStart + m * 60000, indoor_c: 21.05, target_c: 21.0, mode: "heat", heating_inferred: 0, outdoor_c: 7.5, wind_kmh: 14, wind_dir: 270 });
+    }
+    for (let s = 4; s < 16; s++) {
+      simGas.push({ ts: dayStart + s * 30 * 60000, kwh: s === 12 ? 3.4 : 0.95 });
+    }
+
+    const sim = simulateModulatingBoiler({ readings: simReadings, flatProfile, energyCfg });
+    assert.equal(sim.available, true);
+    assert.ok(sim.rampKwh > 1.0, `Expected cold-start ramp > 1.0 kWh, got ${sim.rampKwh}`);
+    assert.ok(sim.heatupKwh > 3.5, `Expected heatup > 3.5 kWh, got ${sim.heatupKwh}`);
+    assert.ok(sim.maintenanceKwh > 9.0, `Expected 6h TPI maintenance > 9.0 kWh, got ${sim.maintenanceKwh}`);
+
+    // Disaggregation attributes steady-state maintenance to space heating (not DHW!) while isolating 06:00 & 12:00 DHW/hob spikes
+    const disagg = disaggregateGasUsage({ gasMeterReadings: simGas, thermostatReadings: simReadings, flatProfile, energyCfg });
+    assert.equal(disagg.includesGasHob, true);
+    assert.ok(disagg.spaceHeatingKwh >= 17.5, `Expected spaceHeatingKwh >= 17.5, got ${disagg.spaceHeatingKwh}`);
+    assert.ok(disagg.dhwKwh >= 3.5 && disagg.dhwKwh <= 6.0, `Expected DHW/hob ~4.0 kWh, got ${disagg.dhwKwh}`);
+
+    // Reconciliation clamps alignedStartMs to first thermostat reading when gas meter history starts earlier
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-mod-"));
+    const db = new ThermostatDB(path.join(tmpDir, "mod.db"));
+    try {
+      db.saveConfig(deepMerge(DEFAULT_CONFIG, { flatProfile, energy: energyCfg, smartMeter: { enabled: true } }));
+      // Pre-install gas slots 24h before thermostat existed
+      db.upsertMeterReadings("gas", [
+        { ts: dayStart - 24 * 3600000, kwh: 15.0 },
+        ...simGas,
+      ], "glowmarkt");
+      for (const r of simReadings) db.insertReading({ ...r, node_id: 1 });
+
+      const matter = new MockMatter({ temperatureC: 21.02, targetC: 21.0, mode: "heat" });
+      const weather = new MockWeather({ current: { tempC: 7.5, windKmh: 14, windDir: 270, directWm2: 0 }, exposure: { windHeatLossMultiplier: 1.24 } });
+      const presence = new MockPresence(true);
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      const full = engine.getFullStatus();
+      assert.equal(full.thermostat.modulation.regime, "tpi_maintenance");
+      assert.ok(full.thermostat.modulation.estimatedGasKw > 1.0);
+
+      const smSummary = engine.smartMeter.getMeteredSummary({
+        sinceMs: dayStart - 30 * 3600000,
+        untilMs: dayStart + 9 * 3600000,
+        hours: 39,
+        nodeId: 1,
+        thermal: full.thermal,
+      });
+      assert.equal(smSummary.reconciliation.alignedStartMs, dayStart);
+      assert.ok(smSummary.reconciliation.meteredGasKwh < 30, "Pre-install 15 kWh slot before thermostat readings must be excluded from aligned reconciliation");
+      assert.ok(Math.abs(smSummary.reconciliation.spaceDeltaPct) < 20, `Expected space heating reconciliation within 20%, got ${smSummary.reconciliation.spaceDeltaPct}%`);
       engine.stop();
     } finally {
       db.close();

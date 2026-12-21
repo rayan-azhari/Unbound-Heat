@@ -108,10 +108,10 @@ If the installed app stays stuck on `Connecting to Matter...` (because the offli
 
 Open the **Settings** tab in the PWA:
 
-1. **Gas Tariff, 3-Band ToU Electricity & Boiler Watchdog:**
-   - Choose **Fixed p/kWh**, **Octopus Tracker (UK Gas)**, **Octopus Agile**, **Octopus Cosy**, or **Static 3-Band ToU (Elec)**, and enter your gas unit rate (`p/kWh`) plus daily **Gas Standing (p/day)** so Insights reflects both unit spend and standing charge alongside estimated boiler auxiliary electricity (`~40 W` heating / `2 W` standby).
+1. **Boiler Specs, Modulation, Gas Tariff & Watchdog:**
+   - Select your **Boiler Model Preset** (e.g. **Worcester Bosch Greenstar 4000 25kW / 30kW**, Greenstar 8000+, Vaillant ecoTEC plus, Viessmann Vitodens 100-W, Ideal Logic Max, Baxi 800, or Custom), **Thermostat Wiring** (**Relay On/Off TPI** vs **Digital Modulating OpenTherm / EMS**), `Min / Max CH Output (kW)`, **Warm-Up Input (kW)**, and toggle **Gas Hob / Gas Oven Shares Smart Meter** if you cook with gas.
+   - Choose **Fixed p/kWh**, **Octopus Tracker (UK Gas)**, **Octopus Agile**, **Octopus Cosy**, or **Static 3-Band ToU (Elec)**, and enter your gas unit rate (`p/kWh`) plus daily **Gas Standing (p/day)** so Insights models 3-regime space-heating gas (cold-start ramp, modulated warm-up, and steady-state TPI maintenance), standing charge, and boiler pump/fan auxiliary electricity.
    - Enable the **3-Band Time-of-Use Electricity Tariff (Green / Amber / Red)** section to display a live colour-coded electricity band banner in **Insights** (showing active rate and next band transition, useful for shifting high-draw appliances out of peak hours; for flat-rate gas boilers, keep **UK Grid Carbon / Tariff Shifting** disabled).
-   - Adjust **Modulated Output (kW)** to match your boiler's typical space-heating modulation (`4.5–6.5 kW` is typical for a 1 to 2 bedroom flat; `8–12 kW` for a larger house).
    - Set **Fault Watchdog (min)** (default `45`) and **Offline Alert (min)** (default `15`).
 2. **UK Smart Meters (Hildebrand Bright / Glowmarkt DCC):**
    - Works with any UK SMETS2 or SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware.

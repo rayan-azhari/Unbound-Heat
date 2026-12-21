@@ -1,4 +1,6 @@
 import { EventEmitter } from "node:events";
+import { simulateModulatingBoiler, resolveBoilerSpecs } from "./energy.mjs";
+import { computeWindHeatLossMultiplier } from "./weather.mjs";
 
 export const GLOWMARKT_BASE_URL = "https://api.glowmarkt.com/api/v0-1";
 export const BRIGHT_APPLICATION_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d";
@@ -185,14 +187,20 @@ export function calibrateBoilerOutputKw({ gasMeterReadings = [], thermostatReadi
   };
 }
 
-// Disaggregate half-hourly gas meter readings into space heating vs domestic hot water (DHW)
-export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings = [] }) {
+// Disaggregate half-hourly gas meter readings into space heating vs DHW & gas hob/oven
+export function disaggregateGasUsage({
+  gasMeterReadings = [],
+  thermostatReadings = [],
+  flatProfile = {},
+  energyCfg = {},
+  thermal = null,
+}) {
   const slotMs = 30 * 60 * 1000;
   const slots = new Map();
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
     const cur = thermostatReadings[i];
-    const dt = Math.min(cur.ts - prev.ts, 5 * 60 * 1000);
+    const dt = Math.min(cur.ts - prev.ts, 10 * 60 * 1000);
     if (dt <= 0) continue;
     const slot = Math.floor(cur.ts / slotMs) * slotMs;
     let entry = slots.get(slot);
@@ -206,6 +214,12 @@ export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings
 
   const cal = calibrateBoilerOutputKw({ gasMeterReadings, thermostatReadings });
   const medianKw = cal.rawMedianKw ?? cal.calibratedKw ?? null;
+  const sim = simulateModulatingBoiler({
+    readings: thermostatReadings,
+    flatProfile,
+    energyCfg,
+    thermal,
+  });
 
   let totalGasKwh = 0;
   let spaceHeatingKwh = 0;
@@ -225,7 +239,27 @@ export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings
     }
     coveredSlots++;
     const duty = info.heatMs / info.coveredMs;
-    if (duty < 0.1) {
+
+    if (sim.available) {
+      const coverageScale = info.coveredMs < slotMs * 0.85
+        ? Math.min(2.5, slotMs / Math.max(5 * 60 * 1000, info.coveredMs))
+        : 1.0;
+      const expectedSpace = (sim.estBySlot.get(slot) || 0) * coverageScale;
+      if (expectedSpace < 0.08 && duty < 0.1) {
+        dhwKwh += kwh;
+      } else {
+        const refSpace = Math.max(
+          expectedSpace,
+          medianKw != null ? (info.heatMs / 3600000) * medianKw : 0
+        );
+        if (refSpace > 0 && kwh > refSpace * 1.45 + 0.35) {
+          spaceHeatingKwh += refSpace;
+          dhwKwh += Math.max(0, kwh - refSpace);
+        } else {
+          spaceHeatingKwh += kwh;
+        }
+      }
+    } else if (duty < 0.1) {
       dhwKwh += kwh;
     } else if (medianKw != null) {
       const heatHours = info.heatMs / 3600000;
@@ -244,6 +278,7 @@ export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings
   const dhwPct = totalGasKwh > 0 ? Number(((dhwKwh / totalGasKwh) * 100).toFixed(1)) : 0;
   const coveredDays = Math.max(0.25, (coveredSlots * 30) / 1440);
   const dhwDailyAvgKwh = coveredSlots > 0 ? Number((dhwKwh / coveredDays).toFixed(2)) : 0;
+  const specs = resolveBoilerSpecs(energyCfg);
 
   return {
     totalGasKwh: Number(totalGasKwh.toFixed(2)),
@@ -253,11 +288,20 @@ export function disaggregateGasUsage({ gasMeterReadings = [], thermostatReadings
     dhwPct,
     dhwDailyAvgKwh,
     coveredSlots,
+    includesGasHob: specs.hasGasHobOrOven,
   };
 }
 
 // Compute empirical Home Heat Transfer Coefficient (HTC, W/K) from metered gas and indoor-outdoor delta-T
-export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings = [], boilerEfficiencyPct = 91, disaggregation = null }) {
+export function computeEmpiricalHTC({
+  gasMeterReadings = [],
+  thermostatReadings = [],
+  boilerEfficiencyPct = 91,
+  disaggregation = null,
+  flatProfile = {},
+  energyCfg = {},
+  thermal = null,
+}) {
   if (gasMeterReadings.length < 24 || thermostatReadings.length < 30) {
     return { htcWPerK: null, avgDeltaTC: null, hoursAnalysed: 0 };
   }
@@ -270,8 +314,9 @@ export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings 
     return { htcWPerK: null, avgDeltaTC: null, hoursAnalysed: Number(spanHours.toFixed(1)) };
   }
 
-  // Integrate indoor-outdoor degree-hours across thermostat readings overlapping the meter span
+  // Integrate indoor-outdoor degree-hours (and wind-weighted degree-hours) across overlapping thermostat readings
   let degreeHours = 0;
+  let windDegreeHours = 0;
   let coveredHours = 0;
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
@@ -282,7 +327,11 @@ export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings 
     if (dtHours <= 0) continue;
     const dT = cur.indoor_c - cur.outdoor_c;
     if (dT <= 0) continue;
+    const wMult = Number.isFinite(cur.wind_kmh)
+      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? 270, flatProfile).windHeatLossMultiplier
+      : 1.08;
     degreeHours += dT * dtHours;
+    windDegreeHours += dT * wMult * dtHours;
     coveredHours += dtHours;
   }
 
@@ -296,7 +345,13 @@ export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings 
   }
 
   // Use measured DHW vs space-heating disaggregation when coverage is strong; otherwise fall back to 2.2 kWh/day
-  const disagg = disaggregation || disaggregateGasUsage({ gasMeterReadings, thermostatReadings });
+  const disagg = disaggregation || disaggregateGasUsage({
+    gasMeterReadings,
+    thermostatReadings,
+    flatProfile,
+    energyCfg,
+    thermal,
+  });
   let spaceHeatGasKwh;
   if (disagg.coveredSlots >= 16 && disagg.spaceHeatingKwh > 0.5) {
     spaceHeatGasKwh = disagg.spaceHeatingKwh;
@@ -313,8 +368,10 @@ export function computeEmpiricalHTC({ gasMeterReadings = [], thermostatReadings 
     return { htcWPerK: null, avgDeltaTC: Number(avgDeltaTC.toFixed(1)), hoursAnalysed: Number(coveredHours.toFixed(1)) };
   }
 
+  const rawCalmHtc = deliveredHeatWh / Math.max(degreeHours, windDegreeHours);
   return {
     htcWPerK: Math.round(rawHtc),
+    calmHtcWPerK: Math.max(20, Math.round(rawCalmHtc)),
     avgDeltaTC: Number(avgDeltaTC.toFixed(1)),
     hoursAnalysed: Number(coveredHours.toFixed(1)),
   };
@@ -489,24 +546,46 @@ export class SmartMeterService extends EventEmitter {
       const elecCount = elecId ? this.db.upsertMeterReadings("electricity", trimmed.electricity, "glowmarkt") : 0;
       this.db.pruneTrailingZeroMeterReadings?.();
 
-      // Auto-calibrate energy.boilerOutputKw when enough clean heating intervals exist
+      // Auto-calibrate energy.boilerOutputKw & empirical flat HTC when enough clean intervals exist
       let calibratedKw = null;
       if (sm.autoCalibrateBoilerKw !== false && gasId) {
         const since7d = nowMs - 7 * 86400 * 1000;
         const gas7d = this.db.getMeterReadingsSince("gas", since7d);
         const th7d = this.db.getReadingsSince(since7d, 6000, fullCfg.matter?.nodeId || 1);
         const cal = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
+        const energyPatch = {};
         if (cal.calibratedKw != null && cal.sampleIntervals >= 6) {
           calibratedKw = cal.calibratedKw;
           const currentKw = Number(fullCfg.energy?.boilerOutputKw ?? 5.5);
-          if (Math.abs(calibratedKw - currentKw) >= 0.4 && typeof this.saveConfig === "function") {
-            this.saveConfig({ energy: { boilerOutputKw: calibratedKw } });
+          if (Math.abs(calibratedKw - currentKw) >= 0.4) {
+            energyPatch.boilerOutputKw = calibratedKw;
             this.db.logEvent(
               "system",
               `Calibrated boiler output to ${calibratedKw} kW`,
               `Learned from ${cal.sampleIntervals} metered gas heating intervals (was ${currentKw} kW)`
             );
           }
+        }
+        if (gas7d.length >= 24 && th7d.length >= 30) {
+          const htcRes = computeEmpiricalHTC({
+            gasMeterReadings: gas7d,
+            thermostatReadings: th7d,
+            flatProfile: fullCfg.flatProfile,
+            energyCfg: fullCfg.energy,
+          });
+          const targetCalmHtc = htcRes.calmHtcWPerK ?? htcRes.htcWPerK;
+          const curHtc = fullCfg.energy?.boiler?.calibratedHtcWPerK ?? null;
+          if (targetCalmHtc != null && htcRes.hoursAnalysed >= 36 && (curHtc == null || Math.abs(targetCalmHtc - curHtc) >= 6)) {
+            energyPatch.boiler = { calibratedHtcWPerK: targetCalmHtc };
+            this.db.logEvent(
+              "system",
+              `Calibrated home heat loss to ${htcRes.htcWPerK} W/K`,
+              `Empirical HTC learned across ${htcRes.hoursAnalysed}h of metered gas & ΔT ${htcRes.avgDeltaTC}°C (calm base ${targetCalmHtc} W/K)`
+            );
+          }
+        }
+        if (Object.keys(energyPatch).length > 0 && typeof this.saveConfig === "function") {
+          this.saveConfig({ energy: energyPatch });
         }
       }
 
@@ -575,69 +654,118 @@ export class SmartMeterService extends EventEmitter {
     const rawThWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId, untilMs) : [];
     const thWindow = windowEndMs != null ? rawThWindow.filter((r) => r.ts <= windowEndMs) : rawThWindow;
     const disaggregation = gasReadings.length > 0
-      ? disaggregateGasUsage({ gasMeterReadings: gasReadings, thermostatReadings: thWindow })
+      ? disaggregateGasUsage({
+          gasMeterReadings: gasReadings,
+          thermostatReadings: thWindow,
+          flatProfile: cfg.flatProfile,
+          energyCfg: eCfg,
+          thermal,
+        })
       : null;
 
     // Build exact overlapping Est vs Metered reconciliation (up to 8 time buckets)
     let reconciliation = null;
     if (gasReadings.length > 0 && windowEndMs != null) {
-      const alignedStartMs = Math.max(sinceMs, gasReadings[0].ts);
-      const alignedEndMs = Math.min(windowEndMs, gasReadings.at(-1).ts + 30 * 60 * 1000);
-      const alignedHours = Number(Math.max(0.5, (alignedEndMs - alignedStartMs) / 3600000).toFixed(1));
-      const thAligned = thWindow.filter((r) => r.ts >= alignedStartMs && r.ts <= alignedEndMs);
-      let estGasKwh = 0;
-      const estBySlot = new Map();
       const slotMs = 30 * 60 * 1000;
-      for (let i = 1; i < thAligned.length; i++) {
-        const prev = thAligned[i - 1];
-        const cur = thAligned[i];
-        if (!cur?.heating_inferred) continue;
-        const dtHr = Math.min(cur.ts - prev.ts, 5 * 60 * 1000) / 3600000;
-        if (dtHr <= 0) continue;
-        const k = dtHr * boilerKw;
-        estGasKwh += k;
-        const sKey = Math.floor(cur.ts / slotMs) * slotMs;
-        estBySlot.set(sKey, (estBySlot.get(sKey) || 0) + k);
-      }
-      estGasKwh = Number(estGasKwh.toFixed(2));
-      const bucketCount = Math.min(8, Math.max(1, gasReadings.length));
-      const bucketSpanMs = (alignedEndMs - alignedStartMs) / bucketCount;
-      const buckets = [];
-      for (let b = 0; b < bucketCount; b++) {
-        const bStart = alignedStartMs + b * bucketSpanMs;
-        const bEnd = b === bucketCount - 1 ? alignedEndMs + 1 : alignedStartMs + (b + 1) * bucketSpanMs;
-        let mKwh = 0;
-        let eKwh = 0;
-        for (const r of gasReadings) {
-          if (r.ts >= bStart && r.ts < bEnd) {
-            mKwh += Number(r.kwh) || 0;
-            const sKey = Math.floor(r.ts / slotMs) * slotMs;
-            eKwh += estBySlot.get(sKey) || 0;
-          }
-        }
-        const d = new Date(bStart);
-        const label = hours > 36
-          ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })
-          : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-        buckets.push({
-          ts: Math.round(bStart),
-          label,
-          meteredKwh: Number(mKwh.toFixed(2)),
-          estKwh: Number(eKwh.toFixed(2)),
+      const firstThSlotMs = thWindow.length > 0
+        ? Math.floor(thWindow[0].ts / slotMs) * slotMs
+        : sinceMs;
+      const alignedStartMs = Math.max(sinceMs, gasReadings[0].ts, firstThSlotMs);
+      const alignedEndMs = Math.min(windowEndMs, gasReadings.at(-1).ts + slotMs);
+      const alignedGas = gasReadings.filter((r) => r.ts >= alignedStartMs && r.ts < alignedEndMs);
+
+      if (alignedGas.length > 0 && alignedEndMs > alignedStartMs) {
+        const alignedHours = Number(Math.max(0.5, (alignedEndMs - alignedStartMs) / 3600000).toFixed(1));
+        const thAligned = thWindow.filter((r) => r.ts >= alignedStartMs && r.ts <= alignedEndMs);
+        const simAligned = simulateModulatingBoiler({
+          readings: thAligned,
+          flatProfile: cfg.flatProfile,
+          energyCfg: eCfg,
+          thermal,
         });
+
+        let estSpaceGasKwh = 0;
+        const estBySlot = new Map();
+        if (simAligned.available) {
+          estSpaceGasKwh = simAligned.totalGasKwh;
+          for (const [k, v] of simAligned.estBySlot.entries()) {
+            estBySlot.set(k, v);
+          }
+        } else {
+          for (let i = 1; i < thAligned.length; i++) {
+            const prev = thAligned[i - 1];
+            const cur = thAligned[i];
+            if (!cur?.heating_inferred) continue;
+            const dtHr = Math.min(cur.ts - prev.ts, 5 * 60 * 1000) / 3600000;
+            if (dtHr <= 0) continue;
+            const k = dtHr * boilerKw;
+            estSpaceGasKwh += k;
+            const sKey = Math.floor(cur.ts / slotMs) * slotMs;
+            estBySlot.set(sKey, (estBySlot.get(sKey) || 0) + k);
+          }
+          estSpaceGasKwh = Number(estSpaceGasKwh.toFixed(2));
+        }
+
+        const specs = resolveBoilerSpecs(eCfg);
+        const alignedDisagg = disaggregateGasUsage({
+          gasMeterReadings: alignedGas,
+          thermostatReadings: thAligned,
+          flatProfile: cfg.flatProfile,
+          energyCfg: eCfg,
+          thermal,
+        });
+        const meteredAlignedKwh = Number(alignedGas.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
+        const nonHeatPerSlot = (specs.nonHeatingBaseKwhPerDay / 48);
+        const estTotalGasKwh = Number((estSpaceGasKwh + nonHeatPerSlot * alignedGas.length).toFixed(2));
+
+        const bucketCount = Math.min(8, Math.max(1, alignedGas.length));
+        const bucketSpanMs = (alignedEndMs - alignedStartMs) / bucketCount;
+        const buckets = [];
+        for (let b = 0; b < bucketCount; b++) {
+          const bStart = alignedStartMs + b * bucketSpanMs;
+          const bEnd = b === bucketCount - 1 ? alignedEndMs + 1 : alignedStartMs + (b + 1) * bucketSpanMs;
+          let mKwh = 0;
+          let eSpaceKwh = 0;
+          for (const r of alignedGas) {
+            if (r.ts >= bStart && r.ts < bEnd) {
+              mKwh += Number(r.kwh) || 0;
+              const sKey = Math.floor(r.ts / slotMs) * slotMs;
+              eSpaceKwh += estBySlot.get(sKey) || 0;
+            }
+          }
+          const d = new Date(bStart);
+          const label = hours > 36
+            ? d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })
+            : d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+          buckets.push({
+            ts: Math.round(bStart),
+            label,
+            meteredKwh: Number(mKwh.toFixed(2)),
+            estKwh: Number(eSpaceKwh.toFixed(2)),
+          });
+        }
+        const deltaKwh = Number((meteredAlignedKwh - estSpaceGasKwh).toFixed(2));
+        const deltaPct = estSpaceGasKwh > 0 ? Number(((deltaKwh / estSpaceGasKwh) * 100).toFixed(1)) : null;
+        const spaceDeltaKwh = Number((alignedDisagg.spaceHeatingKwh - estSpaceGasKwh).toFixed(2));
+        const spaceDeltaPct = estSpaceGasKwh > 0
+          ? Number(((spaceDeltaKwh / estSpaceGasKwh) * 100).toFixed(1))
+          : null;
+        reconciliation = {
+          alignedStartMs,
+          alignedEndMs,
+          alignedHours,
+          meteredGasKwh: meteredAlignedKwh,
+          meteredSpaceGasKwh: alignedDisagg.spaceHeatingKwh,
+          meteredDhwGasKwh: alignedDisagg.dhwKwh,
+          estGasKwh: estSpaceGasKwh,
+          estTotalGasKwh,
+          deltaKwh,
+          deltaPct,
+          spaceDeltaKwh,
+          spaceDeltaPct,
+          buckets,
+        };
       }
-      const deltaKwh = Number((gasKwh - estGasKwh).toFixed(2));
-      const deltaPct = estGasKwh > 0 ? Number(((deltaKwh / estGasKwh) * 100).toFixed(1)) : null;
-      reconciliation = {
-        alignedStartMs,
-        alignedEndMs,
-        alignedHours,
-        meteredGasKwh: gasKwh,
-        estGasKwh,
-        deltaKwh,
-        deltaPct,
-        buckets,
-      };
     }
 
     // 7-day rolling calibration & empirical HTC aligned to published DCC watermark
@@ -646,12 +774,23 @@ export class SmartMeterService extends EventEmitter {
     const rawTh7d = gas7d.length >= 3 ? this.db.getReadingsSince(since7d, 5000, nodeId) : [];
     const th7d = publishedEndMs != null ? rawTh7d.filter((r) => r.ts <= publishedEndMs) : rawTh7d;
     const calibration = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
-    const disagg7d = gas7d.length >= 24 ? disaggregateGasUsage({ gasMeterReadings: gas7d, thermostatReadings: th7d }) : null;
+    const disagg7d = gas7d.length >= 24
+      ? disaggregateGasUsage({
+          gasMeterReadings: gas7d,
+          thermostatReadings: th7d,
+          flatProfile: cfg.flatProfile,
+          energyCfg: eCfg,
+          thermal,
+        })
+      : null;
     const htc = computeEmpiricalHTC({
       gasMeterReadings: gas7d,
       thermostatReadings: th7d,
       boilerEfficiencyPct: thermal?.estimatedEfficiencyPct ?? 91,
       disaggregation: disagg7d,
+      flatProfile: cfg.flatProfile,
+      energyCfg: eCfg,
+      thermal,
     });
 
     return {

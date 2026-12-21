@@ -7,6 +7,81 @@
  * gitignored `data/thermostat.db` and editable anytime from the PWA Settings tab.
  */
 
+export const BOILER_PRESETS = {
+  worcester_greenstar_4000_25: {
+    label: "Worcester Bosch Greenstar 4000 25kW Combi",
+    minChKw: 3.0,
+    maxChKw: 24.0,
+    maxDhwKw: 25.0,
+    modulationRatio: "1:8",
+    pumpWatts: 38,
+    standbyWatts: 2,
+  },
+  worcester_greenstar_4000_30: {
+    label: "Worcester Bosch Greenstar 4000 30kW Combi",
+    minChKw: 3.0,
+    maxChKw: 24.0,
+    maxDhwKw: 30.0,
+    modulationRatio: "1:10",
+    pumpWatts: 42,
+    standbyWatts: 2,
+  },
+  worcester_greenstar_8000_30: {
+    label: "Worcester Bosch Greenstar 8000+ 30kW Combi",
+    minChKw: 3.0,
+    maxChKw: 30.0,
+    maxDhwKw: 30.0,
+    modulationRatio: "1:10",
+    pumpWatts: 45,
+    standbyWatts: 2,
+  },
+  vaillant_ecotec_plus_26: {
+    label: "Vaillant ecoTEC plus 826 (26kW Combi)",
+    minChKw: 3.4,
+    maxChKw: 20.0,
+    maxDhwKw: 26.0,
+    modulationRatio: "1:8",
+    pumpWatts: 38,
+    standbyWatts: 2,
+  },
+  viessmann_vitodens_100w_26: {
+    label: "Viessmann Vitodens 100-W 26kW Combi",
+    minChKw: 3.2,
+    maxChKw: 24.7,
+    maxDhwKw: 26.0,
+    modulationRatio: "1:8",
+    pumpWatts: 36,
+    standbyWatts: 2,
+  },
+  ideal_logic_max_c24: {
+    label: "Ideal Logic Max Combi2 C24 (24kW)",
+    minChKw: 4.8,
+    maxChKw: 24.2,
+    maxDhwKw: 24.2,
+    modulationRatio: "1:5",
+    pumpWatts: 40,
+    standbyWatts: 2,
+  },
+  baxi_800_25: {
+    label: "Baxi 800 Combi 2 25kW",
+    minChKw: 4.8,
+    maxChKw: 20.0,
+    maxDhwKw: 25.0,
+    modulationRatio: "1:5",
+    pumpWatts: 40,
+    standbyWatts: 2,
+  },
+  custom: {
+    label: "Custom Condensing Boiler",
+    minChKw: 3.0,
+    maxChKw: 24.0,
+    maxDhwKw: 25.0,
+    modulationRatio: "Custom",
+    pumpWatts: 40,
+    standbyWatts: 2,
+  },
+};
+
 export const DEFAULT_CONFIG = {
   location: {
     city: "London",
@@ -120,10 +195,21 @@ export const DEFAULT_CONFIG = {
     tariffMode: "fixed",          // "fixed" | "octopus" | "octopus_agile" | "octopus_cosy" | "tou_static"
     unitRatePence: 6.24,          // UK gas unit rate (p/kWh)
     standingChargePence: 31.6,    // Daily gas standing charge (p/day)
-    boilerOutputKw: 5.5,          // Estimated average modulated boiler output while firing (kW)
+    boilerOutputKw: 5.5,          // Active warm-up modulated gas input (kW, auto-calibrated from DCC meter)
     currencySymbol: "£",
     octopusRegion: "C",           // UK GSP region (C = London)
     octopusProduct: "SILVER-24-12-31",
+    boiler: {
+      preset: "worcester_greenstar_4000_25", // Key in BOILER_PRESETS or "custom"
+      controlType: "relay_tpi",              // "relay_tpi" (230V Switched Live TPI) | "modulating" (OpenTherm / EMS)
+      minChKw: 3.0,                          // Minimum modulated CH net thermal output (kW)
+      maxChKw: 24.0,                         // Maximum rated CH net thermal output (kW)
+      maxDhwKw: 25.0,                        // Rated DHW output (kW)
+      tpiBandwidthC: 1.15,                   // TPI proportional bandwidth (°C)
+      hasGasHobOrOven: false,                // Whether a gas hob / oven shares the gas smart meter
+      dhwBaselineKwhPerDay: 3.2,             // Typical daily combi hot-water gas baseline (kWh/day)
+      calibratedHtcWPerK: null,              // Auto-calibrated empirical flat Heat Transfer Coefficient (W/K)
+    },
     tou: {
       enabled: false,             // 3-band Time-of-Use electricity tariff (e.g. EDF Freephase / Economy 7)
       name: "3-Band Time-of-Use",
@@ -346,6 +432,12 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if ("boilerFlowTempC" in clean.flatProfile) {
       clean.flatProfile.boilerFlowTempC = clampFinite(clean.flatProfile.boilerFlowTempC, 30, 80, "flatProfile.boilerFlowTempC");
     }
+    if ("floor" in clean.flatProfile) {
+      clean.flatProfile.floor = Math.round(clampFinite(clean.flatProfile.floor, 0, 80, "flatProfile.floor"));
+    }
+    if ("floorAreaM2" in clean.flatProfile) {
+      clean.flatProfile.floorAreaM2 = clampFinite(clean.flatProfile.floorAreaM2, 15, 500, "flatProfile.floorAreaM2");
+    }
     if ("maxPreheatMinutes" in clean.flatProfile) {
       clean.flatProfile.maxPreheatMinutes = Math.round(clampFinite(clean.flatProfile.maxPreheatMinutes, 15, 240, "flatProfile.maxPreheatMinutes"));
     }
@@ -354,6 +446,53 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     }
     if ("roomName" in clean.flatProfile) {
       clean.flatProfile.roomName = String(clean.flatProfile.roomName || "Living Room").trim().slice(0, 64);
+    }
+  }
+
+  if (isPlainObject(clean.energy)) {
+    if ("boilerOutputKw" in clean.energy) {
+      clean.energy.boilerOutputKw = clampFinite(clean.energy.boilerOutputKw, 1.5, 35, "energy.boilerOutputKw");
+    }
+    if ("boiler" in clean.energy) {
+      if (!isPlainObject(clean.energy.boiler)) {
+        throw new Error('Invalid config: "energy.boiler" must be an object');
+      }
+      const b = clean.energy.boiler;
+      if ("preset" in b) {
+        const key = String(b.preset || "custom").trim();
+        b.preset = key in BOILER_PRESETS ? key : "custom";
+      }
+      if ("controlType" in b) {
+        const ct = String(b.controlType || "relay_tpi").trim();
+        if (!["relay_tpi", "modulating"].includes(ct)) {
+          throw new Error("Invalid config: energy.boiler.controlType must be relay_tpi or modulating");
+        }
+        b.controlType = ct;
+      }
+      if ("minChKw" in b) {
+        b.minChKw = clampFinite(b.minChKw, 1.5, 18, "energy.boiler.minChKw");
+      }
+      if ("maxChKw" in b) {
+        const minRef = b.minChKw ?? currentConfig?.energy?.boiler?.minChKw ?? 3.0;
+        b.maxChKw = clampFinite(b.maxChKw, Math.max(2.0, minRef), 45, "energy.boiler.maxChKw");
+      }
+      if ("maxDhwKw" in b) {
+        b.maxDhwKw = clampFinite(b.maxDhwKw, 0, 50, "energy.boiler.maxDhwKw");
+      }
+      if ("tpiBandwidthC" in b) {
+        b.tpiBandwidthC = clampFinite(b.tpiBandwidthC, 0.4, 3.0, "energy.boiler.tpiBandwidthC");
+      }
+      if ("hasGasHobOrOven" in b) {
+        b.hasGasHobOrOven = Boolean(b.hasGasHobOrOven);
+      }
+      if ("dhwBaselineKwhPerDay" in b) {
+        b.dhwBaselineKwhPerDay = clampFinite(b.dhwBaselineKwhPerDay, 0, 25, "energy.boiler.dhwBaselineKwhPerDay");
+      }
+      if ("calibratedHtcWPerK" in b) {
+        b.calibratedHtcWPerK = b.calibratedHtcWPerK === null || b.calibratedHtcWPerK === ""
+          ? null
+          : Math.round(clampFinite(b.calibratedHtcWPerK, 20, 600, "energy.boiler.calibratedHtcWPerK"));
+      }
     }
   }
 

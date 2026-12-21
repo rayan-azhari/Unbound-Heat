@@ -1,6 +1,12 @@
 import { EventEmitter } from "node:events";
 import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
-import { computeAirHealth, EnergyCostService } from "./energy.mjs";
+import {
+  computeAirHealth,
+  EnergyCostService,
+  computeBoilerCondensingEfficiency,
+  resolveBoilerSpecs,
+  deriveHomeThermalParams,
+} from "./energy.mjs";
 import { computeGridShift } from "./grid.mjs";
 import {
   computeScheduleSuggestions,
@@ -1203,15 +1209,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       estReturnC <= 53 ? "Good (condensing)" :
       "Non-condensing (flow temp high)";
 
-    // Gross (HHV) boiler operating efficiency curve calibrated to Nesta / Salford Energy House (2022)
-    // and CIBSE condensing data: ~84% at 70°C flow (56°C return), ~88% at 60°C, ~91% at 58°C, up to ~94% <=35°C return
-    const estimatedEfficiencyPct =
-      estReturnC <= 35 ? 94 :
-      estReturnC <= 42 ? 92 :
-      estReturnC <= 45 ? 91 :
-      estReturnC <= 50 ? 88 :
-      estReturnC <= 54 ? 86 :
-      84;
+    // Smooth Gross (HHV) boiler operating efficiency curve calibrated to Nesta / Salford Energy House (2022)
+    // and CIBSE condensing data: ~84% at 70°C flow (56°C return), ~88% at 60°C, ~91% at 58°C, ~92% at 55°C, up to ~94% <=49°C
+    const estimatedEfficiencyPct = Math.round(computeBoilerCondensingEfficiency(flowC));
     // Exact space-heating fuel reduction vs 70°C non-condensing baseline (84% HHV): 1 - (84 / eff)
     const estimatedSavingsPct = Math.max(0, Number((((estimatedEfficiencyPct - 84) / estimatedEfficiencyPct) * 100).toFixed(1)));
 
@@ -1225,6 +1225,20 @@ export class HeatingAutomationEngine extends EventEmitter {
       effOutC <= 10 ? 57 :
       55;
 
+    const boilerSpecs = resolveBoilerSpecs(this.config.energy);
+    const rcParams = deriveHomeThermalParams({
+      flatProfile: fp,
+      energyCfg: this.config.energy,
+      thermal: {
+        heatUpRateCPerHour: heatUpRate,
+        coolDownRateCPerHour: coolDownRate,
+        heatupRefDeltaT,
+        estimatedEfficiencyPct,
+        heatupSamples: stats.heatupSamples,
+        cooldownSamples: stats.cooldownSamples,
+      },
+    });
+
     return {
       heatUpRateCPerHour: Number(heatUpRate.toFixed(2)),
       coolDownRateCPerHour: Number(coolDownRate.toFixed(2)),
@@ -1237,6 +1251,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       estimatedEfficiencyPct,
       estimatedSavingsPct,
       recommendedFlowC,
+      derivedHtcWPerK: rcParams.htcWPerK,
+      thermalCapKwhPerK: rcParams.thermalCapKwhPerK,
+      htcSource: rcParams.htcSource,
+      boilerSpecs: {
+        preset: boilerSpecs.preset,
+        label: boilerSpecs.label,
+        controlType: boilerSpecs.controlType,
+        minChKw: boilerSpecs.minChKw,
+        maxChKw: boilerSpecs.maxChKw,
+        modulationRatio: boilerSpecs.modulationRatio,
+      },
       ...stats,
     };
   }
@@ -2210,9 +2235,99 @@ export class HeatingAutomationEngine extends EventEmitter {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const sinceMs = Date.now() - hours * 3600 * 1000;
     const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id);
-    const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 1000, id);
+    const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 2500, id);
     const thermal = this.getEffectiveThermalRates();
     return this.energy.computeEnergySummary({ summary, readings, thermal, hours });
+  }
+
+  getBoilerModulationState(mState, nodeId = null, thermal = null) {
+    const specs = resolveBoilerSpecs(this.config.energy);
+    if (!mState || mState.mode !== "heat" || mState.temperatureC == null || mState.targetC == null) {
+      return {
+        regime: "off",
+        regimeLabel: "Idle",
+        demandPct: 0,
+        estimatedNetKw: 0,
+        estimatedGasKw: 0,
+      };
+    }
+    const id = Number(nodeId ?? mState.nodeId ?? this.getPrimaryNodeId());
+    const ov = this.getRoomOverrides(id);
+    if (ov.openWindow || this.config.mode?.activeMode === "off") {
+      return {
+        regime: "off",
+        regimeLabel: "Paused",
+        demandPct: 0,
+        estimatedNetKw: 0,
+        estimatedGasKw: 0,
+      };
+    }
+    const gap = mState.targetC - mState.temperatureC;
+    if (gap <= -0.35) {
+      return {
+        regime: "off",
+        regimeLabel: "Coasting above target",
+        demandPct: 0,
+        estimatedNetKw: 0,
+        estimatedGasKw: 0,
+      };
+    }
+
+    const th = thermal || this.getEffectiveThermalRates();
+    const rc = deriveHomeThermalParams({
+      flatProfile: this.config.flatProfile,
+      energyCfg: this.config.energy,
+      thermal: th,
+    });
+    const wData = this.weather.getData();
+    const outC = wData?.current?.tempC ?? (mState.temperatureC - 12);
+    const windMult = wData?.exposure?.windHeatLossMultiplier ?? 1.08;
+    const solarKw = Math.max(0, Number(wData?.current?.directWm2 || 0) * 0.0012);
+    const riseRate = this.getRecentRiseRateCPerHr(id);
+    const qLossKw = Math.max(0, (rc.htcWPerK / 1000) * Math.max(0, mState.temperatureC - outC) * windMult - solarKw);
+    const qReqKw = Math.max(0, qLossKw + rc.thermalCapKwhPerK * Math.max(-0.65, Math.min(0.35, riseRate)));
+    const flowC = this.config.flatProfile?.boilerFlowTempC ?? 58;
+
+    let netKw = 0;
+    let regime = "tpi_maintenance";
+    let regimeLabel = specs.controlType === "relay_tpi" ? "TPI maintenance" : "Low modulation";
+    if (gap > 0.15) {
+      const alpha = Math.max(0, Math.min(1, (gap - 0.15) / Math.max(0.25, specs.tpiBandwidthC - 0.15)));
+      netKw = Math.min(specs.maxChKw, (1 - alpha) * qReqKw + alpha * rc.warmupNetKw);
+      if (alpha >= 0.35) {
+        regime = "modulated_heatup";
+        regimeLabel = "Modulated warm-up";
+      }
+    } else {
+      netKw = Math.min(specs.maxChKw, qReqKw);
+    }
+
+    if (netKw <= 0.05) {
+      return {
+        regime: "off",
+        regimeLabel: "Satisfied",
+        demandPct: 0,
+        estimatedNetKw: 0,
+        estimatedGasKw: 0,
+      };
+    }
+
+    const loadRatio = Math.min(1, netKw / specs.minChKw);
+    const eff = computeBoilerCondensingEfficiency(flowC, {
+      controlType: specs.controlType,
+      regime: netKw < specs.minChKw ? "tpi_maintenance" : "nominal",
+      loadRatio,
+    }) / 100;
+    const gasKw = netKw / eff;
+    const demandPct = Math.min(100, Math.round((netKw / rc.warmupNetKw) * 100));
+
+    return {
+      regime,
+      regimeLabel,
+      demandPct,
+      estimatedNetKw: Number(netKw.toFixed(2)),
+      estimatedGasKw: Number(gasKw.toFixed(2)),
+    };
   }
 
   isHeatingInferred(mState, nodeId = null) {
@@ -2220,10 +2335,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       return false;
     }
     if (mState.temperatureC <= mState.targetC - 0.15) return true;
-    const buf = this.getTempBuffer(nodeId ?? mState.nodeId ?? this.getPrimaryNodeId());
+    const id = nodeId ?? mState.nodeId ?? this.getPrimaryNodeId();
+    const buf = this.getTempBuffer(id);
     if (mState.temperatureC <= mState.targetC + 0.15 && buf.length >= 2) {
       const prev = buf[Math.max(0, buf.length - 3)];
       if (mState.temperatureC - prev.tempC > 0.05) return true;
+      if (this.getRecentRiseRateCPerHr(id) >= 0.3) return true;
     }
     return false;
   }
@@ -2343,6 +2460,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         thermostat: {
           ...n,
           heatingInferred: this.isHeatingInferred(n, n.nodeId),
+          modulation: this.getBoilerModulationState(n, n.nodeId, thermal),
         },
         airHealth: computeAirHealth({
           indoorC: n.temperatureC,
@@ -2371,6 +2489,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermostat: {
         ...mState,
         heatingInferred: this.isHeatingInferred(mState, primaryId),
+        modulation: this.getBoilerModulationState(mState, primaryId, thermal),
       },
       decision: this.lastDecision,
       boost: this.boost,

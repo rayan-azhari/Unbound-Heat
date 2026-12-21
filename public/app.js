@@ -564,21 +564,51 @@ function renderAirHealth(air) {
   $("airAdviceStrip").textContent = air.advice;
 }
 
+const UI_BOILER_PRESETS = {
+  worcester_greenstar_4000_25: { minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 25.0 },
+  worcester_greenstar_4000_30: { minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 30.0 },
+  worcester_greenstar_8000_30: { minChKw: 3.0, maxChKw: 30.0, maxDhwKw: 30.0 },
+  vaillant_ecotec_plus_26: { minChKw: 3.4, maxChKw: 20.0, maxDhwKw: 26.0 },
+  viessmann_vitodens_100w_26: { minChKw: 3.2, maxChKw: 24.7, maxDhwKw: 26.0 },
+  ideal_logic_max_c24: { minChKw: 4.8, maxChKw: 24.2, maxDhwKw: 24.2 },
+  baxi_800_25: { minChKw: 4.8, maxChKw: 20.0, maxDhwKw: 25.0 },
+};
+
 function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
   if (!energy) return;
   const cur = energy.currency || "£";
   if ($("energyTariffBadge")) {
     $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}`;
   }
-  if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Est. Cost`;
+  if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Space Heat`;
   if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${energy.estCost.toFixed(2)}`;
-  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${energy.estKwh.toFixed(1)} kWh (${energy.boilerOutputKw} kW)`;
+  const avgKwLabel = energy.regimes?.avgModulatedGasKw != null
+    ? `~${energy.regimes.avgModulatedGasKw.toFixed(1)} kW mod`
+    : `${energy.boilerOutputKw} kW`;
+  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${energy.estKwh.toFixed(1)} kWh (${avgKwLabel})`;
   if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${energy.condensingSavedGbp.toFixed(2)}`;
   if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${energy.totalSavedGbp.toFixed(2)}`;
   if ($("kpiAutoSaved")) {
     $("kpiAutoSaved").textContent = energy.automationSavedGbp > 0
       ? `incl. ${cur}${energy.automationSavedGbp.toFixed(2)} Auto`
       : "Condensing + Auto";
+  }
+  const regStrip = $("energyRegimeStrip");
+  if (regStrip) {
+    const reg = energy.regimes;
+    const bs = energy.boilerSpecs;
+    if (reg && bs) {
+      const ctrlTag = bs.controlType === "modulating" ? "Modulating" : "Relay TPI";
+      const nonHeatLbl = bs.hasGasHobOrOven ? "DHW/Hob" : "DHW";
+      const totHouseStr = energy.estTotalHouseholdGasKwh != null
+        ? ` · Est. incl. ${nonHeatLbl}: ${energy.estTotalHouseholdGasKwh.toFixed(1)} kWh (${cur}${(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
+        : "";
+      regStrip.textContent =
+        `${bs.label} (${bs.minChKw}–${bs.maxChKw} kW · ${ctrlTag}): Ramp ${reg.rampKwh.toFixed(1)} · Warm-up ${reg.heatupKwh.toFixed(1)} · Maint ${reg.maintenanceKwh.toFixed(1)} kWh (HTC ${reg.derivedHtcWPerK} W/K)${totHouseStr}`;
+      regStrip.classList.remove("hidden");
+    } else {
+      regStrip.classList.add("hidden");
+    }
   }
   if ($("energyWeekStrip") && energy7d) {
     const c7 = energy7d.currency || cur;
@@ -589,7 +619,7 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       ? ` · ${hddPerf.kwhPerHdd.toFixed(2)} kWh/HDD (${hddPerf.rating})`
       : "";
     $("energyWeekStrip").textContent =
-      `7-day est: ${c7}${energy7d.estCost.toFixed(2)} gas (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${hddStr}${standStr}`;
+      `7-day space heat est: ${c7}${energy7d.estCost.toFixed(2)} (${energy7d.estKwh.toFixed(1)} kWh) + ${c7}${(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${energy7d.totalSavedGbp.toFixed(2)}${hddStr}${standStr}`;
   }
 }
 
@@ -666,8 +696,9 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
         : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
       const combined = (sm.gas.totalGbp + sm.electricity.totalGbp).toFixed(2);
       const disagg = sm.disaggregation;
+      const nonHeatTag = disagg?.includesGasHob ? "DHW/Hob" : "DHW";
       const dhwPart = disagg && disagg.coveredSlots >= 4
-        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} heat / ${disagg.dhwKwh.toFixed(1)} DHW kWh (${disagg.dhwPct}%)`
+        ? ` · Gas: ${disagg.spaceHeatingKwh.toFixed(1)} heat / ${disagg.dhwKwh.toFixed(1)} ${nonHeatTag} kWh (${disagg.dhwPct}%)`
         : "";
       strip.textContent = `${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
     } else {
@@ -712,9 +743,17 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   if (recBox && recBars && recMeta) {
     if (rec && Array.isArray(rec.buckets) && rec.buckets.length > 0) {
       recBox.classList.remove("hidden");
-      const sign = rec.deltaKwh > 0 ? "+" : "";
-      const pct = rec.deltaPct != null ? ` (${sign}${rec.deltaPct}%)` : "";
-      recMeta.textContent = `${rec.alignedHours}h overlap · Metered ${rec.meteredGasKwh} vs Est ${rec.estGasKwh} kWh${pct}`;
+      if (rec.meteredSpaceGasKwh != null && rec.meteredDhwGasKwh != null) {
+        const spSign = (rec.spaceDeltaKwh || 0) > 0 ? "+" : "";
+        const spPct = rec.spaceDeltaPct != null ? ` (${spSign}${rec.spaceDeltaPct}%)` : "";
+        const nonHeatTag = sm.disaggregation?.includesGasHob ? "DHW/Hob" : "DHW";
+        recMeta.textContent =
+          `${rec.alignedHours}h overlap · Space heat: ${rec.meteredSpaceGasKwh} act vs ${rec.estGasKwh} est kWh${spPct} · Total metered ${rec.meteredGasKwh} kWh (+${rec.meteredDhwGasKwh} ${nonHeatTag})`;
+      } else {
+        const sign = rec.deltaKwh > 0 ? "+" : "";
+        const pct = rec.deltaPct != null ? ` (${sign}${rec.deltaPct}%)` : "";
+        recMeta.textContent = `${rec.alignedHours}h overlap · Metered ${rec.meteredGasKwh} vs Est ${rec.estGasKwh} kWh${pct}`;
+      }
       const maxVal = Math.max(0.5, ...rec.buckets.map((b) => Math.max(b.meteredKwh, b.estKwh)));
       recBars.innerHTML = rec.buckets.map((b) => `
         <div class="rec-row">
@@ -981,12 +1020,18 @@ function renderStatus(s) {
     $("kpiHeatN").textContent = `${s.thermal.heatupSamples} learned runs`;
     $("kpiCoolRate").textContent = `-${s.thermal.coolDownRateCPerHour}°/h`;
     $("kpiCoolN").textContent = `${s.thermal.cooldownSamples} learned runs`;
+    const bs = s.thermal.boilerSpecs;
+    const mod = th.modulation;
+    const specPart = bs ? ` · ${bs.minChKw}–${bs.maxChKw} kW ${bs.controlType === "modulating" ? "Modulating" : "Relay TPI"}` : "";
+    const modPart = mod && mod.regime !== "off"
+      ? ` · Live: ${mod.regimeLabel} (~${mod.estimatedGasKw.toFixed(1)} kW gas)`
+      : "";
     $("boilerStrip").textContent =
-      `Boiler ${s.thermal.boilerFlowTempC}°C (est. return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}) · Suggested today: ${s.thermal.recommendedFlowC}°C`;
+      `Boiler ${s.thermal.boilerFlowTempC}°C (return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}${specPart})${modPart} · Suggested: ${s.thermal.recommendedFlowC}°C`;
   }
   if (s.summary24h) {
     $("heroComfort").textContent = s.summary24h.comfortScore != null ? `${s.summary24h.comfortScore}/100` : "--";
-    const hm = s.summary24h.heatingMinutes || 0;
+    const hm = s.energy24h?.effectiveBurnerMinutes ?? s.summary24h.heatingMinutes ?? 0;
     $("heroRuntime").textContent = hm >= 60 ? `${Math.floor(hm / 60)}h ${hm % 60}m` : `${hm}m`;
     if (s.summary24h.minIndoorC != null) {
       $("kpiRange").textContent = `${s.summary24h.minIndoorC.toFixed(1)}–${s.summary24h.maxIndoorC.toFixed(1)}°`;
@@ -1855,6 +1900,8 @@ function populateForms() {
   $("cfgGridOptEnabled").checked = Boolean(editConfig.gridOpt?.enabled);
   $("cfgAreaM2").value = editConfig.flatProfile.floorAreaM2 ?? 60;
   $("cfgBoilerFlow").value = editConfig.flatProfile.boilerFlowTempC ?? 58;
+  if ($("cfgFloor")) $("cfgFloor").value = editConfig.flatProfile.floor ?? 1;
+  if ($("cfgTopFloor")) $("cfgTopFloor").checked = Boolean(editConfig.flatProfile.isTopFloor);
   $("cfgMaxPreheat").value = editConfig.flatProfile.maxPreheatMinutes;
   $("cfgSolarTrim").value = editConfig.flatProfile.westSolarTrimC;
 
@@ -1880,6 +1927,12 @@ function populateForms() {
   $("cfgWdOffMin").value = wd.offlineAlertMinutes ?? 15;
 
   const en = editConfig.energy || {};
+  const bSpec = en.boiler || {};
+  if ($("cfgBoilerPreset")) $("cfgBoilerPreset").value = bSpec.preset || "worcester_greenstar_4000_25";
+  if ($("cfgBoilerControl")) $("cfgBoilerControl").value = bSpec.controlType || "relay_tpi";
+  if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = bSpec.minChKw ?? 3.0;
+  if ($("cfgBoilerMaxKw")) $("cfgBoilerMaxKw").value = bSpec.maxChKw ?? 24.0;
+  if ($("cfgGasHob")) $("cfgGasHob").checked = Boolean(bSpec.hasGasHobOrOven);
   $("cfgTariffMode").value = en.tariffMode || "fixed";
   $("cfgUnitRate").value = en.unitRatePence ?? 6.24;
   $("cfgGasStanding").value = en.standingChargePence ?? 31.6;
@@ -2138,6 +2191,8 @@ function collectSettingsIntoEditConfig() {
   if ($("cfgOptimalStop")) editConfig.flatProfile.optimalStopEnabled = $("cfgOptimalStop").checked;
   editConfig.flatProfile.floorAreaM2 = numOr("cfgAreaM2", editConfig.flatProfile.floorAreaM2);
   editConfig.flatProfile.boilerFlowTempC = numOr("cfgBoilerFlow", editConfig.flatProfile.boilerFlowTempC);
+  if ($("cfgFloor")) editConfig.flatProfile.floor = Math.round(numOr("cfgFloor", editConfig.flatProfile.floor ?? 1));
+  if ($("cfgTopFloor")) editConfig.flatProfile.isTopFloor = Boolean($("cfgTopFloor").checked);
   editConfig.flatProfile.maxPreheatMinutes = numOr("cfgMaxPreheat", editConfig.flatProfile.maxPreheatMinutes);
   editConfig.flatProfile.westSolarTrimC = numOr("cfgSolarTrim", editConfig.flatProfile.westSolarTrimC);
 
@@ -2170,6 +2225,10 @@ function collectSettingsIntoEditConfig() {
 
   const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static"];
   const selTariff = $("cfgTariffMode").value;
+  const presetVal = $("cfgBoilerPreset")?.value || editConfig.energy?.boiler?.preset || "worcester_greenstar_4000_25";
+  const presetDefaults = UI_BOILER_PRESETS[presetVal] || {};
+  const minChKw = numOr("cfgBoilerMinKw", editConfig.energy?.boiler?.minChKw ?? presetDefaults.minChKw ?? 3.0);
+  const maxChKw = Math.max(minChKw, numOr("cfgBoilerMaxKw", editConfig.energy?.boiler?.maxChKw ?? presetDefaults.maxChKw ?? 24.0));
   editConfig.energy = {
     ...(editConfig.energy || {}),
     tariffMode: validTariffs.includes(selTariff) ? selTariff : "fixed",
@@ -2177,6 +2236,15 @@ function collectSettingsIntoEditConfig() {
     standingChargePence: numOr("cfgGasStanding", editConfig.energy?.standingChargePence ?? 31.6),
     boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
     octopusRegion: ($("cfgOctopusRegion").value.trim().toUpperCase() || "C"),
+    boiler: {
+      ...(editConfig.energy?.boiler || {}),
+      preset: presetVal,
+      controlType: $("cfgBoilerControl")?.value === "modulating" ? "modulating" : "relay_tpi",
+      minChKw,
+      maxChKw,
+      maxDhwKw: presetDefaults.maxDhwKw ?? editConfig.energy?.boiler?.maxDhwKw ?? 25.0,
+      hasGasHobOrOven: Boolean($("cfgGasHob")?.checked),
+    },
     tou: {
       enabled: $("cfgTouEnabled").checked,
       name: $("cfgTouName").value.trim() || "3-Band Time-of-Use",
@@ -2274,6 +2342,15 @@ $("btnDiscardSettings")?.addEventListener("click", () => {
   }
   clearDirtySections();
   showToast("Discarded unsaved changes");
+});
+
+$("cfgBoilerPreset")?.addEventListener("change", (e) => {
+  const p = UI_BOILER_PRESETS[e.target.value];
+  if (p) {
+    if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = p.minChKw;
+    if ($("cfgBoilerMaxKw")) $("cfgBoilerMaxKw").value = p.maxChKw;
+  }
+  markSectionDirty("settings");
 });
 
 $("tab-settings")?.addEventListener("input", (e) => {
@@ -2577,9 +2654,9 @@ const HELP_TOPICS = {
     tip: "Keep Boiler Flow Temp matched to the actual central-heating dial on your boiler for accurate condensing efficiency and pre-heat timing.",
   },
   tariffWatchdog: {
-    title: "Gas Tariff, Boiler Watchdog & Maintenance",
-    body: "Sets your energy tariff (Fixed p/kWh, live Octopus Tracker Gas, Octopus Agile, or Octopus Cosy) and average modulated boiler output (kW). The Boiler Fault Watchdog alerts you if the room calls for heat for 45+ minutes with less than 0.15°C rise, catching low boiler pressure or lockouts.",
-    tip: "Enter your Last Boiler Service date to track annual Gas Safe reminders alongside heating-hour checks for boiler pressure and radiator bleeding.",
+    title: "Boiler Specs, Modulation, Gas Tariff & Watchdog",
+    body: "Select your condensing boiler preset (e.g. Worcester Bosch Greenstar 4000 3.0–24 kW), thermostat wiring (230V Relay TPI vs Digital Modulating OpenTherm/EMS), and whether a gas hob/oven shares your smart meter. Unbound Heat models 3 boiler regimes (cold-start ramp, modulated warm-up, and steady-state TPI maintenance) instead of a flat kW assumption.",
+    tip: "The Boiler Fault Watchdog alerts you if a room calls for heat for 45+ minutes with less than 0.15°C rise, catching low boiler pressure or lockouts.",
   },
   notifications: {
     title: "Zero-Dependency Push Notifications",
