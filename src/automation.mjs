@@ -19,6 +19,7 @@ import {
 } from "./insights.mjs";
 import { computeForecastWindowWeather } from "./weather.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
+import { learnEnvelopeDynamics, runRecursiveCalibration } from "./physics-learner.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -362,9 +363,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.seedTempBuffersFromDb();
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
-    // Unlimited data retention: checkpoint WAL daily and run weekly integrity check without pruning history
+    // Unlimited data retention: checkpoint WAL daily, refresh adaptive physics, and run weekly integrity check
     this.pruneTimer = setInterval(() => {
       this.db.checkpoint?.();
+      if (this.config.smartMeter?.autoCalibrateBoilerKw !== false) {
+        try {
+          this.runPhysicsCalibration();
+        } catch {}
+      }
       if (Date.now() - this.lastIntegrityCheckAt >= 7 * 24 * 60 * 60 * 1000) {
         this.runDbIntegrityCheck();
       }
@@ -395,6 +401,63 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
     this.emit("update");
     return this.config;
+  }
+
+  getEffectiveFlatProfile() {
+    const fp = this.config.flatProfile || {};
+    const learnedSens = this.config.energy?.learned?.windSensitivity;
+    if (learnedSens != null && Number.isFinite(Number(learnedSens)) && Number(learnedSens) >= 0.02 && Number(learnedSens) <= 0.35) {
+      return { ...fp, windLossSensitivity: Number(learnedSens) };
+    }
+    return fp;
+  }
+
+  runPhysicsCalibration({ now = Date.now() } = {}) {
+    const thermal = this.getEffectiveThermalRates();
+    if (this.smartMeter?.runPhysicsCalibration) {
+      return this.smartMeter.runPhysicsCalibration({
+        nowMs: now,
+        nodeId: this.getPrimaryNodeId(),
+        thermal,
+      });
+    }
+    const nid = this.getPrimaryNodeId();
+    const since14d = now - 14 * 86400 * 1000;
+    const since60d = now - 60 * 86400 * 1000;
+    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
+    const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
+    const gas14d = latestPublishedTs != null ? rawGas14d.filter((r) => r.ts <= latestPublishedTs) : rawGas14d;
+    const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
+    const thermalSamples = this.db.getThermalSamplesSince?.(since60d) || [];
+
+    const calRes = runRecursiveCalibration({
+      gasMeterReadings: gas14d,
+      thermostatReadings: th14d,
+      thermalSamples,
+      flatProfile: this.config.flatProfile,
+      energyCfg: this.config.energy,
+      thermal,
+      timezone: this.config.location?.timezone || "Europe/London",
+      now,
+    });
+    const hasEvidence = calRes.diagnostics.evaluatedSlots >= 6 || calRes.diagnostics.envelope.settledSamples >= 6;
+    if (calRes.changed || hasEvidence) {
+      this.saveSmartMeterPatch({ energy: calRes.energyPatch });
+    }
+    if (calRes.changed && calRes.summaryNotes.length > 0) {
+      const accTag = calRes.diagnostics.accuracyPct != null
+        ? ` · slot accuracy ${calRes.diagnostics.accuracyPct}% (MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
+        : "";
+      this.db.logEvent("system", "Adaptive physics model updated", `${calRes.summaryNotes.join(" · ")}${accTag}`);
+    }
+    return {
+      ok: true,
+      changed: calRes.changed,
+      calibratedKw: calRes.energyPatch.boilerOutputKw ?? null,
+      learned: calRes.energyPatch.learned,
+      diagnostics: calRes.diagnostics,
+      summaryNotes: calRes.summaryNotes,
+    };
   }
 
   updateConfig(patch) {
@@ -1195,11 +1258,18 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // Baseline outdoor ΔT and wind multiplier already baked into learned winter heat-up samples,
     // preventing pre-heat from double-counting cold/wind penalties on learned rates.
+    const coolSamples = this.db.getThermalSamplesSince?.(Date.now() - 60 * 86400 * 1000, "cooldown") || [];
+    const envDyn = learnEnvelopeDynamics({ thermalSamples: coolSamples, flatProfile: fp });
+    const learnedCfg = this.config.energy?.learned || {};
     const learnedDeltaT = stats.heatupAvgDeltaT != null ? Math.max(6, Math.min(22, stats.heatupAvgDeltaT)) : 13;
     const heatupRefDeltaT = Number((13 * (1 - heatWeight) + learnedDeltaT * heatWeight).toFixed(1));
-    const learnedWindSens = fp.windLossSensitivity ?? 0.14;
+    const effectiveWindSens = learnedCfg.windSensitivity != null
+      ? Number(learnedCfg.windSensitivity)
+      : (envDyn.windConfidence >= 0.25 && envDyn.learnedWindSensitivity != null
+        ? envDyn.learnedWindSensitivity
+        : (fp.windLossSensitivity ?? 0.14));
     const learnedWindMult = stats.heatupAvgWindKmh != null
-      ? Math.max(1.0, Math.min(1.4, 1 + (Math.max(0, stats.heatupAvgWindKmh) / 10) * learnedWindSens * 0.65))
+      ? Math.max(1.0, Math.min(1.4, 1 + (Math.max(0, stats.heatupAvgWindKmh) / 10) * effectiveWindSens * 0.65))
       : 1.0;
     const heatupRefWindMult = Number((1.0 * (1 - heatWeight) + learnedWindMult * heatWeight).toFixed(2));
 
@@ -1227,7 +1297,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const boilerSpecs = resolveBoilerSpecs(this.config.energy);
     const rcParams = deriveHomeThermalParams({
-      flatProfile: fp,
+      flatProfile: this.getEffectiveFlatProfile(),
       energyCfg: this.config.energy,
       thermal: {
         heatUpRateCPerHour: heatUpRate,
@@ -1239,9 +1309,20 @@ export class HeatingAutomationEngine extends EventEmitter {
       },
     });
 
+    const adaptiveConfidence = learnedCfg.confidence && learnedCfg.confidence !== "prior"
+      ? learnedCfg.confidence
+      : (envDyn.settledSamples >= 6 ? "learning" : "prior");
+
     return {
       heatUpRateCPerHour: Number(heatUpRate.toFixed(2)),
       coolDownRateCPerHour: Number(coolDownRate.toFixed(2)),
+      initialCoolRateCPerHr: envDyn.initialCoolRateCPerHr,
+      envelopeCoolRateCPerHr: envDyn.envelopeCoolRateCPerHr,
+      tauEnvelopeHours: envDyn.tauEnvelopeHours,
+      learnedWindSensitivity: learnedCfg.windSensitivity ?? (envDyn.windConfidence >= 0.2 ? envDyn.learnedWindSensitivity : null),
+      windConfidence: envDyn.windConfidence,
+      cooldownEpisodes: envDyn.episodes,
+      settledCooldownSamples: envDyn.settledSamples,
       heatupRefDeltaT,
       heatupRefWindMult,
       floorAreaM2: areaM2,
@@ -1254,6 +1335,28 @@ export class HeatingAutomationEngine extends EventEmitter {
       derivedHtcWPerK: rcParams.htcWPerK,
       thermalCapKwhPerK: rcParams.thermalCapKwhPerK,
       htcSource: rcParams.htcSource,
+      adaptiveModel: {
+        confidence: adaptiveConfidence,
+        accuracyPct: learnedCfg.accuracyPct ?? null,
+        maeKwhPerSlot: learnedCfg.maeKwhPerSlot ?? null,
+        biasPct: learnedCfg.biasPct ?? null,
+        evaluatedSlots: Number(learnedCfg.evaluatedSlots || 0),
+        calibrationCount: Number(learnedCfg.calibrationCount || 0),
+        lastCalibratedAt: learnedCfg.lastCalibratedAt ?? null,
+        residualGain: boilerSpecs.residualGain,
+        rampMultiplier: boilerSpecs.rampMultiplier,
+        rampLearned: learnedCfg.rampMultiplier != null,
+        tpiBandwidthC: boilerSpecs.tpiBandwidthC,
+        tpiLearned: learnedCfg.tpiBandwidthC != null,
+        nonHeatingKwhPerDay: boilerSpecs.nonHeatingBaseKwhPerDay,
+        nonHeatingWeekdayKwhPerDay: boilerSpecs.nonHeatingWeekdayKwhPerDay,
+        nonHeatingWeekendKwhPerDay: boilerSpecs.nonHeatingWeekendKwhPerDay,
+        nonHeatingLearned: learnedCfg.nonHeatingKwhPerDay != null,
+        windSensitivity: Number(effectiveWindSens.toFixed(3)),
+        windLearned: learnedCfg.windSensitivity != null,
+        calibratedHtcWPerK: boilerSpecs.calibratedHtcWPerK,
+        boilerOutputKw: boilerSpecs.warmupGasKw,
+      },
       boilerSpecs: {
         preset: boilerSpecs.preset,
         label: boilerSpecs.label,
@@ -1765,7 +1868,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     let preheatInfo = null;
     if (weatherCompOn && nextBlockTargetC > targetC + 0.4) {
       const maxLead = this.config.flatProfile?.maxPreheatMinutes ?? 90;
-      const fcWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
+      const fcWeather = computeForecastWindowWeather(wData, this.getEffectiveFlatProfile(), {
         minutesUntilTarget: sched.minutesUntilNext,
         windowMinutes: maxLead,
       });
@@ -1826,9 +1929,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     ) {
       const deltaT = Math.max(4, indoorC - outdoorC);
       const windMult = exposure?.windHeatLossMultiplier ?? 1.0;
+      const baseCoolRate = thermal.initialCoolRateCPerHr ?? thermal.coolDownRateCPerHour;
       const effCoolRate = Math.max(
         0.15,
-        thermal.coolDownRateCPerHour * Math.max(0.5, Math.min(2.0, deltaT / 13)) * Math.sqrt(windMult)
+        baseCoolRate * Math.max(0.5, Math.min(2.0, deltaT / 13)) * Math.sqrt(windMult)
       );
       const maxOptMin = Math.max(5, Math.min(90, Number(this.config.flatProfile?.maxOptimalStopMinutes ?? 30)));
       const leadMin = Math.min(maxOptMin, Math.max(5, Math.floor((0.4 / effCoolRate) * 60)));
@@ -2275,7 +2379,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const th = thermal || this.getEffectiveThermalRates();
     const rc = deriveHomeThermalParams({
-      flatProfile: this.config.flatProfile,
+      flatProfile: this.getEffectiveFlatProfile(),
       energyCfg: this.config.energy,
       thermal: th,
     });
@@ -2318,7 +2422,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       regime: netKw < specs.minChKw ? "tpi_maintenance" : "nominal",
       loadRatio,
     }) / 100;
-    const gasKw = netKw / eff;
+    const gasKw = (netKw / eff) * specs.residualGain;
     const demandPct = Math.min(100, Math.round((netKw / rc.warmupNetKw) * 100));
 
     return {

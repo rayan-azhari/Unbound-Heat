@@ -385,6 +385,23 @@ export class ThermostatDB {
     `).run(Date.now(), kind, rateCPerHr, deltaTC, windKmh ?? null, solarWm2 ?? null, boilerFlowC ?? null);
   }
 
+  getThermalSamplesSince(sinceMs = 0, kind = null) {
+    if (kind) {
+      return this.db.prepare(`
+        SELECT ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c
+        FROM thermal_samples
+        WHERE ts >= ? AND kind = ?
+        ORDER BY ts ASC
+      `).all(Number(sinceMs || 0), String(kind));
+    }
+    return this.db.prepare(`
+      SELECT ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c
+      FROM thermal_samples
+      WHERE ts >= ?
+      ORDER BY ts ASC
+    `).all(Number(sinceMs || 0));
+  }
+
   getThermalStats(currentFlowC = null) {
     const since = Date.now() - 30 * 86400 * 1000;
     const heatup = currentFlowC != null
@@ -630,6 +647,11 @@ export class ThermostatDB {
       WHERE fuel = ? AND ts >= ?
       ORDER BY ts ASC
     `).all(String(fuel), Number(sinceMs || 0));
+  }
+
+  getFirstNonZeroMeterTs() {
+    const row = this.db.prepare("SELECT MIN(ts) as ts FROM meter_readings WHERE kwh > 0").get();
+    return row?.ts != null ? Number(row.ts) : null;
   }
 
   getLatestNonZeroMeterTs() {

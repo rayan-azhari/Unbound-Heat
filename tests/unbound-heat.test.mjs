@@ -41,6 +41,7 @@ import {
 } from "../src/smart-meter.mjs";
 import { MatterThermostatClient } from "../src/matter-client.mjs";
 import { WeatherService } from "../src/weather.mjs";
+import { learnEnvelopeDynamics, runRecursiveCalibration } from "../src/physics-learner.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
 
@@ -2448,6 +2449,299 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
       assert.ok(smSummary.reconciliation.meteredGasKwh < 30, "Pre-install 15 kWh slot before thermostat readings must be excluded from aligned reconciliation");
       assert.ok(Math.abs(smSummary.reconciliation.spaceDeltaPct) < 20, `Expected space heating reconciliation within 20%, got ${smSummary.reconciliation.spaceDeltaPct}%`);
       engine.stop();
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("separates 2-node air vs envelope cooldown and learns non-negative wind sensitivity via Bayesian MAP", () => {
+    const flatProfile = {
+      floor: 12,
+      isTopFloor: true,
+      floorAreaM2: 60,
+      coolDownRateCPerHour: 0.48,
+      windLossSensitivity: 0.14,
+      exposedWalls: ["West (long)", "North (narrow)"],
+    };
+
+    // Empty input returns clean unavailable state
+    const empty = learnEnvelopeDynamics({ thermalSamples: [], flatProfile });
+    assert.equal(empty.available, false);
+    assert.equal(empty.settledSamples, 0);
+
+    // Build 4 overnight cooling episodes: fast Phase-1 air drop (0.72°C/h) followed by settled structural decay
+    // that increases physically with wind (6 km/h -> 0.22°C/h, 28 km/h -> 0.36°C/h), plus 1 outlier door-open spike
+    const baseMs = Date.parse("2026-12-17T23:00:00Z");
+    const nightWinds = [6, 12, 20, 28];
+    const samples = [];
+    for (let n = 0; n < nightWinds.length; n++) {
+      const start = baseMs + n * 86400 * 1000;
+      const wind = nightWinds[n];
+      const settledRateAt13 = 0.21 + (wind / 10) * 0.055;
+      // Phase 1 fast air node (t = 0)
+      samples.push({ ts: start, kind: "cooldown", rate_c_per_hr: 0.72, delta_t_c: 13.0, wind_kmh: wind });
+      // Transition sample (t = 45 min)
+      samples.push({ ts: start + 45 * 60000, kind: "cooldown", rate_c_per_hr: 0.46, delta_t_c: 12.6, wind_kmh: wind });
+      // Phase 2 settled envelope samples (t = 95m .. 365m)
+      for (let k = 0; k < 5; k++) {
+        const dT = 12.0 - k * 0.3;
+        const rate = settledRateAt13 * (dT / 13.0);
+        samples.push({
+          ts: start + (95 + k * 60) * 60000,
+          kind: "cooldown",
+          rate_c_per_hr: Number(rate.toFixed(3)),
+          delta_t_c: Number(dT.toFixed(1)),
+          wind_kmh: wind,
+        });
+      }
+    }
+    // Inject one outlier door-open spike during settled night 2 — Huber IRLS must resist it
+    samples.push({
+      ts: baseMs + 86400 * 1000 + 200 * 60000,
+      kind: "cooldown",
+      rate_c_per_hr: 1.95,
+      delta_t_c: 12.0,
+      wind_kmh: 12,
+    });
+
+    const dyn = learnEnvelopeDynamics({ thermalSamples: samples, flatProfile });
+    assert.equal(dyn.available, true);
+    assert.equal(dyn.episodes, 4);
+    assert.equal(dyn.initialSamples, 4);
+    assert.ok(dyn.settledSamples >= 20);
+    assert.ok(dyn.initialCoolRateCPerHr > dyn.envelopeCoolRateCPerHr * 1.6, "Phase 1 air-node rate must exceed settled wall decay");
+    assert.ok(dyn.tauEnvelopeHours >= 30 && dyn.tauEnvelopeHours <= 75, `Unexpected tauEnvelopeHours ${dyn.tauEnvelopeHours}`);
+    assert.ok(dyn.learnedWindSensitivity > 0.08 && dyn.learnedWindSensitivity <= 0.35, `Expected positive MAP wind sensitivity, got ${dyn.learnedWindSensitivity}`);
+    assert.ok(dyn.windConfidence >= 0.7, `Expected high wind confidence, got ${dyn.windConfidence}`);
+
+    // Anti-confounding check: even if rate falls slightly as wind rises, non-negative constraint keeps b1 >= 0
+    const inverted = [];
+    for (let k = 0; k < 10; k++) {
+      inverted.push({
+        ts: baseMs + k * 50 * 60000,
+        kind: "cooldown",
+        rate_c_per_hr: Math.max(0.15, 0.55 - k * 0.04),
+        delta_t_c: 12.0,
+        wind_kmh: 5 + k * 3,
+      });
+    }
+    const clamped = learnEnvelopeDynamics({ thermalSamples: inverted, flatProfile });
+    assert.ok(clamped.learnedWindSensitivity == null || clamped.learnedWindSensitivity >= 0.03);
+  });
+
+  it("converges recursively toward ground-truth HTC, kW, cold-start ramp, weekday/weekend DHW, and accuracy", () => {
+    const flatProfile = {
+      floor: 12,
+      isTopFloor: true,
+      floorAreaM2: 60,
+      boilerFlowTempC: 55,
+      windLossSensitivity: 0.14,
+      exposedWalls: ["West (long)", "North (narrow)"],
+    };
+    const truthEnergyCfg = {
+      boilerOutputKw: 7.0,
+      boiler: {
+        preset: "worcester_greenstar_4000_25",
+        controlType: "relay_tpi",
+        minChKw: 3.0,
+        maxChKw: 24.0,
+        hasGasHobOrOven: true,
+        calibratedHtcWPerK: 126,
+      },
+      learned: {
+        rampMultiplier: 1.66,
+        tpiBandwidthC: 0.90,
+        residualGain: 1.0,
+      },
+    };
+
+    // Synthesize 5 days (Thu 2026-12-17 .. Mon 2026-12-21, spanning 3 weekdays + 2 weekend days)
+    const startMs = Date.parse("2026-12-17T00:00:00Z");
+    const thReadings = [];
+    for (let day = 0; day < 5; day++) {
+      const dayBase = startMs + day * 86400 * 1000;
+      for (let m = 0; m < 1440; m += 2) {
+        const ts = dayBase + m * 60000;
+        const hr = m / 60;
+        let targetC = 17.5;
+        let indoorC = 19.2;
+        let heatInf = 0;
+        if (hr < 6.5) {
+          targetC = 17.5;
+          indoorC = 20.5 - (hr / 6.5) * 1.8;
+        } else if (hr < 8.0) {
+          targetC = 21.0;
+          const frac = (hr - 6.5) / 1.5;
+          indoorC = 18.7 + frac * 2.25;
+          heatInf = indoorC <= 20.85 ? 1 : 0;
+        } else if (hr < 18.0) {
+          targetC = 21.0;
+          indoorC = 20.98 + 0.04 * Math.sin(hr * 2);
+        } else if (hr < 19.0) {
+          // Evening boost (sustained non-cold-start warm-up)
+          targetC = 22.0;
+          indoorC = 21.0 + (hr - 18.0) * 0.85;
+          heatInf = indoorC <= 21.85 ? 1 : 0;
+        } else if (hr < 22.5) {
+          targetC = 21.0;
+          indoorC = 21.02;
+        } else {
+          targetC = 17.5;
+          indoorC = 20.8 - (hr - 22.5) * 0.4;
+        }
+        thReadings.push({
+          ts,
+          indoor_c: Number(indoorC.toFixed(2)),
+          target_c: targetC,
+          mode: "heat",
+          heating_inferred: heatInf,
+          outdoor_c: 6.5 + Math.sin((hr - 6) / 4) * 1.5,
+          wind_kmh: 12 + (day % 3) * 4,
+          wind_dir: 270,
+          solar_wm2: 0,
+        });
+      }
+    }
+
+    // Generate ground-truth half-hourly gas meter readings from true physics + TPI half-hour sawtooth + DHW/hob spikes
+    const truthSim = simulateModulatingBoiler({ readings: thReadings, flatProfile, energyCfg: truthEnergyCfg, timezone: "Europe/London" });
+    const gasMeter = [
+      // Leading pre-enrollment unpublished zero slots (must be trimmed)
+      { ts: startMs - 3600000, kwh: 0 },
+      { ts: startMs - 1800000, kwh: 0 },
+    ];
+    for (let s = 0; s < 5 * 48; s++) {
+      const slotTs = startMs + s * 1800000;
+      const dayIdx = Math.floor(s / 48);
+      const slotOfDay = s % 48;
+      const isWeekend = dayIdx === 2 || dayIdx === 3; // Sat 19 Dec, Sun 20 Dec
+      const baseSpace = truthSim.estBySlot.get(slotTs) || 0;
+      // Add realistic ±18% alternating TPI boundary sawtooth during daytime maintenance (cancels over 1h)
+      const sawtooth = (slotOfDay >= 17 && slotOfDay <= 34) ? (slotOfDay % 2 === 0 ? 0.82 : 1.18) : 1.0;
+      let kwh = baseSpace * sawtooth;
+      // Add weekday (3.6 kWh/d) vs weekend (7.6 kWh/d) DHW & hob events when heating is off/low
+      if (slotOfDay === 12) kwh += isWeekend ? 3.8 : 1.8; // 06:00 shower
+      if (slotOfDay === 46) kwh += isWeekend ? 3.8 : 1.8; // 23:00 evening hot water / hob
+      gasMeter.push({ ts: slotTs, kwh: Number(Math.max(0, kwh).toFixed(4)) });
+    }
+
+    // Start from intentionally wrong priors (HTC 70 vs 126, kW 5.0 vs 7.0, default ramp 1.42 vs 1.66)
+    let workingEnergy = deepMerge(DEFAULT_CONFIG.energy, {
+      boilerOutputKw: 5.0,
+      boiler: {
+        preset: "worcester_greenstar_4000_25",
+        controlType: "relay_tpi",
+        minChKw: 3.0,
+        maxChKw: 24.0,
+        hasGasHobOrOven: true,
+        calibratedHtcWPerK: 70,
+      },
+    });
+
+    const history = [];
+    for (let pass = 0; pass < 4; pass++) {
+      const res = runRecursiveCalibration({
+        gasMeterReadings: gasMeter,
+        thermostatReadings: thReadings,
+        thermalSamples: [],
+        flatProfile,
+        energyCfg: workingEnergy,
+        timezone: "Europe/London",
+        now: startMs + 5 * 86400 * 1000,
+      });
+      history.push(res);
+      workingEnergy = deepMerge(workingEnergy, res.energyPatch);
+    }
+
+    assert.ok(workingEnergy.boiler.calibratedHtcWPerK >= 108, `Expected HTC to converge toward 126 W/K, got ${workingEnergy.boiler.calibratedHtcWPerK}`);
+    assert.ok(workingEnergy.boilerOutputKw >= 6.0, `Expected warm-up kW to climb toward 7.0 kW, got ${workingEnergy.boilerOutputKw}`);
+    assert.ok(workingEnergy.learned.rampMultiplier >= 1.5, `Expected rampMultiplier >= 1.50, got ${workingEnergy.learned.rampMultiplier}`);
+    assert.ok(
+      workingEnergy.learned.nonHeatingWeekendKwhPerDay > workingEnergy.learned.nonHeatingWeekdayKwhPerDay,
+      `Expected weekend non-heating (${workingEnergy.learned.nonHeatingWeekendKwhPerDay}) > weekday (${workingEnergy.learned.nonHeatingWeekdayKwhPerDay})`
+    );
+    assert.ok(history[3].diagnostics.accuracyPct >= history[0].diagnostics.accuracyPct, "Accuracy should improve monotonically across passes");
+    assert.ok(history[3].diagnostics.accuracyPct >= 82, `Expected converged accuracy >= 82%, got ${history[3].diagnostics.accuracyPct}%`);
+    assert.equal(workingEnergy.learned.confidence, "calibrated");
+  });
+
+  it("validates energy.learned config, exposes POST /api/physics/calibrate, and feeds learned wind & 2-node air coast live", async () => {
+    assert.throws(
+      () => validateConfigPatch({ energy: { learned: { confidence: "bogus" } } }),
+      /prior, learning, calibrating, or calibrated/
+    );
+    const cleaned = validateConfigPatch({
+      energy: {
+        learned: {
+          rampMultiplier: 2.5,
+          tpiBandwidthC: 0.95,
+          windSensitivity: 0.165,
+          residualGain: 1.04,
+          confidence: "calibrated",
+        },
+      },
+    });
+    assert.equal(cleaned.energy.learned.rampMultiplier, 1.85);
+    assert.equal(cleaned.energy.learned.tpiBandwidthC, 0.95);
+    assert.equal(cleaned.energy.learned.windSensitivity, 0.165);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-phys-api-"));
+    const db = new ThermostatDB(path.join(tmpDir, "phys.db"));
+    try {
+      const now = Date.now();
+      const baseNight = now - 3 * 86400 * 1000;
+      const winds = [6, 16, 26];
+      const insSample = db.db.prepare(
+        "INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, solar_wm2, boiler_flow_c) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      );
+      for (let n = 0; n < 3; n++) {
+        const t0 = baseNight + n * 86400 * 1000;
+        const w = winds[n];
+        insSample.run(t0, "cooldown", 0.72, 13.0, w, 0, 55);
+        insSample.run(t0 + 45 * 60000, "cooldown", 0.45, 12.6, w, 0, 55);
+        for (let k = 0; k < 4; k++) {
+          insSample.run(t0 + (100 + k * 60) * 60000, "cooldown", Number((0.20 + w * 0.006).toFixed(3)), 12.5, w, 0, 55);
+        }
+      }
+
+      const matter = new MockMatter({ temperatureC: 20.9, targetC: 21.0, mode: "heat" });
+      const weather = new WeatherService(() => engine.getConfig());
+      weather.data = {
+        fetchedAt: now,
+        location: DEFAULT_CONFIG.location,
+        current: { tempC: 8.0, apparentC: 6.0, humidityPct: 70, windKmh: 20, windDir: 270, windCompass: "W", directWm2: 0, tiltedWm2: 0, shortwaveWm2: 0 },
+        exposure: {},
+        upcoming: [],
+      };
+      const presence = new MockPresence(true);
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      const { server, closeAll } = createAppServer({ db, matter, weather, presence, engine });
+
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/physics/calibrate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        assert.equal(res.status, 200);
+        const json = await res.json();
+        assert.equal(json.ok, true);
+        assert.ok(json.diagnostics.envelope.settledSamples >= 12);
+        assert.ok(json.status.thermal.initialCoolRateCPerHr > json.status.thermal.envelopeCoolRateCPerHr);
+        assert.ok(json.status.thermal.tauEnvelopeHours > 20);
+        assert.ok(json.status.thermal.adaptiveModel.windLearned);
+        assert.equal(
+          weather.getData().exposure.effectiveWindSensitivity,
+          json.status.config.energy.learned.windSensitivity
+        );
+      } finally {
+        engine.stop();
+        closeAll();
+        await new Promise((resolve) => server.close(resolve));
+      }
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

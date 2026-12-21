@@ -16,9 +16,9 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 
 ## Screenshots
 
-| Control (Dark Mode) | Control (Light Mode) | Insights & Learned Physics | 24-Hour Schedule |
-| :---: | :---: | :---: | :---: |
-| ![Control Dark](docs/screenshots/control-dark.png) | ![Control Light](docs/screenshots/control-light.png) | ![Insights](docs/screenshots/insights-dark.png) | ![Schedule](docs/screenshots/schedule-dark.png) |
+| Control (Dark Mode) | Control (Light Mode) | Insights & Smart Meter | Adaptive Physics Engine | 24-Hour Schedule |
+| :---: | :---: | :---: | :---: | :---: |
+| ![Control Dark](docs/screenshots/control-dark.png) | ![Control Light](docs/screenshots/control-light.png) | ![Insights](docs/screenshots/insights-dark.png) | ![Adaptive Physics](docs/screenshots/adaptive-physics-dark.png) | ![Schedule](docs/screenshots/schedule-dark.png) |
 
 ---
 
@@ -33,7 +33,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Follow-Me Active Sensor Steering & Dated Holiday Return:** Discovers both Matter thermostats/TRVs and passive Matter temperature sensors (`0x0402`), letting day/night room sensors or multi-room averages steer a single master boiler zone, alongside dated Holiday return pre-heating.
 - **Physics-Informed Thermal Model, Optimal Stop, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, vertical facade tilted solar irradiance (`global_tilted_irradiance`), latched adaptive pre-heating (using learned winter baselines without double-counting cold/wind penalties), **Optimal Stop** pre-setback coast-off, **Summer Overheating & Night-Purge Cooling Advisor (CIBSE TM59)**, hysteresis-latched thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite with unlimited data retention.
 - **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides (`>= 3` distinct days) to propose 1-tap schedule refinements (protecting cooler Night setback blocks and never silently rewriting your schedule), tracks annual Gas Safe boiler service dates and cumulative runtime radiator checks, and offers an opt-in monthly **Summer TRV Anti-Seize Valve Exercise**.
-- **UK Smart Meter Integration (Hildebrand Bright / DCC), 3-Regime Boiler Modulation & 3-Band ToU:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API (30-minute auto-sync plus a direct **Sync Now** button in Insights) to pull half-hourly metered gas and electricity `kWh`, model **3-regime condensing boiler modulation** (datasheet presets for Worcester Bosch Greenstar 4000/8000, Vaillant ecoTEC, Viessmann Vitodens, Ideal Logic, Baxi 800; Relay TPI vs OpenTherm/EMS; cold-start ramp, TPI warm-up, and RC steady-state maintenance), trim unpublished trailing DCC zeros, display visual **Green / Amber / Red ToU electricity stacked bars** and aligned **Metered vs Estimated Gas** reconciliation bars, disaggregate space heating vs DHW & gas hob/oven, compute weather-normalised **kWh/HDD** performance, **Tariff Replay** comparisons, and auto-calibrate `boilerOutputKw` and empirical flat Heat Transfer Coefficient (`W/K`).
+- **UK Smart Meter Integration (Hildebrand Bright / DCC), 3-Regime Boiler Modulation & Closed-Loop Adaptive Physics:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API (30-minute auto-sync plus direct **Sync Now** and **Recalibrate** buttons in Insights) to pull half-hourly metered gas and electricity `kWh`, model **3-regime condensing boiler modulation** (datasheet presets for Worcester Bosch Greenstar 4000/8000, Vaillant ecoTEC, Viessmann Vitodens, Ideal Logic, Baxi 800; Relay TPI vs OpenTherm/EMS; cold-start ramp, TPI warm-up, and RC steady-state maintenance), display **Green / Amber / Red ToU electricity stacked bars** and aligned **Metered vs Estimated Gas** reconciliation bars, disaggregate space heating vs DHW & gas hob/oven, and run a **7-stage recursive physics learner (`src/physics-learner.mjs`)** with 2-node cooldown Bayesian MAP wind regression, 1-hour anti-aliased calm HTC calibration, cold-start ramp & TPI band adaptation, weekday/weekend non-heating baselines, and live model convergence telemetry.
 - **Open Window Detection (Temperature + Humidity Fusion):** Combines rapid temperature drops with simultaneous negative humidity shifts (`>= 0.35 °C` + `ΔRH <= -2.5%`, filtering out rising bathroom/kettle steam, or `0.60 °C` pure drop) to pause the boiler in 2 to 3 minutes, seeded from SQLite across restarts and newly discovered rooms, and resumes early once the room stabilises and warms back up.
 - **Boiler Fault Watchdog & Psychrometric Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), calculates real-time indoor and outdoor dew points (Alduchov & Eskridge 1996) plus cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06), and only recommends opening windows when outdoor air is genuinely drier in absolute terms (`T_dew,out < T_dew,in - 1.5 °C`).
 - **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
@@ -47,30 +47,35 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 ```mermaid
 flowchart LR
   subgraph Hardware["Local Heating Hardware"]
-    Boiler["Condensing Gas Boiler"]
+    Boiler["Condensing Gas Boiler\n(e.g. Worcester Bosch Greenstar)"]
     TBR["Thread Border Router\n(e.g. tado° Wireless Receiver X)"]
-    Thermostat["Matter Thermostat\n(e.g. tado° Sensor X)"]
-    Boiler <-->|"Relay / Control"| TBR
+    Thermostat["Matter Thermostat / TRVs\n(e.g. tado° Sensor X)"]
+    Boiler <-->|"Relay TPI / Modulating"| TBR
     TBR <-->|"Thread 1.3 Mesh"| Thermostat
   end
 
   subgraph Host["Local Linux Host / Raspberry Pi"]
     MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws (loopback)"]
     UH["Unbound Heat (Node.js 22)\nsrc/server.mjs · :8080"]
+    PL["Closed-Loop Adaptive Physics\nsrc/physics-learner.mjs\n(2-Node MAP + 7-Stage Calibrator)"]
     DB[("SQLite WAL\ndata/thermostat.db")]
     LAN["Wi-Fi Presence\n(ping · ARP · mDNS)"]
     UH <-->|"Matter WS"| MS
     UH <--> DB
+    UH <--> PL
+    PL <--> DB
     UH --> LAN
   end
 
-  subgraph Clients["Clients & Weather"]
-    OM["Open-Meteo API\n(Free Local Weather)"]
-    PWA["Phone & Desktop PWA\n(LAN / Tailscale)"]
+  subgraph External["Local Clients & Optional APIs"]
+    OM["Open-Meteo Weather\n(Tilted Solar & Wind)"]
+    DCC["UK Smart Meters & Grid\n(Bright DCC · ESO · Octopus)"]
+    PWA["Phone & Desktop PWA\n(LAN / Tailscale HTTPS)"]
   end
 
   MS <-->|"Matter IPv6/UDP 5540"| Thermostat
   UH --> OM
+  UH --> DCC
   PWA <-->|"HTTP + SSE"| UH
 ```
 
@@ -130,7 +135,8 @@ Unbound-Heat/
 │   ├── weather.mjs           # Open-Meteo client, directional wind loss & tilted facade solar irradiance model
 │   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker (ARP, ping, avahi-browse -p) & LAN scanner
 │   ├── notifications.mjs     # SSRF-safe push dispatcher (ntfy.sh, Telegram, Discord / webhooks) with persisted cooldowns
-│   ├── energy.mjs            # Indoor/outdoor dew-point physics, split gas/elec tariffs, Octopus cache & 3-band ToU
+│   ├── energy.mjs            # Indoor/outdoor dew-point physics, 3-regime boiler modulation, split tariffs & 3-band ToU
+│   ├── physics-learner.mjs   # 2-node cooldown Bayesian MAP wind regression & 7-stage recursive closed-loop calibration
 │   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC sync, watermark trim, DHW split, kW calibration & HTC
 │   ├── grid.mjs              # UK National Grid ESO Carbon Intensity client and thermal-mass shifting
 │   ├── insights.mjs          # Schedule suggestions, HDD performance, tariff replay, overheating, hydraulic & valve care
@@ -146,7 +152,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, mocked I/O, and HTTP integration suite (67 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, mocked I/O, and HTTP integration suite (71 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -171,7 +177,7 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene checks
-npm test              # Unit and integration tests (node:test, 67 tests)
+npm test              # Unit and integration tests (node:test, 71 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line coverage across src/*.mjs
 npm run check         # Both lint and test
 ```
@@ -184,10 +190,10 @@ Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actio
 
 ## Detailed Documentation
 
-- **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
-- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator output scaling, condensing efficiency curve, directional wind-chill model, solar gain anti-overshoot, adaptive pre-heating, dew-point condensation physics, gas cost estimation, and rolling thermal rate learning.
-- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, push notifications setup, and zero-re-pairing migration to a Raspberry Pi.
-- **[Product Roadmap](docs/ROADMAP.md):** Planned UK smart meters, outdoor dew-point ventilation, boiler pipe sensors / EMS-ESP, calendar automation, and MQTT enhancements.
+- **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, closed-loop learning dataflow, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
+- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2-node (2R2C) cooldown Bayesian MAP wind regression, 7-stage orthogonal recursive calibration, 1-hour SMETS2/TPI anti-aliasing, solar anti-overshoot, and dew-point condensation physics.
+- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, UK Bright smart-meter & adaptive physics setup, push notifications, and zero-re-pairing migration to a Raspberry Pi.
+- **[Product Roadmap](docs/ROADMAP.md):** Shipped release milestones plus planned Octopus Home Mini / Glow local MQTT bridges, flow/return pipe temperature probes, EMS-ESP / OpenTherm gateways, thermal scatter plots, `.ics` calendar sync, and DHW cylinder support.
 
 ---
 

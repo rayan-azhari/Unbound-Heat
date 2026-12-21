@@ -846,6 +846,11 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
         return sendJson(res, result.ok ? 200 : 400, { ...result, status: engine.getFullStatus() });
       }
 
+      if (req.method === "POST" && pathname === "/api/physics/calibrate") {
+        const result = engine.runPhysicsCalibration();
+        return sendJson(res, 200, { ...result, status: engine.getFullStatus() });
+      }
+
       if (req.method === "POST" && pathname === "/api/notifications/test") {
         if (!notifService) {
           return sendJson(res, 500, { error: "Notification service not initialised" });

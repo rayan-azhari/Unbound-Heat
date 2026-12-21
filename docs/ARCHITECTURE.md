@@ -60,6 +60,22 @@ flowchart TD
 
 All evaluations execute sequentially through `evalChain` so concurrent events (e.g., startup + weather update + presence scan) never race or issue duplicate Matter writes.
 
+### Closed-Loop Adaptive Physics Dataflow
+
+```mermaid
+flowchart LR
+  MC["MatterThermostatClient\n(src/matter-client.mjs)"] -->|"readings & thermal_samples"| DB[("ThermostatDB\n(src/db.mjs)")]
+  SM["SmartMeterService\n(src/smart-meter.mjs)"] -->|"PT30M gas & elec kWh"| DB
+  DB -->|"14d readings/gas + 60d samples"| PL["Physics Learner\n(src/physics-learner.mjs)"]
+  PL -->|"energy.learned + HTC + kW"| DB
+  PL -->|"learned windSensitivity"| WX["WeatherService\n(src/weather.mjs)"]
+  PL -->|"Phase-1 air coast & τ_env"| AE["HeatingAutomationEngine\n(src/automation.mjs)"]
+  PL -->|"HTC, ramp, TPI, gain, DHW"| EN["EnergyCostService\n(src/energy.mjs)"]
+  WX -->|"windMult & tilted solar"| AE
+  WX -->|"windMult"| EN
+  AE -->|"Matter writes & SSE status"| SRV["HTTP / SSE Server\n(src/server.mjs)"]
+```
+
 ---
 
 ## 3. SQLite Schema (`src/db.mjs`)
@@ -67,13 +83,13 @@ All evaluations execute sequentially through `evalChain` so concurrent events (e
 Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`) with **unlimited data retention** (daily passive WAL checkpoints with no automatic deletion of readings, events, or thermal samples):
 
 - **`config`**: Key-value JSON persistence:
-  - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff settings, and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
+  - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff & `energy.boiler` specs, `energy.learned` adaptive physics parameters & convergence diagnostics (`rampMultiplier`, `tpiBandwidthC`, `windSensitivity`, `nonHeating*KwhPerDay`, `residualGain`, `accuracyPct`, `maeKwhPerSlot`, `biasPct`, `confidence`), and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
   - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) and `lastDigestWeek` restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
-- **`thermal_samples`**: Measured clean heating/cooling episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`).
+- **`thermal_samples`**: Measured clean heating/cooling/overshoot episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`), queried in chronological order via `getThermalSamplesSince()` for 2-node cooldown episode grouping.
 - **`heating_totals`**: Running `O(1)` per-node heating runtime totals maintained on insert and rebuilt during migrations/restores.
-- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (trimmed to the latest non-zero DCC watermark) and preserved in JSON backups.
+- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (bounded by `getFirstNonZeroMeterTs()` and `getLatestNonZeroMeterTs()` so both pre-enrolment and unpublished trailing zero slots are excluded) and preserved in JSON backups.
 
 > **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
@@ -97,14 +113,15 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/auth/login` | `{ token }` | Exchanges access token for an `HttpOnly` session cookie (rate-limited) |
 | `POST` | `/api/auth/logout` | None | Clears the session cookie |
 | `POST` | `/api/tomorrow` | `{ schedule }` | Sets or clears Tomorrow Override (`weekday`, `weekend`, `wfh`, or `null`) |
-| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `thermal` including 2-node `initialCoolRateCPerHr` / `tauEnvelopeHours` / `adaptiveModel`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
 | `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
 | `GET` | `/api/history` | `?date=YYYY-MM-DD\|range=today\|hours=6\|24\|168&nodeId=1` | Per-room telemetry points (specific calendar day, today since midnight, or rolling hours), summary, period `energy`, and aligned `smartMeter` breakdown |
-| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (7-day chunks), trim unpublished zeros, and run boiler kW calibration |
+| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (7-day chunks), trim unpublished zeros, and run closed-loop recursive physics calibration |
+| `POST` | `/api/physics/calibrate` | `{}` | Trigger on-demand 2-node Bayesian MAP & 7-stage recursive physics calibration from stored SQLite telemetry and smart-meter history |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Stream complete telemetry history as RFC 4180 CSV (formula-injection neutralised) |
 | `GET` / `POST` | `/api/backup` | `{ passphrase? }` (POST) | Download full JSON backup (optionally AES-256-GCM encrypted with `scryptSync` when passphrase supplied via POST) |

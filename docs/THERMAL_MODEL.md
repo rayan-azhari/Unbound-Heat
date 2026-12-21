@@ -69,7 +69,7 @@ $$\text{leadMinutes} = \min\!\left(\text{maxPreheatMinutes},\; \left\lceil \frac
 Heating begins early precisely when `minutesUntilNext <= leadMinutes` and **latches** until the target schedule block starts so the boiler does not short-cycle if the room reaches within `0.2 °C` early.
 
 ### Optimal Stop (Adaptive Pre-Setback Coast-Off)
-Before a cooler setback block (such as `23:00` Night setback, where $T_{\text{next}} \le T_{\text{current}} - 1.0\,^\circ\text{C}$), the engine uses your learned `coolDownRateCPerHour` adjusted for current indoor-outdoor $\Delta T$ and wind to compute whether passive cooling will keep the room within `0.4 °C` of comfort until the setback begins. When safe to coast (10 to 60 minutes ahead of setback), it stops heating early (`optimal_stop`) and logs avoided fuel.
+Before a cooler setback block (such as `23:00` Night setback, where $T_{\text{next}} \le T_{\text{current}} - 1.0\,^\circ\text{C}$), the engine uses your learned **Phase 1 room-air cooldown rate** (`initialCoolRateCPerHr` from the 2-node cooldown learner, falling back to `coolDownRateCPerHour` before episodes accumulate) adjusted for current indoor-outdoor $\Delta T$ and wind to compute whether passive cooling will keep the room within `0.4 °C` of comfort until the setback begins. Separating the fast first-30-minute air-node drop from slow overnight concrete/wall decay prevents Optimal Stop from cutting heating prematurely. When safe to coast (5 to 90 minutes ahead of setback, capped by `maxOptimalStopMinutes`), it stops heating early (`optimal_stop`) and logs avoided fuel.
 
 ---
 
@@ -143,8 +143,16 @@ $$T_{\text{wall}} = T_{\text{out}} + f_{Rsi} \cdot (T_{\text{in}} - T_{\text{out
   1. **Cold-Start Primary Loop Ramp (`ramp`):** Higher initial burner output (`~1.42×` steady radiator rejection, clamped to `[P_min, P_max]`) during the first `~14 min` after an idle gap while heating cold primary water and radiator steel, with cold-return condensing efficiency gain.
   2. **TPI / Modulated Active Warm-Up (`heatup`):** Smoothly tapers across the TPI proportional bandwidth ($B_p \approx 1.15\,^\circ\text{C}$) between active radiator warm-up power ($P_{\text{warmup,net}}$) and real-time maintenance demand.
   3. **Steady-State TPI / Minimum-Modulation Maintenance (`maintenance`):** Because Matter thermostats like tado° X do not expose `PIHeatingDemand` and hold room temperature within `±0.15 °C` of target via periodic TPI relay bursts, binary threshold inference misses daytime maintenance gas. Unbound Heat derives closed-form first-order RC building parameters ($C_{\text{th}} = \frac{P_{\text{warmup,net}}}{R_{\text{heat}} + R_{\text{cool}}}$, $H = \frac{C_{\text{th}} R_{\text{cool}} \cdot 1000}{\Delta T_{\text{ref}}}$) and evaluates continuous heat-balance demand $Q_{\text{req}} = \max(0,\; H \cdot \Delta T \cdot M_{\text{wind}} - Q_{\text{solar}} + C_{\text{th}}\frac{dT_{\text{in}}}{dt})$, duty-cycling below $P_{\text{min}}$ and converting to **Gross (HHV) gas input** via `computeBoilerCondensingEfficiency()`.
+
+```mermaid
+flowchart LR
+  Idle["Idle > 20 min\n& gap >= 0.65°C"] --> R1["Regime 1: Cold-Start Ramp\n(0-14 min · P_warmup × rampMult)\nDeep cold-return condensing"]
+  R1 --> R2["Regime 2: TPI / Modulated Warm-Up\n(0.15°C < gap < B_p)\nLinear blend Q_req -> P_warmup"]
+  R2 --> R3["Regime 3: Steady-State Maintenance\n(-0.35°C < gap <= 0.15°C)\nMatches RC Q_req via TPI duty @ P_min"]
+  R3 -->|"Setback / gap <= -0.35°C"| Off["Burner Off / Coast"]
+```
 - **Split Gas vs Electricity Tariffs & Auxiliary Power:** Gas spending is always priced strictly against gas rates (`getActiveGasUnitRatePence()`, supporting Fixed `p/kWh` or live Octopus Tracker valid for the current timestamp) plus pro-rata daily gas standing charge (`standingChargePence`), while electricity uses `getActiveElectricityUnitRatePence()` (supporting cached half-hourly Octopus Agile/Cosy slots or **3-Band Static Time-of-Use** Green / Amber / Red bands). Estimated boiler auxiliary electricity (preset pump/fan watts while firing + standby watts) is surfaced separately.
-- **Smart Meter Disaggregation, Calibration, HTC & Weather-Normalised HDD:** When connected to Hildebrand Bright / Glowmarkt DCC (`src/smart-meter.mjs`), Unbound Heat trims unpublished trailing zero-padded DCC slots, uses the 3-regime space-heating slot expectation to separate **Domestic Hot Water (DHW) & Gas Hob/Oven** spikes from **space heating** without misclassifying daytime TPI maintenance as DHW, auto-calibrates both `boilerOutputKw` and `calibratedHtcWPerK` (`W/K`), evaluates weather-normalised **`kWh / Heating Degree Day`** (base `15.5 °C`), replays 7-day metered usage against UK Price Cap / Fixed / ToU / Octopus tariffs (`Tariff Replay`), and renders strictly overlapping **Metered vs Estimated Gas** reconciliation bars.
+- **Smart Meter Disaggregation, Calibration, HTC & Weather-Normalised HDD:** When connected to Hildebrand Bright / Glowmarkt DCC (`src/smart-meter.mjs`), Unbound Heat trims both leading pre-enrolment (`getFirstNonZeroMeterTs()`) and trailing unpublished (`getLatestNonZeroMeterTs()`) zero-padded DCC slots, uses the 3-regime space-heating slot expectation to separate **Domestic Hot Water (DHW) & Gas Hob/Oven** spikes from **space heating** without misclassifying daytime TPI maintenance as DHW, evaluates weather-normalised **`kWh / Heating Degree Day`** (base `15.5 °C`), replays 7-day metered usage against UK Price Cap / Fixed / ToU / Octopus tariffs (`Tariff Replay`), and renders strictly overlapping **Metered vs Estimated Gas** reconciliation bars.
 - **Condensing & Automation Savings:** Compares actual estimated `kWh` against an `84%` gross (HHV) non-condensing `70 °C` baseline (`(eff - 84) / eff`) to estimate condensing savings, and estimates avoided fuel from SQLite-aggregated `away`, `open_window`, and `optimal_stop` durations.
 - **Boiler Fault Watchdog & Summer TRV Valve Exercise:** Whenever a room actively calls for heat (`target - controlTempC >= 0.8 °C` in `heat` mode with no Open Window pause), the engine monitors rise. If elapsed time reaches `watchdog.heatingCheckMinutes` (default `45 min`) with less than `0.15 °C` rise, a critical fault alert is raised and pushed. During extended idle summer periods (`>= 30` days without heating), an opt-in **TRV Anti-Seize Valve Exercise** can run a 3-minute monthly pin stroke to prevent sticking radiator valves.
 - **Thermal-Inertia Anti-Overshoot (Coast-In):** Uses a responsive 6 to 8 minute rise slope with hysteresis latching: when rising briskly (`>= 0.8 °C/h`) within the learned coast margin (`0.2 to 0.6 °C` below target, default `0.3 °C`), the controller trims target by `-0.5 °C` (`coast_in`) and holds the latch until the room peaks/levels off so residual radiator heat glides onto target without short-cycling.
@@ -153,7 +161,120 @@ $$T_{\text{wall}} = T_{\text{out}} + f_{Rsi} \cdot (T_{\text{in}} - T_{\text{out
 
 ---
 
-## 10. Primary Standards & References
+## 10. Closed-Loop Adaptive Physics Engine (`src/physics-learner.mjs`)
+
+Static building priors are only a starting point: every home has different radiator sizing, airtightness, wall thermal mass, TPI relay duty behaviour, and hot-water / cooking patterns. `src/physics-learner.mjs` turns Unbound Heat into a **self-calibrating closed-loop physics engine** that continuously learns and updates its parameters online from live Matter telemetry, Open-Meteo weather, SQLite `thermal_samples`, and UK DCC half-hourly gas smart-meter readings.
+
+Calibration triggers automatically:
+- After every routine UK DCC smart-meter sync (`SmartMeterService._runSync()`),
+- Once every 24 hours during scheduled maintenance (so homes without a smart meter still learn 2-node cooldown dynamics and wind sensitivity), and
+- On demand via `POST /api/physics/calibrate` (or the **Recalibrate** button in **Insights → Learned Flat Thermal Physics**).
+
+### Closed-Loop Learning Pipeline
+
+```mermaid
+flowchart TD
+  subgraph Inputs["Live Data Sources (SQLite WAL)"]
+    TH["Matter Telemetry\n(2-min readings: T_in, T_target, T_out, wind, solar)"]
+    TS["thermal_samples\n(60-day clean heatup / cooldown / overshoot runs)"]
+    GM["UK DCC Gas Meter\n(14-day PT30M kWh, leading & trailing zeros trimmed)"]
+  end
+
+  subgraph StageA["2-Node Cooldown Learner (learnEnvelopeDynamics)"]
+    EP["Episode Splitter\n(continuous setbacks, gap <= 2.5h)"]
+    P1["Phase 1: Fast Room-Air Node\n(first ~45m -> initialCoolRateCPerHr)"]
+    P2["Phase 2: Settled Structural Mass\n(>=90m or >=3rd sample -> Huber-IRLS MAP)"]
+    EP --> P1
+    EP --> P2
+  end
+
+  subgraph StageB["Orthogonal 7-Stage Recursive Calibrator (runRecursiveCalibration)"]
+    S1["1. MAP Wind Sensitivity\n(non-negative b1 >= 0)"]
+    S2["2. Warm-Up Output kW\n(median sustained active slots)"]
+    S3["3. Cold-Start Loop Ramp\n(post-idle >=2.5h recovery)"]
+    S4["4. 1-Hour Anti-Aliased Calm HTC\n(paired maint windows + whole-period check)"]
+    S5["5. TPI Proportional Band\n(inverse-sensitivity gradient on 0.18-1.10°C gaps)"]
+    S6["6. Weekday / Weekend DHW & Hob\n(1-hour disaggregated non-heating median)"]
+    S7["7. Residual Gain & Diagnostics\n(bounded 0.85-1.15x, 1h slot accuracy & MAE)"]
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
+  end
+
+  subgraph ClosedLoop["Live Control & Simulation Consumers"]
+    OS["Optimal Stop\n(uses Phase 1 air-node coast rate)"]
+    WX["WeatherService & Pre-Heat\n(uses learned windSensitivity)"]
+    SIM["3-Regime Boiler Simulator\n(uses HTC, kW, ramp, TPI, gain, wkdy/wknd DHW)"]
+    UI["Insights Adaptive Physics Card\n(Confidence tier, Accuracy %, τ, MAE, Recalibrate)"]
+  end
+
+  TS --> EP
+  TH --> S2
+  GM --> S2
+  P2 --> S1
+  P1 --> OS
+  S1 --> WX
+  S7 --> SIM
+  S7 --> UI
+```
+
+### 10.1 2-Node (2R2C) Cooldown Decomposition & Huber-IRLS Bayesian MAP Wind Regression
+
+Real homes do not cool as a single exponential. Immediately after heating stops at `23:00`, warm room air loses heat rapidly to windows and exterior surfaces ($\tau_1 \approx 1\text{ to }2\text{ h}$, e.g. `-0.65 °C/h`), before settling into a much slower decay governed by concrete slabs, brickwork, and furniture thermal mass ($\tau_2 \approx 35\text{ to }55\text{ h}$, e.g. `-0.28 °C/h`).
+
+```mermaid
+flowchart LR
+  H["Heating Stops (23:00 Setback)"] --> A["Phase 1: Fast Air Node\n(0-60 min · ~0.65°C/h)\n-> Drives Optimal Stop"]
+  A --> T["Transition (~60-90 min)"]
+  T --> E["Phase 2: Settled Envelope Mass\n(>=90 min · ~0.28°C/h, τ ≈ 43h)\n-> Drives Bayesian MAP Wind Regression"]
+```
+
+If a naive linear regression fits `rate / ΔT` against `wind` across all cooldown samples indiscriminately, wind rising later in the night while the fast air transient decays can produce a physically invalid **negative** wind slope. `learnEnvelopeDynamics()` eliminates this confounding:
+
+1. **Episode Grouping:** Groups `cooldown` samples (`delta_t_c >= 4.0 °C`) into continuous episodes separated by gaps `> 2.5 h`.
+2. **Phase 1 (`initial_air`):** Takes sample index `0` from each episode, normalizes to $\Delta T = 13\,^\circ\text{C}$, and shrinks toward `1.15 × priorCool` to produce `initialCoolRateCPerHr` — feeding **Optimal Stop** so 15–30 minute coast-offs match actual room-air cooling rather than slow overnight masonry decay.
+3. **Phase 2 (`settled_envelope`):** Retains only samples with `idx >= 2` or elapsed time `>= 90 min` from episode start. Computes effective directional wind exposure $x_i = \frac{v_i \cdot f_{\text{height}}}{10} \cdot \overline{\text{directionalFactor}}$ (averaged over 8 compass bearings for the home's `exposedWalls` and `floor`) and normalized decay constant $y_i = \text{rate}_i / \Delta T_i\ [\text{h}^{-1}]$, weighted with a 21-day exponential recency half-life $w_{\text{age}} = e^{-\text{ageDays}/21}$.
+4. **2-Iteration Huber-IRLS Bayesian Ridge MAP:** Fits $y_i = b_0 + b_1 x_i$ anchored to `flatProfile` priors ($b_{0,\text{prior}} = 0.72\,R_{\text{cool,prior}}/13$, $b_{1,\text{prior}} = b_{0,\text{prior}} \cdot s_{\text{wind,prior}}$, ridge weights $\lambda_0 = 4.0$, $\lambda_1 = 8.0$):
+
+$$\begin{bmatrix} \sum w_i + \lambda_0 & \sum w_i x_i \\ \sum w_i x_i & \sum w_i x_i^2 + \lambda_1 \end{bmatrix} \begin{bmatrix} b_0 \\ b_1 \end{bmatrix} = \begin{bmatrix} \sum w_i y_i + \lambda_0 b_{0,\text{prior}} \\ \sum w_i x_i y_i + \lambda_1 b_{1,\text{prior}} \end{bmatrix}$$
+
+- **Physical Non-Negativity:** If unconstrained $b_1 < 0$, clamps $b_1 = 0$ and re-solves $b_0$ so wind can never reduce predicted heat loss.
+- **Outlier Resistance:** Re-weights residuals using Huber loss ($\delta = 0.008\text{ h}^{-1} \approx 0.10\,^\circ\text{C/h}$ at $\Delta T = 13\,^\circ\text{C}$) so an isolated open door or window spike cannot corrupt the fit.
+- **Extracted Physical Constants:**
+  - Structural envelope time constant: $\tau_{\text{env}} = 1 / b_0\ [\text{h}]$
+  - Calm settled envelope cooling rate at $\Delta T = 13\,^\circ\text{C}$: $R_{\text{env}} = 13\,b_0\ [^\circ\text{C/h}]$
+  - Learned wind infiltration sensitivity: $\hat{s}_{\text{wind}} = b_1 / b_0$ (with confidence scaling across settled sample count, episode count, and `p90 − p10` wind-speed spread).
+
+### 10.2 Why 1-Hour Anti-Aliasing Matters on UK SMETS2 + Relay TPI Systems
+
+On 230V Relay TPI thermostats paired with UK SMETS2 gas smart meters, relay duty cycles (~10–20 min ON/OFF) and asynchronous 30-minute SMETS2 wakeup ticks frequently straddle `:00` / `:30` clock boundaries. A steady `1.8 kWh/h` daytime maintenance load often appears in half-hourly DCC readings as an alternating sawtooth (e.g. `0.55 kWh`, `1.25 kWh`, `0.60 kWh`, `1.20 kWh`).
+
+If calibration or DHW disaggregation inspects raw 30-minute slots in isolation, the `:30` peaks look like hot-water spikes while lower quantiles lock onto the `:00` troughs and underestimate HTC. `src/physics-learner.mjs` pairs consecutive clean slots into **1-hour energy-balance windows** across calm-HTC identification, non-heating disaggregation, and rolling accuracy scoring — cancelling boundary sawtooth jitter while preserving true multi-kWh shower/hob bursts.
+
+### 10.3 Orthogonal 7-Parameter Reference & Safety Bounds
+
+Each stage in `runRecursiveCalibration()` depends only on upstream physical regimes (zero circular feedback loops), applies robust quantile/median estimators, and updates persisted parameters through bounded damped EWMA steps:
+
+| Stage & Config Key | Physical Meaning | Regime / Estimator | Damping Gain & Max Step | Clamped Bounds |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. `energy.learned.windSensitivity`** | Wind infiltration slope $s_{\text{wind}}$ | Phase 2 settled cooldowns (`>= 6` samples, `>= 2` nights, `conf >= 0.20`) via Huber MAP | Gain `0.35`, max `±0.03` | `[0.03, 0.35]` |
+| **2. `energy.boilerOutputKw`** | Sustained active warm-up gas input (kW) | Median `kWh / heatHr` across non-cold-start warm-up slots (`heatMin >= 14m`, `gap >= 0.45 °C`) | Gain `0.35`, max `±1.0 kW`, snapped to `0.5 kW` | `[minChKw, 24.0]` kW |
+| **3. `energy.learned.rampMultiplier`** | Cold-start water-loop power multiplier | Median excess over steady `boilerOutputKw` on post-idle (`>= 2.5 h`) recoveries (`>= 2` starts) | Gain `0.30`, max `±0.12` | `[1.05, 1.85]×` |
+| **4. `energy.boiler.calibratedHtcWPerK`** | Calm-wind building Heat Transfer Coefficient (W/K) | 1-hour paired maintenance energy balance (q42 with gas hob, q50 without) blended 72/28 with whole-period calm HTC | Gain `0.32`, max `±14 W/K` | `[0.75·A, 3.8·A]` W/K |
+| **5. `energy.learned.tpiBandwidthC`** | TPI proportional tapering band $B_p$ (°C) | Inverse-sensitivity step from median signed residual on partial-gap slots (`0.18–1.10 °C`, `>= 4` slots) | Proportional `−0.22 × relErr`, max `±0.10 °C` | `[0.60, 1.85] °C` |
+| **6. `energy.learned.nonHeating*KwhPerDay`** | Daily DHW + gas hob/oven baseline (overall, weekday, weekend) | 15% trimmed mean of 1-hour disaggregated non-heating daily totals (`>= 16 h` coverage/day) | Gain `0.30` (`0.20` for single weekend day), max `±1.2 kWh/d` | `[0.5, 25.0]` kWh/d |
+| **7. `energy.learned.residualGain`** | Final bounded systemic trim (pipe losses / calorific drift) | Engaged only when `>= 30` slots and `|rawBias| > 7%`; relaxes 15% toward `1.0` once physical parameters converge | Gain `0.25`, max `±0.04` | `[0.85, 1.15]×` |
+
+### 10.4 Convergence Confidence Tiers & Diagnostics
+
+After every pass, `runRecursiveCalibration()` computes 1-hour energy-balance **Model Fidelity** (`accuracyPct = clamp(100 − ∑|actual − pred| / ∑actual × 100, 0, 100)`), equivalent per-slot **MAE** (`maeKwhPerSlot`), and signed **Bias %** (`biasPct`), assigning a convergence badge displayed in **Insights → Learned Flat Thermal Physics**:
+
+- **`prior`:** Fewer than 6 evaluated smart-meter slots and fewer than 6 settled cooldown samples; BS EN 442 and datasheet priors govern control.
+- **`learning`:** `>= 6` evaluated slots or `>= 6` settled cooldown samples; 2-node air/envelope rates and initial parameters are active.
+- **`calibrating`:** `>= 24` evaluated slots; multi-pass damped adaptation actively pulling HTC, ramp, TPI band, and DHW baselines onto measured behaviour.
+- **`calibrated`:** `>= 60` evaluated slots with `>= 75%` fidelity across `>= 2` passes (or `>= 80` slots at `>= 72%`); full closed-loop convergence achieved, continuing gentle online adaptation as seasons and weather shift.
+
+---
+
+## 11. Primary Standards & References
 
 - **Nesta & University of Salford Energy House (2022):** *Money Saving Boiler Challenge* technical testing of domestic condensing combi boiler flow temperatures (`80 °C / 75 °C / 70 °C` vs `60 °C`).
 - **BS EN 442-1 & BS EN 442-2:** *Radiators and convectors: Technical specifications, test methods and thermal output rating* ($\Delta T_{\ln}$ and characteristic exponent $n$).

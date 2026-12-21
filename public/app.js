@@ -782,6 +782,80 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   }
 }
 
+function renderAdaptivePhysics(thermal) {
+  const badge = $("physicsConfBadge");
+  const box = $("adaptivePhysicsBox");
+  const meta = $("adaptivePhysicsMeta");
+  const grid = $("adaptivePhysicsGrid");
+  if (!thermal) return;
+  const am = thermal.adaptiveModel || null;
+  const conf = am?.confidence || "prior";
+
+  if (badge) {
+    const labelMap = { calibrated: "Calibrated", calibrating: "Calibrating", learning: "Learning", prior: "Prior" };
+    badge.textContent = labelMap[conf] || "Prior";
+    badge.className = `pill ${conf === "calibrated" ? "pill-home" : conf === "calibrating" ? "pill-warn" : "pill-away"}`;
+  }
+  if (!box || !grid) return;
+  if (!am) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  box.classList.remove("hidden");
+  if (meta) {
+    const parts = [];
+    if (am.accuracyPct != null) parts.push(`${am.accuracyPct}% accuracy`);
+    if (am.evaluatedSlots > 0) parts.push(`${am.evaluatedSlots} slots`);
+    if (am.lastCalibratedAt) parts.push(`updated ${timeAgo(am.lastCalibratedAt)}`);
+    else if (thermal.settledCooldownSamples > 0) parts.push(`${thermal.settledCooldownSamples} settled cooldowns`);
+    meta.textContent = parts.length ? parts.join(" · ") : "Collecting telemetry";
+  }
+
+  const biasStr = am.biasPct != null ? `${am.biasPct > 0 ? "+" : ""}${am.biasPct}% bias` : "awaiting meter";
+  const accVal = am.accuracyPct != null ? `${am.accuracyPct}%` : "Learning";
+  const accSub = am.maeKwhPerSlot != null ? `MAE ${am.maeKwhPerSlot} kWh · ${biasStr}` : biasStr;
+
+  const tauStr = thermal.tauEnvelopeHours != null ? `τ ${thermal.tauEnvelopeHours}h` : `C ${thermal.thermalCapKwhPerK} kWh/K`;
+  const htcSrc = thermal.htcSource === "smart_meter_calibrated" ? "smart-meter calm" : thermal.htcSource === "rc_learned" ? "RC learned" : "prior";
+
+  const coastVal = thermal.initialCoolRateCPerHr != null
+    ? `-${thermal.initialCoolRateCPerHr}°/h`
+    : `-${thermal.coolDownRateCPerHour}°/h`;
+  const coastSub = thermal.envelopeCoolRateCPerHr != null
+    ? `Air node · wall -${thermal.envelopeCoolRateCPerHr}°/h`
+    : "Optimal Stop rate";
+
+  const rampSub = `${am.rampLearned ? "Learned" : "Prior"} ramp · ${am.tpiLearned ? "learned" : "prior"} TPI`;
+  const gainTag = Math.abs((am.residualGain ?? 1) - 1) >= 0.01 ? ` · gain ×${Number(am.residualGain).toFixed(2)}` : "";
+
+  const windVal = Number(am.windSensitivity ?? 0.14).toFixed(3);
+  const windSub = thermal.settledCooldownSamples > 0
+    ? `${am.windLearned ? "MAP learned" : "Prior"} · ${Math.round((thermal.windConfidence || 0) * 100)}% conf (${thermal.cooldownEpisodes || 0} nights)`
+    : "Prior wind sensitivity";
+
+  const nonHeatSub = am.nonHeatingWeekdayKwhPerDay !== am.nonHeatingWeekendKwhPerDay
+    ? `Wkdy ${am.nonHeatingWeekdayKwhPerDay} · Wknd ${am.nonHeatingWeekendKwhPerDay}`
+    : `${am.nonHeatingLearned ? "Learned" : "Prior"} DHW / hob`;
+
+  const chips = [
+    { label: "Model Fidelity", val: accVal, sub: accSub, cls: am.accuracyPct >= 75 ? "accent-green" : "accent-amber" },
+    { label: "Envelope Mass & HTC", val: `${thermal.derivedHtcWPerK} W/K`, sub: `${tauStr} · ${htcSrc}`, cls: "accent-blue" },
+    { label: "2-Node Coast (Opt Stop)", val: coastVal, sub: coastSub, cls: "" },
+    { label: "Cold Ramp & TPI Band", val: `${am.rampMultiplier}× · ${am.tpiBandwidthC}°C`, sub: `${rampSub}${gainTag}`, cls: "" },
+    { label: "Wind Sensitivity", val: windVal, sub: windSub, cls: "" },
+    { label: "Non-Heating Base", val: `${am.nonHeatingKwhPerDay} kWh/d`, sub: nonHeatSub, cls: "" },
+  ];
+
+  grid.innerHTML = chips.map((c) => `
+    <div class="physics-chip">
+      <div class="physics-chip-label">${escapeHtml(c.label)}</div>
+      <div class="physics-chip-val ${escapeHtml(c.cls)}">${escapeHtml(c.val)}</div>
+      <div class="physics-chip-sub">${escapeHtml(c.sub)}</div>
+    </div>
+  `).join("");
+}
+
 function updateFlowSimulator(thermal = state?.thermal) {
   const slider = $("flowSimSlider");
   if (!slider || !thermal) return;
@@ -1028,6 +1102,7 @@ function renderStatus(s) {
       : "";
     $("boilerStrip").textContent =
       `Boiler ${s.thermal.boilerFlowTempC}°C (return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}${specPart})${modPart} · Suggested: ${s.thermal.recommendedFlowC}°C`;
+    renderAdaptivePhysics(s.thermal);
   }
   if (s.summary24h) {
     $("heroComfort").textContent = s.summary24h.comfortScore != null ? `${s.summary24h.comfortScore}/100` : "--";
@@ -1451,6 +1526,22 @@ $("btnAckBleed")?.addEventListener("click", async () => {
     renderStatus(res.status);
     showToast("Radiator & pressure check logged");
   } catch (e) { showToast(e.message); }
+});
+
+$("btnRecalibratePhysics")?.addEventListener("click", async () => {
+  const btn = $("btnRecalibratePhysics");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("POST", "/api/physics/calibrate", {});
+    if (res.status) renderStatus(res.status);
+    if ($("tab-history")?.classList.contains("active")) loadHistory();
+    const acc = res.diagnostics?.accuracyPct != null ? ` (${res.diagnostics.accuracyPct}% accuracy)` : "";
+    showToast(res.changed ? `Physics model adapted${acc}` : `Physics model up to date${acc}`);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 $("btnCopyWebhook")?.addEventListener("click", async () => {
@@ -2599,9 +2690,9 @@ const HELP_TOPICS = {
     tip: "Supports Fixed p/kWh rates as well as live UK Octopus Tracker (Gas), Octopus Agile, and Octopus Cosy tariffs.",
   },
   learnedPhysics: {
-    title: "Learned Flat Thermal Physics",
-    body: "Automatically captures clean heating and cooling runs from your home (excluding open-window events) and blends them smoothly with the BS EN 442 physics prior so pre-heating lead times calibrate to your exact building.",
-    tip: "Heat-up samples are filtered to within ±5°C of your active boiler flow temperature so changing your boiler dial never pollutes the new thermal curve.",
+    title: "Adaptive 2-Node Thermal Physics Engine",
+    body: "Continuously learns your exact home and boiler physics from live Matter telemetry, Open-Meteo weather, and UK DCC gas smart-meter feedback. Overnight cooldowns are separated into a fast room-air node (used for Optimal Stop) and slow structural mass (τ in hours) with Huber-regularized Bayesian wind regression. Half-hourly gas readings recursively adapt your calm HTC, warm-up output, cold-start loop ramp, TPI proportional band, and weekday/weekend DHW + hob baseline using outlier-resistant damped updates.",
+    tip: "Heat-up samples stay filtered within ±5°C of your boiler flow temp, and 1-hour energy-balance windows cancel TPI cycling and SMETS2 half-hour boundary jitter. Tap Recalibrate anytime to run a fresh pass immediately.",
   },
   gridCare: {
     title: "UK Grid Carbon Intensity & Boiler Care",

@@ -210,6 +210,22 @@ export const DEFAULT_CONFIG = {
       dhwBaselineKwhPerDay: 3.2,             // Typical daily combi hot-water gas baseline (kWh/day)
       calibratedHtcWPerK: null,              // Auto-calibrated empirical flat Heat Transfer Coefficient (W/K)
     },
+    learned: {
+      rampMultiplier: null,                  // Learned cold-start water-loop multiplier (prior 1.42, [1.05, 1.85])
+      tpiBandwidthC: null,                   // Learned TPI proportional band (°C, prior 1.15, [0.60, 1.85])
+      nonHeatingWeekdayKwhPerDay: null,      // Learned weekday DHW + Gas Hob/Oven baseline (kWh/day)
+      nonHeatingWeekendKwhPerDay: null,      // Learned weekend DHW + Gas Hob/Oven baseline (kWh/day)
+      nonHeatingKwhPerDay: null,             // Combined fallback non-heating baseline (kWh/day)
+      windSensitivity: null,                 // Learned wind-infiltration sensitivity from 2-node cooldown MAP regression
+      residualGain: 1.0,                     // Bounded closed-loop residual correction gain [0.85, 1.15]
+      accuracyPct: null,                     // Rolling space-heating slot accuracy (0-100%)
+      maeKwhPerSlot: null,                   // Mean Absolute Error per 30-min clean slot (kWh)
+      biasPct: null,                         // Signed space-heating bias (%)
+      evaluatedSlots: 0,                     // Clean 30-min slots evaluated in last calibration pass
+      calibrationCount: 0,                   // Total adaptive calibration updates applied
+      confidence: "prior",                   // "prior" | "learning" | "calibrating" | "calibrated"
+      lastCalibratedAt: null,                // Epoch ms of last recursive update
+    },
     tou: {
       enabled: false,             // 3-band Time-of-Use electricity tariff (e.g. EDF Freephase / Economy 7)
       name: "3-Band Time-of-Use",
@@ -492,6 +508,48 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
         b.calibratedHtcWPerK = b.calibratedHtcWPerK === null || b.calibratedHtcWPerK === ""
           ? null
           : Math.round(clampFinite(b.calibratedHtcWPerK, 20, 600, "energy.boiler.calibratedHtcWPerK"));
+      }
+    }
+    if ("learned" in clean.energy) {
+      if (!isPlainObject(clean.energy.learned)) {
+        throw new Error('Invalid config: "energy.learned" must be an object');
+      }
+      const l = clean.energy.learned;
+      const nullableClamp = (key, min, max, decimals = 2) => {
+        if (!(key in l)) return;
+        l[key] = l[key] === null || l[key] === ""
+          ? null
+          : Number(clampFinite(l[key], min, max, `energy.learned.${key}`).toFixed(decimals));
+      };
+      nullableClamp("rampMultiplier", 1.05, 1.85, 2);
+      nullableClamp("tpiBandwidthC", 0.6, 1.85, 2);
+      nullableClamp("nonHeatingWeekdayKwhPerDay", 0.5, 25, 2);
+      nullableClamp("nonHeatingWeekendKwhPerDay", 0.5, 25, 2);
+      nullableClamp("nonHeatingKwhPerDay", 0.5, 25, 2);
+      nullableClamp("windSensitivity", 0.02, 0.35, 3);
+      nullableClamp("accuracyPct", 0, 100, 1);
+      nullableClamp("maeKwhPerSlot", 0, 10, 3);
+      nullableClamp("biasPct", -100, 100, 1);
+      if ("residualGain" in l) {
+        l.residualGain = Number(clampFinite(l.residualGain, 0.85, 1.15, "energy.learned.residualGain").toFixed(3));
+      }
+      if ("evaluatedSlots" in l) {
+        l.evaluatedSlots = Math.round(clampFinite(l.evaluatedSlots, 0, 100000, "energy.learned.evaluatedSlots"));
+      }
+      if ("calibrationCount" in l) {
+        l.calibrationCount = Math.round(clampFinite(l.calibrationCount, 0, 1000000, "energy.learned.calibrationCount"));
+      }
+      if ("confidence" in l) {
+        const conf = String(l.confidence || "prior").trim();
+        if (!["prior", "learning", "calibrating", "calibrated"].includes(conf)) {
+          throw new Error("Invalid config: energy.learned.confidence must be prior, learning, calibrating, or calibrated");
+        }
+        l.confidence = conf;
+      }
+      if ("lastCalibratedAt" in l) {
+        l.lastCalibratedAt = l.lastCalibratedAt === null || l.lastCalibratedAt === ""
+          ? null
+          : Math.round(clampFinite(l.lastCalibratedAt, 0, 9e15, "energy.learned.lastCalibratedAt"));
       }
     }
   }

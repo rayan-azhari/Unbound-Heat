@@ -229,6 +229,7 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     windCompass: compassFromDeg(windDir),
     directionalFactor: Number(directionalFactor.toFixed(2)),
     windHeatLossMultiplier,
+    effectiveWindSensitivity: Number((flatProfile?.windLossSensitivity ?? 0.14).toFixed(3)),
     windExposureLabel,
     currentDirectWm2: currentDirect,
     currentTiltedWm2: curTilted,
@@ -236,6 +237,15 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
     next2hMaxDirectWm2: next2hMaxDirect,
     solarGainActive,
   };
+}
+
+function resolveEffectiveFlatProfile(cfg) {
+  const fp = cfg?.flatProfile || {};
+  const learnedSens = cfg?.energy?.learned?.windSensitivity;
+  if (learnedSens != null && Number.isFinite(Number(learnedSens)) && Number(learnedSens) >= 0.02 && Number(learnedSens) <= 0.35) {
+    return { ...fp, windLossSensitivity: Number(learnedSens) };
+  }
+  return fp;
 }
 
 export class WeatherService extends EventEmitter {
@@ -313,7 +323,7 @@ export class WeatherService extends EventEmitter {
       }
 
       const localHour = this.getLocalHour(timezone);
-      const exposure = computeFlatExposure(cur, upcoming, cfg.flatProfile, localHour);
+      const exposure = computeFlatExposure(cur, upcoming, resolveEffectiveFlatProfile(cfg), localHour);
 
       this.data = {
         fetchedAt: Date.now(),
@@ -381,7 +391,7 @@ export class WeatherService extends EventEmitter {
         shortwave_radiation: this.data.current.shortwaveWm2,
       },
       this.data.upcoming,
-      cfg.flatProfile,
+      resolveEffectiveFlatProfile(cfg),
       localHour
     );
     return { ...this.data, exposure };

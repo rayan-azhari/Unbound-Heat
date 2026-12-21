@@ -418,6 +418,10 @@
         <div class="card">
           <div class="card-head">
             <span class="head-with-help">Learned Flat Thermal Physics <button type="button" class="help-btn" data-help="learnedPhysics" aria-label="About Learned Thermal Physics">i</button></span>
+            <div class="sm-head-actions">
+              <button type="button" class="link-btn" id="btnRecalibratePhysics" title="Run recursive physics calibration from stored telemetry and smart-meter readings">Recalibrate</button>
+              <span class="pill pill-away" id="physicsConfBadge">Prior</span>
+            </div>
           </div>
           <div class="metrics-grid">
             <div class="metric">
@@ -435,6 +439,13 @@
               <div class="metric-val" id="kpiRange">--</div>
               <div class="metric-sub" id="kpiAvg">Avg --°</div>
             </div>
+          </div>
+          <div class="reconcile-box hidden" id="adaptivePhysicsBox">
+            <div class="reconcile-head">
+              <strong>Adaptive Physics Engine</strong>
+              <span class="muted" id="adaptivePhysicsMeta">--</span>
+            </div>
+            <div class="physics-param-grid" id="adaptivePhysicsGrid"></div>
           </div>
           <div class="info-strip hidden" id="hydraulicStrip"></div>
         </div>

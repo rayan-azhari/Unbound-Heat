@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { simulateModulatingBoiler, resolveBoilerSpecs } from "./energy.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
+import { runRecursiveCalibration } from "./physics-learner.mjs";
 
 export const GLOWMARKT_BASE_URL = "https://api.glowmarkt.com/api/v0-1";
 export const BRIGHT_APPLICATION_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d";
@@ -546,47 +547,11 @@ export class SmartMeterService extends EventEmitter {
       const elecCount = elecId ? this.db.upsertMeterReadings("electricity", trimmed.electricity, "glowmarkt") : 0;
       this.db.pruneTrailingZeroMeterReadings?.();
 
-      // Auto-calibrate energy.boilerOutputKw & empirical flat HTC when enough clean intervals exist
+      // Closed-loop recursive physics calibration over rolling 14d smart-meter + telemetry + 60d cooldown history
       let calibratedKw = null;
       if (sm.autoCalibrateBoilerKw !== false && gasId) {
-        const since7d = nowMs - 7 * 86400 * 1000;
-        const gas7d = this.db.getMeterReadingsSince("gas", since7d);
-        const th7d = this.db.getReadingsSince(since7d, 6000, fullCfg.matter?.nodeId || 1);
-        const cal = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
-        const energyPatch = {};
-        if (cal.calibratedKw != null && cal.sampleIntervals >= 6) {
-          calibratedKw = cal.calibratedKw;
-          const currentKw = Number(fullCfg.energy?.boilerOutputKw ?? 5.5);
-          if (Math.abs(calibratedKw - currentKw) >= 0.4) {
-            energyPatch.boilerOutputKw = calibratedKw;
-            this.db.logEvent(
-              "system",
-              `Calibrated boiler output to ${calibratedKw} kW`,
-              `Learned from ${cal.sampleIntervals} metered gas heating intervals (was ${currentKw} kW)`
-            );
-          }
-        }
-        if (gas7d.length >= 24 && th7d.length >= 30) {
-          const htcRes = computeEmpiricalHTC({
-            gasMeterReadings: gas7d,
-            thermostatReadings: th7d,
-            flatProfile: fullCfg.flatProfile,
-            energyCfg: fullCfg.energy,
-          });
-          const targetCalmHtc = htcRes.calmHtcWPerK ?? htcRes.htcWPerK;
-          const curHtc = fullCfg.energy?.boiler?.calibratedHtcWPerK ?? null;
-          if (targetCalmHtc != null && htcRes.hoursAnalysed >= 36 && (curHtc == null || Math.abs(targetCalmHtc - curHtc) >= 6)) {
-            energyPatch.boiler = { calibratedHtcWPerK: targetCalmHtc };
-            this.db.logEvent(
-              "system",
-              `Calibrated home heat loss to ${htcRes.htcWPerK} W/K`,
-              `Empirical HTC learned across ${htcRes.hoursAnalysed}h of metered gas & ΔT ${htcRes.avgDeltaTC}°C (calm base ${targetCalmHtc} W/K)`
-            );
-          }
-        }
-        if (Object.keys(energyPatch).length > 0 && typeof this.saveConfig === "function") {
-          this.saveConfig({ energy: energyPatch });
-        }
+        const calRes = this.runPhysicsCalibration({ nowMs });
+        calibratedKw = calRes.calibratedKw;
       }
 
       this.lastSyncAt = nowMs;
@@ -609,6 +574,56 @@ export class SmartMeterService extends EventEmitter {
     }
   }
 
+  runPhysicsCalibration({ nowMs = Date.now(), nodeId = null, thermal = null } = {}) {
+    const fullCfg = this.getConfig();
+    const nid = Number(nodeId ?? fullCfg.matter?.nodeId ?? 1);
+    const since14d = nowMs - 14 * 86400 * 1000;
+    const since60d = nowMs - 60 * 86400 * 1000;
+    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
+
+    const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
+    const gas14d = latestPublishedTs != null
+      ? rawGas14d.filter((r) => r.ts <= latestPublishedTs)
+      : rawGas14d;
+    const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
+    const thermalSamples = this.db.getThermalSamplesSince?.(since60d) || [];
+
+    const calRes = runRecursiveCalibration({
+      gasMeterReadings: gas14d,
+      thermostatReadings: th14d,
+      thermalSamples,
+      flatProfile: fullCfg.flatProfile,
+      energyCfg: fullCfg.energy,
+      thermal,
+      timezone: fullCfg.location?.timezone || "Europe/London",
+      now: nowMs,
+    });
+
+    const hasEvidence = calRes.diagnostics.evaluatedSlots >= 6 || calRes.diagnostics.envelope.settledSamples >= 6;
+    if ((calRes.changed || hasEvidence) && typeof this.saveConfig === "function") {
+      this.saveConfig({ energy: calRes.energyPatch });
+    }
+    if (calRes.changed && calRes.summaryNotes.length > 0 && typeof this.db.logEvent === "function") {
+      const accTag = calRes.diagnostics.accuracyPct != null
+        ? ` · slot accuracy ${calRes.diagnostics.accuracyPct}% (MAE ${calRes.diagnostics.maeKwhPerSlot} kWh)`
+        : "";
+      this.db.logEvent(
+        "system",
+        "Adaptive physics model updated",
+        `${calRes.summaryNotes.join(" · ")}${accTag}`
+      );
+    }
+
+    return {
+      ok: true,
+      changed: calRes.changed,
+      calibratedKw: calRes.energyPatch.boilerOutputKw ?? null,
+      learned: calRes.energyPatch.learned,
+      diagnostics: calRes.diagnostics,
+      summaryNotes: calRes.summaryNotes,
+    };
+  }
+
   getMeteredSummary({ sinceMs, untilMs = null, hours = 24, nodeId = 1, thermal = null }) {
     const cfg = this.getConfig();
     const sm = cfg.smartMeter || {};
@@ -616,6 +631,7 @@ export class SmartMeterService extends EventEmitter {
     const currency = eCfg.currencySymbol || "£";
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
 
+    const firstPublishedTs = this.db.getFirstNonZeroMeterTs?.() ?? null;
     const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
     const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + 30 * 60 * 1000 : null;
     const windowEndMs = untilMs != null && publishedEndMs != null
@@ -625,7 +641,12 @@ export class SmartMeterService extends EventEmitter {
       ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
       : null;
 
-    const filterPublished = (rows) => rows.filter((r) => (latestPublishedTs != null ? r.ts <= latestPublishedTs : Number(r.kwh) > 0));
+    const filterPublished = (rows) => rows.filter((r) => {
+      if (latestPublishedTs == null) return Number(r.kwh) > 0;
+      if (r.ts > latestPublishedTs) return false;
+      if (firstPublishedTs != null && r.ts < firstPublishedTs) return false;
+      return true;
+    });
     const gasReadings = filterPublished(this.db.getMeterReadingsSince("gas", sinceMs, untilMs));
     const elecReadings = filterPublished(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs));
 
@@ -682,6 +703,7 @@ export class SmartMeterService extends EventEmitter {
           flatProfile: cfg.flatProfile,
           energyCfg: eCfg,
           thermal,
+          timezone: cfg.location?.timezone || "Europe/London",
         });
 
         let estSpaceGasKwh = 0;
@@ -715,8 +737,11 @@ export class SmartMeterService extends EventEmitter {
           thermal,
         });
         const meteredAlignedKwh = Number(alignedGas.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
-        const nonHeatPerSlot = (specs.nonHeatingBaseKwhPerDay / 48);
-        const estTotalGasKwh = Number((estSpaceGasKwh + nonHeatPerSlot * alignedGas.length).toFixed(2));
+        const nonHeatEstAligned = simAligned.available && (simAligned.weekdayHours + simAligned.weekendHours) > 0
+          ? (simAligned.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay +
+            (simAligned.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay
+          : (specs.nonHeatingBaseKwhPerDay / 48) * alignedGas.length;
+        const estTotalGasKwh = Number((estSpaceGasKwh + nonHeatEstAligned).toFixed(2));
 
         const bucketCount = Math.min(8, Math.max(1, alignedGas.length));
         const bucketSpanMs = (alignedEndMs - alignedStartMs) / bucketCount;

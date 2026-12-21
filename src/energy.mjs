@@ -99,16 +99,39 @@ function estimateAdaptiveMaxGapMin(readings) {
 
 export function resolveBoilerSpecs(energyCfg = {}) {
   const bCfg = energyCfg?.boiler || {};
+  const learned = energyCfg?.learned || {};
   const presetKey = bCfg.preset && bCfg.preset in BOILER_PRESETS ? bCfg.preset : "worcester_greenstar_4000_25";
   const preset = BOILER_PRESETS[presetKey] || BOILER_PRESETS.custom;
   const minChKw = Math.max(1.5, Math.min(18, Number(bCfg.minChKw ?? preset.minChKw ?? 3.0)));
   const maxChKw = Math.max(minChKw, Math.min(45, Number(bCfg.maxChKw ?? preset.maxChKw ?? 24.0)));
   const maxDhwKw = Math.max(0, Math.min(50, Number(bCfg.maxDhwKw ?? preset.maxDhwKw ?? 25.0)));
   const controlType = bCfg.controlType === "modulating" ? "modulating" : "relay_tpi";
-  const tpiBandwidthC = Math.max(0.4, Math.min(3.0, Number(bCfg.tpiBandwidthC ?? 1.15)));
+  const priorTpiBandwidthC = Math.max(0.4, Math.min(3.0, Number(bCfg.tpiBandwidthC ?? 1.15)));
+  const tpiBandwidthC = learned.tpiBandwidthC != null && Number.isFinite(Number(learned.tpiBandwidthC))
+    ? Math.max(0.6, Math.min(1.85, Number(learned.tpiBandwidthC)))
+    : priorTpiBandwidthC;
+  const rampMultiplier = learned.rampMultiplier != null && Number.isFinite(Number(learned.rampMultiplier))
+    ? Math.max(1.05, Math.min(1.85, Number(learned.rampMultiplier)))
+    : 1.42;
+  const residualGain = learned.residualGain != null && Number.isFinite(Number(learned.residualGain))
+    ? Math.max(0.85, Math.min(1.15, Number(learned.residualGain)))
+    : 1.0;
   const hasGasHobOrOven = Boolean(bCfg.hasGasHobOrOven);
   const dhwBaselineKwhPerDay = Math.max(0, Math.min(25, Number(bCfg.dhwBaselineKwhPerDay ?? 3.2)));
   const hobAllowanceKwhPerDay = hasGasHobOrOven ? 1.8 : 0;
+  const priorNonHeatingKwhPerDay = Number((dhwBaselineKwhPerDay + hobAllowanceKwhPerDay).toFixed(2));
+  const nonHeatingBaseKwhPerDay = learned.nonHeatingKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingKwhPerDay))
+    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingKwhPerDay)))
+    : priorNonHeatingKwhPerDay;
+  const nonHeatingWeekdayKwhPerDay = learned.nonHeatingWeekdayKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingWeekdayKwhPerDay))
+    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingWeekdayKwhPerDay)))
+    : nonHeatingBaseKwhPerDay;
+  const nonHeatingWeekendKwhPerDay = learned.nonHeatingWeekendKwhPerDay != null && Number.isFinite(Number(learned.nonHeatingWeekendKwhPerDay))
+    ? Math.max(0.5, Math.min(25, Number(learned.nonHeatingWeekendKwhPerDay)))
+    : nonHeatingBaseKwhPerDay;
+  const learnedWindSensitivity = learned.windSensitivity != null && Number.isFinite(Number(learned.windSensitivity))
+    ? Math.max(0.02, Math.min(0.35, Number(learned.windSensitivity)))
+    : null;
   const calibratedHtcWPerK = Number.isFinite(Number(bCfg.calibratedHtcWPerK)) && Number(bCfg.calibratedHtcWPerK) >= 20
     ? Math.round(Number(bCfg.calibratedHtcWPerK))
     : null;
@@ -128,9 +151,15 @@ export function resolveBoilerSpecs(energyCfg = {}) {
     pumpWatts: Number(preset.pumpWatts ?? 40),
     standbyWatts: Number(preset.standbyWatts ?? 2),
     tpiBandwidthC: Number(tpiBandwidthC.toFixed(2)),
+    rampMultiplier: Number(rampMultiplier.toFixed(2)),
+    residualGain: Number(residualGain.toFixed(3)),
     hasGasHobOrOven,
     dhwBaselineKwhPerDay: Number(dhwBaselineKwhPerDay.toFixed(2)),
-    nonHeatingBaseKwhPerDay: Number((dhwBaselineKwhPerDay + hobAllowanceKwhPerDay).toFixed(2)),
+    priorNonHeatingKwhPerDay,
+    nonHeatingBaseKwhPerDay: Number(nonHeatingBaseKwhPerDay.toFixed(2)),
+    nonHeatingWeekdayKwhPerDay: Number(nonHeatingWeekdayKwhPerDay.toFixed(2)),
+    nonHeatingWeekendKwhPerDay: Number(nonHeatingWeekendKwhPerDay.toFixed(2)),
+    learnedWindSensitivity: learnedWindSensitivity != null ? Number(learnedWindSensitivity.toFixed(3)) : null,
     calibratedHtcWPerK,
     warmupGasKw: Number(warmupGasKw.toFixed(2)),
   };
@@ -240,7 +269,7 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
  *  2. TPI / Modulated Active Warm-Up (proportional band tapering from warmupNetKw toward maintenance load)
  *  3. Steady-State TPI / Minimum-Modulation Maintenance (offsets real-time RC building heat loss Q_loss + C_th*dT/dt)
  */
-export function simulateModulatingBoiler({ readings = [], flatProfile = {}, energyCfg = {}, thermal = null } = {}) {
+export function simulateModulatingBoiler({ readings = [], flatProfile = {}, energyCfg = {}, thermal = null, timezone = "Europe/London" } = {}) {
   if (!Array.isArray(readings) || readings.length < 2) {
     return { available: false };
   }
@@ -257,10 +286,27 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 
   const params = deriveHomeThermalParams({ flatProfile, energyCfg, thermal });
   const specs = params.boilerSpecs;
+  const effectiveFlatProfile = specs.learnedWindSensitivity != null
+    ? { ...flatProfile, windLossSensitivity: specs.learnedWindSensitivity }
+    : flatProfile;
   const flowC = Number(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const maxGapMin = estimateAdaptiveMaxGapMin(readings);
   const slotMs = 30 * 60 * 1000;
   const estBySlot = new Map();
+  const weekendByHour = new Map();
+  const isWeekendTs = (ts) => {
+    const hrKey = Math.floor(ts / 3600000);
+    if (weekendByHour.has(hrKey)) return weekendByHour.get(hrKey);
+    let wd = "";
+    try {
+      wd = new Intl.DateTimeFormat("en-GB", { timeZone: timezone || "Europe/London", weekday: "short" }).format(new Date(ts));
+    } catch {
+      wd = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short" }).format(new Date(ts));
+    }
+    const val = /^sat|^sun/i.test(wd);
+    weekendByHour.set(hrKey, val);
+    return val;
+  };
 
   let lastActiveTs = 0;
   let rampStartTs = 0;
@@ -273,6 +319,8 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
   let maintenanceMinutes = 0;
   let effectiveBurnerMinutes = 0;
   let coveredMinutes = 0;
+  let weekdayMinutes = 0;
+  let weekendMinutes = 0;
 
   for (let i = 1; i < readings.length; i++) {
     const prev = readings[i - 1];
@@ -282,6 +330,8 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
     const dtMin = Math.min((cur.ts - prev.ts) / 60000, maxGapMin);
     if (dtMin <= 0) continue;
     coveredMinutes += dtMin;
+    if (isWeekendTs(cur.ts)) weekendMinutes += dtMin;
+    else weekdayMinutes += dtMin;
     const dtHr = dtMin / 60;
 
     // 10-minute lookback temperature derivative dT_in/dt (°C/h) to capture thermal-mass storage release/charge
@@ -305,7 +355,7 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 
     const outC = Number.isFinite(cur.outdoor_c) ? cur.outdoor_c : cur.indoor_c - 12;
     const windMult = Number.isFinite(cur.wind_kmh)
-      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? 270, flatProfile).windHeatLossMultiplier
+      ? computeWindHeatLossMultiplier(cur.wind_kmh, cur.wind_dir ?? 270, effectiveFlatProfile).windHeatLossMultiplier
       : 1.08;
     const solarKw = Math.max(0, Number(cur.solar_wm2 || 0) * 0.0012);
     const qLossKw = Math.max(0, (params.htcWPerK / 1000) * Math.max(0, cur.indoor_c - outC) * windMult - solarKw);
@@ -325,7 +375,7 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 
     if (inColdRamp) {
       // Cold-start ramp: boiler fires above steady radiator rejection to heat cold water loop
-      netKw = Math.min(specs.maxChKw, Math.max(specs.minChKw, params.warmupNetKw * 1.42));
+      netKw = Math.min(specs.maxChKw, Math.max(specs.minChKw, params.warmupNetKw * specs.rampMultiplier));
       const eff = computeBoilerCondensingEfficiency(flowC, {
         controlType: specs.controlType,
         regime: "cold_start",
@@ -368,8 +418,8 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
 
     if (gasKw <= 0) continue;
 
-    const stepGasKwh = gasKw * dtHr;
-    const stepNetKwh = netKw * dtHr;
+    const stepGasKwh = gasKw * dtHr * specs.residualGain;
+    const stepNetKwh = netKw * dtHr * specs.residualGain;
     netThermalKwh += stepNetKwh;
     effectiveBurnerMinutes += dtMin * duty;
 
@@ -408,12 +458,17 @@ export function simulateModulatingBoiler({ readings = [], flatProfile = {}, ener
     maintenanceMinutes: Math.round(maintenanceMinutes),
     effectiveBurnerMinutes: Math.round(effectiveBurnerMinutes),
     coveredHours: Number((coveredMinutes / 60).toFixed(1)),
+    weekdayHours: Number((weekdayMinutes / 60).toFixed(2)),
+    weekendHours: Number((weekendMinutes / 60).toFixed(2)),
     avgModulatedGasKw: Number(avgModulatedGasKw.toFixed(2)),
     avgModulatedNetKw: Number(avgModulatedNetKw.toFixed(2)),
     effectiveEfficiencyPct,
     derivedHtcWPerK: params.htcWPerK,
     thermalCapKwhPerK: params.thermalCapKwhPerK,
     htcSource: params.htcSource,
+    rampMultiplier: specs.rampMultiplier,
+    tpiBandwidthC: specs.tpiBandwidthC,
+    residualGain: specs.residualGain,
     boilerSpecs: specs,
     estBySlot,
   };
@@ -684,6 +739,7 @@ export class EnergyCostService {
       flatProfile,
       energyCfg: eCfg,
       thermal,
+      timezone: fullCfg.location?.timezone || "Europe/London",
     });
 
     const inferredMinutes = summary?.heatingMinutes || 0;
@@ -699,11 +755,13 @@ export class EnergyCostService {
     const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
     const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
 
-    // Baseline non-space-heating gas estimate (Combi DHW + optional Gas Hob / Oven) scaled to covered telemetry span
+    // Baseline non-space-heating gas estimate (Combi DHW + optional Gas Hob / Oven) scaled to weekday/weekend covered span
     const coveredDays = sim.available && sim.coveredHours > 0
       ? Math.max(0.1, sim.coveredHours / 24)
       : days;
-    const nonHeatingEstKwh = Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
+    const nonHeatingEstKwh = sim.available && (sim.weekdayHours + sim.weekendHours) > 0
+      ? Number(((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay).toFixed(2))
+      : Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
     const estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
     const estTotalHouseholdGasCostGbp = Number(((estTotalHouseholdGasKwh * unitRatePence) / 100).toFixed(2));
 
@@ -780,6 +838,9 @@ export class EnergyCostService {
             effectiveEfficiencyPct: sim.effectiveEfficiencyPct,
             derivedHtcWPerK: sim.derivedHtcWPerK,
             htcSource: sim.htcSource,
+            rampMultiplier: sim.rampMultiplier,
+            tpiBandwidthC: sim.tpiBandwidthC,
+            residualGain: sim.residualGain,
           }
         : null,
       heatingMinutes: inferredMinutes,
