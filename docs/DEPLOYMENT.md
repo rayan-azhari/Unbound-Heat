@@ -131,6 +131,14 @@ Open the **Settings** tab in the PWA:
    - Switch to **Holiday** mode on the Control tab to reveal the **Return Date & Time** picker for automatic adaptive return pre-heating.
    - Pair additional passive Matter temperature sensors (`0x0402`) in **Settings → Rooms & Matter Thermostats** and select **Time-of-day Follow-Me** to track e.g. the Bedroom at night and Living Room by day.
    - Enter your **Last Boiler Service** date in Settings to track annual Gas Safe reminders alongside cumulative heating-hour radiator checks, and optionally enable **Summer TRV Anti-Seize Valve Exercise** to run a 3-minute monthly pin stroke after 30 idle days.
+6. **Everyday Mode, Thermal Lab & Wall-Tablet Kiosk Mode (`v3.0.0`):**
+   - By default, the Home screen uses calm **Everyday Mode** (thermostat dial, quick boost, mode selector, Home At a Glance, and Whole-Home Room Grid). Tap **Everyday / Thermal Lab** in the top header (saved per device) to unlock deep **2R2C EKF Thermal Twin**, **eMPC Shadow/Active** controls, **VTT Mould Index**, **Operative Cold-Wall Boost**, and **Predictive Occupancy** panels.
+   - For wall-mounted tablets or Nest Hub / Fully Kiosk Browser displays, tap the **`⊞`** Kiosk button in the header or bookmark `http://<host-lan-ip>:8080/?kiosk=1` (supports landscape orientation, 2-column grid on screens `>= 900px`, and automatic night dimming between `23:00` and `06:00`).
+7. **Optional Local Hardware & Ecosystem Bridges (`Settings → Local Hardware & Ecosystem Bridges`):**
+   - **Local MQTT 3.1.1 Broker:** Connect directly to Mosquitto or any local LAN broker (zero external npm dependencies; restricted to RFC 1918 / loopback hosts by default).
+   - **Direct Boiler Bus (EMS-ESP / OpenTherm):** Point to your local BBQKees EMS-ESP or OpenTherm Gateway over HTTP or MQTT to log real flow/return/modulation/DHW telemetry and optionally enable closed-loop Inverse-EN442 condensing flow modulation (with automatic fail-safe reversion on disconnect).
+   - **Glow CAD 10s MQTT, Octopus Account GraphQL & Solar PV:** Enable 10-second local smart-meter readings, automatic Octopus tariff discovery, or surplus Solar PV thermal-mass dumping (heat pump / electric).
+   - **Home Assistant Bridge:** Map `binary_sensor.*` window/door contacts for **0-second deterministic Open Window shutoff** and `person.*` entities for presence. Inside the Home Assistant Add-on, leave URL and Token blank to authenticate automatically via `SUPERVISOR_TOKEN`.
 
 ---
 

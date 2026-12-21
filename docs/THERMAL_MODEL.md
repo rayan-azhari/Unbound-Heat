@@ -284,8 +284,47 @@ Before applying parameter updates, `runRecursiveCalibration()` scores the **prev
 
 ---
 
-## 11. Primary Standards & References
+## 11. v3.0.0 Grey-Box 2R2C EKF-MLE, VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
 
+### 11.1 Continuous-Discrete 2R2C Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
+
+Instead of independent scalar heating/cooling rates, Unbound Heat `v3.0.0` maintains a coupled continuous-time 2R2C state-space model of room air ($T_i$) and latent building fabric/walls ($T_e$):
+
+$$C_i \frac{dT_i}{dt} = \frac{T_e - T_i}{R_{ie}} + Q_{\text{heat}} + Q_{\text{int}} + g_s A_{\text{sol}} I_{\text{sol}}$$
+
+$$C_e \frac{dT_e}{dt} = \frac{T_i - T_e}{R_{ie}} + \frac{T_{\text{out}} - T_e}{R_{ea}(v_{\text{wind}})} + (1 - g_s) A_{\text{sol}} I_{\text{sol}}$$
+
+- **Exact Closed-Form Discretization:** Transitions over arbitrary irregular time intervals $\Delta t$ (e.g., 2 minutes to 6-hour outages) use the exact $2 \times 2$ matrix exponential $\Phi(\Delta t) = e^{A\Delta t}$ and affine input integral $\Gamma(\Delta t) = (\Phi - I)A^{-1}b$, eliminating Euler integration drift.
+- **Joseph-Form EKF & Profile-Likelihood Identification:** Updates $x = [T_i, T_e]^T$ and covariance $P$ with Joseph-form numerical stability, warm-started from `v2.6.0` priors and refined via profile-likelihood optimization with **Kulhavý directional forgetting** (explicitly freezing $R_{ie}, R_{ea}, k_{\text{wind}}$ during zero-heating summer batches so winter HTC is never eroded) and Fisher information **95% credible intervals** (`HTC ± CI95 W/K`).
+
+### 11.2 VTT Mould Growth Index & Operative Comfort (`src/hygrothermal.mjs`)
+
+- **Dynamic Cold-Wall Temperature:** Driven by latent wall mass $T_e$ and wall-construction temperature factor $f_{Rsi}$ rather than instantaneous air temp alone.
+- **Ojanen et al. (2010) VTT Mould Index $M(t) \in [0, 6]$:** Integrates growth above critical surface humidity $RH_{\text{crit}}(T_s)$ using two-stage Table 1 kinetics (`k1Pre` for $M < 1$, `k1Post` for $M \ge 1$) and slow drying decline below $RH_{\text{crit}}$, making alerts immune to 20-minute shower/cooking spikes while accurately catching sustained multi-day dampness.
+- **Operative Temperature ($T_{\text{op}}$):** Computes $T_{\text{op}} = 0.5\,T_{\text{air}} + 0.5\,T_{\text{env}}$; when the opt-in **Operative Cold-Wall Boost** is enabled, gently elevates the air setpoint (hard-capped at `+0.5 °C`) to compensate for radiant chill after cold snaps.
+
+### 11.3 Receding-Horizon Economic MPC (`src/empc.mjs`)
+
+Solves a convex 12–24h horizon ($H = 96$ 15-minute steps) over the precomputed 2R2C affine transition matrices:
+
+$$\min_{u \in [0, 1]^H} \sum_{k=0}^{H-1} \left[\frac{p_k + w_{\text{CO}_2}\cdot 0.04\cdot c_k}{\eta_k} P_{\max} u_k \Delta t + \lambda_{\text{low}}\max(0, T_{\min,k} - T_{i,k+1})^2 + \lambda_{\text{high}}\max(0, T_{i,k+1} - T_{\max,k})^2 + \lambda_{\text{sw}}(u_k - u_{k-1})^2\right]$$
+
+- **Exact Adjoint Backpropagation + Armijo Backtracking:** Computes exact $\nabla_u J$ in $O(H)$ time and guarantees strict monotonic descent (`< 16 ms` per 96-step solve) across 3 presets (**Eco Saver** `0.6 °C` lower tol, **Balanced** `0.3 °C`, **Comfort First** `0.0 °C` floor).
+- **Gas-Boiler Carbon Safety:** Sets $c_k = 0$ whenever `heatingSource === "gas_boiler"` so electricity grid carbon never wastes mains gas.
+- **Fail-Safe Guard & TRV Load Batching:** Runs safely in `empc_shadow` until manually promoted, unconditionally wrapped by Priority 0 Frost Guard, Open Window, and Dwell Guards, automatically reverting to `priority_rules` if EKF $|z| \ge 4.0$, and synchronizes sub-`minChKw` multi-zone TRV calls via `batchMultiZoneDemand()`.
+
+### 11.4 Multi-Fuel Disaggregation, CUSUM FDD & Inverse-EN442 (`src/fdd.mjs`, `src/boiler-bus.mjs`)
+
+- **Cross-Fuel Disaggregation:** Separates 7-day metered gas into Space Heating (from `simulateModulatingBoiler`), Boiler Standby Trickle (overnight idle baseline), Gas Hob/Oven (electricity co-occurrence above baseline), and Domestic Hot Water (remaining non-heating bursts).
+- **5 CUSUM Fault Detectors:** Flags `short_cycling` and `passing_trv` (acute → immediate push) and slow drift in `radiator_sludge`, `boiler_scale` (daily-median clean-slot ratio over 30d), and `envelope_leak` (Weekly Digest / Thermal Lab).
+- **Inverse-EN442 Flow Control:** For EMS-ESP / OpenTherm boiler bridges, computes the lowest condensing-safe flow temperature $T_{\text{flow}} = T_{\text{room}} + 50\,(Q_{\text{req}} / Q_{\text{rad},50})^{1/1.3} + \Delta T_{\text{rad}}/2$, automatically reverting to local relay / built-in boiler curve if telemetry goes stale.
+
+---
+
+## 12. Primary Standards & References
+
+- **Ojanen, T. et al. (2010, VTT Technical Research Centre of Finland):** *Mold growth modeling of building structures using sensitivity classes of materials* (ASHRAE Buildings XI).
+- **Bacher, P., & Madsen, H. (2011):** *Identifying suitable models for the heat dynamics of buildings*, Energy and Buildings, 43(7), 1511–1522 (Continuous-Discrete Grey-Box 2R2C RC identification).
 - **Nesta & University of Salford Energy House (2022):** *Money Saving Boiler Challenge* technical testing of domestic condensing combi boiler flow temperatures (`80 °C / 75 °C / 70 °C` vs `60 °C`).
 - **BS EN 442-1 & BS EN 442-2:** *Radiators and convectors: Technical specifications, test methods and thermal output rating* ($\Delta T_{\ln}$ and characteristic exponent $n$).
 - **BS EN ISO 6946:2017 (Annex C):** *Building components and building elements: Thermal resistance and thermal transmittance* (external surface convective heat transfer).

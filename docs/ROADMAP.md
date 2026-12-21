@@ -4,6 +4,21 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ---
 
+## Shipped in v3.0.0 (Pillars 1–8)
+
+- **Pillar 1 — Continuous-Discrete 2R2C Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`):** Exact closed-form $2\times 2$ matrix-exponential transitions tracking room air ($T_{\text{air}}$) and wall/fabric mass ($T_{\text{env}}$), Fisher 95% credible intervals on whole-home heat loss (`HTC ± CI95 W/K`), warm-start + historical SQLite replay, and Kulhavý directional forgetting preserving winter physics across summer.
+- **Pillar 2 — Receding-Horizon Economic MPC (`src/empc.mjs`):** 12–24h convex optimal control solver with exact analytical adjoint backpropagation and Armijo backtracking (`< 16 ms` per 96-step solve), **Eco Saver / Balanced / Comfort First** presets, Shadow Mode counterfactual audit + 1-tap promotion, multi-zone `minChKw` TRV load batching, and automatic fail-safe reversion on EKF anomalies (`|z| >= 4.0`).
+- **Pillar 3 — Direct Boiler Modulation & Telemetry Bridge (`src/boiler-bus.mjs`, `src/mqtt-client.mjs`):** Pure-JS MQTT 3.1.1 client + EMS-ESP (Worcester Bosch) & OpenTherm HTTP/MQTT adapters, Inverse-EN442 condensing flow-temp calculator, SQLite `boiler_telemetry` persistence, and automatic fail-safe reversion on disconnect.
+- **Pillar 4 — Local Real-Time Meters, Solar PV & Home Assistant Bridge (`src/local-meter.mjs`, `src/ha-bridge.mjs`):** Hildebrand Glow CAD 10s local MQTT gas/electricity ingestion, Octopus Account GraphQL auto-tariff sync, Solar PV export thermal-mass dumping, Heat-Pump weekly Legionella scheduling, and Home Assistant bridge (`SUPERVISOR_TOKEN` or local LLAT) for 0-second binary window contact shutoff — all configurable in **Settings → Local Hardware & Ecosystem Bridges**.
+- **Pillar 5 — Multi-Fuel Disaggregation & CUSUM Fault Diagnostics (`src/fdd.mjs`):** Splits 7-day metered gas into Space Heating, DHW, Gas Hob/Oven (via electricity co-occurrence), and Boiler Standby Trickle, plus 5 CUSUM detectors with tiered push alerts (immediate push only for acute `short_cycling` & `passing_trv`; slow `radiator_sludge`, `boiler_scale`, and `envelope_leak` in Weekly Digest).
+- **Pillar 6 — Dynamic VTT Mould Growth Index & Operative Comfort (`src/hygrothermal.mjs`):** Two-stage Ojanen et al. (2010) VTT Mould Index $M(t) \in [0, 6]$ driven by latent wall temp (immune to shower spikes) + opt-in Operative Temperature $T_{\text{op}}$ cold-wall boost (`+0.5 °C` max).
+- **Pillar 7 — Probabilistic Occupancy Pattern Learner (`src/occupancy-learner.mjs`):** Passive 96-slot weekday/weekend histograms with opt-in predictive arrival pre-heating (`>= 75%` confidence after `>= 14` days, 30m auto-cancel).
+- **Pillar 8 — Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX (`public/js/*.mjs`):** Calm **Everyday Mode** default + 1-tap **Thermal Lab** toggle, **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px`, overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, and contextual `i` help guides (`111` tests, `87.8%` coverage).
+
+## Shipped in v2.6.0
+
+- **Control, Safety & Hardware Hardening:** Follow-Me 20m stale-sensor exclusion, overheat ceiling, and stall shedder; closed-form logarithmic RC pre-heat lead time; aggregated multi-room boiler relay; actuator dwell-time guard; UK DST 23h/25h transitions; Matter sentinel & IM Status guards; pure-JS mDNS with Overnight Sleep Lock & iOS 18 MAC rotation; 128-bit IPv6 / RFC 6890 DNS-pinned SSRF protection; cookie-only auth; streaming `UHBK2` AES-256-GCM NDJSON backups; and pinned multi-arch `node:22-slim` Docker image.
+
 ## Shipped in v2.5.0
 
 - **Security, Safety & Operations:** Recursive prototype-pollution-safe `deepMerge()` + strict `validateConfigPatch()`, full 5-secret redaction, SSRF protection + persisted cooldowns on outbound notifications, Priority 0 `frost_guard` floor, `O(1)` `heating_totals` table + `PRAGMA quick_check` integrity checks, AES-256-GCM encrypted backup/restore, `HttpOnly; SameSite=Strict` HMAC session cookie auth + unlock modal, `Host` allowlist + CSP security headers, `GET /healthz`, `GET /metrics` (Prometheus), `GET /api/diagnostics`, streamed CSV export with formula-injection neutralisation, `USER node` Docker + `.dockerignore`, loopback `--listen-address 127.0.0.1` on `matter-server` + dropped Compose caps + opt-in D-Bus, SHA-pinned CI actions, and version-parity checks.
@@ -46,33 +61,20 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ## Planned Features (Future Releases)
 
-### 1. Additional UK Smart Meter Bridges (Octopus API & Local Glow CAD MQTT)
-- **Shipped:** Hildebrand Bright / Glowmarkt DCC half-hourly gas & electricity sync (`src/smart-meter.mjs`), 3-band ToU electricity costing & visual stacked bar, DHW vs space-heating disaggregation, automatic `boilerOutputKw` calibration, and empirical Home Heat Transfer Coefficient (`HTC`, `W/K`).
-- **Next:** Optional direct **Octopus Energy REST API** (for Octopus Home Mini / direct account sync) and **Hildebrand Glow Display & CAD (local MQTT)** for 100% local, zero-cloud real-time electricity (Watts every ~10s) and 30-minute gas updates.
+### 1. External Flow & Return Pipe Strap-On Probes (`DS18B20` / Shelly Plus Uni)
+- For boilers without EMS/OpenTherm gateways, support external strap-on `DS18B20` flow/return pipe temperature probes (via Matter-over-Wi-Fi `0x0402` or local Shelly Plus Uni HTTP JSON-RPC) to unlock direct `ΔT = T_flow - T_return` condensing verification and radiator balancing diagnostics.
 
-### 2. Boiler Flow & Return Pipe Temperature Monitoring (Condensing & ΔT Diagnostics)
-- Support external **flow and return pipe temperature probes** (`DS18B20` stainless probes strapped to 22 mm copper central heating pipes with thermal paste, aluminium foil tape, and foam pipe lagging):
-  - **Option A (Native Matter-over-Wi-Fi):** `ESP32` dev board flashed with Tasmota (Matter enabled) + `2x DS18B20` probes paired straight into `matter-server` as `0x0402` temperature endpoints.
-  - **Option B (Local HTTP JSON-RPC):** **Shelly Plus Uni** + `2x DS18B20` probes polled locally via `GET http://<ip>/rpc/Shelly.GetStatus` (zero cloud, no flashing).
-- Unlock real-time **true condensing verification** (`%` of firing time with return temperature below the `~54 °C` flue dew point), live **`ΔT = T_flow - T_return`** radiator balancing diagnostics (target `10-20 °C`), short-cycling detection, and empirical flow-temperature coaching.
+### 2. Thermal Fingerprint & Insulation / Draft Scatter Plot
+- Visualise learned heat-loss rate (`°C/hr`) against indoor-outdoor temperature difference (`ΔT`) and directional wind speed as an interactive scatter plot in Thermal Lab alongside the EKF `HTC ± CI95` metric.
 
-### 3. Direct Boiler Modulation Bridge (EMS-ESP & OpenTherm Gateway)
-- Optional local HTTP/MQTT integration with **EMS-ESP** (e.g. BBQKees Gateway for Worcester Bosch / Buderus EMS boilers) and **OpenTherm Gateway (OTGW)** to read internal flow/return water temperatures, real burner modulation `%`, and exact boiler error codes, and dynamically modulate flow temperature automatically.
-
-### 4. Thermal Fingerprint & Insulation / Draft Scatter Plot
-- Visualise learned heat-loss rate (`°C/hr`) against indoor-outdoor temperature difference (`ΔT`) and directional wind speed as an interactive scatter plot in Insights alongside the existing empirical HTC metric.
-
-### 5. Private Calendar Automation (`.ics` Feed)
+### 3. Private Calendar Automation (`.ics` Feed)
 - Poll a private read-only iCalendar (`.ics`) URL (Google Calendar, iCloud, Fastmail, Nextcloud) to toggle **WFH Schedule** or schedule **Holiday Return** dates automatically from calendar events.
 
-### 6. Independent Per-Room 24-Hour Schedules & Heat-Demand Aggregation
-- Extend multi-room support beyond global schedule + per-room `offsetC` so each room can maintain an independent 24-hour timetable, with optional boiler relay heat-demand aggregation.
+### 4. Independent Per-Room 24-Hour Schedules
+- Extend multi-room support beyond global schedule + per-room `offsetC` + aggregated boiler relay / `minChKw` TRV load batching so each room can maintain a fully independent 24-hour timetable.
 
-### 7. Local MQTT Broker & Home Assistant Auto-Discovery
-- Publish real-time room telemetry, dew point, estimated cost, grid carbon intensity, and watchdog alerts to a local MQTT broker with Home Assistant MQTT Discovery payloads.
-
-### 8. Domestic Hot Water (DHW) Cylinder Control
-- Support Matter Water Heater clusters (`Matter 1.3+`) for UK system and regular boilers with hot water cylinders, including boost and anti-legionella pasteurisation schedules.
+### 5. Home Assistant MQTT Auto-Discovery Publisher & Matter 1.3+ DHW Cylinders
+- Publish Unbound Heat's live 2R2C EKF, VTT Mould, eMPC, and FDD telemetry back to Home Assistant via MQTT Discovery, and support Matter 1.3+ Water Heater clusters for UK system/regular boiler hot-water cylinders.
 
 ---
 

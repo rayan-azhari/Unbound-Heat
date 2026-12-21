@@ -89,7 +89,12 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling/overshoot episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`), queried in chronological order via `getThermalSamplesSince()` for 2-node cooldown episode grouping.
 - **`heating_totals`**: Running `O(1)` per-node heating runtime totals maintained on insert and rebuilt during migrations/restores.
-- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (bounded by `getFirstNonZeroMeterTs()` and `getLatestNonZeroMeterTs()` so both pre-enrolment and unpublished trailing zero slots are excluded) and preserved in JSON backups.
+- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (bounded by `getFirstNonZeroMeterTs()` and `getLatestNonZeroMeterTs()` so both pre-enrolment and unpublished trailing zero slots are excluded) and preserved in streaming NDJSON backups (`UHBK2`).
+- **`ekf_state`** *(v3.0.0, `user_version = 3`)*: Persisted per-node 2R2C EKF-MLE state (`t_air`, `t_env`, covariance `p_json`, parameters `params_json`, Fisher information matrix `info_matrix_json`, `vtt_mould_index`, `vtt_updated_ts`).
+- **`mpc_shadow_runs`** *(v3.0.0)*: Counterfactual eMPC vs. Priority Rules audit trail (`ts`, `horizon_json`, `shadow_cost_p`, `actual_cost_p`, `shadow_comfort_err`, `actual_comfort_err`).
+- **`boiler_telemetry`** *(v3.0.0)*: Real-time EMS-ESP / OpenTherm boiler telemetry (`ts`, `flow_c`, `return_c`, `mod_pct`, `pressure_bar`, `dhw_active`, `heating_active`, `fault_code`).
+- **`fdd_incidents`** *(v3.0.0)*: CUSUM fault diagnostic incident log (`id`, `kind`, `node_id`, `severity`, `score`, `first_seen_ts`, `last_seen_ts`, `resolved_ts`, `detail`).
+- **`occupancy_histograms`** *(v3.0.0)*: Exponentially weighted 96-slot weekday/weekend occupancy histograms (`key`, `json`, `updated_at`).
 
 > **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
@@ -138,6 +143,12 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | Pre-Arrival GPS geofence webhook (`X-Webhook-Secret` header or master auth) |
 | `POST` | `/api/presence/geofence` | `{ action: "enter"\|"exit", person?, minutesAway? }` | Explicit arrival/departure geofence webhook (`"exit"` bypasses Overnight Sleep Lock) |
 | `GET` / `POST` | `/api/simulate/flow` | `{ flowTempC, outdoorC? }` | Authoritative EN 442 radiator gross-output & condensing efficiency flow-temp simulator |
+| `GET` / `POST` | `/api/simulate/what-if` | `{ deltaTargetC, flowTempC?, awaySetbackC? }` | 30-day historical What-If Replay Coach returning projected monthly £/kWh delta |
+| `GET` | `/api/empc/plan` | `?hours=12\|24` | Computes 12–24h 2R2C Receding-Horizon eMPC plan, trajectory, and counterfactual savings |
+| `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
+| `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
+| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec), Glow CAD, Solar PV, and HA Bridge |
+| `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over EMS-ESP / OpenTherm (30–80 °C) |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
 | `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |
 | `POST` | `/api/suggestions/dismiss` | `{ id }` | Dismiss a learned schedule suggestion |
