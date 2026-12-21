@@ -1,5 +1,5 @@
 name: "Unbound Heat"
-version: "2.3.1"
+version: "2.4.0"
 slug: "unbound_heat"
 description: "Local Matter-over-Thread smart heating controller, adaptive thermal learner, and mobile PWA"
 url: "https://github.com/rayan-azhari/Unbound-Heat"

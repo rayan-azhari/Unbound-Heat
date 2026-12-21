@@ -4,6 +4,12 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ---
 
+## Shipped in v2.4.0
+
+- **UK Smart Meter Integration (Hildebrand Bright / Glowmarkt DCC):** Half-hourly (`PT30M`) metered gas and electricity `kWh` sync (`src/smart-meter.mjs`, `POST /api/smart-meter/sync`), 3-band ToU electricity costing, automatic `boilerOutputKw` calibration, empirical flat Heat Transfer Coefficient (`HTC`, `W/K`), SQLite persistence + backup support, and Insights + Settings UI with password redaction.
+- **Temperature + Humidity Sensor Fusion Open Window Detection:** Triggers pause 2 to 3 minutes earlier on combined temperature drop (`>= 0.35 °C`) and rapid humidity shift (`|ΔRH| >= 2.5%`), plus SQLite startup buffer seeding across restarts.
+- **Today Chart Range Toggle & Forecast-Window Adaptive Pre-Heating (v2.3.1):** Added local midnight **Today** chart/energy toggle (`GET /api/history?range=today`) and Open-Meteo forecast-window temperature and directional wind averaging for daily and Holiday Return pre-heating.
+
 ## Shipped in v2.3.0
 
 - **Contextual In-App Help System:** 25 circular `i` help icons and an accessible bottom-sheet guide explaining every metric, physics model, and setting across all four tabs.

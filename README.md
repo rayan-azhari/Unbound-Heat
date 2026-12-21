@@ -32,8 +32,8 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Follow-Me Active Sensor Steering & Dated Holiday Return:** Discovers both Matter thermostats/TRVs and passive Matter temperature sensors (`0x0402`), letting day/night room sensors or multi-room averages steer a single master boiler zone, alongside dated Holiday return pre-heating.
 - **Physics-Informed Thermal Model, Coast-In & Self-Learning:** Models flat floor area, BS EN 442 $\Delta T_{\ln}$ boiler flow-temperature scaling, Gross (HHV) condensing efficiency, directional wind-infiltration loss, West-wall solar anti-overshoot, thermal-inertia coast-in, and online heat-up/cool-down/overshoot learning in SQLite with unlimited data retention.
 - **Transparent Schedule Suggestions & Maintenance Care:** Analyses recurring manual boosts and overrides to propose 1-tap schedule refinements (never silently rewriting your schedule), and tracks annual Gas Safe boiler service dates plus cumulative runtime radiator-bleed checks.
-- **UK Gas Cost, Standing Charges, 3-Band ToU & Grid Carbon Shifting:** Tracks 24-hour and 7-day estimated spend (`£`), `kWh`, gas standing charges (`p/day`), and boiler auxiliary electricity on Fixed, Octopus Tracker (Gas), Octopus Agile, Octopus Cosy, or Static 3-Band Time-of-Use (Green / Amber / Red) electricity tariffs, with a live tariff-band banner and UK National Grid ESO Carbon Intensity (`gCO₂/kWh`).
-- **Open Window Detection:** Detects rapid indoor temperature drops, pauses the boiler automatically, and resumes early once the room stabilises and warms back up.
+- **UK Smart Meter Integration (Hildebrand Bright / DCC), Gas Cost & 3-Band ToU:** Connects to any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) via Hildebrand Bright's free Glowmarkt DCC API to pull half-hourly metered gas and electricity `kWh`, price electricity across 3-band Green / Amber / Red ToU tariffs, auto-calibrate `boilerOutputKw`, and compute your home's empirical Heat Transfer Coefficient (`W/K`), alongside Fixed, Octopus Tracker, Agile, and Cosy tariffs and UK National Grid ESO Carbon Intensity.
+- **Open Window Detection (Temperature + Humidity Fusion):** Combines rapid temperature drops with simultaneous humidity shifts (`>= 0.35 °C` + `|ΔRH| >= 2.5%`, or `0.60 °C` pure drop) to pause the boiler in 2 to 3 minutes, seeded from SQLite across restarts, and resumes early once the room stabilises and warms back up.
 - **Boiler Fault Watchdog & Air Health Monitor:** Detects stalled heating runs (calling for heat 45+ minutes with negligible rise), monitors Matter/Thread reachability and battery health (`0/47/14`), and calculates real-time indoor dew point (Alduchov & Eskridge 1996) and cold-wall condensation/mould risk (BS EN ISO 13788 / BRE IP 1/06).
 - **Push Notifications & Weekly Digest:** Zero-dependency alerts via **ntfy.sh**, **Telegram Bot**, or **Discord / generic JSON webhooks** with per-event toggles, cooldown deduplication, Sunday evening weekly digests, and an in-app **Send Test Alert** button.
 - **Manual Override Respect & Restart Resilience:** Detects when someone adjusts the wall thermostat or vendor app, holds cleanly without fighting back, and persists active Boost, Manual Hold, and Open Window timers in SQLite across restarts.
@@ -130,6 +130,7 @@ Unbound-Heat/
 │   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker and live LAN scanner
 │   ├── notifications.mjs     # Push notification dispatcher (ntfy.sh, Telegram, Discord / JSON webhooks)
 │   ├── energy.mjs            # Dew-point / mould-risk physics, gas/standing/aux cost, Octopus & 3-band ToU tariffs
+│   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC smart meter client, boiler kW calibration & empirical HTC
 │   ├── grid.mjs              # UK National Grid ESO Carbon Intensity client and thermal-mass shifting
 │   ├── insights.mjs          # Transparent schedule suggestion learner and boiler maintenance tracker
 │   ├── automation.mjs        # Multi-room priority engine, Follow-Me, coast-in, holiday return, watchdogs, learner
@@ -144,7 +145,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, and code hygiene linter
 ├── tests/
-│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (41 tests)
+│   └── unbound-heat.test.mjs # Native node:test unit, security, and HTTP integration suite (44 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator

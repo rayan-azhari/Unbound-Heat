@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.0
+- Added **UK Smart Meter Integration (Hildebrand Bright / Glowmarkt DCC)** (`src/smart-meter.mjs`, `POST /api/smart-meter/sync`): pulls half-hourly (`PT30M`) metered gas and electricity `kWh` across any UK SMETS2/SMETS1 supplier (EDF, British Gas, E.ON, Octopus, etc.) with zero extra hardware, persists readings in SQLite (`meter_readings`, included in JSON backups), prices electricity against 3-band Green / Amber / Red ToU tariffs, auto-calibrates `boilerOutputKw` from clean heating runs, and computes empirical Home Heat Transfer Coefficient (`HTC` in `W/K`).
+- Upgraded **Open Window Detection** with **Temperature + Humidity Sensor Fusion** (triggers early on `>= 0.35 °C` drop paired with `|ΔRH| >= 2.5%` in `6 min`, alongside the `0.60 °C` pure-temperature fallback) and added SQLite startup buffer seeding so service restarts never create a detection blind spot.
+
 ## 2.3.1
 - Added a **`Today`** (local midnight `00:00` to now, DST-safe) toggle alongside `6h`, `24h`, and `7d` on the **Climate & Boiler Activity** chart (`GET /api/history?range=today`), syncing the **Estimated Gas Cost & Savings** card with today's spend, `kWh`, and pro-rata standing charge.
 - Upgraded **Adaptive Pre-Heating** (daily schedule and dated Holiday return) to average Open-Meteo's upcoming hourly **forecast temperature** and **directional wind heat-loss multiplier** across the warm-up window instead of relying only on the current hour, and displayed the forecast temperature in the Control tab pre-heat strip.
