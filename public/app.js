@@ -694,7 +694,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
             <div class="rec-bar metered" style="width:${Math.max(2, (b.meteredKwh / maxVal) * 100).toFixed(1)}%" title="Metered ${b.meteredKwh} kWh"></div>
             <div class="rec-bar est" style="width:${Math.max(2, (b.estKwh / maxVal) * 100).toFixed(1)}%" title="Estimated ${b.estKwh} kWh"></div>
           </div>
-          <span class="rec-vals">${b.meteredKwh.toFixed(1)} / ${b.estKwh.toFixed(1)}</span>
+          <span class="rec-vals"><span class="rec-val-act">${b.meteredKwh.toFixed(1)}</span> / ${b.estKwh.toFixed(1)}</span>
         </div>
       `).join("");
     } else {

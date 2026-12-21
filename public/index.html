@@ -390,8 +390,13 @@
           <div class="info-strip" id="smSummaryStrip">Waiting for first half-hourly DCC sync from Hildebrand Bright.</div>
           <div class="reconcile-box hidden" id="reconcileBox">
             <div class="reconcile-head">
-              <strong>Estimated vs Metered Gas (Aligned)</strong>
+              <strong>Metered vs Estimated Gas (Aligned)</strong>
               <span class="muted" id="reconcileMeta">--</span>
+            </div>
+            <div class="reconcile-legend">
+              <span class="rec-leg-item"><i class="rec-swatch metered"></i>Metered Gas (actual)</span>
+              <span class="rec-leg-item"><i class="rec-swatch est"></i>Estimated Gas (model)</span>
+              <span class="rec-leg-units">kWh (Act / Est)</span>
             </div>
             <div class="reconcile-bars" id="reconcileBars"></div>
           </div>
