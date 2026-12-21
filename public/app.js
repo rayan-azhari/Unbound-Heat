@@ -661,8 +661,11 @@ function renderStatus(s) {
   const sched = dec.details?.sched;
   const preheat = dec.details?.preheatInfo;
   if (preheat) {
+    const fcNote = preheat.weatherSource === "forecast" && preheat.forecastTempC != null
+      ? ` · fcst ${preheat.forecastTempC.toFixed(1)}°C`
+      : "";
     $("preheatStrip").textContent =
-      `Next: ${preheat.nextLabel} (${preheat.nextTargetC}°C at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${preheat.effectiveRateCPerHr}°C/h)`;
+      `Next: ${preheat.nextLabel} (${preheat.nextTargetC}°C at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${preheat.effectiveRateCPerHr}°C/h${fcNote})`;
   } else if (sched?.nextBlock) {
     $("preheatStrip").textContent =
       `Next: ${sched.nextBlock.label} (${sched.nextBlock.targetC}°C at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;

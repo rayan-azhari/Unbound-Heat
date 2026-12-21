@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { ThermostatDB } from "../src/db.mjs";
-import { computeFlatExposure } from "../src/weather.mjs";
+import { computeFlatExposure, computeForecastWindowWeather } from "../src/weather.mjs";
 import { computeAirHealth, EnergyCostService } from "../src/energy.mjs";
 import { NotificationService } from "../src/notifications.mjs";
 import { computeGridShift } from "../src/grid.mjs";
@@ -144,6 +144,34 @@ describe("Weather directional wind & solar physics", () => {
     );
     assert.equal(sunnyAfternoon.solarGainActive, true);
     assert.equal(sunnyMorning.solarGainActive, false);
+  });
+
+  it("averages forecast temperature and directional wind across the upcoming pre-heat window", () => {
+    const wData = {
+      current: { tempC: 11.0, windKmh: 5, windDir: 180 },
+      exposure: { windHeatLossMultiplier: 1.03 },
+      upcoming: [
+        { time: "2026-12-21T05:00", temp_c: 10.0, wind_kmh: 6, wind_dir: 180 },
+        { time: "2026-12-21T06:00", temp_c: 2.0, wind_kmh: 34, wind_dir: 270 },
+        { time: "2026-12-21T07:00", temp_c: 0.0, wind_kmh: 40, wind_dir: 270 },
+      ],
+    };
+    const fc = computeForecastWindowWeather(wData, DEFAULT_CONFIG.flatProfile, {
+      minutesUntilTarget: 120,
+      windowMinutes: 90,
+    });
+    assert.equal(fc.source, "forecast");
+    assert.equal(fc.hoursUsed, 3);
+    assert.ok(fc.tempC < 5.0);
+    assert.ok(fc.windHeatLossMultiplier > 1.25);
+
+    // Beyond forecast horizon falls back cleanly to current weather
+    const far = computeForecastWindowWeather(wData, DEFAULT_CONFIG.flatProfile, {
+      minutesUntilTarget: 48 * 60,
+      windowMinutes: 180,
+    });
+    assert.equal(far.source, "current");
+    assert.equal(far.tempC, 11.0);
   });
 });
 
@@ -470,6 +498,39 @@ describe("ThermostatDB & HeatingAutomationEngine", () => {
     const dec = engine.computeDecision(1, dayTs);
     assert.equal(dec.reasonCode, "coast_in");
     assert.equal(dec.desiredTargetC, 20.5);
+  });
+
+  it("extends adaptive pre-heat lead time when upcoming forecast turns colder and windier", () => {
+    // Weekday 05:45 (60m before 06:45 Morning 21.0°C block) with room at 19.6°C (1.4°C rise needed)
+    const preTs = Date.parse("2026-12-16T05:45:00Z");
+    matter.state.mode = "heat";
+    matter.state.temperatureC = 19.6;
+
+    weather.data = {
+      current: { tempC: 11.0, windKmh: 5, windDir: 180 },
+      exposure: { windHeatLossMultiplier: 1.03, solarGainActive: false },
+      upcoming: [
+        { time: "2026-12-16T05:00", temp_c: 11.0, wind_kmh: 5, wind_dir: 180 },
+        { time: "2026-12-16T06:00", temp_c: 11.0, wind_kmh: 5, wind_dir: 180 },
+      ],
+    };
+    const mild = engine.computeDecision(1, preTs);
+
+    weather.data = {
+      current: { tempC: 11.0, windKmh: 5, windDir: 180 },
+      exposure: { windHeatLossMultiplier: 1.03, solarGainActive: false },
+      upcoming: [
+        { time: "2026-12-16T05:00", temp_c: 1.0, wind_kmh: 35, wind_dir: 270 },
+        { time: "2026-12-16T06:00", temp_c: 0.0, wind_kmh: 40, wind_dir: 270 },
+      ],
+    };
+    const coldForecast = engine.computeDecision(1, preTs);
+
+    assert.equal(coldForecast.details.preheatInfo.weatherSource, "forecast");
+    assert.ok(coldForecast.details.preheatInfo.forecastTempC < 2.0);
+    assert.ok(coldForecast.details.preheatInfo.requiredLeadMin > mild.details.preheatInfo.requiredLeadMin);
+    assert.equal(coldForecast.reasonCode, "preheat");
+    assert.equal(coldForecast.desiredTargetC, 21.0);
   });
 });
 

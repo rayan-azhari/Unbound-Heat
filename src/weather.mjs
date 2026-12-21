@@ -64,12 +64,8 @@ function parseExposedWalls(exposedWalls) {
   return parsed.length > 0 ? parsed : [{ bearing: 270, weight: 1.0 }, { bearing: 0, weight: 0.72 }];
 }
 
-// Compute wind exposure and solar gain dynamically from flatProfile.exposedWalls and isTopFloor
-export function computeFlatExposure(current, hourly, flatProfile, localHour) {
-  const windKmh = current?.wind_speed_10m ?? 0;
-  const windDir = current?.wind_direction_10m ?? 0;
+export function computeWindHeatLossMultiplier(windKmh = 0, windDir = 0, flatProfile = {}) {
   const walls = parseExposedWalls(flatProfile?.exposedWalls);
-
   const angDiff = (a, b) => {
     const d = Math.abs(a - b) % 360;
     return d > 180 ? 360 - d : d;
@@ -87,8 +83,89 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour) {
 
   const sensitivity = flatProfile?.windLossSensitivity ?? 0.14;
   const windHeatLossMultiplier = Number(
-    (1 + (windKmh / 10) * sensitivity * directionalFactor).toFixed(2)
+    (1 + (Math.max(0, Number(windKmh) || 0) / 10) * sensitivity * directionalFactor).toFixed(2)
   );
+
+  return {
+    directionalFactor: Number(directionalFactor.toFixed(2)),
+    windHeatLossMultiplier,
+    walls,
+  };
+}
+
+// Average Open-Meteo hourly forecast temperature and directional wind across the upcoming warm-up window
+export function computeForecastWindowWeather(wData, flatProfile, { minutesUntilTarget = 60, windowMinutes = 90 } = {}) {
+  const fallbackTempC = wData?.current?.tempC ?? 10;
+  const fallbackWindMult = wData?.exposure?.windHeatLossMultiplier ?? 1.0;
+  const fallbackWindKmh = wData?.current?.windKmh ?? 0;
+
+  const upcoming = Array.isArray(wData?.upcoming) ? wData.upcoming : [];
+  if (upcoming.length === 0) {
+    return {
+      tempC: fallbackTempC,
+      windHeatLossMultiplier: fallbackWindMult,
+      windKmh: Math.round(fallbackWindKmh),
+      hoursUsed: 0,
+      source: "current",
+    };
+  }
+
+  const endMin = Math.max(30, Number(minutesUntilTarget) || 60);
+  const winMin = Math.max(30, Number(windowMinutes) || 90);
+  const startMin = Math.max(0, endMin - winMin);
+
+  const startIdx = Math.floor(startMin / 60);
+  const endIdx = Math.min(upcoming.length - 1, Math.ceil(endMin / 60));
+
+  if (startIdx >= upcoming.length || endIdx < startIdx) {
+    return {
+      tempC: fallbackTempC,
+      windHeatLossMultiplier: fallbackWindMult,
+      windKmh: Math.round(fallbackWindKmh),
+      hoursUsed: 0,
+      source: "current",
+    };
+  }
+
+  const slice = upcoming
+    .slice(startIdx, endIdx + 1)
+    .filter((h) => h && Number.isFinite(Number(h.temp_c)));
+
+  if (slice.length === 0) {
+    return {
+      tempC: fallbackTempC,
+      windHeatLossMultiplier: fallbackWindMult,
+      windKmh: Math.round(fallbackWindKmh),
+      hoursUsed: 0,
+      source: "current",
+    };
+  }
+
+  let tempSum = 0;
+  let windMultSum = 0;
+  let windKmhSum = 0;
+  for (const h of slice) {
+    tempSum += Number(h.temp_c);
+    const wKmh = Number.isFinite(Number(h.wind_kmh)) ? Number(h.wind_kmh) : fallbackWindKmh;
+    const wDir = Number.isFinite(Number(h.wind_dir)) ? Number(h.wind_dir) : (wData?.current?.windDir ?? 0);
+    windKmhSum += wKmh;
+    windMultSum += computeWindHeatLossMultiplier(wKmh, wDir, flatProfile).windHeatLossMultiplier;
+  }
+
+  return {
+    tempC: Number((tempSum / slice.length).toFixed(1)),
+    windHeatLossMultiplier: Number((windMultSum / slice.length).toFixed(2)),
+    windKmh: Math.round(windKmhSum / slice.length),
+    hoursUsed: slice.length,
+    source: "forecast",
+  };
+}
+
+// Compute wind exposure and solar gain dynamically from flatProfile.exposedWalls and isTopFloor
+export function computeFlatExposure(current, hourly, flatProfile, localHour) {
+  const windKmh = current?.wind_speed_10m ?? 0;
+  const windDir = current?.wind_direction_10m ?? 0;
+  const { directionalFactor, windHeatLossMultiplier, walls } = computeWindHeatLossMultiplier(windKmh, windDir, flatProfile);
 
   // Solar gain window adapts to exposed facade orientation (South midday, West afternoon, East morning)
   const hasWest = walls.some((w) => w.bearing >= 225 && w.bearing <= 315);

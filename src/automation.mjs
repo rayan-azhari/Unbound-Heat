@@ -3,6 +3,7 @@ import { deepMerge } from "./config.mjs";
 import { computeAirHealth, EnergyCostService } from "./energy.mjs";
 import { computeGridShift } from "./grid.mjs";
 import { computeScheduleSuggestions, applyScheduleSuggestion, computeMaintenanceStatus } from "./insights.mjs";
+import { computeForecastWindowWeather } from "./weather.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -1077,9 +1078,13 @@ export class HeatingAutomationEngine extends EventEmitter {
           const minsUntilReturn = Math.ceil((retMs - now) / 60000);
           const returnTargetC = Math.max(8, Math.min(26, roundHalf(this.config.temperatures.dayC + room.offsetC)));
           const neededRiseC = Math.max(0, returnTargetC - indoorC);
-          const deltaT = Math.max(4, returnTargetC - outdoorC);
+          const holWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
+            minutesUntilTarget: minsUntilReturn,
+            windowMinutes: 180,
+          });
+          const deltaT = Math.max(4, returnTargetC - holWeather.tempC);
           const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
-          const windMult = exposure?.windHeatLossMultiplier ?? 1.0;
+          const windMult = holWeather.windHeatLossMultiplier;
           const effRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
           const requiredLeadMin = Math.min(240, Math.ceil((neededRiseC / effRate) * 60 + 10));
 
@@ -1089,8 +1094,8 @@ export class HeatingAutomationEngine extends EventEmitter {
               desiredMode: "heat",
               desiredTargetC: returnTargetC,
               reasonCode: "holiday_preheat",
-              reasonText: `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m)`,
-              details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, followMe },
+              reasonText: `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${holWeather.tempC.toFixed(1)}°C)`,
+              details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, forecastWeather: holWeather, followMe },
               evaluatedAt: now,
             };
           }
@@ -1160,11 +1165,15 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (weatherCompOn && nextBlockTargetC > targetC + 0.4) {
       const neededRiseC = Math.max(0, nextBlockTargetC - indoorC);
       if (neededRiseC > 0.2) {
-        const deltaT = Math.max(4, nextBlockTargetC - outdoorC);
-        const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
-        const windMult = exposure?.windHeatLossMultiplier ?? 1.0;
-        const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
         const maxLead = this.config.flatProfile?.maxPreheatMinutes ?? 90;
+        const fcWeather = computeForecastWindowWeather(wData, this.config.flatProfile, {
+          minutesUntilTarget: sched.minutesUntilNext,
+          windowMinutes: maxLead,
+        });
+        const deltaT = Math.max(4, nextBlockTargetC - fcWeather.tempC);
+        const coldPenalty = Math.max(0.75, Math.min(1.45, deltaT / 13));
+        const windMult = fcWeather.windHeatLossMultiplier;
+        const effectiveRate = Math.max(0.45, thermal.heatUpRateCPerHour / (coldPenalty * Math.sqrt(windMult)));
         const requiredLeadMin = Math.min(maxLead, Math.ceil((neededRiseC / effectiveRate) * 60 + 8));
 
         preheatInfo = {
@@ -1174,12 +1183,17 @@ export class HeatingAutomationEngine extends EventEmitter {
           minutesUntilNext: sched.minutesUntilNext,
           requiredLeadMin,
           effectiveRateCPerHr: Number(effectiveRate.toFixed(2)),
+          forecastTempC: fcWeather.tempC,
+          forecastWindMult: windMult,
+          weatherSource: fcWeather.source,
+          hoursUsed: fcWeather.hoursUsed,
         };
 
         if (sched.minutesUntilNext <= requiredLeadMin) {
           targetC = nextBlockTargetC;
           reasonCode = "preheat";
-          reasonText = `Adaptive pre-heating to ${targetC.toFixed(1)}°C for ${sched.nextBlock.start} (${outdoorC.toFixed(1)}°C out, wind ×${windMult})`;
+          const wTag = fcWeather.source === "forecast" ? "forecast" : "out";
+          reasonText = `Adaptive pre-heating to ${targetC.toFixed(1)}°C for ${sched.nextBlock.start} (${wTag} ${fcWeather.tempC.toFixed(1)}°C, wind ×${windMult})`;
         }
       }
     }

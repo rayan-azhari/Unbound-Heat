@@ -54,11 +54,11 @@ $$\text{fuelSavedPct} = \frac{\eta - 84}{\eta} \times 100\%$$
 
 ## 3. Adaptive Pre-Heating
 
-Salford Energy House testing confirmed that lowering boiler flow temperature slows warm-up (for example, morning warm-up lengthening from `23 min` at `80 °C` to `37 min` at `60 °C`). When the next schedule block calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$, after applying any per-room `offsetC`), the engine computes the required lead time under current weather:
+Salford Energy House testing confirmed that lowering boiler flow temperature slows warm-up (for example, morning warm-up lengthening from `23 min` at `80 °C` to `37 min` at `60 °C`). When the next schedule block (or dated Holiday return) calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$, after applying any per-room `offsetC`), the engine averages Open-Meteo's **upcoming hourly forecast temperature** ($\bar{T}_{\text{out,fcst}}$) and **directional wind heat-loss multiplier** ($\bar{M}_{\text{wind,fcst}}$) across the actual upcoming warm-up window `[t_target - maxPreheatMinutes, t_target]` (falling back to current weather if the target is beyond the 18-hour forecast horizon):
 
-$$\text{coldPenalty} = \text{clamp}\!\left(\frac{T_{\text{next}} - T_{\text{out}}}{13}, 0.75, 1.45\right)$$
+$$\text{coldPenalty} = \text{clamp}\!\left(\frac{T_{\text{next}} - \bar{T}_{\text{out,fcst}}}{13}, 0.75, 1.45\right)$$
 
-$$R_{\text{eff}} = \max\!\left(0.45,\; \frac{R_{\text{heat}}}{\text{coldPenalty} \cdot \sqrt{\text{windHeatLossMultiplier}}}\right)$$
+$$R_{\text{eff}} = \max\!\left(0.45,\; \frac{R_{\text{heat}}}{\text{coldPenalty} \cdot \sqrt{\bar{M}_{\text{wind,fcst}}}}\right)$$
 
 $$\text{leadMinutes} = \min\!\left(\text{maxPreheatMinutes},\; \left\lceil \frac{T_{\text{next}} - T_{\text{in}}}{R_{\text{eff}}} \cdot 60 + 8 \right\rceil\right)$$
 
