@@ -1331,6 +1331,38 @@ export class ThermostatDB {
     return rows.map((r) => this.getEkfState(r.node_id)).filter(Boolean);
   }
 
+  insertBoilerTelemetry({
+    ts = Date.now(),
+    flowTempC = null,
+    returnTempC = null,
+    modulationPct = null,
+    pressureBar = null,
+    dhwActive = false,
+    burnerOn = false,
+    faultCode = null,
+  } = {}) {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      Math.round(Number(ts || Date.now())),
+      finiteNumOrNull(flowTempC),
+      finiteNumOrNull(returnTempC),
+      finiteNumOrNull(modulationPct),
+      finiteNumOrNull(pressureBar),
+      dhwActive ? 1 : 0,
+      burnerOn ? 1 : 0,
+      faultCode != null ? String(faultCode).slice(0, 32) : null
+    );
+  }
+
+  getBoilerTelemetrySince(sinceTs, limit = 2000) {
+    return this.db.prepare(`
+      SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code
+      FROM boiler_telemetry WHERE ts >= ? ORDER BY ts ASC LIMIT ?
+    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(10000, Number(limit) || 2000)));
+  }
+
   insertMpcShadowRun({ ts = Date.now(), horizon = [], shadowCostP = null, actualCostP = null, shadowComfortErr = null, actualComfortErr = null } = {}) {
     this.db.prepare(`
       INSERT INTO mpc_shadow_runs (ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err)

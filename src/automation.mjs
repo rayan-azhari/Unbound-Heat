@@ -55,6 +55,10 @@ import {
   buildOccupancyHistograms,
   evaluatePredictiveArrival,
 } from "./occupancy-learner.mjs";
+import { MqttClient } from "./mqtt-client.mjs";
+import { BoilerBusService, computeOptimalFlowTempC } from "./boiler-bus.mjs";
+import { LocalMeterBridgeService, evaluateSolarPvDump } from "./local-meter.mjs";
+import { HomeAssistantBridge } from "./ha-bridge.mjs";
 
 function roundHalf(c) {
   return Math.round(c * 2) / 2;
@@ -322,6 +326,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.occupancyHistogram = null;
     this.lastOccupancyBuiltAt = 0;
     this.predictivePreArrival = null;
+
+    // v3.0.0 Milestone 3D opt-in local hardware & ecosystem bridges (disabled by default)
+    this.mqttClient = null;
+    this.boilerBus = new BoilerBusService({ getConfig: () => this.config, db: this.db });
+    this.localMeter = new LocalMeterBridgeService({ getConfig: () => this.config });
+    this.haBridge = new HomeAssistantBridge({ getConfig: () => this.config });
+    this.haBridge.on("window_contact", () => this.evaluateAndApply("ha_window_contact"));
+    this.haBridge.on("presence_change", () => this.evaluateAndApply("ha_presence"));
     this.valveExercise = new Map();
     this.actuatorLastState = new Map(); // nodeId -> { calling, mode, targetC, changedAtMono, changedAtWall }
     this.thermalTracker = null;
@@ -581,8 +593,73 @@ export class HeatingAutomationEngine extends EventEmitter {
     return res;
   }
 
+  startBridges() {
+    this.stopBridges();
+    const br = this.config.bridges || {};
+    if (br.mqtt?.enabled) {
+      this.mqttClient = new MqttClient({
+        host: br.mqtt.host,
+        port: br.mqtt.port,
+        tlsEnabled: br.mqtt.tlsEnabled,
+        username: br.mqtt.username,
+        password: br.mqtt.password,
+        allowRemote: br.mqtt.allowRemote,
+      });
+      this.mqttClient.on("error", () => {});
+      this.boilerBus.mqtt = this.mqttClient;
+      this.localMeter.mqtt = this.mqttClient;
+      this.mqttClient.connect();
+    } else {
+      this.boilerBus.mqtt = null;
+      this.localMeter.mqtt = null;
+    }
+    this.boilerBus.start();
+    this.localMeter.start();
+    this.haBridge.start();
+  }
+
+  stopBridges() {
+    this.boilerBus?.stop();
+    this.localMeter?.stop();
+    this.haBridge?.stop();
+    if (this.mqttClient) {
+      this.mqttClient.disconnect();
+      this.mqttClient = null;
+    }
+  }
+
+  getBridgesStatus() {
+    const primaryId = this.getPrimaryNodeId();
+    const pState = this.getRoomState(primaryId);
+    const wOut = this.weather?.getData?.()?.current?.tempC ?? 7.0;
+    const htc = this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.learned?.htcWPerK ?? 115;
+    const u0 = this.lastEmpcPlan?.u0 ?? (pState?.mode === "heat" ? 0.5 : 0);
+    const recommendedFlow = computeOptimalFlowTempC({
+      roomTempC: pState?.temperatureC ?? 20,
+      outdoorTempC: wOut,
+      demandRatio: u0,
+      htcWPerK: htc,
+      minFlowC: this.config.bridges?.boilerBus?.minFlowC ?? 38,
+      maxFlowC: this.config.bridges?.boilerBus?.maxFlowC ?? 68,
+    });
+    const solarDump = evaluateSolarPvDump({
+      exportWatts: this.localMeter?.latestExportWatts ?? 0,
+      indoorC: pState?.temperatureC ?? 20,
+      targetC: pState?.targetC ?? 20,
+      heatingSource: this.config.energy?.heatingSource || "gas_boiler",
+      solarCfg: this.config.bridges?.solarPv,
+    });
+    return {
+      mqtt: this.mqttClient ? this.mqttClient.getStatus() : { enabled: Boolean(this.config.bridges?.mqtt?.enabled), connected: false },
+      boilerBus: { ...this.boilerBus.getStatus(), recommendedFlow },
+      localMeter: { ...this.localMeter.getStatus(), solarDump },
+      ha: this.haBridge.getStatus(),
+    };
+  }
+
   start() {
     this.seedTempBuffersFromDb();
+    this.startBridges();
     this.timer = setInterval(() => this.evaluateAndApply("tick"), 30 * 1000);
     this.timer.unref?.();
     this.logTimer = setInterval(() => this.logTelemetrySnapshot(), 2 * 60 * 1000);
@@ -608,6 +685,7 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   stop() {
+    this.stopBridges();
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this.logTimer) { clearInterval(this.logTimer); this.logTimer = null; }
     if (this.pruneTimer) { clearInterval(this.pruneTimer); this.pruneTimer = null; }
@@ -2765,7 +2843,19 @@ export class HeatingAutomationEngine extends EventEmitter {
       });
     }
 
-    // 2. Open Window Pause
+    // 2. Open Window Pause (0-second HA binary window contact OR statistical temperature drop)
+    if (this.config.bridges?.ha?.enabled && this.haBridge?.isAnyWindowContactOpen?.()) {
+      clearAutoLatches();
+      return finalizeWithFrostFloor({
+        nodeId: id,
+        desiredMode: "off",
+        desiredTargetC: mState.targetC ?? this.config.temperatures.awayC,
+        reasonCode: "open_window",
+        reasonText: "Open window contact sensor active (HA bridge) — paused immediately",
+        details: { haWindowContacts: this.haBridge.getStatus().openWindows, sched, thermal, followMe },
+        evaluatedAt: now,
+      });
+    }
     const activeOpenWindow = ov.openWindow && now < ov.openWindow.expiresAt ? ov.openWindow : null;
     if (activeOpenWindow) {
       clearAutoLatches();
@@ -4251,6 +4341,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       empc,
       fdd,
       occupancy,
+      bridges: this.getBridgesStatus(),
       airHealth,
       overheatingAdvisor,
       hydraulicBalance,

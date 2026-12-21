@@ -1102,6 +1102,20 @@ export function createAppServer({
         return sendJson(res, 200, report);
       }
 
+      if (req.method === "GET" && pathname === "/api/bridges/status") {
+        return sendJson(res, 200, engine.getBridgesStatus());
+      }
+
+      if (req.method === "POST" && pathname === "/api/bridges/boiler/flow") {
+        const body = await readJsonBody(req);
+        const flowTempC = finiteNumberOrNull(body.flowTempC);
+        if (flowTempC === null || Number.isNaN(flowTempC) || flowTempC < 30 || flowTempC > 80) {
+          return sendJson(res, 400, { error: "flowTempC must be between 30 and 80" });
+        }
+        const out = await engine.boilerBus.setFlowTemperature(flowTempC);
+        return sendJson(res, out.ok ? 200 : 400, out);
+      }
+
       if (req.method === "POST" && pathname === "/api/notifications/test") {
         if (!notifService) {
           return sendJson(res, 500, { error: "Notification service not initialised" });

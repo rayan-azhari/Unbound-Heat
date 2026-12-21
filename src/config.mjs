@@ -372,6 +372,59 @@ export const DEFAULT_CONFIG = {
     minHistoryDays: 14,
     autoCancelMinutes: 30,
   },
+  bridges: {
+    // Pillars 3 & 4: Opt-in local-only hardware & ecosystem bridges (zero external npm deps)
+    mqtt: {
+      enabled: false,
+      host: "127.0.0.1",
+      port: 1883,
+      tlsEnabled: false,
+      username: "",
+      password: "",
+      allowRemote: false,
+    },
+    boilerBus: {
+      enabled: false,
+      protocol: "ems_esp",          // "ems_esp" | "opentherm"
+      transport: "http",            // "http" | "mqtt"
+      baseUrl: "",                  // e.g. "http://192.168.1.50"
+      apiToken: "",
+      mqttTelemetryTopic: "ems-esp/boiler_data",
+      mqttCommandTopic: "ems-esp/boiler/selflowtemp",
+      autoModulateFlow: false,
+      minFlowC: 38,
+      maxFlowC: 68,
+      pollIntervalSec: 30,
+      staleAfterSec: 120,
+      allowRemote: false,
+    },
+    glowCad: {
+      enabled: false,
+      topicPrefix: "glow/CAD/SENSOR",
+    },
+    octopus: {
+      enabled: false,
+      accountNumber: "",
+      apiKey: "",
+    },
+    solarPv: {
+      enabled: false,
+      exportTopic: "",
+      minExportWatts: 1200,
+      maxBoostC: 1.5,
+      maxIndoorC: 23.0,
+    },
+    ha: {
+      enabled: false,
+      baseUrl: "",                  // Auto-uses SUPERVISOR_TOKEN when running as HA Add-on
+      token: "",
+      pollIntervalSec: 15,
+      windowContactEntities: [],
+      personEntities: [],
+      externalSensorEntities: [],
+      allowRemote: false,
+    },
+  },
   gridOpt: {
     enabled: false,               // Optional thermal-mass shifting for heat pumps / Agile / low-carbon grid
     preheatBoostC: 0.5,
@@ -404,7 +457,7 @@ const OBJECT_SECTIONS = new Set([
   "location", "flatProfile", "temperatures", "mode", "schedules",
   "presence", "openWindow", "watchdog", "energy", "smartMeter",
   "notifications", "sensorControl", "multiRoom", "control", "comfort",
-  "occupancy", "gridOpt", "maintenance", "matter", "rooms",
+  "occupancy", "bridges", "gridOpt", "maintenance", "matter", "rooms",
 ]);
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -1021,6 +1074,64 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if ("autoCancelMinutes" in oc) oc.autoCancelMinutes = Math.round(clampFinite(oc.autoCancelMinutes, 10, 90, "occupancy.autoCancelMinutes"));
   }
 
+  if (isPlainObject(clean.bridges)) {
+    const br = clean.bridges;
+    if (isPlainObject(br.mqtt)) {
+      delete br.mqtt.hasPassword;
+      if ("enabled" in br.mqtt) br.mqtt.enabled = Boolean(br.mqtt.enabled);
+      if ("tlsEnabled" in br.mqtt) br.mqtt.tlsEnabled = Boolean(br.mqtt.tlsEnabled);
+      if ("allowRemote" in br.mqtt) br.mqtt.allowRemote = Boolean(br.mqtt.allowRemote);
+      if ("host" in br.mqtt) br.mqtt.host = String(br.mqtt.host || "").trim().slice(0, 128);
+      if ("port" in br.mqtt) br.mqtt.port = Math.round(clampFinite(br.mqtt.port, 1, 65535, "bridges.mqtt.port"));
+      if ("username" in br.mqtt) br.mqtt.username = String(br.mqtt.username || "").trim().slice(0, 128);
+      if ("password" in br.mqtt) br.mqtt.password = String(br.mqtt.password || "").slice(0, 256);
+    }
+    if (isPlainObject(br.boilerBus)) {
+      delete br.boilerBus.hasApiToken;
+      if ("enabled" in br.boilerBus) br.boilerBus.enabled = Boolean(br.boilerBus.enabled);
+      if ("autoModulateFlow" in br.boilerBus) br.boilerBus.autoModulateFlow = Boolean(br.boilerBus.autoModulateFlow);
+      if ("allowRemote" in br.boilerBus) br.boilerBus.allowRemote = Boolean(br.boilerBus.allowRemote);
+      if ("protocol" in br.boilerBus && !["ems_esp", "opentherm"].includes(br.boilerBus.protocol)) {
+        throw new Error("Invalid config: bridges.boilerBus.protocol must be ems_esp or opentherm");
+      }
+      if ("transport" in br.boilerBus && !["http", "mqtt"].includes(br.boilerBus.transport)) {
+        throw new Error("Invalid config: bridges.boilerBus.transport must be http or mqtt");
+      }
+      if ("minFlowC" in br.boilerBus) br.boilerBus.minFlowC = Math.round(clampFinite(br.boilerBus.minFlowC, 30, 55, "bridges.boilerBus.minFlowC"));
+      if ("maxFlowC" in br.boilerBus) br.boilerBus.maxFlowC = Math.round(clampFinite(br.boilerBus.maxFlowC, 45, 80, "bridges.boilerBus.maxFlowC"));
+      if ("pollIntervalSec" in br.boilerBus) br.boilerBus.pollIntervalSec = Math.round(clampFinite(br.boilerBus.pollIntervalSec, 10, 300, "bridges.boilerBus.pollIntervalSec"));
+      if ("staleAfterSec" in br.boilerBus) br.boilerBus.staleAfterSec = Math.round(clampFinite(br.boilerBus.staleAfterSec, 30, 600, "bridges.boilerBus.staleAfterSec"));
+    }
+    if (isPlainObject(br.glowCad)) {
+      if ("enabled" in br.glowCad) br.glowCad.enabled = Boolean(br.glowCad.enabled);
+      if ("topicPrefix" in br.glowCad) br.glowCad.topicPrefix = String(br.glowCad.topicPrefix || "").trim().slice(0, 128);
+    }
+    if (isPlainObject(br.octopus)) {
+      delete br.octopus.hasApiKey;
+      if ("enabled" in br.octopus) br.octopus.enabled = Boolean(br.octopus.enabled);
+      if ("accountNumber" in br.octopus) br.octopus.accountNumber = String(br.octopus.accountNumber || "").trim().slice(0, 48);
+      if ("apiKey" in br.octopus) br.octopus.apiKey = String(br.octopus.apiKey || "").trim().slice(0, 128);
+    }
+    if (isPlainObject(br.solarPv)) {
+      if ("enabled" in br.solarPv) br.solarPv.enabled = Boolean(br.solarPv.enabled);
+      if ("minExportWatts" in br.solarPv) br.solarPv.minExportWatts = Math.round(clampFinite(br.solarPv.minExportWatts, 400, 10000, "bridges.solarPv.minExportWatts"));
+      if ("maxBoostC" in br.solarPv) br.solarPv.maxBoostC = clampFinite(br.solarPv.maxBoostC, 0.5, 2.0, "bridges.solarPv.maxBoostC");
+      if ("maxIndoorC" in br.solarPv) br.solarPv.maxIndoorC = clampFinite(br.solarPv.maxIndoorC, 18, 25, "bridges.solarPv.maxIndoorC");
+    }
+    if (isPlainObject(br.ha)) {
+      delete br.ha.hasToken;
+      if ("enabled" in br.ha) br.ha.enabled = Boolean(br.ha.enabled);
+      if ("allowRemote" in br.ha) br.ha.allowRemote = Boolean(br.ha.allowRemote);
+      if ("pollIntervalSec" in br.ha) br.ha.pollIntervalSec = Math.round(clampFinite(br.ha.pollIntervalSec, 5, 300, "bridges.ha.pollIntervalSec"));
+      for (const k of ["windowContactEntities", "personEntities", "externalSensorEntities"]) {
+        if (k in br.ha) {
+          if (!Array.isArray(br.ha[k])) throw new Error(`Invalid config: bridges.ha.${k} must be an array`);
+          br.ha[k] = br.ha[k].slice(0, 40).map((s) => String(s || "").trim().slice(0, 128)).filter(Boolean);
+        }
+      }
+    }
+  }
+
   if (isPlainObject(clean.gridOpt)) {
     const g = clean.gridOpt;
     if ("enabled" in g) g.enabled = Boolean(g.enabled);
@@ -1148,6 +1259,28 @@ export function redactConfigSecrets(cfg, { includeFlags = true } = {}) {
       const has = Boolean(pub.notifications.webhook.url);
       pub.notifications.webhook.url = "";
       if (includeFlags) pub.notifications.webhook.hasUrl = has;
+    }
+  }
+  if (isPlainObject(pub.bridges)) {
+    if (isPlainObject(pub.bridges.mqtt)) {
+      const has = Boolean(pub.bridges.mqtt.password);
+      pub.bridges.mqtt.password = "";
+      if (includeFlags) pub.bridges.mqtt.hasPassword = has;
+    }
+    if (isPlainObject(pub.bridges.boilerBus)) {
+      const has = Boolean(pub.bridges.boilerBus.apiToken);
+      pub.bridges.boilerBus.apiToken = "";
+      if (includeFlags) pub.bridges.boilerBus.hasApiToken = has;
+    }
+    if (isPlainObject(pub.bridges.octopus)) {
+      const has = Boolean(pub.bridges.octopus.apiKey);
+      pub.bridges.octopus.apiKey = "";
+      if (includeFlags) pub.bridges.octopus.hasApiKey = has;
+    }
+    if (isPlainObject(pub.bridges.ha)) {
+      const has = Boolean(pub.bridges.ha.token);
+      pub.bridges.ha.token = "";
+      if (includeFlags) pub.bridges.ha.hasToken = has;
     }
   }
   return pub;
