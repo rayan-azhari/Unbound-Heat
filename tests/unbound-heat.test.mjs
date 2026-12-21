@@ -1299,6 +1299,53 @@ describe("HTTP API Integration & Security", () => {
     const okJson = await okDec.json();
     assert.equal(okJson.restored.readings, 1);
   });
+
+  it("supports bounded GET /api/history?date=YYYY-MM-DD with estimated and metered energy per day", async () => {
+    const slotMs = 30 * 60 * 1000;
+    const yestDate = new Date(Date.now() - 86400 * 1000).toISOString().slice(0, 10);
+    const twoDaysAgoDate = new Date(Date.now() - 2 * 86400 * 1000).toISOString().slice(0, 10);
+    const yestStart = Date.parse(`${yestDate}T00:00:00Z`);
+    const twoDaysStart = Date.parse(`${twoDaysAgoDate}T00:00:00Z`);
+
+    // Insert readings & meter data on two separate days
+    for (let m = 60; m <= 120; m += 2) {
+      db.insertReading({ ts: yestStart + m * 60000, node_id: 1, indoor_c: 20.4, target_c: 21.0, mode: "heat", heating_inferred: 1 });
+      db.insertReading({ ts: twoDaysStart + m * 60000, node_id: 1, indoor_c: 19.1, target_c: 21.0, mode: "heat", heating_inferred: 0 });
+    }
+    db.upsertMeterReadings("gas", [
+      { ts: yestStart + slotMs * 2, kwh: 3.2 },
+      { ts: twoDaysStart + slotMs * 2, kwh: 9.9 },
+    ], "glowmarkt");
+    db.upsertMeterReadings("electricity", [
+      { ts: yestStart + slotMs * 2, kwh: 0.45 },
+      { ts: twoDaysStart + slotMs * 2, kwh: 1.5 },
+    ], "glowmarkt");
+
+    const yestRes = await fetch(`${baseUrl}/api/history?date=${yestDate}&nodeId=1`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(yestRes.status, 200);
+    const yestJson = await yestRes.json();
+    assert.equal(yestJson.date, yestDate);
+    assert.ok(yestJson.readings.every((r) => r.indoor_c === 20.4));
+    assert.ok(yestJson.energy.estKwh > 0);
+    assert.equal(yestJson.smartMeter.gas.kwh, 3.2);
+    assert.equal(yestJson.smartMeter.electricity.kwh, 0.45);
+    assert.equal(yestJson.smartMeter.reconciliation.meteredGasKwh, 3.2);
+
+    // Invalid format -> 400
+    const badFmt = await fetch(`${baseUrl}/api/history?date=not-a-date`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(badFmt.status, 400);
+
+    // Future date -> 400
+    const futureDate = new Date(Date.now() + 2 * 86400 * 1000).toISOString().slice(0, 10);
+    const badFut = await fetch(`${baseUrl}/api/history?date=${futureDate}`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(badFut.status, 400);
+  });
 });
 
 describe("Batch 1 safety, security, and persistence hardening", () => {

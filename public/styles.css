@@ -598,6 +598,47 @@ html[data-theme="light"] .offline-banner {
 }
 .range-pills button.active { background: var(--accent-soft); color: var(--text); border-color: var(--accent); }
 
+.day-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.day-nav-btn {
+  min-width: 36px;
+  min-height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 18px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.day-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.day-nav-btn:not(:disabled):active { transform: scale(0.94); }
+.day-nav-label {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 8px;
+  cursor: pointer;
+  text-align: center;
+}
+
 .series-toggles {
   display: flex;
   flex-wrap: wrap;

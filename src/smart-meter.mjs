@@ -530,7 +530,7 @@ export class SmartMeterService extends EventEmitter {
     }
   }
 
-  getMeteredSummary({ sinceMs, hours = 24, nodeId = 1, thermal = null }) {
+  getMeteredSummary({ sinceMs, untilMs = null, hours = 24, nodeId = 1, thermal = null }) {
     const cfg = this.getConfig();
     const sm = cfg.smartMeter || {};
     const eCfg = cfg.energy || {};
@@ -539,13 +539,16 @@ export class SmartMeterService extends EventEmitter {
 
     const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.() ?? null;
     const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + 30 * 60 * 1000 : null;
+    const windowEndMs = untilMs != null && publishedEndMs != null
+      ? Math.min(publishedEndMs, untilMs)
+      : (untilMs ?? publishedEndMs);
     const dccLagHours = publishedEndMs != null
       ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
       : null;
 
     const filterPublished = (rows) => rows.filter((r) => (latestPublishedTs != null ? r.ts <= latestPublishedTs : Number(r.kwh) > 0));
-    const gasReadings = filterPublished(this.db.getMeterReadingsSince("gas", sinceMs));
-    const elecReadings = filterPublished(this.db.getMeterReadingsSince("electricity", sinceMs));
+    const gasReadings = filterPublished(this.db.getMeterReadingsSince("gas", sinceMs, untilMs));
+    const elecReadings = filterPublished(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs));
 
     const awaitingDcc = gasReadings.length === 0 && elecReadings.length === 0;
     const gasCoveredHours = Number((gasReadings.length * 0.5).toFixed(1));
@@ -569,17 +572,17 @@ export class SmartMeterService extends EventEmitter {
       days: elecReadings.length > 0 ? elecCoveredHours / 24 : 0,
     });
 
-    const rawThWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId) : [];
-    const thWindow = publishedEndMs != null ? rawThWindow.filter((r) => r.ts <= publishedEndMs) : rawThWindow;
+    const rawThWindow = gasReadings.length > 0 ? this.db.getReadingsSince(sinceMs, 6000, nodeId, untilMs) : [];
+    const thWindow = windowEndMs != null ? rawThWindow.filter((r) => r.ts <= windowEndMs) : rawThWindow;
     const disaggregation = gasReadings.length > 0
       ? disaggregateGasUsage({ gasMeterReadings: gasReadings, thermostatReadings: thWindow })
       : null;
 
     // Build exact overlapping Est vs Metered reconciliation (up to 8 time buckets)
     let reconciliation = null;
-    if (gasReadings.length > 0 && publishedEndMs != null) {
+    if (gasReadings.length > 0 && windowEndMs != null) {
       const alignedStartMs = Math.max(sinceMs, gasReadings[0].ts);
-      const alignedEndMs = Math.min(publishedEndMs, gasReadings.at(-1).ts + 30 * 60 * 1000);
+      const alignedEndMs = Math.min(windowEndMs, gasReadings.at(-1).ts + 30 * 60 * 1000);
       const alignedHours = Number(Math.max(0.5, (alignedEndMs - alignedStartMs) / 3600000).toFixed(1));
       const thAligned = thWindow.filter((r) => r.ts >= alignedStartMs && r.ts <= alignedEndMs);
       let estGasKwh = 0;

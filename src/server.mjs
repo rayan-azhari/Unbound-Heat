@@ -263,9 +263,9 @@ function finiteNumberOrNull(v) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
+function makeLocalFormatter(timeZone = "Europe/London") {
   const tz = timeZone || "UTC";
-  const formatParts = (d) => {
+  return (d) => {
     try {
       return new Intl.DateTimeFormat("en-CA", {
         timeZone: tz,
@@ -290,13 +290,47 @@ function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
       }).formatToParts(d);
     }
   };
-  const p = formatParts(new Date(nowMs));
-  const val = (t) => Number(p.find((x) => x.type === t)?.value || 0);
-  const utcGuess = Date.UTC(val("year"), val("month") - 1, val("day"), 0, 0, 0);
+}
+
+function getLocalDateStr(timeZone = "Europe/London", nowMs = Date.now()) {
+  const p = makeLocalFormatter(timeZone)(new Date(nowMs));
+  const val = (t) => p.find((x) => x.type === t)?.value || "01";
+  return `${val("year")}-${val("month")}-${val("day")}`;
+}
+
+function getLocalMidnightFromParts(year, month, day, formatParts) {
+  const utcGuess = Date.UTC(year, month - 1, day, 0, 0, 0);
   const gp = formatParts(new Date(utcGuess));
   const gVal = (t) => Number(gp.find((x) => x.type === t)?.value || 0);
   const guessAsUtc = Date.UTC(gVal("year"), gVal("month") - 1, gVal("day"), gVal("hour") % 24, gVal("minute"), gVal("second"));
   return utcGuess - (guessAsUtc - utcGuess);
+}
+
+function getLocalMidnightMs(timeZone = "Europe/London", nowMs = Date.now()) {
+  const formatParts = makeLocalFormatter(timeZone);
+  const p = formatParts(new Date(nowMs));
+  const val = (t) => Number(p.find((x) => x.type === t)?.value || 0);
+  return getLocalMidnightFromParts(val("year"), val("month"), val("day"), formatParts);
+}
+
+function getLocalDayBoundsMs(dateStr, timeZone = "Europe/London") {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() + 1 !== month || check.getUTCDate() !== day) {
+    return null;
+  }
+  const formatParts = makeLocalFormatter(timeZone);
+  const startMs = getLocalMidnightFromParts(year, month, day, formatParts);
+  const nextDt = new Date(Date.UTC(year, month - 1, day + 1));
+  const endMs = getLocalMidnightFromParts(
+    nextDt.getUTCFullYear(),
+    nextDt.getUTCMonth() + 1,
+    nextDt.getUTCDate(),
+    formatParts
+  );
+  return { startMs, endMs };
 }
 
 function formatPrometheusMetrics({ engine, matter, db }) {
@@ -734,34 +768,63 @@ export function createAppServer({ db, matter, weather, presence, engine, notific
 
       if (req.method === "GET" && pathname === "/api/history") {
         const rangeParam = String(url.searchParams.get("range") || "").toLowerCase();
-        const isToday = rangeParam === "today";
+        const dateParam = String(url.searchParams.get("date") || "").trim();
+        const tz = engine.getConfig?.()?.location?.timezone || "Europe/London";
         const nowMs = Date.now();
+        const todayDateStr = getLocalDateStr(tz, nowMs);
         let sinceMs;
+        let untilMs = null;
         let hours;
-        if (isToday) {
-          const tz = engine.getConfig?.()?.location?.timezone || "Europe/London";
+        let responseDate = null;
+        let responseRange;
+
+        if (dateParam) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+            return sendJson(res, 400, { error: "Invalid date format (expected YYYY-MM-DD)" });
+          }
+          if (dateParam > todayDateStr) {
+            return sendJson(res, 400, { error: "Cannot query future dates" });
+          }
+          const bounds = getLocalDayBoundsMs(dateParam, tz);
+          if (!bounds) {
+            return sendJson(res, 400, { error: "Invalid calendar date" });
+          }
+          const isTodayDate = dateParam === todayDateStr;
+          sinceMs = bounds.startMs;
+          untilMs = isTodayDate ? null : bounds.endMs;
+          hours = isTodayDate
+            ? Number(Math.max(0.25, (nowMs - sinceMs) / 3600000).toFixed(2))
+            : Number(((bounds.endMs - bounds.startMs) / 3600000).toFixed(2));
+          responseDate = dateParam;
+          responseRange = isTodayDate ? "today" : dateParam;
+        } else if (rangeParam === "today") {
           sinceMs = getLocalMidnightMs(tz, nowMs);
           hours = Number(Math.max(0.25, (nowMs - sinceMs) / 3600000).toFixed(2));
+          responseDate = todayDateStr;
+          responseRange = "today";
         } else {
           const rawHours = Number(url.searchParams.get("hours") || 24);
           hours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, rawHours)) : 24;
           sinceMs = nowMs - hours * 3600 * 1000;
+          responseRange = `${hours}h`;
         }
         const rawNode = Number(url.searchParams.get("nodeId") || engine.getPrimaryNodeId());
         const nodeId = Number.isFinite(rawNode) && rawNode > 0 ? Math.floor(rawNode) : engine.getPrimaryNodeId();
-        const readings = db.getReadingsSince(sinceMs, 500, nodeId);
-        const summary = db.getDailySummary(sinceMs, nodeId);
+        const readings = db.getReadingsSince(sinceMs, 500, nodeId, untilMs);
+        const summary = db.getDailySummary(sinceMs, nodeId, untilMs);
         const energy = typeof engine.getEnergySummary === "function"
           ? engine.getEnergySummary(hours, nodeId, { readings, summary })
           : null;
         const thermal = typeof engine.getEffectiveThermalRates === "function"
           ? engine.getEffectiveThermalRates()
           : null;
-        const smartMeterData = smartMeterService?.getMeteredSummary?.({ sinceMs, hours, nodeId, thermal }) || null;
+        const smartMeterData = smartMeterService?.getMeteredSummary?.({ sinceMs, untilMs, hours, nodeId, thermal }) || null;
         return sendJson(res, 200, {
-          range: isToday ? "today" : `${hours}h`,
+          range: responseRange,
+          date: responseDate,
           hours,
           sinceMs,
+          untilMs,
           nodeId,
           summary,
           energy,

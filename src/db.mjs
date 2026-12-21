@@ -297,15 +297,23 @@ export class ThermostatDB {
     }
   }
 
-  getReadingsSince(sinceMs, maxPoints = 600, nodeId = 1) {
+  getReadingsSince(sinceMs, maxPoints = 600, nodeId = 1, untilMs = null) {
     const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
-    const rows = this.db.prepare(`
-      SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
-             outdoor_c, apparent_c, wind_kmh, solar_wm2, presence_home, reason
-      FROM readings
-      WHERE node_id = ? AND ts >= ?
-      ORDER BY ts ASC
-    `).all(nid, sinceMs);
+    const rows = untilMs != null
+      ? this.db.prepare(`
+          SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+                 outdoor_c, apparent_c, wind_kmh, solar_wm2, presence_home, reason
+          FROM readings
+          WHERE node_id = ? AND ts >= ? AND ts < ?
+          ORDER BY ts ASC
+        `).all(nid, sinceMs, untilMs)
+      : this.db.prepare(`
+          SELECT ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+                 outdoor_c, apparent_c, wind_kmh, solar_wm2, presence_home, reason
+          FROM readings
+          WHERE node_id = ? AND ts >= ?
+          ORDER BY ts ASC
+        `).all(nid, sinceMs);
 
     if (rows.length <= maxPoints) return rows;
     const step = Math.ceil(rows.length / maxPoints);
@@ -402,14 +410,21 @@ export class ThermostatDB {
     };
   }
 
-  getDailySummary(sinceMs, nodeId = 1) {
+  getDailySummary(sinceMs, nodeId = 1, untilMs = null) {
     const nid = Math.max(1, Math.floor(Number(nodeId || 1)));
-    const rows = this.db.prepare(`
-      SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred, outdoor_c, presence_home, reason
-      FROM readings
-      WHERE node_id = ? AND ts >= ?
-      ORDER BY ts ASC
-    `).all(nid, sinceMs);
+    const rows = untilMs != null
+      ? this.db.prepare(`
+          SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred, outdoor_c, presence_home, reason
+          FROM readings
+          WHERE node_id = ? AND ts >= ? AND ts < ?
+          ORDER BY ts ASC
+        `).all(nid, sinceMs, untilMs)
+      : this.db.prepare(`
+          SELECT ts, indoor_c, target_c, humidity_pct, mode, heating_inferred, outdoor_c, presence_home, reason
+          FROM readings
+          WHERE node_id = ? AND ts >= ?
+          ORDER BY ts ASC
+        `).all(nid, sinceMs);
 
     if (rows.length === 0) {
       return {
@@ -584,7 +599,15 @@ export class ThermostatDB {
     return count;
   }
 
-  getMeterReadingsSince(fuel, sinceMs) {
+  getMeterReadingsSince(fuel, sinceMs, untilMs = null) {
+    if (untilMs != null) {
+      return this.db.prepare(`
+        SELECT ts, kwh, source
+        FROM meter_readings
+        WHERE fuel = ? AND ts >= ? AND ts < ?
+        ORDER BY ts ASC
+      `).all(String(fuel), Number(sinceMs || 0), Number(untilMs));
+    }
     return this.db.prepare(`
       SELECT ts, kwh, source
       FROM meter_readings

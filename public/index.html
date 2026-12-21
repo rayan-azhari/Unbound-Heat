@@ -319,6 +319,11 @@
               <button data-range="168">7d</button>
             </div>
           </div>
+          <div class="day-nav-bar hidden" id="dayNavBar" role="group" aria-label="Select day">
+            <button type="button" class="day-nav-btn" id="btnPrevDay" aria-label="Previous day">‹</button>
+            <button type="button" class="day-nav-label" id="dayNavLabel" title="Jump to Today">Today</button>
+            <button type="button" class="day-nav-btn" id="btnNextDay" aria-label="Next day" disabled>›</button>
+          </div>
           <div class="series-toggles" id="chartSeriesToggles" role="group" aria-label="Toggle chart series">
             <button type="button" class="series-btn active" data-series="indoor"><i class="dot amber"></i>Indoor</button>
             <button type="button" class="series-btn active" data-series="target"><i class="dot white"></i>Target</button>

@@ -6,7 +6,66 @@ let selectedNodeId = null;
 let lastHistoryNodeId = null;
 let activeSchedKey = "weekday";
 let historyRange = "24";
+let selectedDayDate = null;
 let lastReadings = [];
+
+function getLocalTodayDateStr() {
+  const tz = state?.config?.location?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/London";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+    const v = (t) => parts.find((p) => p.type === t)?.value || "01";
+    return `${v("year")}-${v("month")}-${v("day")}`;
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function shiftDateStr(dateStr, deltaDays) {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return getLocalTodayDateStr();
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  return d.toISOString().slice(0, 10);
+}
+
+function formatDayShort(dateStr) {
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+}
+
+function formatDayNavLabel(dateStr) {
+  const today = getLocalTodayDateStr();
+  const yesterday = shiftDateStr(today, -1);
+  const short = formatDayShort(dateStr);
+  if (dateStr === today) return `Today · ${short}`;
+  if (dateStr === yesterday) return `Yesterday · ${short}`;
+  const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  const wd = d.toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+  return `${wd} · ${short}`;
+}
+
+function formatDayCardLabel(dateStr) {
+  const today = getLocalTodayDateStr();
+  const yesterday = shiftDateStr(today, -1);
+  if (dateStr === today) return "Today";
+  if (dateStr === yesterday) return "Yesterday";
+  return formatDayShort(dateStr);
+}
+
+function syncDayNavBar() {
+  const bar = $("dayNavBar");
+  if (!bar) return;
+  const show = historyRange === "today";
+  bar.classList.toggle("hidden", !show);
+  if (!show) return;
+  const today = getLocalTodayDateStr();
+  if (!selectedDayDate || selectedDayDate > today) selectedDayDate = today;
+  if ($("dayNavLabel")) $("dayNavLabel").textContent = formatDayNavLabel(selectedDayDate);
+  if ($("btnNextDay")) $("btnNextDay").disabled = selectedDayDate >= today;
+}
 let pendingTarget = null;
 let targetDebounce = null;
 let draggingDial = false;
@@ -1336,15 +1395,27 @@ $("btnCopyWebhook")?.addEventListener("click", async () => {
 async function loadHistory() {
   try {
     const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
-    const qRange = historyRange === "today" ? "range=today" : `hours=${Number(historyRange) || 24}`;
+    const today = getLocalTodayDateStr();
+    let qRange;
+    let lbl;
+    if (historyRange === "today") {
+      if (!selectedDayDate || selectedDayDate > today) selectedDayDate = today;
+      syncDayNavBar();
+      qRange = selectedDayDate === today ? "range=today" : `date=${encodeURIComponent(selectedDayDate)}`;
+      lbl = formatDayCardLabel(selectedDayDate);
+    } else {
+      qRange = `hours=${Number(historyRange) || 24}`;
+      lbl = historyRange === "168" ? "7d" : `${historyRange}h`;
+    }
     lastHistoryNodeId = selectedNodeId;
     const data = await api("GET", `/api/history?${qRange}${qNode}`);
     lastReadings = data.readings || [];
     if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
+    } else if ($("humToggleLabel")) {
+      $("humToggleLabel").textContent = "Humidity";
     }
     drawTempChart(lastReadings);
-    const lbl = historyRange === "today" ? "Today" : historyRange === "168" ? "7d" : `${historyRange}h`;
     if (data.energy) {
       renderEnergyCard(data.energy, state?.energy7d, lbl, state?.hddPerformance);
     }
@@ -1391,7 +1462,9 @@ function drawTempChart(readings, hoverIdx = -1) {
   if (!readings || readings.length < 1) {
     ctx.fillStyle = labelCol;
     ctx.font = "13px sans-serif";
-    ctx.fillText("Collecting climate history (logs every 2 min)…", 16, h / 2);
+    ctx.textAlign = "center";
+    ctx.fillText("No telemetry recorded for this period", w / 2, h / 2);
+    ctx.textAlign = "start";
     return;
   }
 
@@ -1589,8 +1662,31 @@ document.querySelectorAll("#rangePills button").forEach((btn) => {
     document.querySelectorAll("#rangePills button").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     historyRange = btn.dataset.range || "24";
+    if (historyRange === "today") {
+      selectedDayDate = getLocalTodayDateStr();
+    }
+    syncDayNavBar();
     loadHistory();
   });
+});
+$("btnPrevDay")?.addEventListener("click", () => {
+  selectedDayDate = shiftDateStr(selectedDayDate || getLocalTodayDateStr(), -1);
+  syncDayNavBar();
+  loadHistory();
+});
+$("btnNextDay")?.addEventListener("click", () => {
+  const today = getLocalTodayDateStr();
+  const next = shiftDateStr(selectedDayDate || today, 1);
+  selectedDayDate = next > today ? today : next;
+  syncDayNavBar();
+  loadHistory();
+});
+$("dayNavLabel")?.addEventListener("click", () => {
+  const today = getLocalTodayDateStr();
+  if (selectedDayDate === today) return;
+  selectedDayDate = today;
+  syncDayNavBar();
+  loadHistory();
 });
 $("btnRefreshActivity").addEventListener("click", loadActivity);
 $("btnExportCsv")?.addEventListener("click", async () => {
