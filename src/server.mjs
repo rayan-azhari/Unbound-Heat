@@ -1054,6 +1054,32 @@ export function createAppServer({
         return sendJson(res, 200, { ...result, status: engine.getFullStatus() });
       }
 
+      if (req.method === "GET" && pathname === "/api/empc/plan") {
+        const rawHours = Number(url.searchParams.get("hours") || 24);
+        const horizonHours = Number.isFinite(rawHours) ? Math.min(24, Math.max(4, rawHours)) : 24;
+        const plan = engine.computeEmpcPlan(engine.getPrimaryNodeId(), { horizonHours, persistShadow: false });
+        return sendJson(res, 200, plan);
+      }
+
+      if (req.method === "POST" && pathname === "/api/empc/strategy") {
+        const body = await readJsonBody(req);
+        const carbonWeight = body.empcCarbonWeight != null ? finiteNumberOrNull(body.empcCarbonWeight) : null;
+        if (Number.isNaN(carbonWeight)) {
+          return sendJson(res, 400, { error: "Invalid empcCarbonWeight" });
+        }
+        const plan = await engine.setEmpcStrategy({
+          strategy: body.strategy,
+          empcPreset: body.empcPreset,
+          empcCarbonWeight: carbonWeight,
+        });
+        return sendJson(res, 200, { ok: true, plan, status: engine.getFullStatus() });
+      }
+
+      if (req.method === "GET" && pathname === "/api/fdd") {
+        const report = engine.evaluateFddDiagnostics(Date.now(), { force: true, notifyAcute: false });
+        return sendJson(res, 200, report);
+      }
+
       if (req.method === "POST" && pathname === "/api/notifications/test") {
         if (!notifService) {
           return sendJson(res, 500, { error: "Notification service not initialised" });
