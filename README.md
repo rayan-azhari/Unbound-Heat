@@ -22,7 +22,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 
 ---
 
-## Highlights (`v3.0.0`)
+## Highlights (`v3.1.0`)
 
 - **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X), with `matter-server` bound strictly to loopback (`127.0.0.1:5580`). Zero cloud API quotas and zero external npm dependencies.
 - **2R2C Grey-Box Thermal Digital Twin (EKF-MLE):** Continuous-discrete Extended Kalman Filter (`src/ekf-2r2c.mjs`) with exact closed-form $2\times 2$ matrix exponential transitions tracking fast indoor air ($T_{\text{air}}$) and slow wall/fabric mass ($T_{\text{env}}$), Fisher 95% credible intervals on whole-home heat loss (`HTC ± CI95 W/K`), and Kulhavý directional forgetting to preserve winter physics across summer months.
@@ -32,7 +32,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Probabilistic Occupancy Learner (`src/occupancy-learner.mjs`):** Passively builds exponentially weighted 96-slot weekday/weekend occupancy histograms with opt-in predictive arrival pre-heating (`>= 75%` confidence after `>= 14` days, 30m auto-cancel).
 - **Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX:** Calm **Everyday Mode** default on Home with a 1-tap header toggle to **Thermal Lab**, continuous **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, interactive **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px` + overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, contextual `i` help guides, and offline-ready PWA (`sw.js`).
 - **Zero-Dependency Local Hardware & Ecosystem Bridges:** Opt-in pure-JS **MQTT 3.1.1** client (`src/mqtt-client.mjs`), **EMS-ESP / OpenTherm** direct boiler flow modulation with inverse-EN442 condensing control & fail-safe reversion (`src/boiler-bus.mjs`), **Glow CAD 10s Local MQTT**, **Octopus Account GraphQL** tariff sync, **Solar PV** thermal-mass dumping (`src/local-meter.mjs`), and **Home Assistant Bridge** (`src/ha-bridge.mjs`) for 0-second binary window contact shutoff — all local-LAN guarded and secret-redacted.
-- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK2`), `GET /healthz`, Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line-coverage CI gate (111 native `node:test` tests).
+- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), `GET /healthz`, Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`135` native `node:test` tests).
 
 ---
 
@@ -81,7 +81,7 @@ flowchart LR
 - Linux host on the same Wi-Fi/LAN as your Thread Border Router (with IPv6 routing to the Thread mesh)
 - **Node.js 22+** (for native `node:sqlite` and `WebSocket`)
 - **Docker** (for `ghcr.io/home-assistant-libs/python-matter-server:stable`)
-- Standard Linux network tools: `ip` (`iproute2`), `ping`, `avahi-browse` (`avahi-utils`)
+- Standard Linux network tools: `ip` (`iproute2`), `ping` (mDNS uses Unbound Heat's built-in pure-JS multicast listener; `avahi-browse` is optional fallback only)
 
 ### 1. Choose Your Deployment Method
 
@@ -127,7 +127,7 @@ Unbound-Heat/
 │   ├── db.mjs                # SQLite WAL store (readings, heating_totals, meter_readings, AES-256-GCM backups)
 │   ├── matter-client.mjs     # Resilient multi-room Matter WS client, QR/code pairing, heartbeat & override detection
 │   ├── weather.mjs           # Open-Meteo client, directional wind loss & tilted facade solar irradiance model
-│   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker (ARP, ping, avahi-browse -p) & LAN scanner
+│   ├── presence.mjs          # Multi-layer Wi-Fi phone presence tracker (pure-JS mDNS, TCP/62078, ARP, ping) & LAN scanner
 │   ├── notifications.mjs     # SSRF-safe push dispatcher (ntfy.sh, Telegram, Discord / webhooks) with persisted cooldowns
 │   ├── energy.mjs            # Indoor/outdoor dew-point physics, 3-regime boiler modulation, split tariffs & 3-band ToU
 │   ├── physics-learner.mjs   # 2-node cooldown Bayesian MAP wind regression & 7-stage recursive closed-loop calibration
@@ -156,7 +156,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (111 tests)
+│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (135 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -180,28 +180,28 @@ Unbound-Heat/
 
 Run all checks locally:
 ```bash
-npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene checks
-npm test              # Unit and integration tests (node:test, 111 tests)
-npm run test:coverage # Full test suite enforcing >= 80% line coverage across src/*.mjs
+npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene/content checks
+npm test              # Unit and integration tests (node:test, 135 tests)
+npm run test:coverage # Full test suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 npm run check         # Both lint and test
 ```
 
 Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actions):
-1. **`lint-and-test`** on Node.js 22 (`npm run lint`, `package.json` vs Home Assistant add-on version parity check, and `npm run test:coverage` with an `80%` line-coverage gate)
+1. **`lint-and-test`** on Node.js 22 (`npm run lint`, `package.json` vs Home Assistant add-on version parity check, and `npm run test:coverage` with `80%` line + `70%` branch coverage gates)
 2. **`docker-smoke`** building the container and verifying root-owned Compose bind mounts, non-root UID `1000` privilege drop, and Home Assistant `/data/options.json` custom-port boot
 3. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ### Development, Verification & Transparency
-Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **111 automated unit, physics, security, and integration tests** (`~88%` line coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
+Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **135 automated unit, physics, security, and integration tests** (`~88.8%` line / `~70.6%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
 
 ---
 
 ## Detailed Documentation
 
 - **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, closed-loop learning dataflow, Matter attribute map, override echo filtering, priority stack, SQLite `user_version = 3` schema, and REST/SSE API.
-- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2R2C Grey-Box EKF-MLE with Kulhavý directional forgetting, VTT Mould Index & Operative Comfort, Receding-Horizon eMPC, CUSUM FDD, and Inverse-EN442 flow control.
+- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2R2C `TiTeRia` Grey-Box EKF-MLE with Kulhavý directional forgetting, Ojanen VTT Mould Index & Operative Comfort, Receding-Horizon eMPC, CUSUM FDD, and Inverse-EN442 flow control.
 - **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, Everyday/Thermal Lab & Kiosk Mode (`?kiosk=1`), UK Bright smart-meter sync, Local Hardware & Ecosystem Bridges, and zero-re-pairing migration to a Raspberry Pi.
-- **[Product Roadmap](docs/ROADMAP.md):** Shipped milestones through `v3.0.0` plus planned future enhancements (strap-on pipe probes, thermal scatter plots, `.ics` calendar sync, independent per-room schedules, and Matter 1.3+ DHW cylinders).
+- **[Product Roadmap](docs/ROADMAP.md):** Shipped milestones through `v3.1.0` plus planned future enhancements (strap-on pipe probes, thermal scatter plots, `.ics` calendar sync, independent per-room schedules, outdoor-dependent ASHP COP curves, and Matter 1.3+ DHW cylinders).
 
 ---
 

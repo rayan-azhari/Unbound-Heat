@@ -1,6 +1,6 @@
 # Unbound Heat Home Assistant Add-on
 
-Unbound Heat (`v3.0.0`) connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to deliver 100% local, zero-dependency smart heating optimization: a **2R2C Grey-Box EKF-MLE Thermal Digital Twin**, **12–24h Receding-Horizon Economic MPC (eMPC)** with Shadow Mode and 3 plain-English presets (`Eco Saver`, `Balanced`, `Comfort First`), **VTT Mould Growth Index & Operative Cold-Wall Comfort**, **CUSUM Fault Diagnostics & 7-Day Multi-Fuel Gas Disaggregation**, **Probabilistic Occupancy Learning**, **3-Regime Condensing Boiler Modulation & UK Smart Meter (Bright / DCC)** reconciliation, **Everyday vs. Thermal Lab & Wall-Tablet Kiosk (`?kiosk=1`) PWA**, and optional **Local Hardware & Ecosystem Bridges** (pure-JS MQTT 3.1.1, EMS-ESP/OpenTherm boiler bus, Glow CAD 10s MQTT, Octopus GraphQL, Solar PV thermal dumping, and Home Assistant 0-second binary window contact sensors).
+Unbound Heat (`v3.1.0`) connects directly to your existing Home Assistant **Matter Server** add-on over local WebSockets to deliver 100% local, zero-dependency smart heating optimization: a **2R2C `TiTeRia` Grey-Box EKF-MLE Thermal Digital Twin**, **12–24h Receding-Horizon Economic MPC (eMPC)** with Shadow Mode and 3 plain-English presets (`Eco Saver`, `Balanced`, `Comfort First`), **Ojanen (2010) VTT Mould Growth Index & Party-Wall Operative Comfort**, **CUSUM Fault Diagnostics & 7-Day Multi-Fuel Gas Disaggregation**, **Probabilistic Occupancy Learning**, **3-Regime Condensing Boiler Modulation & UK Smart Meter (Bright / DCC)** reconciliation, **Everyday vs. Thermal Lab & Wall-Tablet Kiosk (`?kiosk=1`) PWA**, and end-to-end **Local Hardware & Ecosystem Bridges** (pure-JS MQTT 3.1.1, closed-loop EMS-ESP/OpenTherm boiler flow modulation with hardware fail-safe reset, Glow CAD 10s MQTT persistence, Octopus GraphQL sync, Solar PV thermal dumping, and Home Assistant `/api/websocket` 0-second binary window contact shutoff & presence fusion).
 
 ## Prerequisites
 
@@ -16,7 +16,7 @@ Unbound Heat (`v3.0.0`) connects directly to your existing Home Assistant **Matt
 | `api_token` | `""` (disabled) | Optional access token enabling `HttpOnly` session-cookie login and Bearer auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated) |
 | `allowed_hosts` | `""` | Optional comma-separated Host header allowlist for reverse proxies / custom LAN hostnames |
 
-Home Assistant **Ingress** (`ingress: true`, `ingress_port: 8080`) and **D-Bus** (`dbus: true`) are enabled out of the box with relative asset and API paths so you can open Unbound Heat directly from the Home Assistant sidebar and use mDNS/ARP Wi-Fi presence detection.
+Home Assistant **Ingress** (`ingress: true`, `ingress_port: 8080`) and **Core API access** (`homeassistant_api: true`) are enabled out of the box with relative asset and API paths. In add-on mode, direct non-Ingress LAN connections to port `8080` are locked down unless `api_token` authentication succeeds (only the Home Assistant Supervisor Ingress proxy `172.30.32.2` is trusted), and Wi-Fi presence detection uses Unbound Heat's built-in pure-JS mDNS + ARP/TCP probes without requiring D-Bus.
 
 ## First-Time Setup
 

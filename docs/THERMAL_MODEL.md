@@ -32,7 +32,7 @@ $$\Delta T_{\ln} = \frac{T_{\text{flow}} - T_{\text{return}}}{\ln\!\left(\frac{T
 
 $$\text{areaFactor} = \text{clamp}\!\left(\frac{60}{A_{\text{m}^2}}, 0.7, 1.3\right), \qquad R_{\text{prior}} = R_{\text{ref}} \cdot \text{flowFactor} \cdot \text{areaFactor}$$
 
-- Because a relay thermostat does not measure return pipe temperature directly, the prior estimates $T_{\text{return}} \approx T_{\text{flow}} - 14\,^\circ\text{C}$ (a mid-range assumption between legacy UK `11 °C` design drops and modern condensing `15 to 20 °C` design drops per **CIBSE / BS EN 12831**; actual `ΔT` narrows as a modulating boiler throttles down). Online SQLite learning then replaces most of this prior with measured room heat-up rates.
+- Because a relay thermostat does not measure return pipe temperature directly, `simulateFlowTemperature()` solves coupled radiator $\Delta T_w$/LMTD balance iteratively (ensuring $T_{\text{return}} > T_{\text{room}}$ even at low flow temperatures, unlike naive constant-drop approximations). Online SQLite learning then replaces most of this prior with measured room heat-up rates.
 
 ### Condensing Boiler Gross (HHV) Efficiency & Flow Advisor
 For natural gas ($\text{CH}_4$) at realistic excess air (`15% to 25%`), the flue-gas water vapour dew point sits around **53 to 55 °C** (**CIBSE Journal**; **Nesta / Salford Energy House 2022**). A condensing boiler only recovers latent heat once return water drops below this threshold.
@@ -56,15 +56,11 @@ $$\text{fuelSavedPct} = \frac{\eta - 84}{\eta} \times 100\%$$
 
 ## 3. Adaptive Pre-Heating & Optimal Stop
 
-Salford Energy House testing confirmed that lowering boiler flow temperature slows warm-up (for example, morning warm-up lengthening from `23 min` at `80 °C` to `37 min` at `60 °C`). When the next schedule block (or dated Holiday return) calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$, after applying any per-room `offsetC`), the engine averages Open-Meteo's **upcoming hourly forecast temperature** ($\bar{T}_{\text{out,fcst}}$) and **directional wind heat-loss multiplier** ($\bar{M}_{\text{wind,fcst}}$) across the actual upcoming warm-up window `[t_target - maxPreheatMinutes, t_target]` (falling back to current weather if the target is beyond the 18-hour forecast horizon).
+Salford Energy House testing confirmed that lowering boiler flow temperature slows warm-up (for example, morning warm-up lengthening from `23 min` at `80 °C` to `37 min` at `60 °C`). When the next schedule block (or dated Holiday return) calls for a warmer target ($T_{\text{next}} > T_{\text{current}} + 0.4\,^\circ\text{C}$, after applying any per-room `offsetC`), the engine averages Open-Meteo's **upcoming hourly forecast temperature** ($\bar{T}_{\text{out,fcst}}$) and **directional wind heat-loss multiplier** ($\bar{M}_{\text{wind,fcst}}$) across the actual upcoming warm-up window `[t_target - maxPreheatMinutes, t_target]` (falling back to current weather if the target is beyond the 26-hour forecast horizon).
 
-To avoid double-counting winter coldness and wind on heat-up rates that were already learned during cold winter days, the engine blends a learned reference baseline ($\Delta T_{\text{ref}}$ and $M_{\text{wind,ref}}$) from `thermal_samples` using the same weight $w$ as the heat-up rate:
+To avoid double-counting winter coldness and wind on heat-up rates that were already learned during cold winter days, the engine blends a learned reference baseline ($\Delta T_{\text{ref}}$ and $M_{\text{wind,ref}}$) from `thermal_samples` using the same weight $w$ as the heat-up rate, and computes closed-form **logarithmic RC warm-up lead time** (`computeRcPreheatLeadMinutes`) accounting for decaying net heating margin as $T_{\text{in}} \to T_{\text{eq}}$:
 
-$$\text{coldPenalty} = \text{clamp}\!\left(\frac{T_{\text{next}} - \bar{T}_{\text{out,fcst}}}{\Delta T_{\text{ref}}}, 0.75, 1.45\right), \qquad \text{relWind} = \text{clamp}\!\left(\sqrt{\frac{\bar{M}_{\text{wind,fcst}}}{M_{\text{wind,ref}}}}, 0.85, 1.35\right)$$
-
-$$R_{\text{eff}} = \max\!\left(0.45,\; \frac{R_{\text{heat}}}{\text{coldPenalty} \cdot \text{relWind}}\right)$$
-
-$$\text{leadMinutes} = \min\!\left(\text{maxPreheatMinutes},\; \left\lceil \frac{T_{\text{next}} - T_{\text{in}}}{R_{\text{eff}}} \cdot 60 + 8 \right\rceil\right)$$
+$$\text{leadMinutes} = \min\!\left(\text{maxPreheatMinutes},\; \left\lceil -\tau \cdot \ln\!\left(1 - \frac{T_{\text{next}} - T_{\text{in}}}{T_{\text{eq}} - T_{\text{in}}}\right) \cdot 60 + 8 \right\rceil\right)$$
 
 Heating begins early precisely when `minutesUntilNext <= leadMinutes` and **latches** until the target schedule block starts so the boiler does not short-cycle if the room reaches within `0.2 °C` early.
 
@@ -77,9 +73,9 @@ Before a cooler setback block (such as `23:00` Night setback, where $T_{\text{ne
 
 **CIBSE TM59** and **UK Building Regulations Approved Document Part O** highlight West-facing glazing in insulated London flats as particularly prone to afternoon solar heat gain, because low-altitude afternoon sun strikes vertical glass closer to normal incidence while indoor heat is retained by insulated envelopes.
 
-Solar gain windows adapt to `flatProfile.exposedWalls` (East morning `07:00–12:00`, South midday `10:00–16:30`, West afternoon `11:30–19:30` local time). Unbound Heat requests Open-Meteo's **vertical tilted irradiance** (`global_tilted_irradiance` at `tilt=90°` with `azimuth` auto-derived from your primary sunlit facade, e.g. `+90°` for West, `0°` for South, `-90°` for East), falling back cleanly to `direct_radiation` if unavailable. When vertical irradiance reaches `>= 260 W/m²` (or the upcoming 2-hour forecast exceeds `1.15×` threshold) and the room is within `0.6 °C` of a comfort target (`>= 19.0 °C`), the target is trimmed by `0.5 °C` so the boiler shuts off ahead of free solar gain. In overcast mid-winter weeks, irradiance stays below threshold; its main benefit occurs during clear **late-winter and shoulder-season afternoons (February to May, September to November)**.
+Solar gain windows adapt to `flatProfile.exposedWalls` (East morning `07:00–12:00`, South midday `10:00–16:30`, West afternoon `11:30–19:30` local time). Unbound Heat sums area-weighted solar irradiance across all sunlit exposed facades (using live solar azimuth/elevation for corner flats) alongside Open-Meteo's vertical tilted irradiance (`global_tilted_irradiance` at `tilt=90°`), falling back cleanly to `direct_radiation` if unavailable. When vertical irradiance reaches `>= 260 W/m²` (or the upcoming 2-hour forecast exceeds `1.15×` threshold) and the room is within `0.6 °C` of a comfort target (`>= 19.0 °C`), the target is trimmed by `0.5 °C` so the boiler shuts off ahead of free solar gain. In overcast mid-winter weeks, irradiance stays below threshold; its main benefit occurs during clear **late-winter and shoulder-season afternoons (February to May, September to November)**.
 
-During warm weather (`>= 24 °C` indoors or strong afternoon sun), the **Summer Overheating & Night-Purge Cooling Advisor** (`computeOverheatingAdvisor`) surfaces proactive prompts to close solar-facing blinds before peak West sun and open windows for night-purge ventilation once outdoor air drops below indoor temperature.
+During warm weather, the **Summer Overheating & Night-Purge Cooling Advisor** (`computeOverheatingAdvisor`) evaluates the exact **CIBSE TM59** adaptive comfort ceiling $T_{\max} = 0.33\,T_{\text{rm}} + 21.8\,^\circ\text{C}$ (using a 7-day exponentially weighted running mean outdoor temperature $T_{\text{rm}}$ from SQLite readings) plus the `26.0 °C` overnight bedroom limit (`22:00–07:00`), surfacing proactive prompts to close solar-facing blinds before peak West sun and open windows for night-purge ventilation once outdoor air drops below indoor temperature.
 
 ---
 
@@ -284,40 +280,40 @@ Before applying parameter updates, `runRecursiveCalibration()` scores the **prev
 
 ---
 
-## 11. v3.0.0 Grey-Box 2R2C EKF-MLE, VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
+## 11. v3.1.0 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
 
-### 11.1 Continuous-Discrete 2R2C Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
+### 11.1 Continuous-Discrete 2R2C `TiTeRia` Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
 
-Instead of independent scalar heating/cooling rates, Unbound Heat `v3.0.0` maintains a coupled continuous-time 2R2C state-space model of room air ($T_i$) and latent building fabric/walls ($T_e$):
+Instead of independent scalar heating/cooling rates, Unbound Heat `v3.1.0` maintains a coupled **Bacher & Madsen `TiTeRia`** continuous-time 2R2C state-space model of room air ($T_i$) and latent building fabric/walls ($T_e$), routing wind-driven air infiltration directly through the indoor air conductance $G_{ia}(v_{\text{wind}})$:
 
-$$C_i \frac{dT_i}{dt} = \frac{T_e - T_i}{R_{ie}} + Q_{\text{heat}} + Q_{\text{int}} + g_s A_{\text{sol}} I_{\text{sol}}$$
+$$C_i \frac{dT_i}{dt} = \frac{T_e - T_i}{R_{ie}} + G_{ia}(v_{\text{wind}})(T_{\text{out}} - T_i) + Q_{\text{heat}} + Q_{\text{int}} + g_s A_{\text{sol}} I_{\text{sol}}$$
 
-$$C_e \frac{dT_e}{dt} = \frac{T_i - T_e}{R_{ie}} + \frac{T_{\text{out}} - T_e}{R_{ea}(v_{\text{wind}})} + (1 - g_s) A_{\text{sol}} I_{\text{sol}}$$
+$$C_e \frac{dT_e}{dt} = \frac{T_i - T_e}{R_{ie}} + \frac{T_{\text{out}} - T_e}{R_{ea}} + (1 - g_s) A_{\text{sol}} I_{\text{sol}}$$
 
-- **Exact Closed-Form Discretization:** Transitions over arbitrary irregular time intervals $\Delta t$ (e.g., 2 minutes to 6-hour outages) use the exact $2 \times 2$ matrix exponential $\Phi(\Delta t) = e^{A\Delta t}$ and affine input integral $\Gamma(\Delta t) = (\Phi - I)A^{-1}b$, eliminating Euler integration drift.
-- **Joseph-Form EKF & Profile-Likelihood Identification:** Updates $x = [T_i, T_e]^T$ and covariance $P$ with Joseph-form numerical stability, warm-started from `v2.6.0` priors and refined via profile-likelihood optimization with **Kulhavý directional forgetting** (explicitly freezing $R_{ie}, R_{ea}, k_{\text{wind}}$ during zero-heating summer batches so winter HTC is never eroded) and Fisher information **95% credible intervals** (`HTC ± CI95 W/K`).
+- **Exact Closed-Form Discretization & Slow Eigenvalue:** Transitions over arbitrary irregular time intervals $\Delta t$ use the exact $2 \times 2$ matrix exponential $\Phi(\Delta t) = e^{A\Delta t}$, affine input integral $\Gamma(\Delta t) = (\Phi - I)A^{-1}b$, exponentially bounded process noise $Q_d(\Delta t)$, and exact open-loop slow eigenvalue time constant $\tau_{\text{env}} = -1/\lambda_{\text{slow}}$.
+- **Joseph-Form EKF, Coupled Energy NLL & Non-Overlapping Fisher CIs:** Updates $x = [T_i, T_e]^T$ and covariance $P$ with Joseph-form numerical stability gated on fresh Matter temperature reports (`lastTempReportAt`), subtracts learned weekday/weekend DHW/hob/standby baselines in Huber-weighted smart-meter energy NLL, applies **Kulhavý directional forgetting** (freezing resistances & wind during summer batches with `< 4` active space-heating slots), and inverts the full non-overlapping $2\times 2$ $(R_{ie}, R_{ea})$ Hessian for honest **95% credible intervals** (`HTC ± CI95 W/K`).
 
-### 11.2 VTT Mould Growth Index & Operative Comfort (`src/hygrothermal.mjs`)
+### 11.2 Ojanen (2010) VTT Mould Growth Index & Party-Wall Operative Comfort (`src/hygrothermal.mjs`)
 
-- **Dynamic Cold-Wall Temperature:** Driven by latent wall mass $T_e$ and wall-construction temperature factor $f_{Rsi}$ rather than instantaneous air temp alone.
-- **Ojanen et al. (2010) VTT Mould Index $M(t) \in [0, 6]$:** Integrates growth above critical surface humidity $RH_{\text{crit}}(T_s)$ using two-stage Table 1 kinetics (`k1Pre` for $M < 1$, `k1Post` for $M \ge 1$) and slow drying decline below $RH_{\text{crit}}$, making alerts immune to 20-minute shower/cooking spikes while accurately catching sustained multi-day dampness.
-- **Operative Temperature ($T_{\text{op}}$):** Computes $T_{\text{op}} = 0.5\,T_{\text{air}} + 0.5\,T_{\text{env}}$; when the opt-in **Operative Cold-Wall Boost** is enabled, gently elevates the air setpoint (hard-capped at `+0.5 °C`) to compensate for radiant chill after cold snaps.
+- **ISO 13788-Anchored Dynamic Cold-Wall Temperature:** Driven by latent wall mass $T_e$ and wall-construction temperature factor $f_{Rsi}$, anchored cleanly to ISO 13788 steady state ($T_{\text{wall}} = T_{\text{out}} + f_{Rsi}(T_{\text{in}} - T_{\text{out}})$).
+- **Ojanen et al. (2010) Table 2 VTT Mould Index $M(t) \in [0, 6]$:** Uses full floating-point integration (preventing rounding stalls on 1-minute live ticks), exact Table 2 sensitivity-class coefficients `(A, B, C, k1Pre, k1Post, cDecline)`, and the **6-hour dry delay** before drying decline begins, keeping alerts immune to 20-minute shower/cooking spikes while accurately catching sustained dampness.
+- **Party-Wall Operative Temperature ($T_{\text{op}}$):** Computes flat-aware mean radiant temperature ($T_{\text{mrt}} = f_{\text{ext}} T_{\text{env}} + (1 - f_{\text{ext}}) T_{\text{air}}$, default `exteriorViewFactor = 0.35`) and $T_{\text{op}} = 0.5\,T_{\text{air}} + 0.5\,T_{\text{mrt}}$; when the opt-in **Operative Cold-Wall Boost** is enabled, gently elevates the air setpoint (hard-capped at `+0.5 °C`) to compensate for radiant chill after cold snaps.
 
 ### 11.3 Receding-Horizon Economic MPC (`src/empc.mjs`)
 
-Solves a convex 12–24h horizon ($H = 96$ 15-minute steps) over the precomputed 2R2C affine transition matrices:
+Solves a convex 12–24h horizon ($H = 96$ 15-minute steps) over the precomputed 2R2C affine transition matrices fed by Open-Meteo's 26-hour `upcoming` forecast:
 
 $$\min_{u \in [0, 1]^H} \sum_{k=0}^{H-1} \left[\frac{p_k + w_{\text{CO}_2}\cdot 0.04\cdot c_k}{\eta_k} P_{\max} u_k \Delta t + \lambda_{\text{low}}\max(0, T_{\min,k} - T_{i,k+1})^2 + \lambda_{\text{high}}\max(0, T_{i,k+1} - T_{\max,k})^2 + \lambda_{\text{sw}}(u_k - u_{k-1})^2\right]$$
 
-- **Exact Adjoint Backpropagation + Armijo Backtracking:** Computes exact $\nabla_u J$ in $O(H)$ time and guarantees strict monotonic descent (`< 16 ms` per 96-step solve) across 3 presets (**Eco Saver** `0.6 °C` lower tol, **Balanced** `0.3 °C`, **Comfort First** `0.0 °C` floor).
+- **Exact Adjoint Backpropagation + Projected Armijo Descent:** Computes exact $\nabla_u J$ in $O(H)$ time with free-variable projected gradients and true Armijo backtracking, propagating the real EKF $2\times 2$ covariance `P` forward into `tAirLow95C`/`tAirHigh95C` trajectory uncertainty bands across 3 presets (**Eco Saver** `0.6 °C` lower tol, **Balanced** `0.3 °C`, **Comfort First** `0.0 °C` floor).
 - **Gas-Boiler Carbon Safety:** Sets $c_k = 0$ whenever `heatingSource === "gas_boiler"` so electricity grid carbon never wastes mains gas.
-- **Fail-Safe Guard & TRV Load Batching:** Runs safely in `empc_shadow` until manually promoted, unconditionally wrapped by Priority 0 Frost Guard, Open Window, and Dwell Guards, automatically reverting to `priority_rules` if EKF $|z| \ge 4.0$, and synchronizes sub-`minChKw` multi-zone TRV calls via `batchMultiZoneDemand()`.
+- **Fail-Safe Guard & TRV Load Batching:** Runs safely in `empc_shadow` until manually promoted, unconditionally wrapped by Priority 0 Frost Guard, Open Window, and Dwell Guards, automatically reverting to `priority_rules` on EKF $|z| \ge 4.0$, stale EKF/Matter telemetry, or non-finite solver inputs, and synchronizes sub-`minChKw` multi-zone TRV calls via `batchMultiZoneDemand()`.
 
-### 11.4 Multi-Fuel Disaggregation, CUSUM FDD & Inverse-EN442 (`src/fdd.mjs`, `src/boiler-bus.mjs`)
+### 11.4 Multi-Fuel Disaggregation, CUSUM FDD & LMTD Inverse-EN442 (`src/fdd.mjs`, `src/boiler-bus.mjs`)
 
-- **Cross-Fuel Disaggregation:** Separates 7-day metered gas into Space Heating (from `simulateModulatingBoiler`), Boiler Standby Trickle (overnight idle baseline), Gas Hob/Oven (electricity co-occurrence above baseline), and Domestic Hot Water (remaining non-heating bursts).
-- **5 CUSUM Fault Detectors:** Flags `short_cycling` and `passing_trv` (acute → immediate push) and slow drift in `radiator_sludge`, `boiler_scale` (daily-median clean-slot ratio over 30d), and `envelope_leak` (Weekly Digest / Thermal Lab).
-- **Inverse-EN442 Flow Control:** For EMS-ESP / OpenTherm boiler bridges, computes the lowest condensing-safe flow temperature $T_{\text{flow}} = T_{\text{room}} + 50\,(Q_{\text{req}} / Q_{\text{rad},50})^{1/1.3} + \Delta T_{\text{rad}}/2$, automatically reverting to local relay / built-in boiler curve if telemetry goes stale.
+- **Cross-Fuel Disaggregation:** Separates 7-day metered gas into Space Heating (from `simulateModulatingBoiler`), Boiler Standby Trickle (overnight idle baseline), Gas Hob/Oven (local-timezone meal-hour electricity co-occurrence above baseline), and Domestic Hot Water (remaining non-heating bursts).
+- **5 CUSUM Fault Detectors:** Flags `short_cycling` (active-span firing rate) and `passing_trv` (boiler-active gated) as acute immediate pushes, and slow drift in $\Delta T$-normalized `radiator_sludge`, `boiler_scale` (daily-median clean-slot ratio over 30d), and `envelope_leak` (Weekly Digest / Thermal Lab).
+- **LMTD-Inverted EMS-ESP / OpenTherm Flow Control:** Computes the lowest condensing-safe flow temperature accounting for load-dependent radiator temperature drop (`0.70 + 0.90 * u`) and LMTD inversion, commands changes `>= 1 °C` with a `60s` active-burn keep-alive, and actively resets `selflowtemp` to `flatProfile.boilerFlowTempC` (`55 °C`) on stale telemetry, toggle-off, or `SIGTERM`.
 
 ---
 

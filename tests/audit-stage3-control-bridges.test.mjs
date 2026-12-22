@@ -10,8 +10,9 @@ import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { computeGridShift } from "../src/grid.mjs";
 import { evaluatePredictiveArrival, buildOccupancyHistograms } from "../src/occupancy-learner.mjs";
 import { solveRecedingHorizonEmpc, shouldFallbackToPriorityRules } from "../src/empc.mjs";
-import { computeOptimalFlowTempC } from "../src/boiler-bus.mjs";
-import { parseGlowCadPayload } from "../src/local-meter.mjs";
+import { BoilerBusService, computeOptimalFlowTempC } from "../src/boiler-bus.mjs";
+import { LocalMeterBridgeService, parseGlowCadPayload, evaluateSolarPvDump, planHeatPumpLegionellaCycle } from "../src/local-meter.mjs";
+import { HomeAssistantBridge } from "../src/ha-bridge.mjs";
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uh-stage3-"));
@@ -259,5 +260,151 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("exercises BoilerBus OpenTherm/MQTT, LocalMeter signed export & Legionella, and HA Bridge WebSocket/presence edge branches", async () => {
+    // 1. BoilerBusService over MQTT with OpenTherm payload + flow command + fail-safe reset
+    const pubCalls = [];
+    const mockMqtt = new EventEmitter();
+    mockMqtt.connected = true;
+    mockMqtt.subscribe = () => {};
+    mockMqtt.publish = (topic, payload) => { pubCalls.push({ topic, payload }); return true; };
+
+    const otBridge = new BoilerBusService({
+      mqtt: mockMqtt,
+      getConfig: () => ({
+        bridges: {
+          boilerBus: {
+            enabled: true,
+            protocol: "opentherm",
+            transport: "mqtt",
+            mqttTelemetryTopic: "opentherm/status",
+            mqttCommandTopic: "opentherm/set/TSet",
+            autoModulateFlow: true,
+            staleAfterSec: 120,
+          },
+        },
+        flatProfile: { boilerFlowTempC: 55 },
+      }),
+    });
+    otBridge.start();
+    mockMqtt.emit(
+      "message",
+      "opentherm/status",
+      JSON.stringify({ tBoiler: 51.2, tRet: 39.4, rel_mod_level: 38, ch_pressure: 1.6, dhw_active: false, flame: true })
+    );
+    assert.equal(otBridge.latest.flowTempC, 51.2);
+    assert.equal(otBridge.latest.returnTempC, 39.4);
+    assert.equal(otBridge.latest.modulationPct, 38);
+    assert.equal(otBridge.getStatus().healthy, true);
+
+    const setRes = await otBridge.setFlowTemperature(50);
+    assert.equal(setRes.ok, true);
+    assert.ok(pubCalls.some((p) => p.topic === "opentherm/set/TSet" && p.payload === "50"));
+    const revRes = await otBridge.revertToFailSafeFlow(55);
+    assert.equal(revRes.ok, true);
+    otBridge.stop();
+
+    // 2. LocalMeterBridgeService signed negative power export + invalid payload + Legionella branches
+    const lms = new LocalMeterBridgeService({
+      mqtt: mockMqtt,
+      getConfig: () => ({
+        bridges: {
+          glowCad: { enabled: true, topicPrefix: "glow/CAD/SENSOR" },
+          solarPv: { enabled: true, exportTopic: "solar/grid", minExportWatts: 1000, boostC: 1.0 },
+        },
+      }),
+    });
+    lms.start();
+    mockMqtt.emit("message", "glow/CAD/SENSOR/electricitymeter", "not-json");
+    mockMqtt.emit(
+      "message",
+      "glow/CAD/SENSOR/electricitymeter",
+      JSON.stringify({ electricitymeter: { power: { value: -1.8 }, energy: { import: { cumulative: 100 } } } })
+    );
+    assert.equal(lms.latestExportWatts, 1800);
+    const solarCfg = { enabled: true, minExportWatts: 1000, maxBoostC: 1.5 };
+    assert.equal(evaluateSolarPvDump({ exportWatts: lms.latestExportWatts, indoorC: 20, targetC: 20, heatingSource: "heat_pump", solarCfg }).active, true);
+    assert.equal(evaluateSolarPvDump({ exportWatts: 2500, indoorC: 20, targetC: 20, heatingSource: "gas_boiler", solarCfg }).active, false);
+    assert.equal(evaluateSolarPvDump({ exportWatts: 2500, indoorC: 24, targetC: 20, heatingSource: "heat_pump", solarCfg }).active, false);
+    mockMqtt.emit("message", "solar/grid", "250");
+    assert.equal(lms.latestExportWatts, 250);
+    assert.equal(evaluateSolarPvDump({ exportWatts: lms.latestExportWatts, indoorC: 20, targetC: 20, heatingSource: "heat_pump", solarCfg }).active, false);
+    lms.stop();
+
+    const nowMs = Date.UTC(2026, 2, 15, 10, 0, 0);
+    assert.equal(planHeatPumpLegionellaCycle({ heatingSource: "gas_boiler", now: nowMs }).applicable, false);
+    assert.equal(planHeatPumpLegionellaCycle({ heatingSource: "heat_pump", lastCycleAt: nowMs - 2 * 86400_000, now: nowMs }).due, false);
+    const duePlan = planHeatPumpLegionellaCycle({
+      heatingSource: "heat_pump",
+      lastCycleAt: nowMs - 9 * 86400_000,
+      upcomingSlots: [
+        { fromMs: nowMs + 3600_000, unitRatePence: 28, gco2: 200 },
+        { fromMs: nowMs + 7200_000, unitRatePence: 9, gco2: 60 },
+      ],
+      now: nowMs,
+    });
+    assert.equal(duePlan.due, true);
+    assert.equal(duePlan.recommendedSlot.unitRatePence, 9);
+
+    // 3. HomeAssistantBridge WebSocket handshake + person presence OR fusion + binary window transition
+    const sentWs = [];
+    let lastWs = null;
+    class MockHaWs {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        lastWs = this;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      send(data) { sentWs.push(JSON.parse(data)); }
+      emit(type, ev) { (this.listeners.get(type) || []).forEach((fn) => fn(ev)); }
+      close() { this.emit("close", {}); }
+    }
+
+    const winEvents = [];
+    const ha = new HomeAssistantBridge({
+      WebSocketImpl: MockHaWs,
+      fetchImpl: async () => ({ ok: true, json: async () => [] }),
+      getConfig: () => ({
+        bridges: {
+          ha: {
+            enabled: true,
+            baseUrl: "http://192.168.1.50:8123",
+            token: "test-llat",
+            windowContactEntities: ["binary_sensor.living_window"],
+            personEntities: ["person.alice", "person.bob"],
+          },
+        },
+      }),
+    });
+    ha.on("window_contact", (e) => winEvents.push(e));
+    ha.start();
+    assert.ok(lastWs, "HA WebSocket should connect");
+    lastWs.emit("message", { data: JSON.stringify({ type: "auth_required" }) });
+    assert.equal(sentWs[0].type, "auth");
+    lastWs.emit("message", { data: JSON.stringify({ type: "auth_ok" }) });
+    assert.equal(ha.wsConnected, true);
+    assert.equal(sentWs[1].type, "subscribe_events");
+
+    assert.equal(ha.isAnyoneHomeFromHa(), null);
+    lastWs.emit("message", {
+      data: JSON.stringify({ type: "event", event: { data: { new_state: { entity_id: "person.alice", state: "not_home" } } } }),
+    });
+    ha.ingestEntityState({ entity_id: "person.bob", state: "not_home" });
+    assert.equal(ha.isAnyoneHomeFromHa(), false);
+    ha.ingestEntityState({ entity_id: "person.alice", state: "home" });
+    assert.equal(ha.isAnyoneHomeFromHa(), true);
+    lastWs.emit("message", {
+      data: JSON.stringify({ type: "event", event: { data: { new_state: { entity_id: "binary_sensor.living_window", state: "on" } } } }),
+    });
+    ha.ingestEntityState({ entity_id: "binary_sensor.living_window", state: "off" });
+    assert.equal(winEvents.length, 2);
+    assert.equal(winEvents[0].open, true);
+    assert.equal(winEvents[1].open, false);
+    ha.stop();
   });
 });

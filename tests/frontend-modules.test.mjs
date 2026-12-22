@@ -11,17 +11,21 @@ import {
   getHomeTodayDateStr,
   shiftDateStr,
   formatDayNavLabel,
+  formatDayCardLabel,
   formatHomeTime,
+  formatHomeDateTime,
+  getHomeMinutesOfDay,
   toHomeDateTimeInputValue,
   timeAgo,
 } from "../public/js/time.mjs";
-import { buildTimelineSegments, parseMin } from "../public/js/timeline.mjs";
+import { buildTimelineSegments, parseMin, tempColor } from "../public/js/timeline.mjs";
 import { polarPoint, pointerToDialTemp, createDialRequestGuard } from "../public/js/dial.mjs";
 import {
   computeAxisBounds,
   findNearestReadingIndex,
   splitContiguousSegments,
   formatChartAxisLabel,
+  renderTempChartCanvas,
 } from "../public/js/chart.mjs";
 import { buildBackupExportRequest, classifyBackupUpload } from "../public/js/backup-io.mjs";
 import {
@@ -446,5 +450,124 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
       app.closeAll();
       await new Promise((resolve) => app.server.close(resolve));
     }
+  });
+
+  it("exercises time.mjs, timeline.mjs, room-grid.mjs & status-adapter.mjs edge branches", () => {
+    // time.mjs edge formats
+    assert.equal(formatDayCardLabel("2026-03-20", "2026-03-20"), "Today");
+    assert.equal(formatDayCardLabel("2026-03-19", "2026-03-20"), "Yesterday");
+    assert.match(formatDayCardLabel("2026-03-15", "2026-03-20"), /15/);
+    assert.equal(formatDayNavLabel("bad-date", "2026-03-20"), "bad-date");
+    assert.equal(formatHomeTime("not-a-date"), "--:--");
+    assert.equal(formatHomeDateTime("not-a-date"), "--");
+    assert.match(formatHomeDateTime(Date.UTC(2026, 0, 15, 14, 30), "Europe/London"), /15 Jan/);
+    assert.ok(getHomeMinutesOfDay("Europe/London", Date.UTC(2026, 0, 15, 14, 30)) === 14 * 60 + 30);
+    assert.equal(timeAgo(null), "never");
+    assert.match(timeAgo(Date.now() - 10_000), /s ago|just now/i);
+    assert.match(timeAgo(Date.now() - 5 * 60_000), /m ago/);
+    assert.match(timeAgo(Date.now() - 3 * 3600_000), /3h/);
+    assert.match(timeAgo(Date.now() - 2 * 86400_000), /2d|48h/);
+
+    // timeline.mjs tempColor bands
+    assert.match(tempColor(22), /#c2410c/);
+    assert.match(tempColor(19.5), /#b45309/);
+    assert.match(tempColor(17.5), /#1d4ed8/);
+    assert.match(tempColor(15), /#1e3a5f/);
+    assert.deepEqual(buildTimelineSegments([]), []);
+
+    // room-grid.mjs state tones & empty states
+    const cards = buildRoomCardsModel({
+      rooms: [
+        { nodeId: 1, name: "Offline", thermostat: { available: false } },
+        { nodeId: 2, name: "Window", thermostat: { available: true, temperatureC: 19 }, decision: { reasonCode: "open_window" } },
+        { nodeId: 3, name: "Frost", thermostat: { available: true, temperatureC: 6 }, decision: { reasonCode: "frost_guard" } },
+        { nodeId: 4, name: "Off", thermostat: { available: true, mode: "off", temperatureC: 18 }, decision: { desiredMode: "off" } },
+        { nodeId: 5, name: "AtTarget", thermostat: { available: true, mode: "heat", temperatureC: 20.5, targetC: 20.5, batteryPct: 85 } },
+      ],
+      hydraulicBalance: { rooms: [{ nodeId: 5, flagged: true, note: "Slow radiator" }] },
+    });
+    assert.deepEqual(cards.map((c) => c.stateLabel), ["Offline", "Window Open", "Frost Guard", "Off", "At Target"]);
+    const html = renderRoomGridHtml(cards, 5);
+    assert.match(html, /Check radiator/);
+    assert.match(renderRoomGridHtml([]), /No Matter rooms paired/);
+    assert.match(renderFddDisaggHtml({ disaggregation: null, incidents: [] }), /Connect Hildebrand Bright/);
+
+    // status-adapter.mjs high-risk & throwing storage branches
+    const highSum = extractEverydaySummary({
+      hygrothermal: { mouldRiskLevel: "high" },
+      energy24h: { estCost: 1.5, condensingEfficiencyPct: 89 },
+      decision: { reasonText: "Manual" },
+    });
+    assert.equal(highSum.mouldBadgeText, "Mould Risk");
+    assert.equal(highSum.effSubText, "89% eff");
+
+    const throwingStorage = { setItem() { throw new Error("quota"); }, getItem() { return "{bad"; } };
+    assert.equal(saveCachedStatusSnapshot(throwingStorage, { now: 1 }), false);
+    assert.equal(loadCachedStatusSnapshot(throwingStorage), null);
+    assert.equal(loadCachedStatusSnapshot(null), null);
+
+    const mem = new Map();
+    const okStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+    saveCachedStatusSnapshot(okStorage, { now: 1 }, 1000);
+    const oldSnap = loadCachedStatusSnapshot(okStorage, 1000 + 3 * 3600_000);
+    assert.equal(oldSnap.ageLabel, "3h ago");
+
+    // chart.mjs renderTempChartCanvas (empty + full multi-series + hover crosshair + light/dark)
+    const calls = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      scale() {},
+      clearRect() {},
+      beginPath() {},
+      closePath() {},
+      moveTo() {},
+      lineTo() {},
+      roundRect() {},
+      stroke() { calls.push("stroke"); },
+      fill() { calls.push("fill"); },
+      fillRect() { calls.push("fillRect"); },
+      arc() {},
+      setLineDash() {},
+      fillText(txt) { calls.push(`text:${txt}`); },
+      measureText(txt) { return { width: String(txt).length * 6 }; },
+      createLinearGradient() { return { addColorStop() {} }; },
+    };
+    const mockCanvas = {
+      width: 0,
+      height: 0,
+      getBoundingClientRect: () => ({ width: 420, height: 245 }),
+      getContext: () => mockCtx,
+    };
+    const allSeries = { indoor: true, target: true, outdoor: true, humidity: true, heating: true };
+    renderTempChartCanvas(null, [], { chartSeries: allSeries });
+    renderTempChartCanvas(mockCanvas, [], { chartSeries: allSeries, isLight: true });
+    assert.ok(calls.some((c) => c.includes("No telemetry")));
+
+    const baseTs = Date.UTC(2026, 1, 10, 8, 0, 0);
+    const chartReadings = [
+      { ts: baseTs, indoor_c: 19.2, target_c: 20.5, outdoor_c: 5.5, humidity_pct: 52, heating_inferred: 1 },
+      { ts: baseTs + 300_000, indoor_c: 19.8, target_c: 20.5, outdoor_c: 5.6, humidity_pct: 51, heating_inferred: 1 },
+      { ts: baseTs + 600_000, indoor_c: 20.4, target_c: 20.5, outdoor_c: 5.8, humidity_pct: 50, heating_inferred: 0 },
+    ];
+    renderTempChartCanvas(mockCanvas, chartReadings, { chartSeries: allSeries, hoverIdx: 1, isLight: false });
+    renderTempChartCanvas(mockCanvas, chartReadings, { chartSeries: allSeries, hoverIdx: 1, isLight: true });
+    assert.ok(calls.includes("stroke") && calls.includes("fillRect"));
+
+    // predictive-timeline.mjs empty + light mode + real tAirLow95C/tAirHigh95C branches
+    assert.equal(renderPredictiveTimelineCanvas(null, {}), null);
+    assert.ok(renderPredictiveTimelineCanvas(mockCanvas, { historyReadings: [], trajectory: [], isDark: false }));
+    assert.ok(
+      renderPredictiveTimelineCanvas(mockCanvas, {
+        historyReadings: chartReadings,
+        trajectory: [
+          { ts: baseTs + 900_000, tAirC: 20.6, tEnvC: 19.5, targetC: 20.5, tAirLow95C: 20.1, tAirHigh95C: 21.1, u: 0.4 },
+          { ts: baseTs + 1800_000, tAirC: 20.8, tEnvC: 19.6, targetC: 20.5, tAirLow95C: 20.2, tAirHigh95C: 21.4, u: 0.2 },
+        ],
+        nowMs: baseTs + 600_000,
+        isDark: false,
+      })
+    );
+    assert.equal(summarizePredictiveTimeline(null).ready, false);
   });
 });

@@ -4,6 +4,13 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 
 ---
 
+## Shipped in v3.1.0 (Audit Remediation, Closed-Loop Bridges & Everyday UX)
+
+- **Security, `UHBK3` Backups & Ops:** `UHBK3` AES-256-GCM header AAD streaming backups with full `user_version = 3` + `tariff_rates` restore, HA Add-on direct-LAN lock-down (`homeassistant_api: true`), `ntfy.topicUrl` redaction, DNS-pinned local HTTP bridge client, MQTT packet/keepalive guards, `/healthz` `503` on DB corruption, `camera=(self)`, and `setpriv` non-root Docker hardening.
+- **Physics & Calibration:** Upgraded 2R2C EKF to Bacher & Madsen `TiTeRia` ($G_{ia}(v_{\text{wind}})$), exact slow eigenvalue $\tau_{\text{env}}$, non-overlapping $2\times 2$ Hessian Fisher CIs, exact Ojanen (2010) Table 2 VTT with 6h dry delay, party-wall MRT (`exteriorViewFactor = 0.35`), coupled radiator $\Delta T_w$/LMTD, corner sunlit facade summation, and exact CIBSE TM59 adaptive comfort + `26 °C` bedroom cap.
+- **Closed-Loop Bridges & Control Safety:** End-to-end EMS-ESP/OpenTherm `autoModulateFlow` + hardware fail-safe `selflowtemp` reset, Glow CAD 30-min SQLite accumulation, Solar PV surplus boost, Octopus GraphQL sync, Home Assistant `/api/websocket` 0s window events + `person.*` OR presence fusion, secondary-room `frost_guard` relay routing, and real EKF covariance CI ribbons in eMPC.
+- **Whole-App Everyday Mode, WCAG AA & QA Gates:** Calm Everyday Mode across Insights & Settings, WCAG AA terracotta contrast, always-visible Save bar, paired-room Follow-Me checkboxes, un-nested help triggers, roving keyboard navigation, `ETag`/`304` + offline snapshot hydration, two-way `sw.js`/`data-help`/secret lint checks, and `>= 80%` line + `>= 70%` branch coverage (`135` tests, `88.8%` lines / `70.6%` branches).
+
 ## Shipped in v3.0.0 (Pillars 1–8)
 
 - **Pillar 1 — Continuous-Discrete 2R2C Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`):** Exact closed-form $2\times 2$ matrix-exponential transitions tracking room air ($T_{\text{air}}$) and wall/fabric mass ($T_{\text{env}}$), Fisher 95% credible intervals on whole-home heat loss (`HTC ± CI95 W/K`), warm-start + historical SQLite replay, and Kulhavý directional forgetting preserving winter physics across summer.
@@ -73,7 +80,10 @@ This roadmap tracks shipped milestones and planned future enhancements. All feat
 ### 4. Independent Per-Room 24-Hour Schedules
 - Extend multi-room support beyond global schedule + per-room `offsetC` + aggregated boiler relay / `minChKw` TRV load batching so each room can maintain a fully independent 24-hour timetable.
 
-### 5. Home Assistant MQTT Auto-Discovery Publisher & Matter 1.3+ DHW Cylinders
+### 5. Outdoor-Dependent Air-Source Heat Pump (ASHP) COP Curves
+- Extend `src/energy.mjs` and `src/empc.mjs` beyond constant SCOP with temperature-dependent Carnot/EN 14511 $\text{COP}(T_{\text{out}}, T_{\text{flow}})$ curves so eMPC can co-optimize afternoon warm-air COP gains alongside half-hourly Agile/Cosy electricity pricing.
+
+### 6. Home Assistant MQTT Auto-Discovery Publisher & Matter 1.3+ DHW Cylinders
 - Publish Unbound Heat's live 2R2C EKF, VTT Mould, eMPC, and FDD telemetry back to Home Assistant via MQTT Discovery, and support Matter 1.3+ Water Heater clusters for UK system/regular boiler hot-water cylinders.
 
 ---

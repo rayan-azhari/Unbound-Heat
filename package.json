@@ -1,6 +1,6 @@
 {
   "name": "unbound-heat",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "type": "module",
   "description": "Unbound Heat: local Matter-over-Thread smart heating controller, adaptive thermal learner, and mobile PWA",
   "license": "MIT",
@@ -15,7 +15,7 @@
     "start": "node --no-warnings=ExperimentalWarning src/server.mjs",
     "lint": "node scripts/lint.mjs",
     "test": "node --no-warnings=ExperimentalWarning --test tests/*.test.mjs",
-    "test:coverage": "node --no-warnings=ExperimentalWarning --test --experimental-test-coverage --test-coverage-include=src/*.mjs --test-coverage-lines=80 tests/*.test.mjs",
+    "test:coverage": "node --no-warnings=ExperimentalWarning --test --experimental-test-coverage --test-coverage-include=src/*.mjs --test-coverage-include=public/js/*.mjs --test-coverage-lines=80 --test-coverage-branches=70 tests/*.test.mjs",
     "check": "npm run lint && npm test",
     "cli": "node matter_cli.mjs"
   }

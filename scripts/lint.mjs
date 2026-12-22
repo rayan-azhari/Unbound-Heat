@@ -90,18 +90,54 @@ if (fs.existsSync(entrypointSh)) {
   }
 }
 
-// 3. Service worker precache ASSETS existence check
+// 3. Service worker precache ASSETS two-way parity check
 const swPath = path.join(ROOT, "public", "sw.js");
 if (fs.existsSync(swPath)) {
   const swSrc = fs.readFileSync(swPath, "utf8");
   const match = swSrc.match(/const\s+ASSETS\s*=\s*\[([\s\S]*?)\]/);
   if (match) {
     const assetPaths = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const assetSet = new Set(assetPaths);
     for (const a of assetPaths) {
       if (a === "/" || a === "./") continue;
       const diskPath = path.join(ROOT, "public", a.replace(/^\.?\//, ""));
       if (!fs.existsSync(diskPath)) {
         errors.push(`[pwa] public/sw.js: Precached asset missing: ${a}`);
+      }
+    }
+    const jsDir = path.join(ROOT, "public", "js");
+    if (fs.existsSync(jsDir)) {
+      for (const entry of fs.readdirSync(jsDir)) {
+        if (!entry.endsWith(".mjs")) continue;
+        const expected = `./js/${entry}`;
+        if (!assetSet.has(expected)) {
+          errors.push(`[pwa] public/sw.js: Missing public/js module in ASSETS: ${expected}`);
+        }
+      }
+    }
+  }
+}
+
+// 3b. Contextual help topic parity (data-help in public/index.html <-> HELP_TOPICS in public/app.js)
+const indexHtmlPath = path.join(ROOT, "public", "index.html");
+const appJsPath = path.join(ROOT, "public", "app.js");
+if (fs.existsSync(indexHtmlPath) && fs.existsSync(appJsPath)) {
+  const htmlSrc = fs.readFileSync(indexHtmlPath, "utf8");
+  const appSrc = fs.readFileSync(appJsPath, "utf8");
+  const htmlTopics = new Set([...htmlSrc.matchAll(/data-help="([^"]+)"/g)].map((m) => m[1]));
+  const topicsBlock = appSrc.match(/const\s+HELP_TOPICS\s*=\s*\{([\s\S]*?)\n\};/);
+  if (!topicsBlock) {
+    errors.push("[help] public/app.js: Could not locate HELP_TOPICS map");
+  } else {
+    const jsTopics = new Set([...topicsBlock[1].matchAll(/^\s{2}([A-Za-z0-9_]+)\s*:\s*\{/gm)].map((m) => m[1]));
+    for (const topic of htmlTopics) {
+      if (!jsTopics.has(topic)) {
+        errors.push(`[help] public/index.html references unknown data-help="${topic}" missing from HELP_TOPICS`);
+      }
+    }
+    for (const topic of jsTopics) {
+      if (!htmlTopics.has(topic)) {
+        errors.push(`[help] public/app.js defines unused HELP_TOPICS.${topic} not referenced in public/index.html`);
       }
     }
   }
@@ -122,7 +158,15 @@ try {
   errors.push(`[version] Could not verify version parity: ${err.message}`);
 }
 
-// 5. Git tracked-files guard against committing databases, keys, or env files
+// 5. Git tracked-files & secret-content guard against committing databases, keys, tokens, or env files
+const SECRET_CONTENT_PATTERNS = [
+  { name: "PEM private key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: "Live API secret key", re: /\bsk_live_[A-Za-z0-9]{12,}\b/ },
+  { name: "Slack bot token", re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/ },
+  { name: "Telegram bot token", re: /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/ },
+  { name: "Discord webhook URL", re: /https:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/ },
+];
+
 if (fs.existsSync(path.join(ROOT, ".git"))) {
   try {
     const tracked = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "utf8" })
@@ -138,6 +182,17 @@ if (fs.existsSync(path.join(ROOT, ".git"))) {
         /\.(pem|key|p12)$/i.test(t)
       ) {
         errors.push(`[privacy] Tracked sensitive/runtime file: ${t}`);
+        continue;
+      }
+      if (t === "scripts/lint.mjs" || /^tests\//.test(t)) continue;
+      if (!/\.(mjs|js|json|html|css|ya?ml|md|sh|txt)$/i.test(t)) continue;
+      const fullPath = path.join(ROOT, t);
+      if (!fs.existsSync(fullPath)) continue;
+      const content = fs.readFileSync(fullPath, "utf8");
+      for (const pat of SECRET_CONTENT_PATTERNS) {
+        if (pat.re.test(content)) {
+          errors.push(`[secret] Potential ${pat.name} detected in tracked file: ${t}`);
+        }
       }
     }
   } catch (err) {

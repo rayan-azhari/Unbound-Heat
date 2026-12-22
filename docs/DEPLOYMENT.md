@@ -131,7 +131,7 @@ Open the **Settings** tab in the PWA:
    - Switch to **Holiday** mode on the Control tab to reveal the **Return Date & Time** picker for automatic adaptive return pre-heating.
    - Pair additional passive Matter temperature sensors (`0x0402`) in **Settings → Rooms & Matter Thermostats** and select **Time-of-day Follow-Me** to track e.g. the Bedroom at night and Living Room by day.
    - Enter your **Last Boiler Service** date in Settings to track annual Gas Safe reminders alongside cumulative heating-hour radiator checks, and optionally enable **Summer TRV Anti-Seize Valve Exercise** to run a 3-minute monthly pin stroke after 30 idle days.
-6. **Everyday Mode, Thermal Lab & Wall-Tablet Kiosk Mode (`v3.0.0`):**
+6. **Everyday Mode, Thermal Lab & Wall-Tablet Kiosk Mode (`v3.1.0`):**
    - By default, the Home screen uses calm **Everyday Mode** (thermostat dial, quick boost, mode selector, Home At a Glance, and Whole-Home Room Grid). Tap **Everyday / Thermal Lab** in the top header (saved per device) to unlock deep **2R2C EKF Thermal Twin**, **eMPC Shadow/Active** controls, **VTT Mould Index**, **Operative Cold-Wall Boost**, and **Predictive Occupancy** panels.
    - For wall-mounted tablets or Nest Hub / Fully Kiosk Browser displays, tap the **`⊞`** Kiosk button in the header or bookmark `http://<host-lan-ip>:8080/?kiosk=1` (supports landscape orientation, 2-column grid on screens `>= 900px`, and automatic night dimming between `23:00` and `06:00`).
 7. **Optional Local Hardware & Ecosystem Bridges (`Settings → Local Hardware & Ecosystem Bridges`):**
