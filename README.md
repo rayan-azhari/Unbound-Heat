@@ -30,9 +30,9 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Dynamic VTT Mould Growth Index & Operative Comfort (`src/hygrothermal.mjs`):** Two-stage Ojanen et al. (2010) VTT Mould Index $M(t) \in [0, 6]$ driven by latent wall temperature (immune to brief shower spikes), plus opt-in Operative Temperature ($T_{\text{op}} = 0.5\,T_{\text{air}} + 0.5\,T_{\text{env}}$) cold-wall comfort boost capped at `+0.5°C`.
 - **Cross-Fuel Gas Disaggregation & CUSUM Fault Diagnostics (`src/fdd.mjs`):** Splits 7-day metered gas into **Space Heating**, **Hot Water (DHW)**, **Gas Hob/Oven** (via electricity co-occurrence), and **Boiler Standby Trickle**, alongside 5 CUSUM hardware diagnostics (immediate push alerts only for acute short-cycling or passing/stuck-open TRV valves; gradual sludge, scale, or envelope drift summarized in your Weekly Digest).
 - **Probabilistic Occupancy Learner (`src/occupancy-learner.mjs`):** Passively builds exponentially weighted 96-slot weekday/weekend occupancy histograms with opt-in predictive arrival pre-heating (`>= 75%` confidence after `>= 14` days, 30m auto-cancel).
-- **Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX:** Calm **Everyday Mode** default on Home with a 1-tap header toggle to **Thermal Lab**, continuous **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, interactive **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px` + overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, contextual `i` help guides, and offline-ready PWA (`sw.js`).
+- **Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX:** Calm **Everyday Mode** default across Home, Insights & Settings with a 1-tap header toggle to **Thermal Lab**, **Hybrid Physics-Adaptive Quick Boost** (timed bursts with predicted °C gain + target warm-ups with realistic ETA), continuous **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, interactive **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px` + overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, contextual `i` help guides, and offline-ready PWA (`sw.js`).
 - **Zero-Dependency Local Hardware & Ecosystem Bridges:** Opt-in pure-JS **MQTT 3.1.1** client (`src/mqtt-client.mjs`), **EMS-ESP / OpenTherm** direct boiler flow modulation with inverse-EN442 condensing control & fail-safe reversion (`src/boiler-bus.mjs`), **Glow CAD 10s Local MQTT**, **Octopus Account GraphQL** tariff sync, **Solar PV** thermal-mass dumping (`src/local-meter.mjs`), and **Home Assistant Bridge** (`src/ha-bridge.mjs`) for 0-second binary window contact shutoff — all local-LAN guarded and secret-redacted.
-- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), `GET /healthz`, Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`135` native `node:test` tests).
+- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), `GET /healthz`, Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`136` native `node:test` tests).
 
 ---
 
@@ -149,14 +149,14 @@ Unbound-Heat/
 │   ├── index.html            # Everyday / Thermal Lab PWA shell (pairing wizard, predictive plan, What-If, bridges)
 │   ├── styles.css            # Dynamic System/Light/Dark WCAG AA UI + Wall-Tablet Kiosk 2-column layout
 │   ├── app.js                # Accessible rotary SVG dial, resilient SSE, Thermal Lab controls & PWA installer
-│   ├── js/*.mjs              # Zero-build ES modules (chart, dial, modal, predictive-timeline, room-grid, kiosk, qr-scanner)
+│   ├── js/*.mjs              # Zero-build ES modules (chart, dial, modal, predictive-timeline, room-grid, status-adapter, backup-io, roving-a11y, kiosk, qr-scanner)
 │   ├── manifest.json         # Standalone WebAPK manifest (orientation: any for wall tablets) and Boost shortcut
 │   ├── sw.js                 # Service worker precaching all static assets & ES modules
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (135 tests)
+│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (136 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -181,7 +181,7 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene/content checks
-npm test              # Unit and integration tests (node:test, 135 tests)
+npm test              # Unit and integration tests (node:test, 136 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 npm run check         # Both lint and test
 ```
@@ -192,7 +192,7 @@ Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actio
 3. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ### Development, Verification & Transparency
-Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **135 automated unit, physics, security, and integration tests** (`~88.8%` line / `~70.6%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
+Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **136 automated unit, physics, security, and integration tests** (`~88.6%` line / `~70.5%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
 
 ---
 
