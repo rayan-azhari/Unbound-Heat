@@ -523,6 +523,8 @@ export class SmartMeterService extends EventEmitter {
     this.lastCatchupByRes = new Map();
     this.lastSyncAt = null;
     this.lastError = null;
+    this.lastErrorAt = null;
+    this.consecutiveFailures = 0;
     this.syncPromise = null;
     this.activeSyncDays = 0;
     this.pendingBackfillDays = null;
@@ -602,32 +604,48 @@ export class SmartMeterService extends EventEmitter {
     return this.authenticate(cfg.username, cfg.password);
   }
 
-  async glowGet(endpointPath, cfg, attempt = 0) {
+  async glowGet(endpointPath, cfg, attempt = 0, { timeoutMs = 15000 } = {}) {
     const token = await this.getValidToken(cfg);
-    const res = await this.fetchImpl(`${GLOWMARKT_BASE_URL}${endpointPath}`, {
-      headers: {
-        "Content-Type": "application/json",
-        applicationId: BRIGHT_APPLICATION_ID,
-        token,
-      },
-      signal: AbortSignal.timeout(15000),
-    });
+    // Label errors by endpoint kind only (never log resource IDs, tokens, or credentials)
+    const label = String(endpointPath).split("?")[0].replace(/\/resource\/[^/]+/, "/resource/:id");
+    let res;
+    try {
+      res = await this.fetchImpl(`${GLOWMARKT_BASE_URL}${endpointPath}`, {
+        headers: {
+          "Content-Type": "application/json",
+          applicationId: BRIGHT_APPLICATION_ID,
+          token,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      // Retry transient network errors and timeouts (Glowmarkt is occasionally slow) with backoff
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        return this.glowGet(endpointPath, cfg, attempt + 1, { timeoutMs });
+      }
+      const wrapped = new Error(`Glowmarkt ${label} unreachable after ${attempt + 1} attempts: ${err.message}`);
+      wrapped.transient = true;
+      throw wrapped;
+    }
     if ((res.status === 401 || res.status === 403) && attempt === 0) {
       this.invalidateToken();
-      return this.glowGet(endpointPath, cfg, 1);
+      return this.glowGet(endpointPath, cfg, 1, { timeoutMs });
     }
     if ((res.status === 429 || res.status >= 500) && attempt < 2) {
       const retryAfterSec = Number(res.headers?.get?.("retry-after"));
       const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
         ? Math.min(10000, retryAfterSec * 1000)
-        : 500 * Math.pow(2, attempt);
+        : 1000 * Math.pow(2, attempt);
       await new Promise((r) => setTimeout(r, delayMs));
-      return this.glowGet(endpointPath, cfg, attempt + 1);
+      return this.glowGet(endpointPath, cfg, attempt + 1, { timeoutMs });
     }
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(json?.error || json?.message || `Glowmarkt API HTTP ${res.status}`);
+      const detail = json?.error || json?.message || "request failed";
+      const err = new Error(`Glowmarkt ${label} HTTP ${res.status}: ${detail}`);
       err.status = res.status;
+      err.transient = res.status === 429 || res.status >= 500;
       throw err;
     }
     return json;
@@ -761,11 +779,11 @@ export class SmartMeterService extends EventEmitter {
         let chunkGas = [];
         let chunkElec = [];
         if (gasId) {
-          const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm);
+          const gasJson = await this.glowGet(`/resource/${encodeURIComponent(gasId)}/readings?${qs}`, sm, 0, { timeoutMs: 30000 });
           chunkGas = parseGlowmarktReadings(gasJson, gasMult);
         }
         if (elecId) {
-          const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm);
+          const elecJson = await this.glowGet(`/resource/${encodeURIComponent(elecId)}/readings?${qs}`, sm, 0, { timeoutMs: 30000 });
           chunkElec = parseGlowmarktReadings(elecJson, elecMult);
         }
         const trimmed = trimTrailingUnpublishedSlots(chunkGas, chunkElec, {
@@ -804,6 +822,8 @@ export class SmartMeterService extends EventEmitter {
 
       this.lastSyncAt = nowMs;
       this.lastError = null;
+      this.lastErrorAt = null;
+      this.consecutiveFailures = 0;
       this.emit("update");
       return {
         ok: true,
@@ -816,9 +836,11 @@ export class SmartMeterService extends EventEmitter {
       };
     } catch (err) {
       this.lastError = err.message;
-      this.emit("error_log", `Smart meter sync failed: ${err.message}`);
+      this.lastErrorAt = Date.now();
+      this.consecutiveFailures = (this.consecutiveFailures || 0) + 1;
+      this.emit("error_log", `Smart meter sync failed (${this.consecutiveFailures} in a row): ${err.message}`);
       this.emit("update");
-      return { ok: false, error: err.message };
+      return { ok: false, error: err.message, consecutiveFailures: this.consecutiveFailures };
     }
   }
 
@@ -1111,6 +1133,10 @@ export class SmartMeterService extends EventEmitter {
       hasElecResource: Boolean(sm.elecResourceId),
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
+      lastErrorAt: this.lastErrorAt || null,
+      consecutiveFailures: this.consecutiveFailures || 0,
+      // Upstream (DCC/Bright) publishing delay is distinct from our own sync failures
+      upstreamDelayed: dccLagHours != null && dccLagHours >= 12,
       awaitingDcc,
       latestPublishedTs,
       gasLatestPublishedTs: gasLatestPub,

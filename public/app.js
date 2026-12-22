@@ -674,11 +674,17 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   const tz = getHomeTz();
   const badge = $("smSyncBadge");
   if (badge) {
-    if (sm.lastError) {
+    if (sm.lastError && (sm.consecutiveFailures || 0) >= 2) {
       badge.textContent = "SYNC ERROR";
       badge.className = "pill pill-danger";
+    } else if (sm.lastError) {
+      badge.textContent = "RETRYING";
+      badge.className = "pill pill-warn";
     } else if (sm.awaitingDcc && hasAnyPublished) {
       badge.textContent = "AWAITING DCC";
+      badge.className = "pill pill-warn";
+    } else if (sm.upstreamDelayed && hasData) {
+      badge.textContent = "DCC DELAYED";
       badge.className = "pill pill-warn";
     } else if (hasData) {
       badge.textContent = sm.lastSyncAt ? `SYNCED ${timeAgo(sm.lastSyncAt).toUpperCase()}` : "METERED";
@@ -724,7 +730,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       ? `Data through ${formatHomeDateTime(sm.publishedEndMs, tz)}${sm.dccLagHours != null ? ` (DCC ~${Math.round(sm.dccLagHours)}h lag)` : ""}`
       : "";
     if (sm.lastError) {
-      strip.textContent = `Sync notice: ${sm.lastError}`;
+      strip.textContent = `Sync issue (${sm.consecutiveFailures || 1} in a row): ${sm.lastError}. Retrying every 30 min; heating is unaffected.`;
     } else if (sm.awaitingDcc && hasAnyPublished) {
       strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
     } else if (hasData) {
@@ -738,7 +744,10 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       const dhwPart = disagg && disagg.coveredSlots >= 4
         ? ` · Gas: ${Number(disagg.spaceHeatingKwh).toFixed(1)} heat / ${Number(disagg.dhwKwh).toFixed(1)} ${nonHeatTag} kWh (${disagg.dhwPct}%)`
         : "";
-      strip.textContent = `${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
+      const delayPrefix = sm.upstreamDelayed
+        ? `Bright/DCC hasn't published new readings for ~${Math.round(sm.dccLagHours)}h (upstream delay, usually catches up within 1–3 days). `
+        : "";
+      strip.textContent = `${delayPrefix}${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
     } else {
       strip.textContent = "Waiting for half-hourly DCC readings from Hildebrand Bright.";
     }
