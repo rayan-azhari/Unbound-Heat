@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -50,7 +51,7 @@ function applySecurityHeaders(headers = {}) {
   return {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=(self)",
     "Content-Security-Policy": CSP_HEADER,
     ...headers,
   };
@@ -247,9 +248,9 @@ function normalizeIp(ip) {
   return s;
 }
 
-function buildTrustedProxiesSet(trustedProxiesOpt = null) {
+function buildTrustedProxiesSet(trustedProxiesOpt = null, { includeHaSupervisor = false } = {}) {
   const raw = trustedProxiesOpt ?? process.env.TRUSTED_PROXIES ?? "";
-  const set = new Set([...LOOPBACK_IPS, ...HA_SUPERVISOR_IPS]);
+  const set = new Set(includeHaSupervisor ? [...LOOPBACK_IPS, ...HA_SUPERVISOR_IPS] : [...LOOPBACK_IPS]);
   for (const ip of String(raw).split(",")) {
     const clean = ip.trim();
     if (clean) {
@@ -524,6 +525,7 @@ export function createAppServer({
   allowedHosts = null,
   trustedProxies = null,
   trustedHaIps = null,
+  haAddonMode = false,
 }) {
   const notifService = notifications || engine.notifications || null;
   const gridService = grid || engine.grid || null;
@@ -537,8 +539,11 @@ export function createAppServer({
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean)
   );
-  const trustedProxySet = buildTrustedProxiesSet(trustedProxies);
-  const haIpSet = trustedHaIps ? new Set(trustedHaIps) : HA_SUPERVISOR_IPS;
+  const isHaAddon = Boolean(haAddonMode);
+  const trustedProxySet = buildTrustedProxiesSet(trustedProxies, {
+    includeHaSupervisor: isHaAddon || Boolean(trustedHaIps),
+  });
+  const haIpSet = trustedHaIps ? new Set(trustedHaIps) : (isHaAddon ? HA_SUPERVISOR_IPS : new Set());
 
   const sessionSecret = apiToken
     ? crypto.createHmac("sha256", apiToken).update("unbound-heat-session-v2").digest()
@@ -548,7 +553,7 @@ export function createAppServer({
   const authFailureLimiter = createRateLimiter(25, 5 * 60 * 1000);
   const arrivalLimiter = createRateLimiter(20, 5 * 60 * 1000);
   const backupLimiter = createRateLimiter(8, 5 * 60 * 1000);
-  let lastAuthAuditAt = 0;
+  const lastAuthAuditByIp = new Map();
 
   function getCurrentSessionEpoch() {
     return typeof db?.getSessionEpoch === "function" ? db.getSessionEpoch() : 1;
@@ -588,16 +593,23 @@ export function createAppServer({
   }
 
   function isSecureRequest(req) {
-    return (
-      String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" ||
-      Boolean(req.socket?.encrypted)
-    );
+    if (req.socket?.encrypted) return true;
+    const remoteRaw = req.socket?.remoteAddress || "";
+    const remoteNorm = normalizeIp(remoteRaw);
+    const fromTrustedProxy = trustedProxySet.has(remoteRaw) || trustedProxySet.has(remoteNorm);
+    return fromTrustedProxy && String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https";
   }
 
   function logFailedAuth(ip, pathname) {
     const now = Date.now();
-    if (now - lastAuthAuditAt < 30 * 1000) return;
-    lastAuthAuditAt = now;
+    const prev = lastAuthAuditByIp.get(ip) || 0;
+    if (now - prev < 30 * 1000) return;
+    lastAuthAuditByIp.delete(ip);
+    lastAuthAuditByIp.set(ip, now);
+    if (lastAuthAuditByIp.size > 512) {
+      const oldest = lastAuthAuditByIp.keys().next().value;
+      if (oldest !== undefined) lastAuthAuditByIp.delete(oldest);
+    }
     console.warn(`[security] Unauthorised request to ${pathname} from ${ip}`);
     try {
       db.logEvent("security", "Unauthorised API access blocked", `${pathname} from ${ip}`);
@@ -736,25 +748,32 @@ export function createAppServer({
       const haIngress = isTrustedHaIngressRequest(req, haIpSet);
       const cookiePath = haIngress.active ? haIngress.path : "/";
 
-      // Unauthenticated liveness probe (zero DB scan)
+      // Unauthenticated liveness probe (zero DB scan; returns 503 if SQLite integrity check failed)
       if (req.method === "GET" && pathname === "/healthz") {
         const dbOk = engine.dbIntegrity?.ok !== false;
-        return sendJson(res, 200, {
-          ok: true,
+        return sendJson(res, dbOk ? 200 : 503, {
+          ok: dbOk,
           uptimeSec: Math.floor(process.uptime()),
           matterConnected: Boolean(matter?.connected),
           dbIntegrity: dbOk,
         });
       }
 
+      // Home Assistant Add-on LAN guard: host_network: true binds :8080 on all interfaces, so when
+      // running as an HA Add-on without api_token, block direct non-Ingress LAN access!
+      const remoteRaw = req.socket?.remoteAddress || "";
+      const remoteNorm = normalizeIp(remoteRaw);
+      const isLoopbackPeer = LOOPBACK_IPS.has(remoteRaw) || LOOPBACK_IPS.has(remoteNorm);
+      const haAddonLanBlocked = isHaAddon && !apiToken && !haIngress.active && !isLoopbackPeer;
+
       // Auth session status (cookie-only check — never acts as a Bearer-token oracle)
       if (req.method === "GET" && pathname === "/api/auth/status") {
-        const cookieAuthed = apiToken ? hasValidSessionCookie(req) : true;
+        const cookieAuthed = apiToken ? hasValidSessionCookie(req) : !haAddonLanBlocked;
         return sendJson(res, 200, {
-          authRequired: Boolean(apiToken),
+          authRequired: Boolean(apiToken) || haAddonLanBlocked,
           authenticated: cookieAuthed,
           haIngress: haIngress.active,
-          lanUnprotected: !apiToken && !haIngress.active,
+          lanUnprotected: !apiToken && !haIngress.active && !isHaAddon,
         });
       }
 
@@ -802,12 +821,16 @@ export function createAppServer({
       );
       const isMasterAuthorized = apiToken ? isRequestMasterAuth(req) : false;
 
-      if ((isApi || pathname === "/metrics") && apiToken && !hasValidWebhookSecret && !isMasterAuthorized) {
+      if ((isApi || pathname === "/metrics") && ((apiToken && !hasValidWebhookSecret && !isMasterAuthorized) || (haAddonLanBlocked && !hasValidWebhookSecret))) {
         if (!authFailureLimiter(clientIp)) {
           return sendJson(res, 429, { error: "Too many failed authentication attempts. Try again later." });
         }
         logFailedAuth(clientIp, pathname);
-        return sendJson(res, 401, { error: "Unauthorised" });
+        return sendJson(res, 401, {
+          error: haAddonLanBlocked
+            ? "Direct LAN access disabled in Home Assistant Add-on mode without api_token (use HA Ingress or set api_token)"
+            : "Unauthorised",
+        });
       }
 
       // Prometheus metrics exposition
@@ -1201,20 +1224,17 @@ export function createAppServer({
         const wantStream = url.searchParams.get("format") === "ndjson";
         const dateTag = new Date().toISOString().slice(0, 10);
         if (wantStream && typeof db.exportBackupNdjsonStream === "function") {
+          const ndjsonStream = db.exportBackupNdjsonStream({ includeSecrets: false });
           res.writeHead(200, applySecurityHeaders({
             "Content-Type": "application/gzip",
             "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.ndjson.gz"`,
             "Cache-Control": "no-store",
           }));
-          const gz = zlib.createGzip({ level: 6 });
-          gz.pipe(res);
-          for (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) {
-            if (res.destroyed) break;
-            if (!gz.write(chunk)) {
-              await new Promise((r) => gz.once("drain", r));
-            }
+          try {
+            await pipeline(ndjsonStream, zlib.createGzip({ level: 6 }), res);
+          } catch (err) {
+            if (!res.destroyed) res.destroy(err);
           }
-          gz.end();
           return;
         }
         const backup = db.exportBackup({ includeSecrets: false });
@@ -1250,23 +1270,24 @@ export function createAppServer({
               "Content-Disposition": `attachment; filename="unbound-heat-backup-encrypted-${dateTag}.uhbak"`,
               "Cache-Control": "no-store",
             }));
-            encryptedStream.pipe(res);
+            try {
+              await pipeline(encryptedStream, res);
+            } catch (err) {
+              if (!res.destroyed) res.destroy(err);
+            }
             return;
           }
+          const ndjsonStream = db.exportBackupNdjsonStream({ includeSecrets: false });
           res.writeHead(200, applySecurityHeaders({
             "Content-Type": "application/gzip",
             "Content-Disposition": `attachment; filename="unbound-heat-backup-${dateTag}.ndjson.gz"`,
             "Cache-Control": "no-store",
           }));
-          const gz = zlib.createGzip({ level: 6 });
-          gz.pipe(res);
-          for (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) {
-            if (res.destroyed) break;
-            if (!gz.write(chunk)) {
-              await new Promise((r) => gz.once("drain", r));
-            }
+          try {
+            await pipeline(ndjsonStream, zlib.createGzip({ level: 6 }), res);
+          } catch (err) {
+            if (!res.destroyed) res.destroy(err);
           }
-          gz.end();
           return;
         }
 
@@ -1302,8 +1323,8 @@ export function createAppServer({
         const hdrPassphrase = String(req.headers["x-backup-passphrase"] || "");
         let payload;
 
-        // 1. Streaming binary encrypted NDJSON format (magic "UHBK" + version byte 2)
-        if (rawBuf.length >= 5 && rawBuf.subarray(0, 4).toString("ascii") === "UHBK" && rawBuf[4] === 2) {
+        // 1. Streaming binary encrypted NDJSON format (magic "UHBK" + version byte 2 or 3)
+        if (rawBuf.length >= 5 && rawBuf.subarray(0, 4).toString("ascii") === "UHBK" && (rawBuf[4] === 2 || rawBuf[4] === 3)) {
           payload = await decryptNdjsonStreamBuffer(rawBuf, hdrPassphrase);
         } else {
           // 2. Gzipped plain NDJSON or JSON
@@ -1312,7 +1333,7 @@ export function createAppServer({
           const encoding = String(req.headers["content-encoding"] || "").trim().toLowerCase();
           if (encoding === "gzip" || isGzipMagic) {
             try {
-              workingBuf = zlib.gunzipSync(workingBuf, { maxOutputLength: 512 * 1024 * 1024 });
+              workingBuf = zlib.gunzipSync(workingBuf, { maxOutputLength: 200 * 1024 * 1024 });
             } catch {
               return sendJson(res, 400, { error: "Invalid gzip body" });
             }
@@ -1644,6 +1665,7 @@ if (isMain) {
     smartMeter,
     apiToken: API_TOKEN,
     allowedHosts: ALLOWED_HOSTS,
+    haAddonMode: hasHaOptions,
   });
 
   server.on("error", (err) => {

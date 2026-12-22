@@ -977,6 +977,8 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if ("enabled" in n) n.enabled = Boolean(n.enabled);
     if ("ntfy" in n) {
       if (!isPlainObject(n.ntfy)) throw new Error('Invalid config: "notifications.ntfy" must be an object');
+      delete n.ntfy.hasToken;
+      delete n.ntfy.hasTopicUrl;
       if ("enabled" in n.ntfy) n.ntfy.enabled = Boolean(n.ntfy.enabled);
       if ("topicUrl" in n.ntfy) n.ntfy.topicUrl = String(n.ntfy.topicUrl || "").trim().slice(0, 512);
       if ("token" in n.ntfy) n.ntfy.token = String(n.ntfy.token || "").trim().slice(0, 512);
@@ -1097,6 +1099,10 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("transport" in br.boilerBus && !["http", "mqtt"].includes(br.boilerBus.transport)) {
         throw new Error("Invalid config: bridges.boilerBus.transport must be http or mqtt");
       }
+      if ("baseUrl" in br.boilerBus) br.boilerBus.baseUrl = String(br.boilerBus.baseUrl || "").trim().slice(0, 256);
+      if ("apiToken" in br.boilerBus) br.boilerBus.apiToken = String(br.boilerBus.apiToken || "").trim().slice(0, 256);
+      if ("mqttTelemetryTopic" in br.boilerBus) br.boilerBus.mqttTelemetryTopic = String(br.boilerBus.mqttTelemetryTopic || "").trim().slice(0, 128);
+      if ("mqttCommandTopic" in br.boilerBus) br.boilerBus.mqttCommandTopic = String(br.boilerBus.mqttCommandTopic || "").trim().slice(0, 128);
       if ("minFlowC" in br.boilerBus) br.boilerBus.minFlowC = Math.round(clampFinite(br.boilerBus.minFlowC, 30, 55, "bridges.boilerBus.minFlowC"));
       if ("maxFlowC" in br.boilerBus) br.boilerBus.maxFlowC = Math.round(clampFinite(br.boilerBus.maxFlowC, 45, 80, "bridges.boilerBus.maxFlowC"));
       if ("pollIntervalSec" in br.boilerBus) br.boilerBus.pollIntervalSec = Math.round(clampFinite(br.boilerBus.pollIntervalSec, 10, 300, "bridges.boilerBus.pollIntervalSec"));
@@ -1114,6 +1120,7 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     }
     if (isPlainObject(br.solarPv)) {
       if ("enabled" in br.solarPv) br.solarPv.enabled = Boolean(br.solarPv.enabled);
+      if ("exportTopic" in br.solarPv) br.solarPv.exportTopic = String(br.solarPv.exportTopic || "").trim().slice(0, 128);
       if ("minExportWatts" in br.solarPv) br.solarPv.minExportWatts = Math.round(clampFinite(br.solarPv.minExportWatts, 400, 10000, "bridges.solarPv.minExportWatts"));
       if ("maxBoostC" in br.solarPv) br.solarPv.maxBoostC = clampFinite(br.solarPv.maxBoostC, 0.5, 2.0, "bridges.solarPv.maxBoostC");
       if ("maxIndoorC" in br.solarPv) br.solarPv.maxIndoorC = clampFinite(br.solarPv.maxIndoorC, 18, 25, "bridges.solarPv.maxIndoorC");
@@ -1122,6 +1129,8 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       delete br.ha.hasToken;
       if ("enabled" in br.ha) br.ha.enabled = Boolean(br.ha.enabled);
       if ("allowRemote" in br.ha) br.ha.allowRemote = Boolean(br.ha.allowRemote);
+      if ("baseUrl" in br.ha) br.ha.baseUrl = String(br.ha.baseUrl || "").trim().slice(0, 256);
+      if ("token" in br.ha) br.ha.token = String(br.ha.token || "").trim().slice(0, 512);
       if ("pollIntervalSec" in br.ha) br.ha.pollIntervalSec = Math.round(clampFinite(br.ha.pollIntervalSec, 5, 300, "bridges.ha.pollIntervalSec"));
       for (const k of ["windowContactEntities", "personEntities", "externalSensorEntities"]) {
         if (k in br.ha) {
@@ -1246,9 +1255,14 @@ export function redactConfigSecrets(cfg, { includeFlags = true } = {}) {
   }
   if (isPlainObject(pub.notifications)) {
     if (isPlainObject(pub.notifications.ntfy)) {
-      const has = Boolean(pub.notifications.ntfy.token);
+      const hasTopic = Boolean(pub.notifications.ntfy.topicUrl);
+      const hasTok = Boolean(pub.notifications.ntfy.token);
+      pub.notifications.ntfy.topicUrl = "";
       pub.notifications.ntfy.token = "";
-      if (includeFlags) pub.notifications.ntfy.hasToken = has;
+      if (includeFlags) {
+        pub.notifications.ntfy.hasTopicUrl = hasTopic;
+        pub.notifications.ntfy.hasToken = hasTok;
+      }
     }
     if (isPlainObject(pub.notifications.telegram)) {
       const has = Boolean(pub.notifications.telegram.botToken);

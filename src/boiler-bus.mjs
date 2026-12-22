@@ -13,7 +13,7 @@
  */
 
 import { EventEmitter } from "node:events";
-import { isLocalLanHost } from "./mqtt-client.mjs";
+import { isLocalLanHost, pinnedLocalHttpRequest } from "./mqtt-client.mjs";
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -195,6 +195,22 @@ export class BoilerBusService extends EventEmitter {
     return norm;
   }
 
+  async _httpRequest(url, { method = "GET", headers = {}, body = null, timeoutMs = 5000 } = {}) {
+    const cfg = this._cfg();
+    if (this.fetchImpl && this.fetchImpl !== globalThis.fetch) {
+      const opts = { method, headers, redirect: "error", signal: AbortSignal.timeout(timeoutMs) };
+      if (body != null) opts.body = typeof body === "string" ? body : JSON.stringify(body);
+      return this.fetchImpl(url, opts);
+    }
+    return pinnedLocalHttpRequest(url, {
+      method,
+      headers,
+      body,
+      timeoutMs,
+      allowRemote: Boolean(cfg.allowRemote),
+    });
+  }
+
   async poll() {
     const cfg = this._cfg();
     if (!cfg.enabled || !cfg.baseUrl) return null;
@@ -205,7 +221,7 @@ export class BoilerBusService extends EventEmitter {
     if (cfg.apiToken) headers.Authorization = `Bearer ${cfg.apiToken}`;
 
     try {
-      const res = await this.fetchImpl(url, { headers, signal: AbortSignal.timeout(5000) });
+      const res = await this._httpRequest(url, { method: "GET", headers, timeoutMs: 5000 });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       return this._ingest(json);
@@ -237,11 +253,11 @@ export class BoilerBusService extends EventEmitter {
         const url = new URL(endpoint, base).toString();
         const headers = { "Content-Type": "application/json" };
         if (cfg.apiToken) headers.Authorization = `Bearer ${cfg.apiToken}`;
-        const res = await this.fetchImpl(url, {
+        const res = await this._httpRequest(url, {
           method: "POST",
           headers,
           body: JSON.stringify({ value: targetC }),
-          signal: AbortSignal.timeout(5000),
+          timeoutMs: 5000,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
       } else {

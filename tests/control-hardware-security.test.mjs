@@ -798,7 +798,7 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       });
       assert.equal(postNoPass.status, 400);
 
-      // 7. Streaming encrypted UHBK v2 NDJSON backup & restore round-trip + GCM tag tamper rejection
+      // 7. Streaming encrypted UHBK v3 NDJSON backup & restore round-trip + GCM tag & AAD header tamper rejection
       const postEnc = await fetch(`${baseUrl}/api/backup`, {
         method: "POST",
         headers: authHdr,
@@ -807,7 +807,7 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       assert.equal(postEnc.status, 200);
       const uhbkBuf = Buffer.from(await postEnc.arrayBuffer());
       assert.equal(uhbkBuf.subarray(0, 4).toString("ascii"), "UHBK");
-      assert.equal(uhbkBuf[4], 2);
+      assert.equal(uhbkBuf[4], 3);
 
       const restored = await fetch(`${baseUrl}/api/backup/restore`, {
         method: "POST",
@@ -825,6 +825,11 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       const tampered = Buffer.from(uhbkBuf);
       tampered[tampered.length - 1] ^= 0xff;
       await assert.rejects(() => decryptNdjsonStreamBuffer(tampered, "correct-horse-battery-staple"));
+
+      // Corrupt header AAD byte (salt/kdf metadata) -> must reject!
+      const headerTampered = Buffer.from(uhbkBuf);
+      headerTampered[33] = 14;
+      await assert.rejects(() => decryptNdjsonStreamBuffer(headerTampered, "correct-horse-battery-staple"));
 
       // Legacy JSON envelope truncated tag rejection
       const env = encryptBackupPayload({ version: 2, config: DEFAULT_CONFIG }, "my-passphrase-123");

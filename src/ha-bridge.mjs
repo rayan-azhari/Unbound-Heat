@@ -11,7 +11,7 @@
  */
 
 import { EventEmitter } from "node:events";
-import { isLocalLanHost } from "./mqtt-client.mjs";
+import { isLocalLanHost, pinnedLocalHttpRequest } from "./mqtt-client.mjs";
 
 export class HomeAssistantBridge extends EventEmitter {
   constructor({ getConfig, fetchImpl = globalThis.fetch, env = process.env } = {}) {
@@ -34,11 +34,13 @@ export class HomeAssistantBridge extends EventEmitter {
 
   _resolveEndpoint() {
     const cfg = this._cfg();
-    if (this.env?.SUPERVISOR_TOKEN && !cfg.baseUrl) {
-      return { baseUrl: "http://supervisor/core", token: this.env.SUPERVISOR_TOKEN };
+    const rawBase = String(cfg.baseUrl || "").trim().replace(/\/+$/, "");
+    // Strictly scope SUPERVISOR_TOKEN to http://supervisor/core — never leak it to custom URLs!
+    if (this.env?.SUPERVISOR_TOKEN && (!rawBase || rawBase === "http://supervisor/core")) {
+      return { baseUrl: "http://supervisor/core", token: String(this.env.SUPERVISOR_TOKEN).trim(), isSupervisor: true };
     }
-    const baseUrl = String(cfg.baseUrl || "").trim().replace(/\/+$/, "");
-    const token = String(cfg.token || this.env?.SUPERVISOR_TOKEN || "").trim();
+    const baseUrl = rawBase;
+    const token = String(cfg.token || "").trim();
     if (!baseUrl || !token) return null;
 
     let parsed;
@@ -53,7 +55,21 @@ export class HomeAssistantBridge extends EventEmitter {
     if (!cfg.allowRemote && !isLocalLanHost(parsed.hostname)) {
       throw new Error(`Blocked non-local Home Assistant host "${parsed.hostname}"`);
     }
-    return { baseUrl, token };
+    return { baseUrl, token, isSupervisor: false };
+  }
+
+  async _httpGet(url, token) {
+    const cfg = this._cfg();
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    if (this.fetchImpl && this.fetchImpl !== globalThis.fetch) {
+      return this.fetchImpl(url, { headers, redirect: "error", signal: AbortSignal.timeout(5000) });
+    }
+    return pinnedLocalHttpRequest(url, {
+      method: "GET",
+      headers,
+      timeoutMs: 5000,
+      allowRemote: Boolean(cfg.allowRemote),
+    });
   }
 
   start() {
@@ -161,10 +177,7 @@ export class HomeAssistantBridge extends EventEmitter {
     try {
       const now = Date.now();
       for (const entityId of wanted) {
-        const res = await this.fetchImpl(`${ep.baseUrl}/api/states/${encodeURIComponent(entityId)}`, {
-          headers: { Authorization: `Bearer ${ep.token}`, Accept: "application/json" },
-          signal: AbortSignal.timeout(5000),
-        });
+        const res = await this._httpGet(`${ep.baseUrl}/api/states/${encodeURIComponent(entityId)}`, ep.token);
         if (!res.ok) throw new Error(`HA HTTP ${res.status} for ${entityId}`);
         const json = await res.json();
         this.ingestEntityState(json, now);

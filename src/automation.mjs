@@ -1338,13 +1338,20 @@ export class HeatingAutomationEngine extends EventEmitter {
       const prevN = this.config.notifications || {};
       if (cleanPatch.notifications.ntfy && typeof cleanPatch.notifications.ntfy === "object") {
         const sec = cleanPatch.notifications.ntfy;
-        const clr = Boolean(sec.clearToken);
+        const clrTok = Boolean(sec.clearToken);
+        const clrTopic = Boolean(sec.clearTopicUrl);
         delete sec.clearToken;
+        delete sec.clearTopicUrl;
+        if (clrTopic) {
+          sec.topicUrl = "";
+        } else if ("topicUrl" in sec && (sec.topicUrl === "" || sec.topicUrl == null)) {
+          sec.topicUrl = prevN.ntfy?.topicUrl || "";
+        }
         const prevOrigin = extractOriginSafe(prevN.ntfy?.topicUrl);
         const nextOrigin = "topicUrl" in sec ? extractOriginSafe(sec.topicUrl) : prevOrigin;
         const originChanged = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
         const suppliedNewToken = typeof sec.token === "string" && sec.token.trim().length > 0;
-        if (clr || (originChanged && !suppliedNewToken)) {
+        if (clrTok || clrTopic || (originChanged && !suppliedNewToken)) {
           sec.token = "";
         } else if ("token" in sec && (sec.token === "" || sec.token == null)) {
           sec.token = prevN.ntfy?.token || "";
@@ -1354,7 +1361,11 @@ export class HeatingAutomationEngine extends EventEmitter {
         const sec = cleanPatch.notifications.telegram;
         const clr = Boolean(sec.clearBotToken);
         delete sec.clearBotToken;
-        if (clr) {
+        const prevChat = String(prevN.telegram?.chatId || "").trim();
+        const nextChat = "chatId" in sec ? String(sec.chatId || "").trim() : prevChat;
+        const chatChanged = Boolean(prevChat && nextChat && prevChat !== nextChat);
+        const suppliedNewToken = typeof sec.botToken === "string" && sec.botToken.trim().length > 0;
+        if (clr || (chatChanged && !suppliedNewToken)) {
           sec.botToken = "";
         } else if ("botToken" in sec && (sec.botToken === "" || sec.botToken == null)) {
           sec.botToken = prevN.telegram?.botToken || "";
@@ -1372,26 +1383,32 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Preserve or explicitly clear v3.0.0 bridge secrets when redacted UI echoes empty string
+    // Preserve or explicitly clear v3.0.0+ bridge secrets (clearing automatically if target host/origin/account changes!)
     let bridgesChanged = false;
     if (cleanPatch.bridges && typeof cleanPatch.bridges === "object") {
       bridgesChanged = true;
       const prevB = this.config.bridges || {};
-      const preserveBridgeSecret = (sectionName, field, clearFlag) => {
+      const preserveBridgeSecret = (sectionName, field, clearFlag, targetKey, useOrigin = false) => {
         const sec = cleanPatch.bridges[sectionName];
         if (!sec || typeof sec !== "object") return;
         const clr = Boolean(sec[clearFlag]);
         delete sec[clearFlag];
-        if (clr) {
+        const prevVal = prevB[sectionName]?.[targetKey];
+        const nextVal = targetKey in sec ? sec[targetKey] : prevVal;
+        const prevNorm = useOrigin ? extractOriginSafe(prevVal) : String(prevVal || "").trim().toLowerCase();
+        const nextNorm = useOrigin ? extractOriginSafe(nextVal) : String(nextVal || "").trim().toLowerCase();
+        const targetChanged = Boolean(prevNorm && nextNorm && prevNorm !== nextNorm);
+        const suppliedNew = typeof sec[field] === "string" && sec[field].trim().length > 0;
+        if (clr || (targetChanged && !suppliedNew)) {
           sec[field] = "";
         } else if (field in sec && (sec[field] === "" || sec[field] == null)) {
           sec[field] = prevB[sectionName]?.[field] || "";
         }
       };
-      preserveBridgeSecret("mqtt", "password", "clearPassword");
-      preserveBridgeSecret("boilerBus", "apiToken", "clearApiToken");
-      preserveBridgeSecret("octopus", "apiKey", "clearApiKey");
-      preserveBridgeSecret("ha", "token", "clearToken");
+      preserveBridgeSecret("mqtt", "password", "clearPassword", "host", false);
+      preserveBridgeSecret("boilerBus", "apiToken", "clearApiToken", "baseUrl", true);
+      preserveBridgeSecret("octopus", "apiKey", "clearApiKey", "accountNumber", false);
+      preserveBridgeSecret("ha", "token", "clearToken", "baseUrl", true);
     }
 
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
@@ -1417,10 +1434,16 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   restoreBackup(payload) {
     const run = async () => {
-      const isNdjsonStream = typeof payload === "string" || (payload && typeof payload[Symbol.asyncIterator] === "function");
-      const counts = isNdjsonStream && typeof this.db.importBackupNdjsonStream === "function"
-        ? await this.db.importBackupNdjsonStream(payload)
-        : this.db.importBackup(payload);
+      this._restoringBackup = true;
+      let counts;
+      try {
+        const isNdjsonStream = typeof payload === "string" || (payload && typeof payload[Symbol.asyncIterator] === "function");
+        counts = isNdjsonStream && typeof this.db.importBackupNdjsonStream === "function"
+          ? await this.db.importBackupNdjsonStream(payload)
+          : this.db.importBackup(payload);
+      } finally {
+        this._restoringBackup = false;
+      }
       this.config = this.db.getConfig();
       this.configRevision++;
       this._invalidateAnalyticsCache();
@@ -1468,6 +1491,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.lastHeatupInfo = null;
       this.smartMeter?.invalidateToken?.();
       this.seedTempBuffersFromDb(now);
+      if (this.timer) {
+        this.startBridges();
+      }
 
       this.db.logEvent(
         "config",

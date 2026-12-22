@@ -273,8 +273,13 @@ function udpNudge(ip, port = 5353) {
 
 // Non-blocking TCP SYN connect probe (port 62078 wakes iOS lockdownd and refreshes kernel ARP/NDP without NET_RAW)
 export function tcpWakeProbe(ip, port = 62078, timeoutMs = 500) {
-  const family = net.isIP(String(ip || ""));
+  const ipStr = String(ip || "").trim();
+  const family = net.isIP(ipStr);
   if (!family) return Promise.resolve({ alive: false, code: "INVALID_IP" });
+  // Unscoped IPv6 link-local addresses (fe80:: without %iface) always fail with EINVAL
+  if (family === 6 && ipStr.toLowerCase().startsWith("fe80:") && !ipStr.includes("%")) {
+    return Promise.resolve({ alive: false, code: "UNSCOPED_LINK_LOCAL" });
+  }
   return new Promise((resolve) => {
     let settled = false;
     let sock = null;
@@ -966,7 +971,12 @@ export class PresenceService extends EventEmitter {
                 seenIp = match.ip;
                 seenMac = match.mac;
               } else if (match && ["STALE", "PROBE"].includes(match.state)) {
-                if (tcpAliveIps.has(match.ip)) {
+                let tcpLive = tcpAliveIps.has(match.ip);
+                if (!tcpLive && this.tcpProbe) {
+                  const pr = await this.tcpProbe(match.ip, 62078, 500);
+                  tcpLive = Boolean(pr?.alive);
+                }
+                if (tcpLive) {
                   seenNow = true;
                   method = "arp-mac+tcp";
                   seenIp = match.ip;

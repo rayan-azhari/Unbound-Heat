@@ -4,15 +4,17 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends iproute2 iputils-ping \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /app/data /data \
-  && chown -R node:node /app /data
+  && chown node:node /app/data /data \
+  && chmod 700 /app/data /data
 
 WORKDIR /app
-COPY --chown=node:node package.json ./
-COPY --chown=node:node src ./src
-COPY --chown=node:node public ./public
-COPY --chown=node:node matter_cli.mjs ./
+COPY package.json ./
+COPY src ./src
+COPY public ./public
+COPY matter_cli.mjs ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+  && chmod -R a-w /app/package.json /app/src /app/public /app/matter_cli.mjs
 
 ENV HOST=0.0.0.0
 EXPOSE 8080

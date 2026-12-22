@@ -135,8 +135,14 @@ export function trimTrailingUnpublishedSlots(
     }
     return maxTs;
   };
-  const gasWatermark = gasLastPublishedTs ?? maxNonZero(gasItems);
-  const elecWatermark = elecLastPublishedTs ?? maxNonZero(elecItems);
+  const maxGasNz = maxNonZero(gasItems);
+  const maxElecNz = maxNonZero(elecItems);
+  const gasWatermark = gasLastPublishedTs != null && maxGasNz != null
+    ? Math.max(gasLastPublishedTs, maxGasNz)
+    : (gasLastPublishedTs ?? maxGasNz);
+  const elecWatermark = elecLastPublishedTs != null && maxElecNz != null
+    ? Math.max(elecLastPublishedTs, maxElecNz)
+    : (elecLastPublishedTs ?? maxElecNz);
   const watermarkTs = Math.max(gasWatermark || 0, elecWatermark || 0) || null;
 
   return {

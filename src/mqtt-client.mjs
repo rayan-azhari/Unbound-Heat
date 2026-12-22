@@ -8,9 +8,45 @@
  * host validation by default.
  */
 
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { EventEmitter } from "node:events";
+
+const MAX_MQTT_PACKET_BYTES = 262144; // 256 KiB cap against broker OOM / quadratic concat DoS
+const MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB cap for local HTTP bridge responses
+
+function isLocalLanIp(rawIp) {
+  const ip = String(rawIp || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const fam = net.isIP(ip);
+  if (fam === 4) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
+    if (a === 127) return true;
+    if (a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    // Block 169.254.0.0/16 (link-local / cloud metadata) and all public ranges
+    return false;
+  }
+  if (fam === 6) {
+    if (ip === "::1") return true;
+    if (ip.startsWith("::ffff:")) {
+      return isLocalLanIp(ip.slice(7));
+    }
+    const firstGroup = ip.split(":")[0] || "0";
+    const firstNum = parseInt(firstGroup, 16);
+    if (!Number.isFinite(firstNum)) return false;
+    // ULA fc00::/7 (0xfc00..0xfdff) and link-local fe80::/10 (0xfe80..0xfebf)
+    if ((firstNum & 0xfe00) === 0xfc00) return true;
+    if ((firstNum & 0xffc0) === 0xfe80) return true;
+    return false;
+  }
+  return false;
+}
 
 /**
  * Validate whether a host/IP is strictly local (loopback, RFC 1918 IPv4, ULA/link-local IPv6,
@@ -25,20 +61,123 @@ export function isLocalLanHost(rawHost) {
   if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home.arpa")) {
     return true;
   }
-  if (host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (m) {
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    if (a === 127) return true;
-    if (a === 10) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 169 && b === 254) return true;
+  if (net.isIP(host)) {
+    return isLocalLanIp(host);
   }
   return false;
+}
+
+/**
+ * DNS-pinned local bridge HTTP(S) request helper with redirect rejection (no 3xx Authorization leaks)
+ * and resolved-IP validation against `isLocalLanIp` when `allowRemote` is false.
+ */
+export async function pinnedLocalHttpRequest(rawUrl, {
+  method = "GET",
+  headers = {},
+  body = null,
+  timeoutMs = 5000,
+  allowRemote = false,
+  lookupImpl = dns.promises.lookup,
+} = {}) {
+  const url = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl));
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new Error("Bridge URL must use http or https");
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (!allowRemote && !isLocalLanHost(hostname)) {
+    throw new Error(`Blocked non-local bridge host "${hostname}"`);
+  }
+
+  let address = hostname;
+  let family = net.isIP(hostname);
+  if (family) {
+    if (!allowRemote && !isLocalLanIp(hostname)) {
+      throw new Error(`Blocked non-local bridge IP "${hostname}"`);
+    }
+  } else {
+    const resolved = await lookupImpl(hostname, { all: true });
+    const list = Array.isArray(resolved) ? resolved : [resolved];
+    if (list.length === 0) throw new Error(`Failed to resolve bridge host "${hostname}"`);
+    let chosen = null;
+    for (const entry of list) {
+      const addr = typeof entry === "string" ? entry : entry?.address;
+      const fam = Number(entry?.family) || net.isIP(addr);
+      if (!addr || (fam !== 4 && fam !== 6)) continue;
+      if (!allowRemote && !isLocalLanIp(addr)) {
+        throw new Error(`Blocked non-local resolved IP "${addr}" for bridge host "${hostname}"`);
+      }
+      if (!chosen) chosen = { address: addr, family: fam };
+    }
+    if (!chosen) throw new Error(`Failed to resolve bridge host "${hostname}"`);
+    address = chosen.address;
+    family = chosen.family;
+  }
+
+  const isHttps = url.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const payload = body != null ? Buffer.from(typeof body === "string" ? body : JSON.stringify(body), "utf8") : null;
+  const reqHeaders = {
+    Host: url.host,
+    ...headers,
+  };
+  if (payload) reqHeaders["Content-Length"] = String(payload.length);
+
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      {
+        protocol: url.protocol,
+        hostname,
+        port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers: reqHeaders,
+        timeout: timeoutMs,
+        ...(isHttps ? { servername: hostname } : {}),
+        lookup: (_host, opts, cb) => {
+          const callback = typeof opts === "function" ? opts : cb;
+          if (opts && typeof opts === "object" && opts.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
+          }
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          res.destroy();
+          reject(new Error(`Bridge redirect blocked (HTTP ${status})`));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        res.on("data", (chunk) => {
+          total += chunk.length;
+          if (total > MAX_BRIDGE_RESPONSE_BYTES) {
+            res.destroy(new Error("Bridge response too large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", reject);
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          const textStr = buf.toString("utf8");
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => textStr,
+            json: async () => JSON.parse(textStr),
+          });
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error("Bridge request timed out")));
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
 }
 
 /**
@@ -80,6 +219,9 @@ export function decodeRemainingLength(buf, offset = 1) {
 
 function encodeUtf8String(str) {
   const b = Buffer.from(String(str ?? ""), "utf8");
+  if (b.length > 65535) {
+    throw new Error("MQTT UTF-8 string exceeds 65535 bytes");
+  }
   const out = Buffer.allocUnsafe(2 + b.length);
   out.writeUInt16BE(b.length, 0);
   b.copy(out, 2);
@@ -147,6 +289,9 @@ export function parseMqttPacket(buf) {
   const flags = header & 0x0f;
   const rem = decodeRemainingLength(buf, 1);
   if (!rem) return null;
+  if (rem.length > MAX_MQTT_PACKET_BYTES) {
+    throw new Error(`MQTT packet remaining length ${rem.length} exceeds ${MAX_MQTT_PACKET_BYTES} byte limit`);
+  }
   const totalLen = 1 + rem.bytesRead + rem.length;
   if (buf.length < totalLen) return null;
   const body = buf.subarray(1 + rem.bytesRead, totalLen);
@@ -159,18 +304,25 @@ export function parseMqttPacket(buf) {
   } else if (type === 3 && body.length >= 2) {
     // PUBLISH
     const qos = (flags >> 1) & 0x03;
+    if (qos === 3) {
+      throw new Error("Malformed MQTT PUBLISH with reserved QoS 3");
+    }
     const topicLen = body.readUInt16BE(0);
     let pos = 2 + topicLen;
-    if (pos <= body.length) {
-      packet.topic = body.subarray(2, pos).toString("utf8");
-      packet.qos = qos;
-      if (qos > 0 && pos + 2 <= body.length) {
-        packet.packetId = body.readUInt16BE(pos);
-        pos += 2;
-      }
-      packet.payload = body.subarray(pos);
-      packet.payloadStr = packet.payload.toString("utf8");
+    if (pos > body.length) {
+      throw new Error("Malformed MQTT PUBLISH truncated topic");
     }
+    packet.topic = body.subarray(2, pos).toString("utf8");
+    packet.qos = qos;
+    if (qos > 0) {
+      if (pos + 2 > body.length) {
+        throw new Error("Malformed MQTT PUBLISH missing packetId");
+      }
+      packet.packetId = body.readUInt16BE(pos);
+      pos += 2;
+    }
+    packet.payload = body.subarray(pos);
+    packet.payloadStr = packet.payload.toString("utf8");
   } else if (type === 9 && body.length >= 2) {
     packet.packetId = body.readUInt16BE(0);
   }
@@ -208,6 +360,8 @@ export class MqttClient extends EventEmitter {
     this.nextPacketId = 1;
     this.subscriptions = new Set();
     this.pingTimer = null;
+    this.connackTimer = null;
+    this.pingRespTimer = null;
     this.reconnectTimer = null;
     this.reconnectAttempt = 0;
     this.lastError = null;
@@ -243,6 +397,14 @@ export class MqttClient extends EventEmitter {
         keepaliveSec: this.keepaliveSec,
       });
       this.socket?.write(pkt);
+      this._clearConnackTimer();
+      this.connackTimer = setTimeout(() => {
+        if (!this.connected && this.socket) {
+          this.lastError = "MQTT CONNACK timed out";
+          this.socket.destroy();
+        }
+      }, 10000);
+      this.connackTimer.unref?.();
     };
 
     const sock = this.tlsEnabled
@@ -259,12 +421,19 @@ export class MqttClient extends EventEmitter {
       const wasConn = this.connected;
       this.connected = false;
       this._clearPing();
+      this._clearConnackTimer();
       if (wasConn) this.emit("disconnect");
       if (!this.stopped) this._scheduleReconnect();
     });
   }
 
   _handleData(chunk) {
+    if (this.rxBuf.length + chunk.length > MAX_MQTT_PACKET_BYTES + 16) {
+      this.lastError = "MQTT receive buffer exceeded limit";
+      this.rxBuf = Buffer.alloc(0);
+      this.socket?.destroy();
+      return;
+    }
     this.rxBuf = Buffer.concat([this.rxBuf, chunk]);
     while (this.rxBuf.length >= 2) {
       let pkt;
@@ -272,6 +441,7 @@ export class MqttClient extends EventEmitter {
         pkt = parseMqttPacket(this.rxBuf);
       } catch (err) {
         this.lastError = err.message;
+        this.rxBuf = Buffer.alloc(0);
         this.socket?.destroy();
         return;
       }
@@ -284,6 +454,7 @@ export class MqttClient extends EventEmitter {
   _dispatchPacket(pkt) {
     if (pkt.type === 2) {
       // CONNACK
+      this._clearConnackTimer();
       if (pkt.returnCode === 0) {
         this.connected = true;
         this.reconnectAttempt = 0;
@@ -306,6 +477,10 @@ export class MqttClient extends EventEmitter {
       this.emit("message", pkt.topic, pkt.payloadStr, pkt.payload);
     } else if (pkt.type === 13) {
       // PINGRESP
+      if (this.pingRespTimer) {
+        clearTimeout(this.pingRespTimer);
+        this.pingRespTimer = null;
+      }
       this.emit("pingresp");
     }
   }
@@ -327,13 +502,32 @@ export class MqttClient extends EventEmitter {
     return true;
   }
 
+  _clearConnackTimer() {
+    if (this.connackTimer) {
+      clearTimeout(this.connackTimer);
+      this.connackTimer = null;
+    }
+  }
+
   _startPing() {
     this._clearPing();
+    const intervalMs = Math.max(10000, this.keepaliveSec * 800);
+    const respTimeoutMs = Math.max(5000, Math.round(this.keepaliveSec * 500));
     this.pingTimer = setInterval(() => {
       if (this.connected && this.socket) {
         this.socket.write(Buffer.from([0xc0, 0x00])); // PINGREQ
+        if (!this.pingRespTimer) {
+          this.pingRespTimer = setTimeout(() => {
+            this.pingRespTimer = null;
+            if (this.connected && this.socket) {
+              this.lastError = "MQTT PINGRESP timed out";
+              this.socket.destroy();
+            }
+          }, respTimeoutMs);
+          this.pingRespTimer.unref?.();
+        }
       }
-    }, Math.max(10000, this.keepaliveSec * 800));
+    }, intervalMs);
     this.pingTimer.unref?.();
   }
 
@@ -341,6 +535,10 @@ export class MqttClient extends EventEmitter {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pingRespTimer) {
+      clearTimeout(this.pingRespTimer);
+      this.pingRespTimer = null;
     }
   }
 
@@ -356,6 +554,7 @@ export class MqttClient extends EventEmitter {
 
   _cleanupSocket() {
     this._clearPing();
+    this._clearConnackTimer();
     if (this.socket) {
       try { this.socket.removeAllListeners(); this.socket.destroy(); } catch {}
       this.socket = null;
