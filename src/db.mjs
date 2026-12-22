@@ -119,6 +119,21 @@ export function sanitizeRuntimeState(raw) {
   if (typeof clean.lastDigestWeek === "string" && /^\d{4}-\d{2}-\d{2}$/.test(clean.lastDigestWeek)) {
     out.lastDigestWeek = clean.lastDigestWeek;
   }
+  if (clean.snoozedAdvice && typeof clean.snoozedAdvice === "object" && !Array.isArray(clean.snoozedAdvice)) {
+    const snoozed = {};
+    for (const [k, v] of Object.entries(clean.snoozedAdvice)) {
+      if (!/^[a-z0-9_]{1,48}$/.test(k)) continue;
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const until = Number(v.snoozedUntil);
+      const fp = typeof v.fingerprint === "string" ? v.fingerprint.slice(0, 120) : "";
+      if (Number.isFinite(until) && until > 0 && fp) {
+        snoozed[k] = { snoozedUntil: Math.round(until), fingerprint: fp };
+      }
+    }
+    if (Object.keys(snoozed).length > 0) {
+      out.snoozedAdvice = snoozed;
+    }
+  }
   return out;
 }
 

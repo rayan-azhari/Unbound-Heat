@@ -1599,6 +1599,87 @@ body.ui-lab .mode-pill-btn {
 .fdd-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .fdd-incidents { margin-top: 10px; display: flex; flex-direction: column; gap: 7px; }
 .fdd-ok { font-size: 12px; color: var(--green); font-weight: 600; }
+
+.advisor-intro {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.advisor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.advisor-item {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+.advisor-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+}
+.advisor-sav {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+}
+.advisor-sav.info {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--amber);
+}
+.advisor-detail {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 5px;
+  line-height: 1.45;
+}
+.advisor-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 9px;
+  flex-wrap: wrap;
+}
+.advisor-optimal-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.advisor-ok-chip {
+  font-size: 11px;
+  color: var(--green);
+  background: rgba(52, 211, 153, 0.10);
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  border-radius: 999px;
+  padding: 3px 9px;
+}
+.advisor-notes {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 8px;
+  line-height: 1.4;
+}
+.advisor-footnote {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.advisor-snoozed-row {
+  margin-top: 8px;
+  text-align: right;
+}
 .fdd-incident {
   background: var(--surface-2);
   border: 1px solid var(--border);

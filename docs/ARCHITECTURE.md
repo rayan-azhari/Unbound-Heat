@@ -144,6 +144,10 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/presence/geofence` | `{ action: "enter"\|"exit", person?, minutesAway? }` | Explicit arrival/departure geofence webhook (`"exit"` bypasses Overnight Sleep Lock) |
 | `GET` / `POST` | `/api/simulate/flow` | `{ flowTempC, outdoorC? }` | Authoritative EN 442 radiator gross-output & condensing efficiency flow-temp simulator |
 | `GET` / `POST` | `/api/simulate/what-if` | `{ deltaTargetC, flowTempC?, awaySetbackC? }` | 30-day historical What-If Replay Coach returning projected monthly £/kWh delta |
+| `GET` | `/api/advisor` | None | Unified Optimal Settings Advisor (0°C design-day flow sweep, eMPC readiness, VTT moisture floor, features & tariff checks) |
+| `POST` | `/api/advisor/apply` | `{ id }` | Apply an allowlisted Optimal Settings Advisor software change or boiler-dial sync |
+| `POST` | `/api/advisor/snooze` | `{ id, days? }` | Persist a 14-day (auto-invalidating on setting change) snooze for an advisor item |
+| `POST` | `/api/advisor/reset-snooze` | `{}` | Clear all snoozed Optimal Settings Advisor items |
 | `GET` | `/api/empc/plan` | `?hours=12\|24` | Computes 12–24h 2R2C Receding-Horizon eMPC plan, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
 | `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |

@@ -1,7 +1,10 @@
 /**
  * Unbound Heat: Transparent Behavioural Schedule Suggestions, Boiler Maintenance Tracker,
- * HDD Performance, Tariff Replay, CIBSE TM59 Overheating Advisor & Hydraulic Balance.
+ * HDD Performance, Tariff Replay, CIBSE TM59 Overheating Advisor, Hydraulic Balance,
+ * 30-Day What-If Replay Coach & Optimal Settings Advisor.
  */
+
+import { simulateFlowTemperature } from "./energy.mjs";
 
 function localParts(ts, timezone = "Europe/London") {
   let parts;
@@ -445,6 +448,7 @@ export function computeTariffReplay({
     gasResult = {
       available: true,
       currency,
+      days: Number(gDays.toFixed(2)),
       currentGbp,
       priceCapGbp,
       diffGbp: Number((currentGbp - priceCapGbp).toFixed(2)),
@@ -714,5 +718,403 @@ export function computeWhatIfReplay({
     deltaPct: Number(deltaPct.toFixed(1)),
     simEffPct: Math.round(simEff * 100),
     summary: `${verb} over last ${daysCovered.toFixed(1)}d replay (${Math.round(simEff * 100)}% est. condensing eff).`,
+  };
+}
+
+/**
+ * Unbound Heat v3.1.0+: Unified Optimal Settings Advisor
+ * Sweeps boiler flow temperature (0°C design-day guarded), Active eMPC readiness,
+ * zero-comfort-loss features, VTT-guarded setbacks, and tariff rates — respecting the
+ * user's fixed schedule temperatures as a hard comfort constraint.
+ */
+export function computeOptimalSettingsAdvisor({
+  config = {},
+  readings = [],
+  thermal = {},
+  ekf = null,
+  empcPlan = null,
+  hygrothermal = null,
+  tariffReplay = null,
+  bridges = null,
+  energy7d = null,
+  snoozedAdvice = {},
+  now = Date.now(),
+} = {}) {
+  const fp = config?.flatProfile || {};
+  const en = config?.energy || {};
+  const temps = config?.temperatures || {};
+  const ctrl = config?.control || {};
+  const pres = config?.presence || {};
+  const currency = en.currencySymbol || en.currency || "£";
+  const heatingSource = en.heatingSource || "gas_boiler";
+  const currentFlowC = Number(fp.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
+  const currentAwayC = Number(temps.awayC ?? 16);
+  const gasRatePence = Math.max(1, Number(en.unitRatePence ?? 6.24));
+  const controlType = en.boiler?.controlType ?? "relay_tpi";
+  const list = Array.isArray(readings) ? readings.filter((r) => Number.isFinite(r?.ts)) : [];
+
+  const tz = config?.location?.timezone || "Europe/London";
+  const distinctDaySet = new Set(list.map((r) => localParts(r.ts, tz).dateStr));
+  const distinctDays = distinctDaySet.size;
+  const weekdayBlocks = Array.isArray(config?.schedules?.weekday) ? config.schedules.weekday : [];
+  const blockTargets = weekdayBlocks.map((b) => Number(b?.targetC)).filter(Number.isFinite);
+  const peakSchedC = blockTargets.length ? Math.max(...blockTargets) : Number(temps.dayC ?? 21.0);
+  const nightSchedC = blockTargets.length ? Math.min(...blockTargets) : 17.5;
+
+  const rHeatCur = Math.max(0.25, Number(thermal?.heatUpRateCPerHour ?? 1.4));
+  const rCoolCur = Math.max(0.10, Number(thermal?.coolDownRateCPerHour ?? 0.45));
+  const refDeltaT = Math.max(8, Number(thermal?.heatupRefDeltaT ?? 13));
+  const weeklyGasKwh = Math.max(15, Number(energy7d?.estKwh ?? 90));
+  const energyCfgForReplay = { ...en, awayC: currentAwayC };
+
+  const baselineReplay = computeWhatIfReplay({
+    readings: list,
+    flatProfile: fp,
+    energyCfg: energyCfgForReplay,
+    deltaTargetC: 0,
+    simFlowTempC: currentFlowC,
+    awaySetbackC: currentAwayC,
+  });
+  const estMonthlySpendGbp = baselineReplay.available && baselineReplay.daysCovered > 0
+    ? (baselineReplay.baselineCostGbp / baselineReplay.daysCovered) * 30
+    : ((weeklyGasKwh * gasRatePence) / 100) * 4.33;
+
+  const rawItems = [];
+  const alreadyOptimal = [];
+  const learningNotes = [];
+  let recommendedFlowC = currentFlowC;
+  let recommendedAwayC = currentAwayC;
+
+  // 1. Boiler Flow Temperature Sweep (Gas Boilers, 0°C design-morning guarded)
+  const boilerBusModActive = Boolean(
+    config?.bridges?.boilerBus?.enabled &&
+    config?.bridges?.boilerBus?.autoModulateFlow &&
+    bridges?.boilerBus?.healthy !== false
+  );
+
+  if (heatingSource === "gas_boiler") {
+    if (boilerBusModActive) {
+      alreadyOptimal.push("Direct EMS-ESP/OpenTherm dynamic flow modulation active");
+    } else {
+      const candidates = [45, 48, 50, 52, 55, 58, 60];
+      const designDeltaT = Math.max(15, peakSchedC - 0); // 0°C design morning
+      const designCoolRate = rCoolCur * (designDeltaT / refDeltaT);
+      const grossCur = rHeatCur + rCoolCur;
+      let best = null;
+
+      for (const candFlow of candidates) {
+        if (candFlow >= currentFlowC - 1.5) continue;
+        const sim = simulateFlowTemperature({
+          currentFlowC,
+          simFlowC: candFlow,
+          currentHeatUpRate: rHeatCur,
+          coolDownRate: rCoolCur,
+          weeklyGasKwh,
+          gasRatePence,
+          controlType,
+          roomTempC: peakSchedC,
+        });
+        const designNetRise = Number((grossCur * sim.emissionRatio - designCoolRate).toFixed(2));
+        if (!sim.underpowered && sim.heatUpRateCPerHr >= 0.85 && designNetRise >= 0.65) {
+          best = { flowC: candFlow, sim, designNetRise };
+          break;
+        }
+      }
+
+      if (best) {
+        const flowReplay = computeWhatIfReplay({
+          readings: list,
+          flatProfile: fp,
+          energyCfg: energyCfgForReplay,
+          deltaTargetC: 0,
+          simFlowTempC: best.flowC,
+          awaySetbackC: currentAwayC,
+        });
+        const monthlySavingsGbp = Number(Math.max(
+          0,
+          flowReplay.available ? -flowReplay.deltaMonthlyGbp : best.sim.monthlySavingsGbp
+        ).toFixed(2));
+        if (monthlySavingsGbp >= 0.5) {
+          recommendedFlowC = best.flowC;
+          rawItems.push({
+            id: "boiler_flow",
+            category: "boiler",
+            kind: "dial_sync",
+            title: `Lower boiler CH flow dial to ${best.flowC}°C`,
+            detail: `Raises condensing efficiency from ${best.sim.currentEffPct.toFixed(1)}% to ${best.sim.efficiencyPct.toFixed(1)}% HHV (${best.sim.estReturnC}°C return) while keeping ${best.sim.heatUpRateCPerHr.toFixed(2)}°C/hr warm-up (${best.designNetRise.toFixed(2)}°C/hr at 0°C outside).`,
+            actionLabel: `I've set dial to ${best.flowC}°C`,
+            confirmTitle: `Sync Boiler Flow Temp to ${best.flowC}°C`,
+            confirmBody: `First turn your physical boiler central-heating flow dial from ${currentFlowC}°C to ${best.flowC}°C, then confirm to update Unbound Heat's physics model.`,
+            monthlySavingsGbp,
+            fingerprint: `flow:${currentFlowC}->${best.flowC}`,
+            applyPatch: { flatProfile: { boilerFlowTempC: best.flowC } },
+          });
+        } else {
+          alreadyOptimal.push(`Boiler flow ${currentFlowC}°C already near peak condensing`);
+        }
+      } else {
+        alreadyOptimal.push(`Boiler flow ${currentFlowC}°C optimal for 0°C morning warm-up`);
+      }
+    }
+  } else {
+    alreadyOptimal.push(`${heatingSource === "heat_pump" ? "Heat pump" : "Electric"} source — gas condensing dial check N/A`);
+  }
+
+  // 2. Active Economic MPC Promotion Gate
+  const strategy = ctrl.strategy || "priority_rules";
+  const ekfHealthy = Boolean(
+    ekf?.healthy &&
+    Number.isFinite(Number(ekf.rmseC)) && Number(ekf.rmseC) <= 0.35 &&
+    Math.abs(Number(ekf.lastInnovationZ ?? 99)) < 2.0
+  );
+  const empcDailySavP = Number(empcPlan?.counterfactualSavingsPence ?? 0);
+
+  if (strategy === "empc_active") {
+    alreadyOptimal.push(`Active eMPC (${ctrl.empcPreset || "balanced"}) running autonomously`);
+  } else if (ekfHealthy && distinctDays >= 3 && empcPlan?.ok && empcDailySavP >= 2) {
+    const monthlySavingsGbp = Number(((empcDailySavP * 30) / 100).toFixed(2));
+    const targetPreset = ctrl.empcPreset || "balanced";
+    const presetName = targetPreset === "eco" ? "Eco Saver" : targetPreset === "comfort" ? "Comfort First" : "Balanced";
+    rawItems.push({
+      id: "empc_promote",
+      category: "control",
+      kind: "software",
+      title: `Promote Active eMPC (${presetName})`,
+      detail: `Your 2R2C thermal twin is converged (RMSE ${Number(ekf.rmseC).toFixed(2)}°C, HTC ${ekf.htcWPerK} W/K). Shadow mode projects ~${empcDailySavP.toFixed(0)}p/day cheaper than reactive rules with automatic fail-safe fallback.`,
+      actionLabel: "Promote Active eMPC",
+      monthlySavingsGbp,
+      fingerprint: `empc:${strategy}:${targetPreset}:${Math.round(empcDailySavP)}`,
+      applyStrategy: { strategy: "empc_active", empcPreset: targetPreset },
+    });
+  } else {
+    if (distinctDays < 3) {
+      learningNotes.push(`eMPC Shadow warming up (${distinctDays}/3 days telemetry needed before recommending Active promotion).`);
+    } else if (!ekfHealthy) {
+      learningNotes.push("eMPC Shadow waiting for 2R2C EKF twin convergence (RMSE ≤ 0.35°C) before recommending promotion.");
+    }
+  }
+
+  // 3. Zero-Comfort-Loss Automation Features
+  const allZeroLossActive =
+    fp.optimalStopEnabled !== false &&
+    fp.antiOvershootEnabled !== false &&
+    fp.westSolarGainEnabled !== false;
+  if (allZeroLossActive) {
+    alreadyOptimal.push("Optimal Stop, Coast-In & Facade Solar Trim active");
+  } else {
+    if (fp.optimalStopEnabled === false) {
+      rawItems.push({
+        id: "feature_optimal_stop",
+        category: "control",
+        kind: "software",
+        title: "Enable Optimal Stop (pre-setback coast)",
+        detail: "Stops firing 15–30 min before night setback so passive cooling coasts gently (~0.4°C) without wasting a late boiler cycle.",
+        actionLabel: "Enable Optimal Stop",
+        monthlySavingsGbp: Number(Math.max(0.8, estMonthlySpendGbp * 0.025).toFixed(2)),
+        fingerprint: "optstop:off",
+        applyPatch: { flatProfile: { optimalStopEnabled: true } },
+      });
+    }
+    if (fp.antiOvershootEnabled === false) {
+      rawItems.push({
+        id: "feature_anti_overshoot",
+        category: "control",
+        kind: "software",
+        title: "Enable Anti-Overshoot Coast-In",
+        detail: "Trims setpoint early during brisk warm-ups so radiator thermal inertia lands right on target without overshooting.",
+        actionLabel: "Enable Coast-In",
+        monthlySavingsGbp: Number(Math.max(0.6, estMonthlySpendGbp * 0.02).toFixed(2)),
+        fingerprint: "coastin:off",
+        applyPatch: { flatProfile: { antiOvershootEnabled: true } },
+      });
+    }
+    if (fp.westSolarGainEnabled === false) {
+      rawItems.push({
+        id: "feature_west_solar",
+        category: "control",
+        kind: "software",
+        title: "Enable Facade Solar Trim",
+        detail: "Trims target by 0.5°C on bright sunny afternoons so free solar gain finishes warming the room instead of the boiler.",
+        actionLabel: "Enable Solar Trim",
+        monthlySavingsGbp: Number(Math.max(0.5, estMonthlySpendGbp * 0.015).toFixed(2)),
+        fingerprint: "solar:off",
+        applyPatch: { flatProfile: { westSolarGainEnabled: true } },
+      });
+    }
+  }
+
+  const hasPhones = Array.isArray(pres.devices) && pres.devices.length > 0;
+  if (hasPhones && pres.enabled === false) {
+    rawItems.push({
+      id: "feature_auto_away",
+      category: "presence",
+      kind: "software",
+      title: "Enable Local Wi-Fi Auto-Away",
+      detail: `Automatically drops to ${currentAwayC.toFixed(1)}°C when all tracked household phones leave Wi-Fi, with overnight Sleep Lock protection.`,
+      actionLabel: "Enable Auto-Away",
+      monthlySavingsGbp: Number(Math.max(2.0, estMonthlySpendGbp * 0.06).toFixed(2)),
+      fingerprint: "presence:off",
+      applyPatch: { presence: { enabled: true } },
+    });
+  }
+
+  // 4. VTT Cold-Wall Moisture Guard & Away / Night Setback Evaluation
+  const vttIdx = Number(hygrothermal?.vttMouldIndex ?? 0);
+  const moistureElevated = vttIdx >= 0.5 || (hygrothermal?.mouldRiskLevel && hygrothermal.mouldRiskLevel !== "safe");
+  if (moistureElevated) {
+    if (nightSchedC < 17.0) {
+      rawItems.push({
+        id: "setback_moisture_guard",
+        category: "health",
+        kind: "info",
+        title: "Keep night setback ≥ 17.5°C for cold-wall moisture safety",
+        detail: `Cold-wall moisture is elevated (VTT ${vttIdx.toFixed(2)}). Avoid lowering setbacks below 17.5°C to prevent condensation on external walls.`,
+        actionLabel: null,
+        monthlySavingsGbp: 0,
+        fingerprint: `vtt:${nightSchedC}:${hygrothermal?.mouldRiskLevel || "watch"}`,
+      });
+    } else {
+      alreadyOptimal.push(`Setback protected by VTT cold-wall moisture floor (VTT ${vttIdx.toFixed(2)})`);
+    }
+  } else if (currentAwayC > 16.5) {
+    const awayReplay = computeWhatIfReplay({
+      readings: list,
+      flatProfile: fp,
+      energyCfg: energyCfgForReplay,
+      deltaTargetC: 0,
+      simFlowTempC: currentFlowC,
+      awaySetbackC: 16.0,
+    });
+    const awaySav = awayReplay.available ? Math.max(0, -awayReplay.deltaMonthlyGbp) : 0;
+    if (awaySav >= 1.0) {
+      recommendedAwayC = 16.0;
+      rawItems.push({
+        id: "setback_away",
+        category: "setback",
+        kind: "software",
+        title: "Lower Away setback to 16.0°C",
+        detail: `Replaying your telemetry shows dropping Away from ${currentAwayC.toFixed(1)}°C to 16.0°C saves ~${currency}${awaySav.toFixed(2)}/mo after recovery reheat.`,
+        actionLabel: "Set Away to 16.0°C",
+        monthlySavingsGbp: Number(awaySav.toFixed(2)),
+        fingerprint: `away:${currentAwayC}->16`,
+        applyPatch: { temperatures: { awayC: 16.0 } },
+      });
+    } else {
+      alreadyOptimal.push(`Away (${currentAwayC.toFixed(1)}°C) & Night (${nightSchedC.toFixed(1)}°C) setbacks well-tuned`);
+    }
+  } else {
+    alreadyOptimal.push(`Night (${nightSchedC.toFixed(1)}°C) & Away (${currentAwayC.toFixed(1)}°C) setbacks optimal for ${rCoolCur.toFixed(2)}°C/hr cooldown`);
+  }
+
+  // 5. Tariff Rate Check (from shared Tariff Replay)
+  if (tariffReplay?.gas?.available && tariffReplay.gas.currentGbp > 0 && tariffReplay.gas.priceCapGbp > 0) {
+    const excessRatio = (tariffReplay.gas.currentGbp - tariffReplay.gas.priceCapGbp) / tariffReplay.gas.priceCapGbp;
+    const gasDays = Math.max(1, Number(tariffReplay.gas.days ?? 7));
+    const monthlyGasExcess = ((tariffReplay.gas.currentGbp - tariffReplay.gas.priceCapGbp) / gasDays) * 30;
+    if (excessRatio >= 0.10 && monthlyGasExcess >= 2.0) {
+      rawItems.push({
+        id: "tariff_gas",
+        category: "tariff",
+        kind: "settings_link",
+        settingsTarget: "tariff",
+        title: `Review gas tariff (${gasRatePence.toFixed(2)}p/kWh is ${Math.round(excessRatio * 100)}% above UK cap)`,
+        detail: `Configured gas rate costs ~${currency}${monthlyGasExcess.toFixed(2)}/mo more than the UK Price Cap benchmark. Update your rate in Settings if outdated, or compare UK Price Cap / Octopus Tracker.`,
+        actionLabel: "Open Tariff Settings",
+        monthlySavingsGbp: Number(monthlyGasExcess.toFixed(2)),
+        fingerprint: `gas_tariff:${gasRatePence.toFixed(2)}`,
+      });
+    }
+  }
+  if (tariffReplay?.electricity?.available && Number(tariffReplay.electricity.potentialAnnualSavingGbp || 0) >= 24) {
+    const monthlyElecSav = Number((Number(tariffReplay.electricity.potentialAnnualSavingGbp) / 12).toFixed(2));
+    rawItems.push({
+      id: "tariff_elec",
+      category: "tariff",
+      kind: "settings_link",
+      settingsTarget: "tariff",
+      title: `Electricity tariff opportunity (${tariffReplay.electricity.bestOption})`,
+      detail: `Tariff Replay estimates ~${currency}${monthlyElecSav.toFixed(2)}/mo savings by switching electricity to ${tariffReplay.electricity.bestOption}.`,
+      actionLabel: "Open Tariff Settings",
+      monthlySavingsGbp: monthlyElecSav,
+      fingerprint: `elec_tariff:${tariffReplay.electricity.bestOption}`,
+    });
+  }
+
+  // Apply 14-day SQLite snooze filter (auto-un-snoozes if fingerprint changed or expired)
+  const snoozeMap = snoozedAdvice && typeof snoozedAdvice === "object" ? snoozedAdvice : {};
+  const activeItems = [];
+  let snoozedCount = 0;
+  for (const item of rawItems) {
+    const sn = snoozeMap[item.id];
+    const isSnoozed = Boolean(
+      sn &&
+      Number(sn.snoozedUntil) > now &&
+      sn.fingerprint === item.fingerprint
+    );
+    if (isSnoozed) snoozedCount++;
+    else activeItems.push(item);
+  }
+  activeItems.sort((a, b) => (b.monthlySavingsGbp || 0) - (a.monthlySavingsGbp || 0));
+
+  // Combined non-double-counted monthly savings across active items
+  const hasJointPhysics = activeItems.some((it) => it.id === "boiler_flow" || it.id === "setback_away");
+  let physicsJointSavings = 0;
+  if (hasJointPhysics) {
+    const jointFlow = activeItems.some((it) => it.id === "boiler_flow") ? recommendedFlowC : currentFlowC;
+    const jointAway = activeItems.some((it) => it.id === "setback_away") ? recommendedAwayC : currentAwayC;
+    const jointReplay = computeWhatIfReplay({
+      readings: list,
+      flatProfile: fp,
+      energyCfg: energyCfgForReplay,
+      deltaTargetC: 0,
+      simFlowTempC: jointFlow,
+      awaySetbackC: jointAway,
+    });
+    physicsJointSavings = jointReplay.available
+      ? Math.max(0, -jointReplay.deltaMonthlyGbp)
+      : activeItems
+        .filter((it) => it.id === "boiler_flow" || it.id === "setback_away")
+        .reduce((s, it) => s + (it.monthlySavingsGbp || 0), 0);
+  }
+  const nonPhysicsSavings = activeItems
+    .filter((it) => it.id !== "boiler_flow" && it.id !== "setback_away")
+    .reduce((s, it) => s + (it.monthlySavingsGbp || 0), 0);
+  const combinedMonthlySavingsGbp = Number((physicsJointSavings + nonPhysicsSavings).toFixed(2));
+
+  // Optional comfort-tradeoff footnote (-0.5°C daytime trim, clearly separated from hard-constraint plan)
+  const trimReplay = computeWhatIfReplay({
+    readings: list,
+    flatProfile: fp,
+    energyCfg: energyCfgForReplay,
+    deltaTargetC: -0.5,
+    simFlowTempC: currentFlowC,
+    awaySetbackC: currentAwayC,
+  });
+  const optionalTrimSavingsGbp = trimReplay.available && trimReplay.deltaMonthlyGbp < -0.2
+    ? Number(Math.abs(trimReplay.deltaMonthlyGbp).toFixed(2))
+    : null;
+
+  return {
+    available: true,
+    currency,
+    dataReadiness: distinctDays >= 3 ? "ready" : "warming_up",
+    daysAnalysed: distinctDays,
+    scheduleSummary: `${peakSchedC.toFixed(1)}°C Day / ${nightSchedC.toFixed(1)}°C Night`,
+    combinedMonthlySavingsGbp,
+    recommendations: activeItems,
+    allRecommendations: rawItems,
+    alreadyOptimal,
+    learningNotes,
+    snoozedCount,
+    optionalSensitivity: optionalTrimSavingsGbp != null
+      ? {
+          deltaTargetC: -0.5,
+          monthlySavingsGbp: optionalTrimSavingsGbp,
+          text: `Optional comfort trade-off: trimming daytime target by -0.5°C would save an extra ~${currency}${optionalTrimSavingsGbp.toFixed(2)}/mo.`,
+        }
+      : null,
+    summary: activeItems.length > 0
+      ? `${activeItems.length} optimisation${activeItems.length === 1 ? "" : "s"} found (~${currency}${combinedMonthlySavingsGbp.toFixed(2)}/mo) keeping your ${peakSchedC.toFixed(1)}°C schedule.`
+      : `Your settings are already near-optimal for your ${peakSchedC.toFixed(1)}°C schedule.`,
   };
 }

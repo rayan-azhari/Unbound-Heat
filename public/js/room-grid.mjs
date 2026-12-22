@@ -149,3 +149,67 @@ export function renderFddDisaggHtml(fdd) {
 
   return `${disHtml}<div class="fdd-incidents">${incHtml}</div>`;
 }
+
+/**
+ * Render Unified Optimal Settings Advisor HTML (100% XSS-escaped).
+ */
+export function renderOptimalAdvisorHtml(advisor) {
+  if (!advisor || !advisor.available) {
+    return `<div class="muted" style="font-size:12px;">Analysing your flat's thermal physics, boiler, and tariffs…</div>`;
+  }
+  const cur = esc(advisor.currency || "£");
+  const recs = Array.isArray(advisor.recommendations) ? advisor.recommendations : [];
+  const optimal = Array.isArray(advisor.alreadyOptimal) ? advisor.alreadyOptimal : [];
+  const notes = Array.isArray(advisor.learningNotes) ? advisor.learningNotes : [];
+
+  const intro = `<div class="advisor-intro">${esc(advisor.summary || "")}</div>`;
+
+  let recsHtml = "";
+  if (recs.length > 0) {
+    recsHtml = `<div class="advisor-list">${recs.map((it) => {
+      const savPill = Number(it.monthlySavingsGbp) > 0
+        ? `<span class="advisor-sav">Save ~${cur}${Number(it.monthlySavingsGbp).toFixed(2)}/mo</span>`
+        : `<span class="advisor-sav info">Safety</span>`;
+      let actionBtn = "";
+      if (it.kind === "software" || it.kind === "dial_sync") {
+        actionBtn = `<button type="button" class="btn-primary sm" data-advisor-apply="${esc(it.id)}" data-advisor-kind="${esc(it.kind)}" data-confirm-title="${esc(it.confirmTitle || "")}" data-confirm-body="${esc(it.confirmBody || "")}">${esc(it.actionLabel || "Apply")}</button>`;
+      } else if (it.kind === "settings_link") {
+        actionBtn = `<button type="button" class="btn-secondary sm" data-advisor-jump="${esc(it.settingsTarget || "tariff")}">${esc(it.actionLabel || "Open Settings")}</button>`;
+      }
+      const snoozeBtn = `<button type="button" class="link-btn" data-advisor-snooze="${esc(it.id)}">Snooze 14d</button>`;
+      return `
+        <div class="advisor-item">
+          <div class="advisor-head">
+            <strong>${esc(it.title)}</strong>
+            ${savPill}
+          </div>
+          <div class="advisor-detail">${esc(it.detail)}</div>
+          <div class="advisor-actions">
+            ${actionBtn}
+            ${snoozeBtn}
+          </div>
+        </div>
+      `;
+    }).join("")}</div>`;
+  } else {
+    recsHtml = `<div class="fdd-ok">No further zero-comfort-loss changes needed for your ${esc(advisor.scheduleSummary || "current")} schedule.</div>`;
+  }
+
+  const optimalHtml = optimal.length > 0
+    ? `<div class="advisor-optimal-list">${optimal.map((txt) => `<span class="advisor-ok-chip">✓ ${esc(txt)}</span>`).join("")}</div>`
+    : "";
+
+  const notesHtml = notes.length > 0
+    ? `<div class="advisor-notes">${notes.map((n) => `<div>• ${esc(n)}</div>`).join("")}</div>`
+    : "";
+
+  const footnoteHtml = advisor.optionalSensitivity?.text
+    ? `<div class="advisor-footnote">${esc(advisor.optionalSensitivity.text)}</div>`
+    : "";
+
+  const snoozedHtml = Number(advisor.snoozedCount) > 0
+    ? `<div class="advisor-snoozed-row"><button type="button" class="link-btn" data-advisor-reset-snooze="1">Show ${Number(advisor.snoozedCount)} snoozed suggestion${Number(advisor.snoozedCount) === 1 ? "" : "s"}</button></div>`
+    : "";
+
+  return `${intro}${recsHtml}${optimalHtml}${notesHtml}${footnoteHtml}${snoozedHtml}`;
+}

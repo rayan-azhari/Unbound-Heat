@@ -436,6 +436,15 @@
           <div id="fddContent"></div>
         </div>
 
+        <!-- v3.1.0: Unified Optimal Settings Advisor (visible in Everyday Mode & Thermal Lab) -->
+        <div class="card" id="optimalAdvisorCard">
+          <div class="card-head">
+            <span class="head-with-help">Optimal Settings Advisor <button type="button" class="help-btn" data-help="optimalAdvisor" aria-label="About Optimal Settings Advisor">i</button></span>
+            <span class="pill pill-home" id="advisorSavingsBadge">Optimised</span>
+          </div>
+          <div id="optimalAdvisorContent"></div>
+        </div>
+
         <!-- v3.0.0 Pillar 8: 30-Day What-If Replay Coach -->
         <div class="card" id="whatIfCard">
           <div class="card-head">
@@ -928,7 +937,7 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" id="tariffSettingsSection">
           <summary class="card-head">
             <span>Boiler Specs, Tariff &amp; Watchdog</span>
           </summary>

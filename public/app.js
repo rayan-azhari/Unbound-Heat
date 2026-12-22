@@ -30,6 +30,7 @@ import {
   buildRoomCardsModel,
   renderRoomGridHtml,
   renderFddDisaggHtml,
+  renderOptimalAdvisorHtml,
 } from "./js/room-grid.mjs";
 import {
   resolveUiExperienceState,
@@ -3137,6 +3138,11 @@ const HELP_TOPICS = {
     body: "Replays up to 30 days of your actual indoor/outdoor temperature history and learned home heat loss (HTC) under different schedule offsets, boiler flow temperatures, and away setbacks — showing the realistic monthly £ impact before you touch a single setting.",
     tip: "Try lowering Boiler Flow Temp to 50–55°C alongside a -0.5°C schedule trim to see the combined condensing + fabric-loss savings.",
   },
+  optimalAdvisor: {
+    title: "Optimal Settings Advisor",
+    body: "Unifies your learned 2R2C flat physics, boiler condensing model (checked against a cold 0°C design morning), eMPC shadow savings, VTT cold-wall moisture safety floor, and Tariff Replay to rank the least-costly settings that still satisfy your exact scheduled temperatures.",
+    tip: "Software settings apply in 1 tap; physical boiler dial recommendations guide you to turn the dial first and then sync Unbound Heat. Snoozed suggestions stay hidden for 14 days (or reappear automatically if your settings change).",
+  },
   localBridges: {
     title: "Local Hardware & Ecosystem Bridges",
     body: "Optional zero-dependency bridges for local MQTT 3.1.1 brokers, EMS-ESP (Worcester Bosch) or OpenTherm direct boiler flow modulation, Hildebrand Glow CAD 10-second live smart-meter MQTT, Octopus Account GraphQL tariff sync, Solar PV excess export thermal-mass dumping, and Home Assistant 0-second binary window contact sensors.",
@@ -3498,6 +3504,26 @@ function renderV3Panels(s) {
     }
   }
 
+  // 5b. Unified Optimal Settings Advisor Card
+  const adv = s.optimalAdvisor;
+  if (adv && $("optimalAdvisorContent")) {
+    $("optimalAdvisorContent").innerHTML = renderOptimalAdvisorHtml(adv);
+    if ($("advisorSavingsBadge")) {
+      const sav = Number(adv.combinedMonthlySavingsGbp || 0);
+      const recs = adv.recommendations || [];
+      if (recs.length > 0 && sav > 0) {
+        $("advisorSavingsBadge").textContent = `Save ~${adv.currency || "£"}${sav.toFixed(2)}/mo`;
+        $("advisorSavingsBadge").className = "pill pill-warn";
+      } else if (recs.length > 0) {
+        $("advisorSavingsBadge").textContent = `${recs.length} Action${recs.length === 1 ? "" : "s"}`;
+        $("advisorSavingsBadge").className = "pill pill-warn";
+      } else {
+        $("advisorSavingsBadge").textContent = "Optimised";
+        $("advisorSavingsBadge").className = "pill pill-home";
+      }
+    }
+  }
+
   // 6. Local Bridges live status strip in Settings
   if (s.bridges && $("bridgesSettingsStatus")) {
     const active = [];
@@ -3666,6 +3692,79 @@ function initV3Experience() {
   // 30-Day What-If Replay sliders
   ["whatIfTempSlider", "whatIfFlowSlider", "whatIfAwaySlider"].forEach((id) => {
     $(id)?.addEventListener("input", scheduleWhatIfReplay);
+  });
+
+  // Unified Optimal Settings Advisor delegated actions (Apply / Dial Sync / Jump to Tariff / Snooze / Reset)
+  $("optimalAdvisorContent")?.addEventListener("click", async (e) => {
+    const applyBtn = e.target.closest?.("[data-advisor-apply]");
+    if (applyBtn) {
+      const id = applyBtn.dataset.advisorApply;
+      const kind = applyBtn.dataset.advisorKind;
+      if (kind === "dial_sync") {
+        const ok = await openConfirmModal({
+          title: applyBtn.dataset.confirmTitle || "Confirm Boiler Dial Update",
+          body: applyBtn.dataset.confirmBody || "Confirm you have adjusted your physical boiler dial so Unbound Heat can sync its physics model.",
+          confirmLabel: "Sync Setting",
+        });
+        if (!ok) return;
+      }
+      applyBtn.disabled = true;
+      try {
+        const res = await api("POST", "/api/advisor/apply", { id });
+        if (res.status) {
+          renderStatus(res.status);
+          editConfig = structuredClone(res.status.config);
+          lastServerConfig = structuredClone(res.status.config);
+          populateForms();
+        }
+        showToast(`Applied: ${res.applied?.title || id}`);
+      } catch (err) {
+        showToast(err.message || "Could not apply setting");
+      } finally {
+        applyBtn.disabled = false;
+      }
+      return;
+    }
+
+    const jumpBtn = e.target.closest?.("[data-advisor-jump]");
+    if (jumpBtn) {
+      document.querySelector('.nav-btn[data-tab="settings"]')?.click();
+      const targetSec = $("tariffSettingsSection");
+      if (targetSec) {
+        targetSec.open = true;
+        targetSec.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
+
+    const snoozeBtn = e.target.closest?.("[data-advisor-snooze]");
+    if (snoozeBtn) {
+      snoozeBtn.disabled = true;
+      try {
+        const res = await api("POST", "/api/advisor/snooze", { id: snoozeBtn.dataset.advisorSnooze, days: 14 });
+        if (res.status) renderStatus(res.status);
+        showToast("Snoozed for 14 days");
+      } catch (err) {
+        showToast(err.message || "Could not snooze");
+      } finally {
+        snoozeBtn.disabled = false;
+      }
+      return;
+    }
+
+    const resetBtn = e.target.closest?.("[data-advisor-reset-snooze]");
+    if (resetBtn) {
+      resetBtn.disabled = true;
+      try {
+        const res = await api("POST", "/api/advisor/reset-snooze", {});
+        if (res.status) renderStatus(res.status);
+        showToast("Snoozed suggestions restored");
+      } catch (err) {
+        showToast(err.message || "Could not restore snoozed suggestions");
+      } finally {
+        resetBtn.disabled = false;
+      }
+    }
   });
 
   // Native BarcodeDetector QR Scan buttons (shown only when supported!)

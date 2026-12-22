@@ -1,0 +1,322 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+import { ThermostatDB } from "../src/db.mjs";
+import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
+import { HeatingAutomationEngine } from "../src/automation.mjs";
+import { createAppServer } from "../src/server.mjs";
+import { computeOptimalSettingsAdvisor } from "../src/insights.mjs";
+import { renderOptimalAdvisorHtml } from "../public/js/room-grid.mjs";
+
+function makeTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uh-advisor-"));
+  const db = new ThermostatDB(path.join(dir, "thermostat.db"));
+  return {
+    db,
+    cleanup: () => {
+      try { db.close(); } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeReadings(days = 5, { startMs = Date.UTC(2026, 1, 1, 0, 0, 0), outdoorC = 5.5, awayRatio = 0.15 } = {}) {
+  const out = [];
+  const totalSlots = days * 48;
+  for (let i = 0; i < totalSlots; i++) {
+    const ts = startMs + i * 30 * 60000;
+    const hr = (i % 48) / 2;
+    const isNight = hr < 8 || hr >= 23;
+    const isAway = !isNight && awayRatio > 0 && hr >= 11 && hr < 11 + awayRatio * 15;
+    out.push({
+      ts,
+      indoor_c: isNight ? 18.5 : isAway ? 17.5 : 21.0,
+      target_c: isNight ? 17.5 : isAway ? 17.5 : 21.0,
+      outdoor_c: outdoorC,
+      heating_inferred: isNight || isAway ? 0 : 1,
+      presence_home: isAway ? 0 : 1,
+    });
+  }
+  return out;
+}
+
+class StubMatter extends EventEmitter {
+  constructor() {
+    super();
+    this.connected = true;
+    this.state = {
+      nodeId: 1,
+      connected: true,
+      available: true,
+      temperatureC: 21.0,
+      targetC: 21.0,
+      humidityPct: 48,
+      mode: "heat",
+      model: "Wireless Temperature Sensor X",
+    };
+  }
+  getState() { return this.state; }
+  getAllNodes() { return [this.state]; }
+  getAllSensors() { return []; }
+  getNodeIds() { return [1]; }
+  async setSystemMode(mode) { this.state.mode = mode; return { ok: true }; }
+  async setTargetTemperature(targetC) { this.state.targetC = targetC; return { ok: true }; }
+}
+
+describe("Optimal Settings Advisor (insights, automation, HTTP API & UI renderer)", () => {
+  it("sweeps boiler flow temp against 0°C design day, gates Active eMPC, respects VTT moisture floor & flags tariff excess", () => {
+    const now = Date.UTC(2026, 1, 10, 12, 0, 0);
+    const readings = makeReadings(5, { startMs: now - 5 * 86400000, awayRatio: 0.25 });
+    const cfg = deepMerge(DEFAULT_CONFIG, {
+      flatProfile: {
+        boilerFlowTempC: 55,
+        optimalStopEnabled: false,
+        antiOvershootEnabled: false,
+        westSolarGainEnabled: false,
+      },
+      temperatures: { awayC: 18.0 },
+      presence: { enabled: false, devices: [{ name: "Phone", ip: "192.168.1.50" }] },
+      energy: { unitRatePence: 8.65, currencySymbol: "£" },
+      control: { strategy: "empc_shadow", empcPreset: "balanced" },
+      schedules: {
+        weekday: [
+          { start: "08:00", targetC: 21.0, label: "Day" },
+          { start: "23:00", targetC: 17.5, label: "Night" },
+        ],
+      },
+    });
+
+    const adv = computeOptimalSettingsAdvisor({
+      config: cfg,
+      readings,
+      thermal: { heatUpRateCPerHour: 1.24, coolDownRateCPerHour: 0.4, heatupRefDeltaT: 13 },
+      ekf: { healthy: true, rmseC: 0.08, lastInnovationZ: 0.2, htcWPerK: 130 },
+      empcPlan: { ok: true, counterfactualSavingsPence: 11.0 },
+      hygrothermal: { vttMouldIndex: 0.05, mouldRiskLevel: "safe" },
+      tariffReplay: {
+        gas: { available: true, days: 7, currentGbp: 9.61, priceCapGbp: 7.53 },
+        electricity: { available: true, bestOption: "Octopus Agile", potentialAnnualSavingGbp: 48 },
+      },
+      energy7d: { estKwh: 110 },
+      now,
+    });
+
+    assert.equal(adv.available, true);
+    assert.equal(adv.dataReadiness, "ready");
+    assert.ok(adv.combinedMonthlySavingsGbp > 5);
+    assert.ok(adv.optionalSensitivity && adv.optionalSensitivity.deltaTargetC === -0.5);
+
+    const ids = adv.recommendations.map((r) => r.id);
+    assert.ok(ids.includes("boiler_flow"), "Should recommend lower condensing flow temp (50°C)");
+    const flowRec = adv.recommendations.find((r) => r.id === "boiler_flow");
+    assert.equal(flowRec.applyPatch.flatProfile.boilerFlowTempC, 50);
+    assert.equal(flowRec.kind, "dial_sync");
+    assert.ok(ids.includes("empc_promote"), "Should recommend Active eMPC when EKF healthy & >= 3 days");
+    assert.ok(ids.includes("feature_optimal_stop"));
+    assert.ok(ids.includes("feature_anti_overshoot"));
+    assert.ok(ids.includes("feature_west_solar"));
+    assert.ok(ids.includes("feature_auto_away"));
+    assert.ok(ids.includes("tariff_gas"));
+    assert.ok(ids.includes("tariff_elec"));
+
+    // 1. Switchover when EMS-ESP autoModulateFlow is active -> no manual dial recommendation
+    const emsCfg = deepMerge(cfg, {
+      bridges: { boilerBus: { enabled: true, autoModulateFlow: true } },
+    });
+    const emsAdv = computeOptimalSettingsAdvisor({
+      config: emsCfg,
+      readings,
+      thermal: { heatUpRateCPerHour: 1.24, coolDownRateCPerHour: 0.4 },
+      bridges: { boilerBus: { enabled: true, healthy: true } },
+      now,
+    });
+    assert.ok(!emsAdv.recommendations.some((r) => r.id === "boiler_flow"));
+    assert.ok(emsAdv.alreadyOptimal.some((t) => /EMS-ESP/i.test(t)));
+
+    // 2. VTT moisture guard blocks lowering Away setback & warns if Night < 17°C
+    const dampCfg = deepMerge(cfg, {
+      schedules: {
+        weekday: [
+          { start: "08:00", targetC: 21.0, label: "Day" },
+          { start: "23:00", targetC: 15.5, label: "Night" },
+        ],
+      },
+    });
+    const dampAdv = computeOptimalSettingsAdvisor({
+      config: dampCfg,
+      readings,
+      hygrothermal: { vttMouldIndex: 1.2, mouldRiskLevel: "watch" },
+      now,
+    });
+    assert.ok(!dampAdv.recommendations.some((r) => r.id === "setback_away"));
+    assert.ok(dampAdv.recommendations.some((r) => r.id === "setback_moisture_guard"));
+
+    // 3. Heat pump & warming-up (< 3 days) gracefully skip gas dial & gate eMPC promotion
+    const hpAdv = computeOptimalSettingsAdvisor({
+      config: deepMerge(DEFAULT_CONFIG, { energy: { heatingSource: "heat_pump" } }),
+      readings: makeReadings(1, { startMs: now - 86400000 }),
+      ekf: { healthy: true, rmseC: 0.12, lastInnovationZ: 0.1, htcWPerK: 110 },
+      empcPlan: { ok: true, counterfactualSavingsPence: 15 },
+      now,
+    });
+    assert.equal(hpAdv.dataReadiness, "warming_up");
+    assert.ok(!hpAdv.recommendations.some((r) => r.id === "boiler_flow"));
+    assert.ok(!hpAdv.recommendations.some((r) => r.id === "empc_promote"));
+    assert.ok(hpAdv.learningNotes.some((n) => /warming up/i.test(n)));
+  });
+
+  it("persists 14-day snooze in SQLite runtime, auto-clears on fingerprint change, and applies allowlisted advisor patches over HTTP", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        flatProfile: { boilerFlowTempC: 62, optimalStopEnabled: false },
+      });
+      db.saveConfig(cfg);
+      const nowMs = Date.now();
+      for (let i = 0; i < 48; i++) {
+        db.insertReading({
+          ts: nowMs - (48 - i) * 30 * 60000,
+          nodeId: 1,
+          indoorC: 20.8,
+          targetC: 21.0,
+          humidityPct: 48,
+          mode: "heat",
+          heatingInferred: 1,
+          outdoorC: 4.0,
+          presenceHome: 1,
+          reason: "schedule",
+        });
+      }
+      const matter = new StubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 5.5, humidityPct: 75 }, exposure: { windHeatLossMultiplier: 1.0 } });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, enabled: true });
+      presence.poll = () => {};
+
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      const app = createAppServer({ engine, presence, weather, db, matter, host: "127.0.0.1", port: 0, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const base = `http://127.0.0.1:${port}`;
+      const postHeaders = { "Content-Type": "application/json", Origin: base };
+
+      try {
+        // GET /api/advisor returns recommendations
+        const adv1 = await (await fetch(`${base}/api/advisor`)).json();
+        assert.equal(adv1.available, true);
+        assert.ok(adv1.recommendations.some((r) => r.id === "feature_optimal_stop"));
+        assert.ok(adv1.recommendations.some((r) => r.id === "boiler_flow"));
+
+        // Reject unknown recommendation ID safely
+        const badRes = await fetch(`${base}/api/advisor/apply`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({ id: "nonexistent_patch" }),
+        });
+        assert.equal(badRes.status, 400);
+
+        // Snooze boiler_flow for 14 days -> persists in SQLite runtime & hides item
+        const snz = await (await fetch(`${base}/api/advisor/snooze`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({ id: "boiler_flow", days: 14 }),
+        })).json();
+        assert.equal(snz.ok, true);
+        assert.equal(snz.status.optimalAdvisor.snoozedCount, 1);
+        assert.ok(!snz.status.optimalAdvisor.recommendations.some((r) => r.id === "boiler_flow"));
+        assert.ok(db.getRuntimeState().snoozedAdvice?.boiler_flow?.snoozedUntil > Date.now());
+
+        // Reset snooze restores boiler_flow
+        const rst = await (await fetch(`${base}/api/advisor/reset-snooze`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({}),
+        })).json();
+        assert.equal(rst.ok, true);
+        assert.equal(rst.status.optimalAdvisor.snoozedCount, 0);
+        assert.ok(rst.status.optimalAdvisor.recommendations.some((r) => r.id === "boiler_flow"));
+
+        // Apply software recommendation (feature_optimal_stop) via allowlisted endpoint
+        const appRes = await (await fetch(`${base}/api/advisor/apply`, {
+          method: "POST",
+          headers: postHeaders,
+          body: JSON.stringify({ id: "feature_optimal_stop" }),
+        })).json();
+        assert.equal(appRes.ok, true);
+        assert.equal(engine.getConfig().flatProfile.optimalStopEnabled, true);
+        assert.ok(!appRes.status.optimalAdvisor.recommendations.some((r) => r.id === "feature_optimal_stop"));
+      } finally {
+        app.closeAll();
+        await new Promise((resolve) => app.server.close(resolve));
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("renders Optimal Settings Advisor HTML safely with XSS escaping in room-grid.mjs", () => {
+    assert.match(renderOptimalAdvisorHtml(null), /Analysing your flat/);
+
+    const html = renderOptimalAdvisorHtml({
+      available: true,
+      currency: "£",
+      scheduleSummary: "21.0°C Day / 17.5°C Night",
+      summary: "2 optimisations found",
+      recommendations: [
+        {
+          id: "boiler_flow",
+          kind: "dial_sync",
+          title: "Lower <script>alert(1)</script> dial",
+          detail: "Raises condensing efficiency",
+          actionLabel: "I've set dial to 50°C",
+          confirmTitle: "Confirm",
+          confirmBody: "Turn dial",
+          monthlySavingsGbp: 2.28,
+        },
+        {
+          id: "tariff_gas",
+          kind: "settings_link",
+          settingsTarget: "tariff",
+          title: "Review gas tariff",
+          detail: "Above cap",
+          actionLabel: "Open Tariff Settings",
+          monthlySavingsGbp: 8.5,
+        },
+        {
+          id: "setback_moisture_guard",
+          kind: "info",
+          title: "Keep night setback >= 17.5°C",
+          detail: "Moisture elevated",
+          monthlySavingsGbp: 0,
+        },
+      ],
+      alreadyOptimal: ["Optimal Stop active"],
+      learningNotes: ["Warming up"],
+      optionalSensitivity: { text: "Optional: -0.5°C saves £4.39/mo" },
+      snoozedCount: 1,
+    });
+
+    assert.ok(!html.includes("<script>"), "Must escape HTML injection");
+    assert.match(html, /&lt;script&gt;/);
+    assert.match(html, /data-advisor-apply="boiler_flow"/);
+    assert.match(html, /data-advisor-jump="tariff"/);
+    assert.match(html, /data-advisor-snooze="boiler_flow"/);
+    assert.match(html, /data-advisor-reset-snooze="1"/);
+    assert.match(html, /Optional: -0.5°C saves £4.39\/mo/);
+
+    const emptyHtml = renderOptimalAdvisorHtml({
+      available: true,
+      scheduleSummary: "21.0°C Day / 17.5°C Night",
+      summary: "Already optimal",
+      recommendations: [],
+      alreadyOptimal: ["All tuned"],
+      snoozedCount: 0,
+    });
+    assert.match(emptyHtml, /No further zero-comfort-loss changes needed/);
+  });
+});

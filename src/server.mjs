@@ -983,6 +983,39 @@ export function createAppServer({
         return sendJson(res, 200, replay);
       }
 
+      // Optimal Settings Advisor (unified physics + eMPC + VTT + tariff recommendations)
+      if (req.method === "GET" && pathname === "/api/advisor") {
+        const advisor = typeof engine.getOptimalSettingsAdvisor === "function"
+          ? engine.getOptimalSettingsAdvisor()
+          : { available: false, recommendations: [] };
+        return sendJson(res, 200, advisor);
+      }
+
+      if (req.method === "POST" && pathname === "/api/advisor/apply") {
+        const body = await readJsonBody(req);
+        try {
+          const out = await engine.applyOptimalAdvisorItem(body.id);
+          return sendJson(res, 200, { ...out, status: engine.getFullStatus() });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/api/advisor/snooze") {
+        const body = await readJsonBody(req);
+        try {
+          const out = engine.snoozeOptimalAdvisorItem(body.id, body.days ?? 14);
+          return sendJson(res, 200, { ...out, status: engine.getFullStatus() });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/api/advisor/reset-snooze") {
+        engine.resetOptimalAdvisorSnoozes();
+        return sendJson(res, 200, { ok: true, status: engine.getFullStatus() });
+      }
+
       if (req.method === "GET" && pathname === "/api/matter/nodes") {
         return sendJson(res, 200, { connected: matter.connected, nodes: matter.getAllNodes() });
       }

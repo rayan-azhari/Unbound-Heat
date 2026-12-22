@@ -20,6 +20,7 @@ import {
   computeTariffReplay,
   computeOverheatingAdvisor,
   computeHydraulicBalance,
+  computeOptimalSettingsAdvisor,
 } from "./insights.mjs";
 import { computeForecastWindowWeather } from "./weather.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
@@ -368,6 +369,16 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
     }
+    this.snoozedAdvice = {};
+    if (savedRuntime.snoozedAdvice && typeof savedRuntime.snoozedAdvice === "object") {
+      for (const [k, v] of Object.entries(savedRuntime.snoozedAdvice)) {
+        if (v && Number(v.snoozedUntil) > now && typeof v.fingerprint === "string") {
+          this.snoozedAdvice[String(k)] = { snoozedUntil: Number(v.snoozedUntil), fingerprint: v.fingerprint };
+        }
+      }
+    }
+    this._advisorSnoozeRev = 0;
+    this._advisorCache = null;
     this.actuatorLastState = new Map(); // nodeId -> { calling, mode, targetC, changedAtMono, changedAtWall }
     this.thermalTracker = null;
     this.overshootTracker = null;
@@ -393,6 +404,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   _invalidateAnalyticsCache() {
     this._analyticsCache = null;
+    this._advisorCache = null;
   }
 
   getPrimaryNodeId() {
@@ -461,6 +473,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (const [k, v] of this.valveExercise.entries()) {
       if (v && Number(v.expiresAt) > nowMs) valveObj[String(k)] = v;
     }
+    const snoozedObj = {};
+    for (const [k, v] of Object.entries(this.snoozedAdvice || {})) {
+      if (v && Number(v.snoozedUntil) > nowMs && typeof v.fingerprint === "string") {
+        snoozedObj[k] = v;
+      }
+    }
+    this.snoozedAdvice = snoozedObj;
     this.db.saveRuntimeState({
       boost: primary.boost,
       manualHold: primary.manualHold,
@@ -468,6 +487,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       rooms: this.roomOverrides,
       openWindowClearedAt: clearedObj,
       valveExercise: valveObj,
+      snoozedAdvice: snoozedObj,
       lastDigestWeek: this.lastDigestWeek,
       preArrival: this.preArrival,
     });
@@ -1659,6 +1679,15 @@ export class HeatingAutomationEngine extends EventEmitter {
       const savedRuntime = this.db.getRuntimeState();
       const now = Date.now();
       this.roomOverrides = {};
+      this.snoozedAdvice = {};
+      if (savedRuntime.snoozedAdvice && typeof savedRuntime.snoozedAdvice === "object") {
+        for (const [k, v] of Object.entries(savedRuntime.snoozedAdvice)) {
+          if (v && Number(v.snoozedUntil) > now && typeof v.fingerprint === "string") {
+            this.snoozedAdvice[String(k)] = { snoozedUntil: Number(v.snoozedUntil), fingerprint: v.fingerprint };
+          }
+        }
+      }
+      this._advisorSnoozeRev++;
       this.lastDigestWeek = savedRuntime.lastDigestWeek || null;
       this.preArrival = savedRuntime.preArrival && savedRuntime.preArrival.expiresAt > now ? savedRuntime.preArrival : null;
       if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
@@ -4590,6 +4619,123 @@ export class HeatingAutomationEngine extends EventEmitter {
     return value;
   }
 
+  _sanitizeOptimalAdvisor(raw) {
+    if (!raw) return null;
+    const stripItem = (it) => ({
+      id: it.id,
+      category: it.category,
+      kind: it.kind,
+      settingsTarget: it.settingsTarget || null,
+      title: it.title,
+      detail: it.detail,
+      actionLabel: it.actionLabel || null,
+      confirmTitle: it.confirmTitle || null,
+      confirmBody: it.confirmBody || null,
+      monthlySavingsGbp: it.monthlySavingsGbp,
+    });
+    return {
+      available: raw.available,
+      currency: raw.currency,
+      dataReadiness: raw.dataReadiness,
+      daysAnalysed: raw.daysAnalysed,
+      scheduleSummary: raw.scheduleSummary,
+      combinedMonthlySavingsGbp: raw.combinedMonthlySavingsGbp,
+      recommendations: (raw.recommendations || []).map(stripItem),
+      alreadyOptimal: raw.alreadyOptimal || [],
+      learningNotes: raw.learningNotes || [],
+      snoozedCount: raw.snoozedCount || 0,
+      optionalSensitivity: raw.optionalSensitivity || null,
+      summary: raw.summary,
+    };
+  }
+
+  _computeOptimalAdvisorRaw(now = Date.now(), ctx = null) {
+    const primaryId = ctx?.primaryId ?? this.getPrimaryNodeId();
+    const thermal = ctx?.thermal ?? this.getEffectiveThermalRates();
+    const analytics = ctx?.analytics ?? this._getCachedHeavyAnalytics(now, primaryId, thermal);
+    const mState = ctx?.mState ?? this.getRoomState(primaryId);
+    const ekf = ctx?.ekf ?? this.getEkfSummary(primaryId);
+    const hygrothermal = ctx?.hygrothermal ?? this.getHygrothermalStatus(primaryId, mState);
+    const bridges = ctx?.bridges ?? this.getBridgesStatus();
+    const planTs = this.lastEmpcPlan?.computedAt || 0;
+    const cacheKey = `${primaryId}:${this.configRevision}:${this._advisorSnoozeRev}:${planTs}:${Math.floor(now / 60000)}`;
+    if (this._advisorCache && this._advisorCache.key === cacheKey) {
+      return this._advisorCache.value;
+    }
+    const readings30d = typeof this.db.getReadingsSince === "function"
+      ? this.db.getReadingsSince(now - 30 * 86400 * 1000, 15000, primaryId)
+      : [];
+    const raw = computeOptimalSettingsAdvisor({
+      config: { ...this.config, flatProfile: this.getEffectiveFlatProfile() },
+      readings: readings30d,
+      thermal,
+      ekf,
+      empcPlan: this.lastEmpcPlan,
+      hygrothermal,
+      tariffReplay: analytics.tariffReplay,
+      bridges,
+      energy7d: analytics.energy7d,
+      snoozedAdvice: this.snoozedAdvice,
+      now,
+    });
+    this._advisorCache = { key: cacheKey, value: raw };
+    return raw;
+  }
+
+  getOptimalSettingsAdvisor(now = Date.now(), ctx = null) {
+    return this._sanitizeOptimalAdvisor(this._computeOptimalAdvisorRaw(now, ctx));
+  }
+
+  async applyOptimalAdvisorItem(id, now = Date.now()) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("Recommendation id required");
+    const raw = this._computeOptimalAdvisorRaw(now);
+    const item = (raw.recommendations || []).find((r) => r.id === cleanId);
+    if (!item) throw new Error(`Recommendation "${cleanId}" is no longer active`);
+    if (!item.applyPatch && !item.applyStrategy) {
+      throw new Error(`Recommendation "${cleanId}" cannot be applied automatically`);
+    }
+
+    if (item.applyStrategy) {
+      await this.setControlStrategy(item.applyStrategy);
+    } else if (item.applyPatch) {
+      await this.updateConfig(item.applyPatch);
+    }
+    delete this.snoozedAdvice[cleanId];
+    this._advisorSnoozeRev++;
+    this.persistRuntime();
+    this._invalidateAnalyticsCache();
+    this.db.logEvent("advisor", `Applied: ${item.title}`, `Est. saving ~${raw.currency}${item.monthlySavingsGbp.toFixed(2)}/mo`);
+    await this.evaluateAndApply("advisor_apply");
+    return { ok: true, applied: { id: item.id, title: item.title } };
+  }
+
+  snoozeOptimalAdvisorItem(id, days = 14, now = Date.now()) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) throw new Error("Recommendation id required");
+    const raw = this._computeOptimalAdvisorRaw(now);
+    const item = (raw.allRecommendations || []).find((r) => r.id === cleanId);
+    if (!item) throw new Error(`Unknown recommendation "${cleanId}"`);
+    const clampedDays = Math.max(1, Math.min(60, Math.round(Number(days) || 14)));
+    const snoozedUntil = now + clampedDays * 86400 * 1000;
+    this.snoozedAdvice[cleanId] = { snoozedUntil, fingerprint: item.fingerprint };
+    this._advisorSnoozeRev++;
+    this.persistRuntime();
+    this._invalidateAnalyticsCache();
+    this.db.logEvent("advisor", `Snoozed: ${item.title}`, `Hidden for ${clampedDays} days unless conditions change`);
+    this.emit("update");
+    return { ok: true, id: cleanId, snoozedUntil };
+  }
+
+  resetOptimalAdvisorSnoozes() {
+    this.snoozedAdvice = {};
+    this._advisorSnoozeRev++;
+    this.persistRuntime();
+    this._invalidateAnalyticsCache();
+    this.emit("update");
+    return { ok: true };
+  }
+
   getFullStatus() {
     const now = Date.now();
     const primaryId = this.getPrimaryNodeId();
@@ -4704,6 +4850,17 @@ export class HeatingAutomationEngine extends EventEmitter {
         : null,
     };
 
+    const bridges = this.getBridgesStatus();
+    const optimalAdvisor = this.getOptimalSettingsAdvisor(now, {
+      primaryId,
+      thermal,
+      analytics,
+      mState,
+      ekf,
+      hygrothermal,
+      bridges,
+    });
+
     return {
       now,
       needsSetup: matterNodes.length === 0,
@@ -4731,7 +4888,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       empc,
       fdd,
       occupancy,
-      bridges: this.getBridgesStatus(),
+      bridges,
+      optimalAdvisor,
       airHealth,
       overheatingAdvisor,
       hydraulicBalance,
