@@ -95,12 +95,15 @@ html, body {
   display: flex;
   align-items: center;
   gap: 11px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .topbar-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .icon-pill-btn {
@@ -966,7 +969,8 @@ input[type="text"], input[type="email"], input[type="number"], input[type="time"
   cursor: pointer;
   border: 1px solid transparent;
 }
-.btn-primary { background: linear-gradient(135deg, #ff7a3d, #ff512f); color: #fff; flex: 1; }
+.btn-primary { background: linear-gradient(135deg, #c2410c, #9a3412); color: #fff; flex: 1; }
+.btn-primary:hover { filter: brightness(1.08); }
 .btn-primary.full { width: 100%; margin-top: 12px; }
 .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); flex: 1; }
 .btn-icon { background: var(--surface-2); color: var(--red); padding: 8px 0; min-width: 38px; min-height: 38px; text-align: center; }
@@ -1445,11 +1449,34 @@ html[data-theme="light"] .rec-bar.est { background: #64748b; opacity: 0.72; }
   }
 }
 
+@media (max-width: 560px) {
+  #btnKioskToggle { display: none; }
+}
+
 @media (max-width: 390px) {
   .form-grid { grid-template-columns: 1fr; }
-  .block-row { grid-template-columns: 1fr 1fr; }
+  .block-row { grid-template-columns: 88px 1fr 62px 36px; gap: 5px; }
+  .block-row input { padding: 7px 6px; font-size: 12px; }
   .score-strip, .metrics-grid { gap: 7px; }
   .chip-row { grid-template-columns: repeat(2, 1fr); }
+}
+
+.settings-help-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: -4px 0 8px;
+}
+.settings-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sensor-check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 /* v3.0.0 Pillar 8: Everyday vs Thermal Lab, Room Grid, FDD Stack, Predictive Plan, Kiosk Mode & QR */

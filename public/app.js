@@ -42,6 +42,16 @@ import {
   isBarcodeDetectorSupported,
   startMatterQrScanner,
 } from "./js/qr-scanner.mjs";
+import {
+  buildBackupExportRequest,
+  classifyBackupUpload,
+} from "./js/backup-io.mjs";
+import {
+  extractEverydaySummary,
+  saveCachedStatusSnapshot,
+  loadCachedStatusSnapshot,
+} from "./js/status-adapter.mjs";
+import { bindRovingKeyNavigation } from "./js/roving-a11y.mjs";
 
 let state = null;
 let lastServerConfig = null;
@@ -60,14 +70,17 @@ let draggingDial = false;
 let dialPointerStart = null;
 const dialReqGuard = createDialRequestGuard();
 let serverReachable = true;
+let offlineSnapshotAgeLabel = null;
 let sseRetryAttempt = 0;
 let authBlocked = false;
 let flowSimDebounce = null;
+let whatIfInitialized = false;
 
 // Explicit clear-secret flags (so blank input keeps secret unless user clicks Clear)
 const clearSecretFlags = {
   arrivalSecret: false,
   smPassword: false,
+  ntfyTopicUrl: false,
   ntfyToken: false,
   tgToken: false,
   whUrl: false,
@@ -443,16 +456,12 @@ function renderRoomTabs(s) {
     return;
   }
   bar.classList.remove("hidden");
-  bar.innerHTML = rooms.map((r) => {
-    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
-    const active = r.nodeId === selectedNodeId;
-    return `<button type="button" role="tab" aria-selected="${active}" class="room-pill ${active ? "active" : ""}" data-room-id="${Number(r.nodeId)}">
-      <span>${escapeHtml(r.name)}</span><small>${escapeHtml(t)}</small>
-    </button>`;
-  }).join("");
 
-  bar.querySelectorAll("[data-room-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+  if (!bar.dataset.boundClick) {
+    bar.dataset.boundClick = "1";
+    bar.addEventListener("click", (e) => {
+      const btn = e.target.closest?.("[data-room-id]");
+      if (!btn) return;
       if (targetDebounce) { clearTimeout(targetDebounce); targetDebounce = null; }
       selectedNodeId = Number(btn.dataset.roomId);
       pendingTarget = null;
@@ -461,7 +470,67 @@ function renderRoomTabs(s) {
         loadHistory();
       }
     });
-  });
+  }
+
+  const nextIds = rooms.map((r) => String(Number(r.nodeId))).join(",");
+  const existingBtns = [...bar.querySelectorAll("[data-room-id]")];
+  const existingIds = existingBtns.map((b) => b.dataset.roomId).join(",");
+
+  if (existingIds === nextIds && existingBtns.length === rooms.length) {
+    rooms.forEach((r, idx) => {
+      const btn = existingBtns[idx];
+      const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
+      const active = r.nodeId === selectedNodeId;
+      btn.setAttribute("aria-selected", String(active));
+      btn.classList.toggle("active", active);
+      const nameSpan = btn.querySelector("span");
+      const tempSmall = btn.querySelector("small");
+      if (nameSpan && nameSpan.textContent !== String(r.name ?? "")) nameSpan.textContent = r.name ?? "";
+      if (tempSmall && tempSmall.textContent !== t) tempSmall.textContent = t;
+    });
+    return;
+  }
+
+  bar.innerHTML = rooms.map((r) => {
+    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
+    const active = r.nodeId === selectedNodeId;
+    return `<button type="button" role="tab" aria-selected="${active}" class="room-pill ${active ? "active" : ""}" data-room-id="${Number(r.nodeId)}">
+      <span>${escapeHtml(r.name)}</span><small>${escapeHtml(t)}</small>
+    </button>`;
+  }).join("");
+}
+
+function renderSensorChecklists(s) {
+  const rooms = s?.rooms || state?.rooms || [];
+  const pairs = [
+    { listId: "daySensorsChecklist", inputId: "cfgDaySensors" },
+    { listId: "nightSensorsChecklist", inputId: "cfgNightSensors" },
+  ];
+  for (const { listId, inputId } of pairs) {
+    const container = $(listId);
+    const input = $(inputId);
+    if (!container || !input) continue;
+    if (rooms.length === 0) {
+      container.innerHTML = `<span class="muted" style="font-size:12px;">Pair rooms to select Follow-Me sensors.</span>`;
+      continue;
+    }
+    const selectedSet = new Set(parseIdList(input.value));
+    container.innerHTML = rooms.map((r) => {
+      const nid = Number(r.nodeId);
+      const checked = selectedSet.has(nid) ? "checked" : "";
+      return `<label class="sensor-check-item"><input type="checkbox" value="${nid}" ${checked} /><span>${escapeHtml(r.name || `Node ${nid}`)}</span></label>`;
+    }).join("");
+
+    container.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const ids = [...container.querySelectorAll('input[type="checkbox"]:checked')]
+          .map((el) => Number(el.value))
+          .filter((n) => Number.isFinite(n));
+        input.value = ids.join(", ");
+        markSectionDirty("settings");
+      });
+    });
+  }
 }
 
 function renderRoomsEditor(s) {
@@ -1059,8 +1128,30 @@ function renderSuggestions(s) {
 // --- Render Live Status ---
 let lastFlowSimKey = "";
 
-function renderStatus(s) {
+function updateConnectionBanner(th = null, needsSetup = false) {
+  const isOnline = Boolean(serverReachable && th?.connected && th?.available);
+  if ($("connDot")) $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
+  const offBanner = $("offlineBanner");
+  if (!offBanner) return;
+  if (!serverReachable) {
+    offBanner.textContent = offlineSnapshotAgeLabel
+      ? `Offline — last updated ${offlineSnapshotAgeLabel}. Retrying connection...`
+      : "Unbound Heat server unreachable. Retrying connection...";
+    offBanner.classList.remove("hidden");
+  } else if (th && !isOnline && !needsSetup) {
+    offBanner.textContent = "Reconnecting to local Matter bridge...";
+    offBanner.classList.remove("hidden");
+  } else {
+    offBanner.classList.add("hidden");
+  }
+}
+
+function renderStatus(s, { fromOfflineCache = false } = {}) {
   state = s;
+  if (!fromOfflineCache && serverReachable) {
+    offlineSnapshotAgeLabel = null;
+    try { saveCachedStatusSnapshot(window.localStorage, s); } catch {}
+  }
   const activeRoom = getActiveRoom(s);
   const th = activeRoom.thermostat || {};
   const dec = activeRoom.decision || {};
@@ -1074,21 +1165,7 @@ function renderStatus(s) {
   $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
   renderWatchdogBanner(s);
   renderRoomTabs(s);
-
-  const isOnline = Boolean(serverReachable && th.connected && th.available);
-  $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
-  const offBanner = $("offlineBanner");
-  if (offBanner) {
-    if (!serverReachable) {
-      offBanner.textContent = "Unbound Heat server unreachable. Retrying connection...";
-      offBanner.classList.remove("hidden");
-    } else if (!isOnline && !s.needsSetup) {
-      offBanner.textContent = "Reconnecting to local Matter bridge...";
-      offBanner.classList.remove("hidden");
-    } else {
-      offBanner.classList.add("hidden");
-    }
-  }
+  updateConnectionBanner(th, Boolean(s.needsSetup));
 
   const ohCard = $("overheatingBanner");
   if (ohCard) {
@@ -1384,6 +1461,9 @@ function renderStatus(s) {
   if (!activeInput?.closest("#roomsEditor")) {
     renderRoomsEditor(s);
   }
+  if (!dirtySections.has("settings") && !activeInput?.closest("#daySensorsChecklist, #nightSensorsChecklist")) {
+    renderSensorChecklists(s);
+  }
   renderV3Panels(s);
 }
 
@@ -1423,12 +1503,12 @@ $("btnPairDevice")?.addEventListener("click", () =>
 // --- Interactive Rotary Dial & Step Buttons (Monotonic Seq + PointerId + Ring Tap-to-Set) ---
 function commitTargetDebounced(val) {
   const targetNodeId = selectedNodeId;
-  pendingTarget = val;
+  const sendVal = Number(val);
+  pendingTarget = sendVal;
   if (state) renderStatus(state);
   clearTimeout(targetDebounce);
   const reqToken = dialReqGuard.next();
   targetDebounce = setTimeout(async () => {
-    const sendVal = pendingTarget;
     try {
       const updated = await api("POST", "/api/target", { targetC: sendVal, nodeId: targetNodeId });
       if (!dialReqGuard.isLatest(reqToken)) return;
@@ -1797,8 +1877,9 @@ $("btnExportCsv")?.addEventListener("click", async () => {
 
 $("btnExportBackup")?.addEventListener("click", async () => {
   try {
-    showToast("Preparing redacted backup...");
-    const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup.json");
+    showToast("Preparing redacted streaming backup...");
+    const reqSpec = buildBackupExportRequest({ encrypted: false });
+    const fname = await downloadFileFromApi(reqSpec.url, reqSpec.fallbackFilename, reqSpec.options);
     showToast(`Downloaded ${fname}`);
   } catch (err) {
     showToast(`Backup failed: ${err.message}`);
@@ -1815,11 +1896,9 @@ $("btnExportEncryptedBackup")?.addEventListener("click", async () => {
   });
   if (passphrase === null) return;
   try {
-    showToast("Encrypting backup...");
-    const fname = await downloadFileFromApi("/api/backup", "unbound-heat-backup-encrypted.json", {
-      method: "POST",
-      body: { includeSecrets: true, passphrase },
-    });
+    showToast("Encrypting streaming backup...");
+    const reqSpec = buildBackupExportRequest({ encrypted: true, passphrase });
+    const fname = await downloadFileFromApi(reqSpec.url, reqSpec.fallbackFilename, reqSpec.options);
     showToast(`Downloaded ${fname}`);
   } catch (err) {
     showToast(`Encrypted backup failed: ${err.message}`);
@@ -1853,41 +1932,19 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
 
   try {
     const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const isBinaryEncrypted = bytes.length >= 5 && String.fromCharCode(...bytes.subarray(0, 5)) === "UHBK1";
-    const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+    const classified = classifyBackupUpload(new Uint8Array(buf));
     const headers = { "X-Confirm-Restore": "true" };
-    let sendBody = buf;
-    let contentType = "application/octet-stream";
-
-    if (isBinaryEncrypted) {
+    if (classified.needsPassphrase) {
       const passphrase = await openPassphraseModal({
         title: "Encrypted Backup Passphrase",
-        body: "This streaming backup archive is encrypted. Enter its passphrase to restore.",
+        body: classified.kind === "uhbk_binary"
+          ? "This streaming backup archive is encrypted. Enter its passphrase to restore."
+          : "This backup is encrypted. Enter its passphrase to restore.",
         minLength: 1,
         confirmLabel: "Restore",
       });
       if (!passphrase) return;
       headers["X-Backup-Passphrase"] = passphrase;
-    } else if (!isGzip) {
-      const text = new TextDecoder().decode(bytes);
-      contentType = text.trim().startsWith('{"type":"header"') ? "application/x-ndjson" : "application/json";
-      if (contentType === "application/json") {
-        const parsed = JSON.parse(text);
-        if (parsed?.format === "unbound-heat-encrypted-backup") {
-          const passphrase = await openPassphraseModal({
-            title: "Encrypted Backup Passphrase",
-            body: "This backup is encrypted. Enter its passphrase to restore.",
-            minLength: 1,
-            confirmLabel: "Restore",
-          });
-          if (!passphrase) return;
-          headers["X-Backup-Passphrase"] = passphrase;
-        }
-      }
-      sendBody = text;
-    } else {
-      contentType = "application/gzip";
     }
 
     const ctrl = new AbortController();
@@ -1899,8 +1956,8 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
         cache: "no-store",
         credentials: "same-origin",
         signal: ctrl.signal,
-        headers: { "Content-Type": contentType, ...headers },
-        body: sendBody,
+        headers: { "Content-Type": classified.contentType, ...headers },
+        body: classified.body,
       });
       if (res.status === 401) {
         handleAuthRequired();
@@ -1990,6 +2047,7 @@ function populateForms() {
   $("cfgNightEnd").value = sc.nightEnd || "07:00";
   $("cfgDaySensors").value = (sc.daySensorIds || []).join(", ");
   $("cfgNightSensors").value = (sc.nightSensorIds || []).join(", ");
+  renderSensorChecklists(state);
 
   $("cfgArrivalSecret").value = "";
   $("cfgArrivalSecret").placeholder = editConfig.presence?.hasArrivalWebhookSecret
@@ -2053,7 +2111,11 @@ function populateForms() {
   const nf = editConfig.notifications || {};
   $("cfgNotifEnabled").checked = Boolean(nf.enabled);
   $("cfgNtfyEnabled").checked = Boolean(nf.ntfy?.enabled);
-  $("cfgNtfyUrl").value = nf.ntfy?.topicUrl || "";
+  $("cfgNtfyUrl").value = "";
+  $("cfgNtfyUrl").placeholder = nf.ntfy?.hasTopicUrl
+    ? "Saved locally (leave blank to keep)"
+    : "https://ntfy.sh/your-secret-topic";
+  toggleClearButton("btnClearNtfyUrl", Boolean(nf.ntfy?.hasTopicUrl));
   $("cfgNtfyToken").value = "";
   $("cfgNtfyToken").placeholder = nf.ntfy?.hasToken ? "Saved locally (leave blank to keep)" : "tk_...";
   toggleClearButton("btnClearNtfyToken", Boolean(nf.ntfy?.hasToken));
@@ -2137,6 +2199,7 @@ function bindClearSecretButton(btnId, inputId, flagKey, label) {
 
 bindClearSecretButton("btnClearArrivalSecret", "cfgArrivalSecret", "arrivalSecret", "Webhook secret");
 bindClearSecretButton("btnClearSmPassword", "cfgSmPassword", "smPassword", "Bright password");
+bindClearSecretButton("btnClearNtfyUrl", "cfgNtfyUrl", "ntfyTopicUrl", "ntfy topic URL");
 bindClearSecretButton("btnClearNtfyToken", "cfgNtfyToken", "ntfyToken", "ntfy token");
 bindClearSecretButton("btnClearTgToken", "cfgTgToken", "tgToken", "Telegram token");
 bindClearSecretButton("btnClearWhUrl", "cfgWhUrl", "whUrl", "Webhook URL");
@@ -2378,6 +2441,7 @@ function collectNotificationsPatch() {
     ntfy: {
       enabled: $("cfgNtfyEnabled").checked,
       topicUrl: $("cfgNtfyUrl").value.trim(),
+      ...(clearSecretFlags.ntfyTopicUrl ? { clearTopicUrl: true } : {}),
       token: $("cfgNtfyToken").value.trim(),
       ...(clearSecretFlags.ntfyToken ? { clearToken: true } : {}),
     },
@@ -2687,6 +2751,7 @@ $("btnTestNotif")?.addEventListener("click", async () => {
   try {
     const notifPatch = collectNotificationsPatch();
     const saveRes = await api("PUT", "/api/config", { notifications: notifPatch });
+    clearSecretFlags.ntfyTopicUrl = false;
     clearSecretFlags.ntfyToken = false;
     clearSecretFlags.tgToken = false;
     clearSecretFlags.whUrl = false;
@@ -2750,7 +2815,8 @@ function refreshStatusNow() {
     .catch(() => {
       if (!authBlocked) {
         serverReachable = false;
-        if (state) renderStatus(state);
+        if (state) renderStatus(state, { fromOfflineCache: true });
+        else updateConnectionBanner(null, false);
       }
       return null;
     })
@@ -2780,7 +2846,8 @@ function connectSSE() {
     disconnectSSE();
     if (authBlocked) return;
     serverReachable = false;
-    if (state) renderStatus(state);
+    if (state) renderStatus(state, { fromOfflineCache: true });
+    else updateConnectionBanner(null, false);
     if (!document.hidden) {
       const delay = Math.min(30000, 3000 * Math.pow(2, sseRetryAttempt));
       sseRetryAttempt = Math.min(sseRetryAttempt + 1, 5);
@@ -3092,6 +3159,8 @@ function initHelpSystem() {
     if (e.key === "Escape") {
       if (top.id === "helpModal" || top.id === "whyModal") {
         closeModalElement(top);
+      } else if (top.id === "qrScanModal") {
+        closeQrScanModal();
       }
     } else if (e.key === "Tab") {
       trapFocusInModal(top, e);
@@ -3193,7 +3262,8 @@ function drawPredictiveTimeline() {
     isDark,
     tz: getHomeTz(),
   });
-  const sum = summarizePredictiveTimeline(plan, state?.config?.energy?.currency || "£");
+  const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
+  const sum = summarizePredictiveTimeline(plan, cur);
   if ($("predSummaryStrip")) {
     $("predSummaryStrip").textContent = sum.ready
       ? `${sum.headline} · ${sum.savingsText}`
@@ -3203,55 +3273,106 @@ function drawPredictiveTimeline() {
 
 function renderV3Panels(s) {
   if (!s) return;
-  const cur = s.config?.energy?.currency || "£";
-  const wCur = s.weather?.current;
+  const activeRoom = getActiveRoom(s);
+  const summary = extractEverydaySummary(s, activeRoom);
   const hygro = s.hygrothermal;
   const ekf = s.ekf;
   const empc = s.empc;
   const fdd = s.fdd;
   const occ = s.occupancy;
 
-  // 1. Everyday Summary Card
-  if ($("evOutTemp")) $("evOutTemp").textContent = wCur?.tempC != null ? `${wCur.tempC.toFixed(1)}°C` : "--°C";
-  if ($("evOutCond")) $("evOutCond").textContent = wCur?.condition || "-";
-  if ($("evCost24h") && s.energy24h) {
-    $("evCost24h").textContent = `${cur}${Number(s.energy24h.estCost || 0).toFixed(2)}`;
-  }
-  if ($("evEffSub") && s.energy24h) {
-    $("evEffSub").textContent = `${s.energy24h.effectiveEfficiencyPct ?? s.energy24h.condensingEfficiencyPct ?? "--"}% eff`;
-  }
-  const nextBlk = s.schedule?.nextBlock;
-  if ($("evNextTarget")) $("evNextTarget").textContent = nextBlk?.targetC != null ? `${nextBlk.targetC.toFixed(1)}°` : "--°";
-  if ($("evNextTime")) $("evNextTime").textContent = nextBlk?.start ? `at ${nextBlk.start}` : "Schedule";
-  if ($("evMouldBadge") && hygro) {
-    const lvl = hygro.mouldRiskLevel || "safe";
-    $("evMouldBadge").textContent = lvl === "safe" ? "Air Safe" : (lvl === "high" ? "Mould Risk" : "Watch Moisture");
-    $("evMouldBadge").className = `pill ${lvl === "safe" ? "pill-home" : (lvl === "high" ? "pill-danger" : "pill-warn")}`;
+  // 1. Everyday Summary Card (adapter reads real energy24h.regimes & room decision paths)
+  if ($("evOutTemp")) $("evOutTemp").textContent = summary.outdoorTempText;
+  if ($("evOutCond")) $("evOutCond").textContent = summary.outdoorCondText;
+  if ($("evCost24h")) $("evCost24h").textContent = summary.cost24hText;
+  if ($("evEffSub")) $("evEffSub").textContent = summary.effSubText;
+  if ($("evNextTarget")) $("evNextTarget").textContent = summary.nextTargetText;
+  if ($("evNextTime")) $("evNextTime").textContent = summary.nextTimeText;
+  if ($("evMouldBadge")) {
+    $("evMouldBadge").textContent = summary.mouldBadgeText;
+    $("evMouldBadge").className = summary.mouldBadgeClass;
   }
   if ($("evSummaryLine")) {
-    const fddNote = fdd && !fdd.healthy ? `${fdd.incidentCount} boiler/TRV notice · ` : "";
-    $("evSummaryLine").textContent = `${fddNote}${s.decision?.reasonText || "Running automatically"}`;
+    $("evSummaryLine").textContent = summary.summaryLine;
   }
 
-  // 2. Whole-Home Room Grid
+  // Sync What-If Replay sliders once on first status load from actual home config
+  if (!whatIfInitialized && s.config) {
+    whatIfInitialized = true;
+    const flow = Number(s.config.flatProfile?.boilerFlowTempC);
+    const away = Number(s.config.temperatures?.awayC);
+    if ($("whatIfFlowSlider") && Number.isFinite(flow)) {
+      const clampedFlow = Math.max(40, Math.min(75, Math.round(flow)));
+      $("whatIfFlowSlider").value = String(clampedFlow);
+      if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${clampedFlow}°C`;
+    }
+    if ($("whatIfAwaySlider") && Number.isFinite(away)) {
+      const clampedAway = Math.max(12, Math.min(19, Math.round(away * 2) / 2));
+      $("whatIfAwaySlider").value = String(clampedAway);
+      if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${clampedAway.toFixed(1)}°C`;
+    }
+  }
+
+  // Hide irrelevant UK electricity grid intensity on gas boilers in Everyday Mode
+  const isGasBoiler = (s.config?.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+  const hasTouElec = Boolean(s.config?.energy?.tou?.enabled);
+  const maintAlerts = Boolean(s.maintenance?.serviceDueSoon || s.maintenance?.bleedDue);
+  const hideGridMetric = isGasBoiler && !hasTouElec && uiExperience.mode !== "lab";
+  if ($("gridIntensityMetric")) {
+    $("gridIntensityMetric").classList.toggle("hidden", hideGridMetric);
+  }
+  if ($("gridCareCard")) {
+    $("gridCareCard").classList.toggle("hidden", hideGridMetric && !maintAlerts);
+  }
+
+  // 2. Whole-Home Room Grid (delegated click + in-place patch to preserve focus & taps across SSE ticks)
   const cards = buildRoomCardsModel(s);
   const gridCard = $("homeRoomGridCard");
   const gridEl = $("homeRoomGrid");
   if (gridCard && gridEl) {
+    if (!gridEl.dataset.boundClick) {
+      gridEl.dataset.boundClick = "1";
+      gridEl.addEventListener("click", (e) => {
+        const btn = e.target.closest?.("[data-room-select]");
+        if (!btn) return;
+        const nid = Number(btn.dataset.roomSelect);
+        if (Number.isFinite(nid)) {
+          if (targetDebounce) { clearTimeout(targetDebounce); targetDebounce = null; }
+          selectedNodeId = nid;
+          pendingTarget = null;
+          if (state) renderStatus(state);
+          if ($("tab-history")?.classList.contains("active")) loadHistory();
+        }
+      });
+    }
     gridCard.classList.toggle("hidden", cards.length === 0);
     if (cards.length > 0) {
-      gridEl.innerHTML = renderRoomGridHtml(cards, selectedNodeId ?? s.primaryNodeId);
-      gridEl.querySelectorAll("[data-room-select]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const nid = Number(btn.dataset.roomSelect);
-          if (Number.isFinite(nid)) {
-            selectedNodeId = nid;
-            pendingTarget = null;
-            renderStatus(state);
-            if ($("tab-history")?.classList.contains("active")) loadHistory();
-          }
+      const activeId = selectedNodeId ?? s.primaryNodeId;
+      const nextIds = cards.map((c) => String(c.nodeId)).join(",");
+      const existingBtns = [...gridEl.querySelectorAll("[data-room-select]")];
+      const existingIds = existingBtns.map((b) => b.dataset.roomSelect).join(",");
+      if (existingIds === nextIds && existingBtns.length === cards.length) {
+        cards.forEach((c, idx) => {
+          const btn = existingBtns[idx];
+          const isActive = Number(activeId) === c.nodeId;
+          const nextCls = `room-grid-card tone-${c.stateTone}${isActive ? " active" : ""}`;
+          if (btn.className !== nextCls) btn.className = nextCls;
+          btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+          const nameEl = btn.querySelector(".rg-name");
+          if (nameEl && nameEl.textContent !== c.name) nameEl.textContent = c.name;
+          const tempStr = c.temperatureC != null ? `${c.temperatureC.toFixed(1)}°` : "--.-°";
+          const tempEl = btn.querySelector(".rg-temp");
+          if (tempEl && tempEl.textContent !== tempStr) tempEl.textContent = tempStr;
+          const tgtStr = c.targetC != null ? `${c.targetC.toFixed(1)}°` : "--°";
+          const subText = `Target ${tgtStr} · ${c.stateLabel}`;
+          const subEl = btn.querySelector(".rg-sub");
+          if (subEl && subEl.textContent !== subText) subEl.textContent = subText;
+          const barI = btn.querySelector(".rg-bar i");
+          if (barI) barI.style.width = `${Math.max(0, Math.min(100, c.demandPct))}%`;
         });
-      });
+      } else {
+        gridEl.innerHTML = renderRoomGridHtml(cards, activeId);
+      }
     }
   }
 
@@ -3344,6 +3465,9 @@ function renderV3Panels(s) {
     if (s.bridges.localMeter?.glowCadEnabled) active.push("Glow CAD");
     if (s.bridges.localMeter?.solarPvEnabled) active.push(`Solar PV (${s.bridges.localMeter.latestExportWatts || 0}W)`);
     if (s.bridges.ha?.enabled) active.push(s.bridges.ha.connected ? "Home Assistant live" : "HA connecting");
+    if (s.bridges.legionellaAdvisory?.due) {
+      active.push(`HP Legionella window: ${s.bridges.legionellaAdvisory.bestWindowStart || "pending"}`);
+    }
     $("bridgesSettingsStatus").textContent = active.length > 0 ? active.join(" · ") : "No optional bridges enabled.";
     if ($("bridgesSummaryBadge")) $("bridgesSummaryBadge").textContent = active.length > 0 ? `${active.length} active` : "Optional";
   }
@@ -3418,6 +3542,7 @@ function initV3Experience() {
   $("btnUiMode")?.addEventListener("click", () => {
     uiExperience.mode = persistUiMode(uiExperience.mode === "lab" ? "everyday" : "lab");
     syncExperienceUi();
+    if (state) renderV3Panels(state);
     if ($("tab-history")?.classList.contains("active")) drawPredictiveTimeline();
     showToast(uiExperience.mode === "lab" ? "Thermal Lab enabled" : "Calm Everyday Mode enabled");
   });
@@ -3522,6 +3647,7 @@ initTheme();
 initChartSeriesToggles();
 syncDayNavBar();
 initHelpSystem();
+bindRovingKeyNavigation(document);
 initAuthModal();
 initPwaInstall();
 initDialTicks();
@@ -3555,7 +3681,19 @@ async function bootstrapApp() {
 
   const s = await refreshStatusNow();
   if (!s) {
-    if (!authBlocked) connectSSE();
+    if (!authBlocked) {
+      let cached = null;
+      try { cached = loadCachedStatusSnapshot(window.localStorage); } catch {}
+      if (cached?.status) {
+        serverReachable = false;
+        offlineSnapshotAgeLabel = cached.ageLabel;
+        renderStatus(cached.status, { fromOfflineCache: true });
+      } else {
+        serverReachable = false;
+        updateConnectionBanner(null, false);
+      }
+      connectSSE();
+    }
     return;
   }
   connectSSE();

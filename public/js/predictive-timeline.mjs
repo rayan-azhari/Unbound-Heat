@@ -213,20 +213,24 @@ export function renderPredictiveTimelineCanvas(
     ctx.fillRect(x1, padT + plotH - barH, Math.max(1, x2 - x1 - 0.5), barH);
   }
 
-  // 5. Predicted 95% EKF confidence ribbon around tAirC
+  // 5. Predicted 95% EKF confidence ribbon around tAirC (uses propagated EKF covariance P when present)
   if (traj.length >= 2) {
     ctx.beginPath();
     for (let i = 0; i < traj.length; i++) {
-      const ci = 0.25 + (i / Math.max(1, traj.length - 1)) * 0.45;
+      const hi = Number.isFinite(traj[i].tAirHigh95C)
+        ? traj[i].tAirHigh95C
+        : traj[i].tAirC + (0.25 + (i / Math.max(1, traj.length - 1)) * 0.45);
       const x = xOf(traj[i].ts);
-      const y = yOf(traj[i].tAirC + ci);
+      const y = yOf(hi);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     for (let i = traj.length - 1; i >= 0; i--) {
-      const ci = 0.25 + (i / Math.max(1, traj.length - 1)) * 0.45;
+      const lo = Number.isFinite(traj[i].tAirLow95C)
+        ? traj[i].tAirLow95C
+        : traj[i].tAirC - (0.25 + (i / Math.max(1, traj.length - 1)) * 0.45);
       const x = xOf(traj[i].ts);
-      const y = yOf(traj[i].tAirC - ci);
+      const y = yOf(lo);
       ctx.lineTo(x, y);
     }
     ctx.closePath();

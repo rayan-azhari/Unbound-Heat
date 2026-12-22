@@ -23,6 +23,14 @@ import {
   splitContiguousSegments,
   formatChartAxisLabel,
 } from "../public/js/chart.mjs";
+import { buildBackupExportRequest, classifyBackupUpload } from "../public/js/backup-io.mjs";
+import {
+  extractEverydaySummary,
+  saveCachedStatusSnapshot,
+  loadCachedStatusSnapshot,
+} from "../public/js/status-adapter.mjs";
+import { computeRovingNextIndex, bindRovingKeyNavigation } from "../public/js/roving-a11y.mjs";
+import { createAppServer } from "../src/server.mjs";
 
 describe("v2.6.0 Frontend ES Modules (public/js/*.mjs)", () => {
   it("handles Safari Private Mode throwing localStorage safely in storage.mjs", () => {
@@ -275,6 +283,168 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     const jsFiles = fs.readdirSync(path.join(REPO_ROOT, "public", "js")).filter((f) => f.endsWith(".mjs"));
     for (const f of jsFiles) {
       assert.ok(swSrc.includes(`./js/${f}`), `public/sw.js must precache ./js/${f}`);
+    }
+  });
+
+  it("classifies UHBK v1/v2/v3, gzip, NDJSON meta/header & JSON backups in backup-io.mjs", () => {
+    const plainReq = buildBackupExportRequest({ encrypted: false });
+    assert.equal(plainReq.url, "/api/backup?format=ndjson");
+    assert.equal(plainReq.options.method, "GET");
+
+    const encReq = buildBackupExportRequest({ encrypted: true, passphrase: "correct horse" });
+    assert.equal(encReq.url, "/api/backup");
+    assert.equal(encReq.options.method, "POST");
+    assert.equal(encReq.options.body.format, "ndjson");
+    assert.equal(encReq.options.body.includeSecrets, true);
+
+    assert.throws(() => classifyBackupUpload(new Uint8Array(0)), /empty/i);
+
+    for (const ver of [1, 2, 3, 0x31]) {
+      const uhbk = new Uint8Array([0x55, 0x48, 0x42, 0x4b, ver, 0x00, 0x01]);
+      const res = classifyBackupUpload(uhbk);
+      assert.equal(res.kind, "uhbk_binary");
+      assert.equal(res.contentType, "application/octet-stream");
+      assert.equal(res.needsPassphrase, true);
+    }
+
+    const gz = classifyBackupUpload(new Uint8Array([0x1f, 0x8b, 0x08, 0x00]));
+    assert.equal(gz.kind, "gzip");
+    assert.equal(gz.contentType, "application/gzip");
+    assert.equal(gz.needsPassphrase, false);
+
+    const enc = new TextEncoder();
+    const ndjsonMeta = classifyBackupUpload(enc.encode('{"type":"meta","format":"unbound-heat-backup-ndjson","version":2}\n'));
+    assert.equal(ndjsonMeta.kind, "ndjson");
+    assert.equal(ndjsonMeta.contentType, "application/x-ndjson");
+
+    const ndjsonHeader = classifyBackupUpload(enc.encode('{"type":"header","version":1}\n'));
+    assert.equal(ndjsonHeader.kind, "ndjson");
+
+    const jsonEnc = classifyBackupUpload(enc.encode(JSON.stringify({ format: "unbound-heat-encrypted-backup", iv: "abc" })));
+    assert.equal(jsonEnc.kind, "json_encrypted");
+    assert.equal(jsonEnc.needsPassphrase, true);
+
+    const jsonPlain = classifyBackupUpload(enc.encode(JSON.stringify({ config: {} })));
+    assert.equal(jsonPlain.kind, "json");
+    assert.equal(jsonPlain.needsPassphrase, false);
+
+    assert.throws(() => classifyBackupUpload(enc.encode("{bad json")), SyntaxError);
+  });
+
+  it("extracts Everyday summary from real status paths and round-trips offline snapshots in status-adapter.mjs", () => {
+    const empty = extractEverydaySummary(null);
+    assert.equal(empty.outdoorTempText, "--°C");
+    assert.equal(empty.effSubText, "--% eff");
+
+    const status = {
+      now: 1700000000000,
+      primaryNodeId: 1,
+      config: { energy: { currencySymbol: "£" }, flatProfile: { boilerFlowTempC: 55 } },
+      weather: { current: { tempC: 7.4, condition: "Cloudy" } },
+      energy24h: { estCost: 2.35, regimes: { effectiveEfficiencyPct: 91.4 } },
+      hygrothermal: { mouldRiskLevel: "watch" },
+      fdd: { healthy: false, incidentCount: 2 },
+      rooms: [
+        {
+          nodeId: 1,
+          name: "Living Room",
+          decision: {
+            reasonText: "Schedule Evening 21.0°C",
+            details: { sched: { nextBlock: { start: "22:30", targetC: 17.5 } } },
+          },
+        },
+      ],
+    };
+    const sum = extractEverydaySummary(status, status.rooms[0]);
+    assert.equal(sum.outdoorTempText, "7.4°C");
+    assert.equal(sum.cost24hText, "£2.35");
+    assert.equal(sum.effSubText, "91% eff");
+    assert.equal(sum.nextTargetText, "17.5°");
+    assert.equal(sum.nextTimeText, "at 22:30");
+    assert.equal(sum.mouldBadgeText, "Watch Moisture");
+    assert.match(sum.summaryLine, /2 boiler\/TRV notice/);
+
+    const mem = new Map();
+    const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+    const t0 = 1700000000000;
+    assert.equal(saveCachedStatusSnapshot(storage, status, t0), true);
+    const loaded = loadCachedStatusSnapshot(storage, t0 + 12 * 60000);
+    assert.equal(loaded.ageLabel, "12m ago");
+    assert.equal(loaded.status.primaryNodeId, 1);
+
+    // Expired snapshot (> 24h) returns null
+    assert.equal(loadCachedStatusSnapshot(storage, t0 + 25 * 3600000), null);
+  });
+
+  it("supports WAI-ARIA roving keyboard navigation in roving-a11y.mjs", () => {
+    assert.equal(computeRovingNextIndex("ArrowRight", 0, 3), 1);
+    assert.equal(computeRovingNextIndex("ArrowRight", 2, 3), 0);
+    assert.equal(computeRovingNextIndex("ArrowLeft", 0, 3), 2);
+    assert.equal(computeRovingNextIndex("Home", 2, 3), 0);
+    assert.equal(computeRovingNextIndex("End", 0, 3), 2);
+    assert.equal(computeRovingNextIndex("Enter", 0, 3), -1);
+    assert.equal(computeRovingNextIndex("ArrowRight", 0, 0), -1);
+
+    let keydownHandler = null;
+    const focused = [];
+    const clicked = [];
+    const mkItem = (name) => ({
+      disabled: false,
+      classList: { contains: () => false },
+      focus: () => focused.push(name),
+      click: () => clicked.push(name),
+      closest: () => container,
+    });
+    const items = [mkItem("a"), mkItem("b"), mkItem("c")];
+    const container = {
+      getAttribute: () => "tablist",
+      querySelectorAll: () => items,
+    };
+    const root = { addEventListener: (ev, fn) => { if (ev === "keydown") keydownHandler = fn; } };
+    bindRovingKeyNavigation(root);
+
+    let prevented = false;
+    keydownHandler({ key: "ArrowRight", target: items[0], preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.deepEqual(focused, ["b"]);
+    assert.deepEqual(clicked, ["b"]);
+  });
+
+  it("serves static assets with weak ETag and 304 Not Modified", async () => {
+    const mockEngine = {
+      on: () => {},
+      off: () => {},
+      getConfig: () => ({}),
+      getStatus: () => ({ now: Date.now(), rooms: [] }),
+      db: { verifyIntegrity: () => true },
+      matter: { isConnected: () => true },
+    };
+    const app = createAppServer({
+      engine: mockEngine,
+      presence: { on: () => {} },
+      weather: { on: () => {} },
+      host: "127.0.0.1",
+      port: 0,
+      apiToken: "",
+    });
+    const port = await new Promise((resolve) => {
+      app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port));
+    });
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${port}/styles.css`);
+      assert.equal(r1.status, 200);
+      const etag = r1.headers.get("etag");
+      assert.ok(etag && etag.startsWith('W/"'), `Expected weak ETag, got ${etag}`);
+      await r1.text();
+
+      const r2 = await fetch(`http://127.0.0.1:${port}/styles.css`, {
+        headers: { "If-None-Match": etag },
+      });
+      assert.equal(r2.status, 304);
+      assert.equal(r2.headers.get("etag"), etag);
+    } finally {
+      app.closeAll();
+      await new Promise((resolve) => app.server.close(resolve));
     }
   });
 });

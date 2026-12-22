@@ -9,9 +9,9 @@ export function parseMin(hhmm) {
 
 export function tempColor(c) {
   const v = Number(c);
-  if (v >= 21) return "linear-gradient(135deg, #ea580c, #c2410c)";
-  if (v >= 19) return "linear-gradient(135deg, #d97706, #b45309)";
-  if (v >= 17) return "linear-gradient(135deg, #2563eb, #1d4ed8)";
+  if (v >= 21) return "linear-gradient(135deg, #c2410c, #9a3412)";
+  if (v >= 19) return "linear-gradient(135deg, #b45309, #92400e)";
+  if (v >= 17) return "linear-gradient(135deg, #1d4ed8, #1e40af)";
   return "linear-gradient(135deg, #1e3a5f, #172554)";
 }
 

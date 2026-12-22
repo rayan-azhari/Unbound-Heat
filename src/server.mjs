@@ -665,7 +665,7 @@ export function createAppServer({
   gridService?.on?.("update", scheduleBroadcast);
   smartMeterService?.on?.("update", scheduleBroadcast);
 
-  function serveStatic(reqPath, res, headOnly = false) {
+  function serveStatic(reqPath, req, res, headOnly = false) {
     let decoded;
     try {
       decoded = decodeURIComponent(reqPath === "/" ? "/index.html" : reqPath);
@@ -712,11 +712,19 @@ export function createAppServer({
     }
 
     const ext = path.extname(realPath);
-    res.writeHead(200, applySecurityHeaders({
+    const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+    const baseHeaders = applySecurityHeaders({
       "Content-Type": MIME[ext] || "application/octet-stream",
       "Content-Length": stat.size,
+      ETag: etag,
       "Cache-Control": [".html", ".js", ".mjs", ".css"].includes(ext) ? "no-cache" : "public, max-age=3600",
-    }));
+    });
+    if (req?.headers?.["if-none-match"] === etag) {
+      res.writeHead(304, applySecurityHeaders({ ETag: etag, "Cache-Control": baseHeaders["Cache-Control"] }));
+      res.end();
+      return;
+    }
+    res.writeHead(200, baseHeaders);
     if (headOnly) {
       res.end();
       return;
@@ -1572,7 +1580,7 @@ export function createAppServer({
 
       // --- Static PWA files ---
       if (req.method === "GET" || req.method === "HEAD") {
-        return serveStatic(pathname, res, req.method === "HEAD");
+        return serveStatic(pathname, req, res, req.method === "HEAD");
       }
 
       sendJson(res, 404, { error: "Not found" });

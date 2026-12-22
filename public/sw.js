@@ -1,4 +1,4 @@
-const CACHE_NAME = "unbound-heat-v32";
+const CACHE_NAME = "unbound-heat-v33";
 const ASSETS = [
   "./",
   "./index.html",
@@ -15,6 +15,9 @@ const ASSETS = [
   "./js/room-grid.mjs",
   "./js/kiosk.mjs",
   "./js/qr-scanner.mjs",
+  "./js/backup-io.mjs",
+  "./js/status-adapter.mjs",
+  "./js/roving-a11y.mjs",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
@@ -23,7 +26,7 @@ const ASSETS = [
   "./apple-touch-icon.png",
 ];
 
-function fetchWithTimeout(req, ms = 5000) {
+function fetchWithTimeout(req, ms = 1500) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   return fetch(req, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
@@ -70,23 +73,30 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Stale-while-revalidate for static precached assets (zero 5s blank-screen stalls on blackholed Wi-Fi handoffs)
   event.respondWith(
-    fetchWithTimeout(req, 5000)
-      .then((res) => {
-        if (res.ok && res.type === "basic") {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
-        }
-        return res;
-      })
-      .catch(async () => {
-        const matched = await caches.match(req, { ignoreSearch: url.pathname.endsWith("/") });
-        if (matched) return matched;
-        // Only fall back to index.html for document navigations (never serve HTML for missing JS/CSS!)
+    caches.match(req, { ignoreSearch: url.pathname.endsWith("/") }).then((cached) => {
+      const networkPromise = fetchWithTimeout(req, 1500)
+        .then((res) => {
+          if (res.ok && res.type === "basic") {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => null);
+
+      if (cached) {
+        event.waitUntil(networkPromise);
+        return cached;
+      }
+      return networkPromise.then((res) => {
+        if (res) return res;
         if (req.mode === "navigate") {
           return caches.match("./index.html");
         }
         return new Response("Offline", { status: 503, statusText: "Offline" });
-      })
+      });
+    })
   );
 });
