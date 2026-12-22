@@ -51,10 +51,12 @@ export function computeDynamicWallSurfaceTemp({
   const effOutC = Number.isFinite(tOutC) ? tOutC : tAirC - 12;
 
   if (Number.isFinite(tEnvC)) {
-    // Thermal bridge corner sits between latent fabric node T_env and indoor air, depressed toward T_out by (1 - fRsi)
-    const wallCoreC = 0.65 * tEnvC + 0.35 * tAirC;
-    const bridgeDrop = (1 - fRsi) * Math.max(0, wallCoreC - effOutC) * 0.55;
-    return Number((wallCoreC - bridgeDrop).toFixed(2));
+    // Anchor calm steady-state to ISO 13788 T_out + f_Rsi*(T_air - T_out), plus transient fabric lag anomaly
+    const steadySurfC = effOutC + fRsi * (tAirC - effOutC);
+    const steadyEnvC = effOutC + 0.70 * (tAirC - effOutC);
+    const envAnomalyC = tEnvC - steadyEnvC;
+    const dynSurfC = clamp(steadySurfC + 0.65 * envAnomalyC, Math.min(effOutC, tAirC), Math.max(effOutC, tAirC));
+    return Number(dynSurfC.toFixed(2));
   }
 
   // Fallback before EKF initializes
@@ -73,30 +75,31 @@ export function vttCriticalRhPct(tSurfC, sensitivityClass = "medium_resistant") 
 }
 
 const VTT_CLASS_COEFFS = {
-  // Ojanen et al. (2010) Table 1 two-stage parameters: k1Pre (M < 1), k1Post (M >= 1), A, B, C, cDecline
-  sensitive: { A: 1.0, B: 7.0, C: 2.0, k1Pre: 0.578, k1Post: 0.386, cDecline: 0.5 },
-  medium_resistant: { A: 0.0, B: 7.0, C: 2.0, k1Pre: 0.25, k1Post: 0.072, cDecline: 0.25 },
-  resistant: { A: 0.0, B: 3.0, C: 1.0, k1Pre: 0.072, k1Post: 0.033, cDecline: 0.1 },
+  // Exact Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage parameters: A, B, C, k1Pre (M<1), k1Post (M>=1), cDecline
+  sensitive: { A: 0.3, B: 6.0, C: 1.0, k1Pre: 0.578, k1Post: 0.386, cDecline: 0.5 },
+  medium_resistant: { A: 0.0, B: 5.0, C: 1.5, k1Pre: 0.072, k1Post: 0.097, cDecline: 0.25 },
+  resistant: { A: 0.0, B: 3.0, C: 1.0, k1Pre: 0.033, k1Post: 0.014, cDecline: 0.1 },
 };
+
+const VTT_DRY_DELAY_HOURS = 6.0; // Ojanen (2010): 6-hour dry delay before mould index decline begins
 
 /**
  * Advance VTT Mould Growth Index M(t) in [0, 6] over dtHours.
- *
- * - 20-minute 95% RH shower spike => deltaM < 0.005 (completely ignored; zero false alerts)
- * - 7+ days sustained 88% cold-wall RH => M climbs cleanly past Watch (>=0.5) & Elevated (>=1.5)
- * - Dry indoor conditions (RH_surf < RH_crit) => M decays smoothly back toward 0.
+ * Stores full IEEE-754 precision (never per-step rounded) so frequent 30s-2m Matter events integrate accurately!
  */
 export function stepVttMouldIndex({
   prevIndex = 0,
+  prevDryHours = 0,
   tSurfC,
   rhSurfPct,
   dtHours = 0,
   sensitivityClass = "medium_resistant",
 } = {}) {
   const m0 = clamp(Number(prevIndex) || 0, 0, 6);
+  const dry0 = Math.max(0, Number(prevDryHours) || 0);
   const dt = Math.max(0, Math.min(24, Number(dtHours) || 0));
   if (dt <= 0 || !Number.isFinite(tSurfC) || !Number.isFinite(rhSurfPct)) {
-    return { index: Number(m0.toFixed(4)), rhCritPct: vttCriticalRhPct(tSurfC, sensitivityClass), growing: false };
+    return { index: m0, dryHours: dry0, rhCritPct: vttCriticalRhPct(tSurfC, sensitivityClass), growing: false };
   }
 
   const cls = VTT_CLASS_COEFFS[sensitivityClass] || VTT_CLASS_COEFFS.medium_resistant;
@@ -112,31 +115,37 @@ export function stepVttMouldIndex({
       const k1 = m0 < 1.0 ? cls.k1Pre : cls.k1Post;
       const k2 = Math.max(0, 1 - Math.exp(2.3 * (m0 - mMax)));
       const tm1 = Math.exp(-0.68 * Math.log(Math.max(1, tSurfC)) - 13.9 * Math.log(Math.max(1, rhSurfPct)) + 66.02);
-      // Daily growth rate dM/dt_day, bounded smoothly for numerical stability
-      const dMPerDay = clamp((k1 * k2) / Math.max(0.15, 7 * tm1), 0.005, 0.45);
+      const dMPerDay = clamp((k1 * k2) / Math.max(0.15, 7 * tm1), 0, 0.45);
       const nextM = clamp(m0 + (dMPerDay / 24) * dt, 0, mMax);
-      return { index: Number(nextM.toFixed(4)), rhCritPct: Number(rhCrit.toFixed(1)), growing: true };
+      return { index: nextM, dryHours: 0, rhCritPct: Number(rhCrit.toFixed(1)), growing: dMPerDay > 0 };
     }
-    return { index: Number(m0.toFixed(4)), rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
+    return { index: m0, dryHours: 0, rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
   }
 
-  // Dry / freezing decline: surface below RH_crit
+  // Dry / freezing decline: surface below RH_crit (respecting Ojanen 6h dry-period delay)
+  const nextDry = dry0 + dt;
   if (m0 > 0) {
-    const dryRatePerHr = 0.002 * cls.cDecline * (rhSurfPct < rhCrit - 10 ? 2.0 : 1.0);
-    const nextM = clamp(m0 - dryRatePerHr * dt, 0, 6);
-    return { index: Number(nextM.toFixed(4)), rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
+    const effDryDt = Math.max(0, nextDry - VTT_DRY_DELAY_HOURS) - Math.max(0, dry0 - VTT_DRY_DELAY_HOURS);
+    if (effDryDt > 0) {
+      const dryRatePerHr = 0.002 * cls.cDecline * (rhSurfPct < rhCrit - 10 ? 2.0 : 1.0);
+      const nextM = clamp(m0 - dryRatePerHr * effDryDt, 0, 6);
+      return { index: nextM, dryHours: nextDry, rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
+    }
+    return { index: m0, dryHours: nextDry, rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
   }
 
-  return { index: 0, rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
+  return { index: 0, dryHours: nextDry, rhCritPct: Number(rhCrit.toFixed(1)), growing: false };
 }
 
 /**
- * Compute Operative Temperature T_op = 0.5*T_air + 0.5*T_env and opt-in radiant cold-wall comfort boost.
- * Strictly capped at maxBoostC (default 0.5°C) when enabled; returns 0°C + advisory when disabled.
+ * Compute Operative Temperature T_op = 0.5*T_air + 0.5*MRT and opt-in radiant cold-wall comfort boost.
+ * Room MRT weights adiabatic interior walls/floor/ceiling (~65% at T_air) against exposed exterior fabric (~35% at T_env)
+ * so boost engages genuinely during cold-wall lags rather than permanently offsetting mild winter days.
  */
 export function computeOperativeComfort({
   tAirC,
   tEnvC = null,
+  exteriorViewFactor = 0.35,
   operativeBoostEnabled = false,
   maxBoostC = 0.5,
 } = {}) {
@@ -153,12 +162,14 @@ export function computeOperativeComfort({
   }
 
   const hasEnv = Number.isFinite(tEnvC);
-  const tOp = hasEnv ? Number((0.5 * tAirC + 0.5 * tEnvC).toFixed(2)) : Number(tAirC.toFixed(2));
+  const vf = clamp(Number(exteriorViewFactor ?? 0.35), 0.1, 1.0);
+  const mrtC = hasEnv ? (1 - vf) * tAirC + vf * tEnvC : tAirC;
+  const tOp = hasEnv ? Number((0.5 * tAirC + 0.5 * mrtC).toFixed(2)) : Number(tAirC.toFixed(2));
   const radiantChillC = Number(Math.max(0, tAirC - tOp).toFixed(2));
   const cap = clamp(Number(maxBoostC ?? 0.5), 0, 1.0);
 
-  // Engage boost only when walls feel genuinely cold relative to air (>= 0.4°C operative depression)
-  const rawBoost = radiantChillC >= 0.4 ? Math.min(cap, roundHalf(radiantChillC)) : 0;
+  // Engage boost only when cold exterior fabric depresses felt operative temperature by >= 0.45°C
+  const rawBoost = radiantChillC >= 0.45 ? Math.min(cap, roundHalf(radiantChillC)) : 0;
   const operativeBoostC = operativeBoostEnabled ? rawBoost : 0;
 
   let advisory = "";

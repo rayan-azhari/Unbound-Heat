@@ -188,15 +188,24 @@ export function computeMultiFacadeVerticalIrradiance({
   const effDhi = finiteOrNull(dhi) ?? Math.max(0, g - effDni * sinElev);
   const wallList = Array.isArray(walls) && walls.length > 0 ? walls : [{ bearing: 270, weight: 1.0 }];
 
-  let maxWeightedWallWm2 = 0;
+  // Sum area-weighted irradiance across simultaneously sunlit facades (e.g. corner South + West glazing)
+  // while preserving single-facade W/m² scale cleanly via max-weight normalization
+  let sumWeightedWm2 = 0;
+  let maxWeight = 0;
   for (const w of wallList) {
+    const wt = Math.max(0.1, Number(w.weight ?? 0.85));
+    if (wt > maxWeight) maxWeight = wt;
     const dAz = ((azimuthDeg - w.bearing + 540) % 360) - 180;
     const cosIncidence = Math.max(0, cosElev * Math.cos((dAz * Math.PI) / 180));
-    const wallWm2 = effDni * cosIncidence + 0.5 * effDhi + 0.1 * g;
-    const weighted = wallWm2 * (w.weight ?? 0.85);
-    if (weighted > maxWeightedWallWm2) maxWeightedWallWm2 = weighted;
+    const directPart = effDni * cosIncidence;
+    const diffusePart = 0.5 * effDhi + 0.1 * g;
+    sumWeightedWm2 += (directPart + diffusePart) * wt;
   }
-  return Math.round(Math.max(0, maxWeightedWallWm2));
+  const normFactor = Math.max(0.85, maxWeight);
+  const totalFacadeWm2 = wallList.length === 1
+    ? sumWeightedWm2
+    : Math.min(1200, sumWeightedWm2 / normFactor);
+  return Math.round(Math.max(0, totalFacadeWm2));
 }
 
 export function computeWindHeatLossMultiplier(windKmh = 0, windDir = null, flatProfile = {}) {

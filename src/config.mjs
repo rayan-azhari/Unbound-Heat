@@ -148,6 +148,7 @@ export const DEFAULT_LEARNED_PHYSICS = {
   calibrationWatermarkTs: null,          // Latest gas meter timestamp already assimilated (prevents static re-batch drift)
   lastCooldownCalibratedAt: null,        // Epoch ms of last Stage 1 cooldown-only update
   ekfParams: null,                       // v3.0 2R2C Grey-Box EKF-MLE identified parameters
+  ekfHtcWPerK: null,                     // v3.1 Canonical EKF-identified calm HTC (W/K)
   ekfUncertainty: null,                  // v3.0 95% credible intervals & Fisher diagonal
   ekfRmseC: null,                        // v3.0 prequential 1-step temperature innovation RMSE (°C)
   ekfLastIdentifiedAt: null,             // Epoch ms of last EKF-MLE identification pass
@@ -923,6 +924,7 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("ekfRmseC" in l) {
         l.ekfRmseC = l.ekfRmseC === null || l.ekfRmseC === "" ? null : clampFinite(l.ekfRmseC, 0, 10, "energy.learned.ekfRmseC");
       }
+      nullableClamp("ekfHtcWPerK", 20, 1500, 1);
       if ("ekfParams" in l && l.ekfParams !== null && !isPlainObject(l.ekfParams)) {
         throw new Error("Invalid config: energy.learned.ekfParams must be an object or null");
       }

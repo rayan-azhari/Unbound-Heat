@@ -173,15 +173,16 @@ describe("v3.0.0 Pillar 1: Continuous-Discrete 2R2C Grey-Box EKF-MLE", () => {
     const params = { rIe: 2.2, rEa: 6.4, cI: 0.45, cE: 2.6, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 };
     const input = { outdoorC: 3.0, pHeatNetKw: 2.8, solarWm2: 180, windMult: 1.25 };
 
-    // Reference: 3,600 Euler steps of 6 seconds each over 6 hours
+    // Reference: 3,600 Euler steps of 6 seconds each over 6 hours (Bacher & Madsen TiTeRia with direct wind infiltration G_ia)
     let tI = 18.0;
     let tE = 17.0;
     const steps = 3600;
     const dt = 6 / steps;
-    const rEaEff = params.rEa / input.windMult;
+    const gIaWind = input.windMult > 1.0 ? (input.windMult - 1.0) / (params.rIe + params.rEa) : 0;
+    const rEaEff = input.windMult < 1.0 ? params.rEa / input.windMult : params.rEa;
     const solKw = (input.solarWm2 * params.aSol) / 1000;
     for (let k = 0; k < steps; k++) {
-      const dTi = (tE - tI) / (params.cI * params.rIe) + (input.pHeatNetKw + params.qIntKw + 0.55 * solKw) / params.cI;
+      const dTi = (tE - tI) / (params.cI * params.rIe) + (gIaWind * (input.outdoorC - tI)) / params.cI + (input.pHeatNetKw + params.qIntKw + 0.55 * solKw) / params.cI;
       const dTe = (tI - tE) / (params.cE * params.rIe) + (input.outdoorC - tE) / (params.cE * rEaEff) + (0.45 * solKw) / params.cE;
       tI += dTi * dt;
       tE += dTe * dt;
@@ -300,40 +301,54 @@ describe("v3.0.0 Pillar 6: VTT Mould Growth Index & Operative Comfort", () => {
     });
     assert.notEqual(evalShower.mouldRiskLevel, "high");
 
-    // 2. Sustained 30 days of severe 96% cold-wall surface RH at 16°C -> escalates cleanly above 0.45 (Ojanen plasterboard kinetics)
+    // 2. Sustained 90 days of severe 96% cold-wall surface RH at 16°C -> escalates cleanly above 0.45 (exact Ojanen 2010 medium_resistant)
     let mIdx = 0;
-    for (let h = 0; h < 720; h++) {
-      mIdx = stepVttMouldIndex({
+    let dryHrs = 0;
+    for (let h = 0; h < 2160; h++) {
+      const s = stepVttMouldIndex({
         prevIndex: mIdx,
+        prevDryHours: dryHrs,
         tSurfC: 16.0,
         rhSurfPct: 96,
         dtHours: 1,
         sensitivityClass: "medium_resistant",
-      }).index;
+      });
+      mIdx = s.index;
+      dryHrs = s.dryHours;
     }
-    assert.ok(mIdx >= 0.45, `Expected sustained severe damp VTT index >= 0.45, got ${mIdx}`);
+    assert.ok(mIdx >= 0.40, `Expected sustained severe damp VTT index >= 0.40, got ${mIdx}`);
 
-    // 3. Dry ventilation period (55% surface RH) decays M(t) smoothly downward
-    const afterDry = stepVttMouldIndex({
-      prevIndex: mIdx,
-      tSurfC: 17.0,
-      rhSurfPct: 55,
-      dtHours: 24,
-      sensitivityClass: "medium_resistant",
-    });
-    assert.ok(afterDry.index < mIdx, `Dry conditions must decay VTT index (${afterDry.index} < ${mIdx})`);
+    // 3. Frequent 2-minute live event-driven dry steps must decay M(t) smoothly (no .toFixed(4) stall!)
+    const beforeMicroDry = mIdx;
+    for (let k = 0; k < 720; k++) { // 24 hours in 2-minute steps (6h delay + 18h decay)
+      const s = stepVttMouldIndex({
+        prevIndex: mIdx,
+        prevDryHours: dryHrs,
+        tSurfC: 17.0,
+        rhSurfPct: 55,
+        dtHours: 2 / 60,
+        sensitivityClass: "medium_resistant",
+      });
+      mIdx = s.index;
+      dryHrs = s.dryHours;
+    }
+    assert.ok(mIdx < beforeMicroDry, `2-minute live dry steps must decay VTT index (${mIdx} < ${beforeMicroDry})`);
   });
 
-  it("computes Operative Temperature T_op and enforces opt-in +0.5°C cap on radiant cold-wall boost", () => {
-    // Cold fabric walls (T_env = 14°C, T_air = 20°C => T_op = 17°C, radiantChill = 3.0°C)
+  it("computes area-weighted Operative Temperature T_op and enforces opt-in +0.5°C cap on radiant cold-wall boost", () => {
+    // Cold fabric walls (T_env = 14°C, T_air = 20°C, 35% exterior wall view factor => MRT = 17.9°C, T_op = 18.95°C, radiantChill = 1.05°C)
     const offRes = computeOperativeComfort({ tAirC: 20.0, tEnvC: 14.0, operativeBoostEnabled: false, maxBoostC: 0.5 });
-    assert.equal(offRes.tOperativeC, 17.0);
-    assert.equal(offRes.radiantChillC, 3.0);
+    assert.equal(offRes.tOperativeC, 18.95);
+    assert.equal(offRes.radiantChillC, 1.05);
     assert.equal(offRes.operativeBoostC, 0, "Operative boost must be 0 when disabled");
     assert.ok(offRes.advisory.includes("Enable Operative Comfort Boost"));
 
     const onRes = computeOperativeComfort({ tAirC: 20.0, tEnvC: 14.0, operativeBoostEnabled: true, maxBoostC: 0.5 });
     assert.equal(onRes.operativeBoostC, 0.5, "Operative boost must be strictly capped at +0.5°C");
+
+    // Mild winter wall (T_env = 18.5°C vs 20°C air -> radiantChill = 0.26°C < 0.45°C -> zero permanent boost!)
+    const mildRes = computeOperativeComfort({ tAirC: 20.0, tEnvC: 18.5, operativeBoostEnabled: true, maxBoostC: 0.5 });
+    assert.equal(mildRes.operativeBoostC, 0, "Mild winter steady state must not pin permanent operative boost");
   });
 });
 

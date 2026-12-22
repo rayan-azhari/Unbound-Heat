@@ -68,14 +68,26 @@ export function sanitizeEkfParams(raw = {}) {
 }
 
 /**
- * Derive steady-state calm building HTC (W/K) and slow fabric time constant (hours) from 2R2C params.
+ * Derive steady-state calm building HTC (W/K) and exact open-loop eigenmode time constants (hours) from 2R2C params.
  */
 export function ekfParamsToPhysicalMetrics(params) {
   const p = sanitizeEkfParams(params);
   const rTotal = p.rIe + p.rEa;
   const htcWPerK = 1000 / rTotal;
-  const tauAirHours = p.cI * p.rIe;
-  const tauEnvHours = p.cE * ((p.rIe * p.rEa) / rTotal);
+
+  // Exact eigenvalues of calm 2x2 continuous system matrix A
+  const a11 = 1 / (p.cI * p.rIe);
+  const a21 = 1 / (p.cE * p.rIe);
+  const a22 = a21 + 1 / (p.cE * p.rEa);
+  const tr = -(a11 + a22);
+  const det = a11 * a22 - a11 * a21;
+  const disc = Math.max(0, tr * tr - 4 * det);
+  const s = Math.sqrt(disc);
+  const lamSlow = Math.min(-1e-6, (tr + s) / 2); // Closer to 0 => slow fabric eigenmode
+  const lamFast = Math.min(-1e-6, (tr - s) / 2); // More negative => fast air eigenmode
+  const tauAirHours = -1 / lamFast;
+  const tauEnvHours = -1 / lamSlow;
+
   const cTotalKwhPerK = p.cI + p.cE;
   return {
     htcWPerK: Number(htcWPerK.toFixed(1)),
@@ -127,23 +139,29 @@ export function warmStartEkfParams({ flatProfile = {}, energyCfg = {}, thermal =
  * Exact closed-form continuous-to-discrete 2x2 matrix exponential Phi(dt) = exp(A*dt)
  * and analytical input response g(dt) = A^{-1} * (Phi(dt) - I) * b.
  *
- * Guarantees exact precision for any positive dtHours (seconds to days) with zero stiffness issues.
+ * Implements Bacher & Madsen (2011) `TiTeRia` topology: wind infiltration acts directly
+ * on the indoor air node via G_ia(wind) = max(0, wMult - 1) / (rIe + rEa) while preserving
+ * exact steady-state conductance wMult / (rIe + rEa).
  */
 export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0, solarWm2 = 0, windMult = 1.0 }) {
   const p = sanitizeEkfParams(params);
   const dt = Math.max(0, Number(dtHours) || 0);
   const wMult = Math.max(0.7, Math.min(2.6, finiteOr(windMult, 1.0)));
-  const rEaEff = Math.max(0.4, p.rEa / wMult);
+  const rTotalCalm = p.rIe + p.rEa;
+  // Direct air-to-ambient infiltration conductance (kW/K) driven by wind pressure
+  const gIaWind = wMult > 1.0 ? (wMult - 1.0) / rTotalCalm : 0;
+  const rEaEff = wMult < 1.0 ? Math.max(0.4, p.rEa / wMult) : p.rEa;
+  const outC = finiteOr(outdoorC, 7);
 
-  const a11 = 1 / (p.cI * p.rIe);
-  const a12 = a11;
+  const a12 = 1 / (p.cI * p.rIe);
+  const a11 = a12 + gIaWind / p.cI;
   const a21 = 1 / (p.cE * p.rIe);
   const a22 = a21 + 1 / (p.cE * rEaEff);
 
   // Continuous-time matrix A = [[-a11, a12], [a21, -a22]]
   const solKw = Math.max(0, finiteOr(solarWm2, 0)) * p.aSol / 1000;
-  const b0 = (Math.max(0, finiteOr(pHeatNetKw, 0)) + p.qIntKw + (1 - SOLAR_ENV_FRACTION) * solKw) / p.cI;
-  const b1 = (finiteOr(outdoorC, 7) / (p.cE * rEaEff)) + (SOLAR_ENV_FRACTION * solKw) / p.cE;
+  const b0 = (Math.max(0, finiteOr(pHeatNetKw, 0)) + p.qIntKw + (1 - SOLAR_ENV_FRACTION) * solKw + gIaWind * outC) / p.cI;
+  const b1 = (outC / (p.cE * rEaEff)) + (SOLAR_ENV_FRACTION * solKw) / p.cE;
 
   if (dt <= 1e-9) {
     return {
@@ -270,9 +288,9 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
   const fp10 = phi[1][0] * p00 + phi[1][1] * p10;
   const fp11 = phi[1][0] * p01 + phi[1][1] * p11;
 
-  // Process noise (degC^2 / hour): accounts for unmodelled doors, appliances, boiler ripple
-  const qAir = 0.06 * Math.max(1 / 60, dtHours);
-  const qEnv = 0.015 * Math.max(1 / 60, dtHours);
+  // Exponentially bounded discrete process noise Q_d(dt) (saturates across long outages; zero when dt=0)
+  const qAir = dtHours > 0 ? 0.06 * 2.5 * (1 - Math.exp(-dtHours / 2.5)) : 0;
+  const qEnv = dtHours > 0 ? 0.015 * 12.0 * (1 - Math.exp(-dtHours / 12.0)) : 0;
 
   const pm00 = Math.max(1e-6, fp00 * phi[0][0] + fp01 * phi[0][1] + qAir);
   const pm01 = fp00 * phi[1][0] + fp01 * phi[1][1];
@@ -325,8 +343,8 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
     state: {
       ...baseState,
       ts: obsTs,
-      tAir: Number(x0Post.toFixed(4)),
-      tEnv: Number(x1Post.toFixed(4)),
+      tAir: x0Post,
+      tEnv: x1Post,
       P: [[post00, post01], [post01, post11]],
       params: p,
       lastInnovationC: Number(innovationC.toFixed(3)),
@@ -342,8 +360,10 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
 
 /**
  * Estimate instantaneous net thermal heating input (kW) delivered into the air node for a telemetry reading.
+ * When Matter PIHeatingDemand is absent (e.g. tado° X), blends weather-dependent steady-state maintenance load
+ * at target setpoint so mild and freezing winter days are not given identical constant TPI power.
  */
-export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null } = {}) {
+export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null } = {}) {
   if (!reading || reading.mode === "off" || reading.reason === "open_window" || reading.reason === "system_off") {
     return 0;
   }
@@ -372,7 +392,24 @@ export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg
   if (gap >= bw) return maxWarmupNetKw;
   if (gap > -0.25) {
     const frac = clamp((gap + 0.25) / (bw + 0.25), 0.08, 1.0);
-    // Boost slightly if Matter/inferred heating flag is actively ON
+    // Weather-aware steady-state maintenance estimate when holding near setpoint (-0.25 < gap < 0.35)
+    const outdoorC = finiteOr(reading.outdoor_c, null);
+    if (gap < 0.35 && outdoorC !== null) {
+      const p = params ? sanitizeEkfParams(params) : null;
+      const rTotal = p ? (p.rIe + p.rEa) : (1000 / Math.max(30, finiteOr(energyCfg?.boiler?.calibratedHtcWPerK, 115)));
+      const qInt = p ? p.qIntKw : 0.21;
+      const solarKw = p ? (Math.max(0, finiteOr(reading.solar_wm2, 0)) * p.aSol) / 1000 : 0;
+      const wMult = computeWindHeatLossMultiplier(
+        finiteOr(reading.wind_kmh, 0),
+        reading.wind_dir != null && Number.isFinite(Number(reading.wind_dir)) ? Number(reading.wind_dir) : null,
+        { ...flatProfile, windLossSensitivity: p?.kWind ?? flatProfile?.windLossSensitivity ?? 0.14 }
+      ).windHeatLossMultiplier;
+      const steadyNetKw = clamp((indoorC - outdoorC) * (wMult / rTotal) - qInt - solarKw, 0, maxWarmupNetKw);
+      if (reading.heating_inferred) {
+        return Math.min(maxWarmupNetKw, Math.max(steadyNetKw, maxWarmupNetKw * frac * 0.45));
+      }
+      return Math.min(maxWarmupNetKw * frac, steadyNetKw * 0.85);
+    }
     const activeFactor = reading.heating_inferred ? Math.max(frac, 0.35) : frac * 0.6;
     return maxWarmupNetKw * activeFactor;
   }
@@ -433,7 +470,7 @@ function evaluateSequenceNll(params, {
     const windMult = computeWindHeatLossMultiplier(wKmh, wDir, { ...flatProfile, windLossSensitivity: params.kWind }).windHeatLossMultiplier;
     const solarWm2 = Math.max(0, finiteOr(r.solar_wm2, 0));
 
-    let pHeatNetKw = estimateNetHeatingPowerKw(r, { flatProfile, energyCfg, thermal });
+    let pHeatNetKw = estimateNetHeatingPowerKw(r, { flatProfile, energyCfg, thermal, params });
     const slot = Math.floor(r.ts / SLOT_MS) * SLOT_MS;
     const dtHr = dtMs / 3600000;
 
@@ -443,9 +480,9 @@ function evaluateSequenceNll(params, {
       if (pHeatNetKw > 0.05) {
         activeSlotMs.set(slot, (activeSlotMs.get(slot) || 0) + dtMs);
       }
-      // Compute steady-plus-storage thermal requirement predicted by candidate params
-      const rTotalEff = params.rIe + params.rEa / windMult;
-      const lossKw = Math.max(0, (r.indoor_c - outC) / rTotalEff - (solarWm2 * params.aSol) / 1000 - params.qIntKw);
+      // Compute steady-plus-storage thermal requirement predicted by candidate params (TiTeRia steady equivalence)
+      const gTotalEff = windMult / (params.rIe + params.rEa);
+      const lossKw = Math.max(0, (r.indoor_c - outC) * gTotalEff - (solarWm2 * params.aSol) / 1000 - params.qIntKw);
       const dT = r.indoor_c - finiteOr(prev.indoor_c, r.indoor_c);
       const storageKw = (params.cI + 0.35 * params.cE) * clamp(dT / Math.max(1 / 60, dtHr), -0.8, 0.8);
       const reqNetKw = pHeatNetKw > 0.05 ? Math.max(0, lossKw + storageKw) : 0;
@@ -473,17 +510,26 @@ function evaluateSequenceNll(params, {
   }
 
   // Energy NLL over clean active heating 1-hour pairs (anti-aliased against 30m TPI boundary jitter)
+  // Subtracts learned non-heating DHW/hob baseline & applies Huber loss against unmodelled cooking/shower spikes
   let energyNll = 0;
   let sumAct = 0;
   let sumAbsErr = 0;
+  let activeHeatingMeterSlots = 0;
+  const learnedDhwWd = Math.max(0, finiteOr(energyCfg?.learned?.nonHeatingWeekdayKwhPerDay, 0)) / 48;
+  const learnedDhwWe = Math.max(0, finiteOr(energyCfg?.learned?.nonHeatingWeekendKwhPerDay, learnedDhwWd * 48)) / 48;
+  const standbySlotKwh = Math.max(0, finiteOr(energyCfg?.learned?.standbyTrickleKwhPerDay, 0)) / 48;
   if (meterBySlot && predSlotKwh.size >= 4) {
     const hourly = new Map();
     for (const [slot, pred] of predSlotKwh.entries()) {
       const cov = totalSlotMs.get(slot) || 0;
       const actMs = activeSlotMs.get(slot) || 0;
       if (cov < 20 * 60000 || actMs < 10 * 60000) continue;
-      const actual = meterBySlot.get(slot);
-      if (!Number.isFinite(actual) || actual < 0) continue;
+      activeHeatingMeterSlots++;
+      const rawActual = meterBySlot.get(slot);
+      if (!Number.isFinite(rawActual) || rawActual < 0) continue;
+      const dow = new Date(slot).getUTCDay();
+      const nonHeatBaseline = Math.min(rawActual * 0.35, (dow === 0 || dow === 6 ? learnedDhwWe : learnedDhwWd) * 0.35 + standbySlotKwh);
+      const actual = Math.max(0, rawActual - nonHeatBaseline);
       // Ignore obvious DHW/shower outlier spikes (> 2.2x expected + 1.2 kWh)
       if (pred > 0.1 && actual > pred * 2.2 + 1.2) continue;
       const hr = Math.floor(slot / 3600000) * 3600000;
@@ -493,12 +539,14 @@ function evaluateSequenceNll(params, {
       cur.slots++;
       hourly.set(hr, cur);
     }
-    const sigmaE = 0.45; // kWh/hr noise std
+    const sigmaE = 0.30; // kWh/hr anti-aliased 1h space-heat energy std
+    const huberK = 3.5;  // Huber transition (~1.05 kWh/hr) damps shower/bath outliers without flattening systematic HTC mismatch
     for (const h of hourly.values()) {
       if (h.act <= 0.05 && h.pred <= 0.05) continue;
       const err = h.act - h.pred;
-      // Weight energy likelihood strongly so HTC anchors to true metered fuel consumption
-      energyNll += 4.0 * 0.5 * ((err * err) / (sigmaE * sigmaE));
+      const z = Math.abs(err) / sigmaE;
+      const huberNll = z <= huberK ? 0.5 * z * z : huberK * (z - 0.5 * huberK);
+      energyNll += 2.0 * huberNll;
       sumAct += h.act;
       sumAbsErr += Math.abs(err);
     }
@@ -514,6 +562,7 @@ function evaluateSequenceNll(params, {
     rmseC: rmseC != null ? Number(rmseC.toFixed(3)) : null,
     energyAccPct: energyAccPct != null ? Number(energyAccPct.toFixed(1)) : null,
     evalPoints,
+    activeHeatingMeterSlots,
     endState: curState,
   };
 }
@@ -660,14 +709,28 @@ export function identifyEkf2R2C({
   }
   const heatingFrac = activeHeatCount / Math.max(1, sorted.length);
   const avgAbsDt = dtCount > 0 ? absDtSum / dtCount : 10;
-  const isSummerNonHeating = heatingFrac < 0.03 && avgAbsDt < 6.5 && meterBySlot.size < 4;
+  // Check ACTIVE space-heating meter slots (not raw meterBySlot.size, which contains 672 zero/cooking slots on smart-meter homes!)
+  const isSummerNonHeating = heatingFrac < 0.03 && avgAbsDt < 6.5 && (preEval.activeHeatingMeterSlots || 0) < 4;
 
-  // Kulhavy Directional Forgetting: retain 100% prior information along unexcited directions!
-  // Only apply mild forgetting (max 15%) along directions with strong fresh batch excitation.
+  // Measure fractional window overlap with prior identification so repeated 14-day sliding windows
+  // never double-count Fisher information across overlapping days!
+  const winStartTs = sorted[0].ts;
+  const winEndTs = sorted[sorted.length - 1].ts;
+  const winSpanMs = Math.max(1, winEndTs - winStartTs);
+  const priorEndTs = finiteOr(priorEkfState?.identifiedWindowEndTs, null);
+  let freshFraction = 1.0;
+  if (priorEndTs != null && priorEndTs > winStartTs) {
+    const overlapMs = Math.max(0, Math.min(winEndTs, priorEndTs) - winStartTs);
+    freshFraction = clamp(1 - overlapMs / winSpanMs, 0, 1);
+  }
+  const freshFisherDiag = batchFisherDiag.map((f) => f * freshFraction);
+
+  // Directional Forgetting: retain 100% prior information along unexcited directions!
+  // Only apply mild forgetting (max 15%) along directions with genuinely NEW batch excitation.
   const FORGET_RATE = 0.15;
   const retainedPriorInfo = prevInfo.map((info, i) => {
     if (isSummerNonHeating && (i === 0 || i === 1 || i === 5)) return info;
-    const excitation = batchFisherDiag[i] / (batchFisherDiag[i] + info + 1e-6);
+    const excitation = freshFisherDiag[i] / (freshFisherDiag[i] + info + 1e-6);
     const retained = info * (1 - FORGET_RATE * excitation);
     return Math.max(basePriorInfo[i], retained);
   });
@@ -738,16 +801,36 @@ export function identifyEkf2R2C({
     thermal,
   });
 
-  // Update posterior information matrix & compute honest 95% credible intervals via delta method
-  const nextInfo = retainedPriorInfo.map((info, i) => Math.min(2500, Number((info + batchFisherDiag[i]).toFixed(2))));
+  // Update posterior information matrix using fresh (non-overlapping) Fisher information,
+  // bounded below by basePriorInfo + batchFisherDiag so single-window CIs remain calibrated
+  const nextInfo = retainedPriorInfo.map((info, i) => {
+    const accum = info + freshFisherDiag[i];
+    const singleWinFloor = basePriorInfo[i] + batchFisherDiag[i];
+    return Math.min(2500, Number(Math.max(accum, singleWinFloor).toFixed(2)));
+  });
   const stdLog = nextInfo.map((info) => 1 / Math.sqrt(Math.max(1e-3, info)));
+
+  // Invert full 2x2 (ln rIe, ln rEa) Hessian block to account for off-diagonal coupling in HTC = 1000/(rIe + rEa)
+  const h00 = nextInfo[0];
+  const h11 = nextInfo[1];
+  const vpp = [...bestVec]; vpp[0] += hStep; vpp[1] += hStep;
+  const vpm = [...bestVec]; vpm[0] += hStep; vpm[1] -= hStep;
+  const vmp = [...bestVec]; vmp[0] -= hStep; vmp[1] += hStep;
+  const vmm = [...bestVec]; vmm[0] -= hStep; vmm[1] -= hStep;
+  const rawCross = (evalDataNll(vpp) - evalDataNll(vpm) - evalDataNll(vmp) + evalDataNll(vmm)) / (4 * hStep * hStep);
+  const maxCross = 0.92 * Math.sqrt(Math.max(1e-6, h00 * h11));
+  const h01 = Number.isFinite(rawCross) ? clamp(rawCross, -maxCross, maxCross) : 0;
+  const detH = Math.max(1e-6, h00 * h11 - h01 * h01);
+  const cov00 = h11 / detH;
+  const cov11 = h00 / detH;
+  const cov01 = -h01 / detH;
 
   const metrics = ekfParamsToPhysicalMetrics(nextParams);
   const rTotal = nextParams.rIe + nextParams.rEa;
-  const htcRelStd = Math.sqrt(
-    Math.pow(nextParams.rIe * stdLog[0], 2) + Math.pow(nextParams.rEa * stdLog[1], 2)
-  ) / rTotal;
-  const htcCi95 = Number(Math.max(3, 1.96 * metrics.htcWPerK * htcRelStd).toFixed(1));
+  const g0 = nextParams.rIe / rTotal;
+  const g1 = nextParams.rEa / rTotal;
+  const htcRelVar = Math.max(1e-6, g0 * g0 * cov00 + 2 * g0 * g1 * cov01 + g1 * g1 * cov11);
+  const htcCi95 = Number(Math.max(3, 1.96 * metrics.htcWPerK * Math.sqrt(htcRelVar)).toFixed(1));
   const cEnvCi95 = Number(Math.max(0.1, 1.96 * nextParams.cE * stdLog[3]).toFixed(2));
   const aSolCi95 = Number(Math.max(0.1, 1.96 * nextParams.aSol * stdLog[4]).toFixed(2));
   const kWindCi95 = Number(Math.max(0.01, 1.96 * nextParams.kWind * stdLog[5]).toFixed(3));
@@ -756,7 +839,9 @@ export function identifyEkf2R2C({
     ...(postEval.endState || createEkfState({ params: nextParams, ts: now })),
     params: nextParams,
     infoMatrix: nextInfo,
+    identifiedWindowEndTs: Math.max(priorEndTs ?? 0, winEndTs),
     vttMouldIndex: priorEkfState?.vttMouldIndex ?? 0,
+    vttDryHours: priorEkfState?.vttDryHours ?? 0,
     vttUpdatedTs: priorEkfState?.vttUpdatedTs ?? now,
   };
 

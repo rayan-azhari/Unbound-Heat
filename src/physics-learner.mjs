@@ -332,20 +332,47 @@ export function learnEnvelopeDynamics({ thermalSamples = [], flatProfile = {}, t
     });
   }
 
-  // Approximate slope standard error and t-statistic from weighted residuals & inverse Fisher matrix
-  let wrss = 0;
-  let effN = 0;
+  // Compute unbiased unpenalized Huber-WLS wind slope & Kish effective DOF for significance testing
+  // (avoids manufacturing t-stats from a positive MAP prior on calm nights)
+  let sumW = 0;
+  let sumW2 = 0;
   for (let i = 0; i < pts.length; i++) {
-    const r = pts[i].y - (b0 + b1 * pts[i].x);
-    wrss += weights[i] * r * r;
-    effN += weights[i];
+    sumW += weights[i];
+    sumW2 += weights[i] * weights[i];
   }
-  const dof = Math.max(1, effN - 2);
-  const sigma2 = wrss / dof;
-  const varB1 = lastDet > 1e-12 ? sigma2 * (lastA00 / lastDet) : Infinity;
-  const windSlopeTStat = b1 > 1e-5 && Number.isFinite(varB1) && varB1 > 0
-    ? roundTo(b1 / Math.sqrt(varB1), 2)
-    : 0;
+  const kishN = sumW2 > 1e-12 ? (sumW * sumW) / sumW2 : pts.length;
+  const normScale = sumW > 1e-12 ? kishN / sumW : 1;
+  let uSw = 0;
+  let uSwx = 0;
+  let uSwxx = 0;
+  let uSwy = 0;
+  let uSwxy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const nw = weights[i] * normScale;
+    const p = pts[i];
+    uSw += nw;
+    uSwx += nw * p.x;
+    uSwxx += nw * p.x * p.x;
+    uSwy += nw * p.y;
+    uSwxy += nw * p.x * p.y;
+  }
+  const uDet = uSw * uSwxx - uSwx * uSwx;
+  let windSlopeTStat = 0;
+  if (uDet > 1e-9 && kishN > 3) {
+    const uB0 = (uSwxx * uSwy - uSwx * uSwxy) / uDet;
+    const uB1 = (uSw * uSwxy - uSwx * uSwy) / uDet;
+    let uWrss = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const r = pts[i].y - (uB0 + uB1 * pts[i].x);
+      uWrss += (weights[i] * normScale) * r * r;
+    }
+    const dof = Math.max(1, kishN - 2);
+    const sigma2 = uWrss / dof;
+    const varUB1 = sigma2 * (uSw / uDet);
+    if (uB1 > 1e-5 && Number.isFinite(varUB1) && varUB1 > 0) {
+      windSlopeTStat = roundTo(uB1 / Math.sqrt(varUB1), 2);
+    }
+  }
 
   const validWinds = windSettled.map((p) => p.windKmh);
   const windSpreadKmh = validWinds.length >= 2

@@ -498,7 +498,9 @@ export function computeEmpiricalHTC({
   const eff = Math.max(0.75, Math.min(0.98, Number(boilerEfficiencyPct || 91) / 100));
   const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? 60));
   const maxAllowedHtc = Math.max(600, Math.round(areaM2 * 4.5));
-  const deliveredHeatWh = spaceHeatGasKwh * eff * 1000;
+  // Include baseline metabolic/appliance internal gains (~3.0 W/m², capped 120–320W) so mild-weather HTC is not understated
+  const internalGainW = Math.min(320, Math.max(120, areaM2 * 3.0));
+  const deliveredHeatWh = spaceHeatGasKwh * eff * 1000 + internalGainW * coveredHours;
   const rawHtc = deliveredHeatWh / degreeHours;
 
   if (!Number.isFinite(rawHtc) || rawHtc < 20 || rawHtc > maxAllowedHtc) {

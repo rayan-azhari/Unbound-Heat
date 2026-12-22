@@ -82,7 +82,7 @@ function simulateIndependent2R2C({
     const targetC = (minOfDay >= 390 && minOfDay < 1320) ? 20.5 : 16.5;
 
     // Wind multiplier from independent formula using exposed walls
-    const wGeom = computeWindHeatLossMultiplier(windKmh, windDir, { ...flatProfile, windSensitivity: windSens });
+    const wGeom = computeWindHeatLossMultiplier(windKmh, windDir, { ...flatProfile, windLossSensitivity: windSens });
     const hEffKwPerK = (htcWPerK / 1000) * wGeom.windHeatLossMultiplier;
 
     // Simple thermostatic relay with ±0.2°C hysteresis
@@ -312,10 +312,10 @@ describe("v2.6.0 Physics, 2R2C ODE Validation & Flow/Heat-Pump Models", () => {
     assert.equal(cur.heatUpRateCPerHr, 1.4);
     assert.equal(cur.warning, null);
 
-    // Extreme low flow temp (35°C) with 0.45°C/h heat loss: gross radiator output < heat loss -> underpowered!
+    // Extreme low flow temp (32°C) with 0.45°C/h heat loss: coupled EN 442 gross radiator output < heat loss -> underpowered!
     const low = simulateFlowTemperature({
       currentFlowC: 60,
-      simFlowC: 35,
+      simFlowC: 32,
       currentHeatUpRate: 1.4,
       coolDownRate: 0.45,
       weeklyGasKwh: 120,
@@ -323,8 +323,9 @@ describe("v2.6.0 Physics, 2R2C ODE Validation & Flow/Heat-Pump Models", () => {
       roomTempC: 20,
     });
     assert.equal(low.underpowered, true);
-    assert.ok(low.heatUpRateCPerHr <= 0.05, `Expected <= 0.05°C/h net rise at 35°C flow, got ${low.heatUpRateCPerHr}`);
-    assert.ok(typeof low.warning === "string" && low.warning.includes("35°C"));
+    assert.ok(low.heatUpRateCPerHr <= 0.05, `Expected <= 0.05°C/h net rise at 32°C flow, got ${low.heatUpRateCPerHr}`);
+    assert.ok(low.estReturnC > 20, `Return temp ${low.estReturnC}°C must stay above room temp 20°C`);
+    assert.ok(typeof low.warning === "string" && low.warning.includes("32°C"));
     assert.equal(low.condensingStatus, "Deep Condensing");
     assert.ok(low.efficiencyPct > cur.efficiencyPct);
     assert.ok(low.pctGasDelta < 0);

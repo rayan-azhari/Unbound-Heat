@@ -852,14 +852,21 @@ export class HeatingAutomationEngine extends EventEmitter {
     const pHeatNetKw = estimateNetHeatingPowerKw({
       indoor_c: state.temperatureC,
       target_c: state.targetC,
+      outdoor_c: outdoorC,
+      wind_kmh: windKmh,
+      wind_dir: windDir,
+      solar_wm2: solarWm2,
       mode: state.mode,
       pi_heating_demand: state.piHeatingDemand,
       heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
-    }, { flatProfile: fp, energyCfg: this.config.energy });
+    }, { flatProfile: fp, energyCfg: this.config.energy, params: prev.params });
 
+    // Gate EKF measurement update strictly on fresh temperature reports (predict-only on non-temp events)
+    const hasTempTs = Number.isFinite(state.lastTempReportAt);
+    const isFreshTemp = !hasTempTs || prev.lastTempReportAt == null || state.lastTempReportAt > prev.lastTempReportAt;
     const step = stepEkf2R2C(prev, {
       ts: now,
-      tAirObs: state.temperatureC,
+      tAirObs: isFreshTemp ? state.temperatureC : null,
       outdoorC,
       windKmh,
       windDir,
@@ -867,7 +874,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       pHeatNetKw,
     }, prev.params, { flatProfile: fp });
 
-    const nextState = { ...step.state };
+    const nextState = {
+      ...step.state,
+      lastTempReportAt: hasTempTs ? state.lastTempReportAt : (prev.lastTempReportAt ?? null),
+    };
 
     // Advance Pillar 6 VTT Mould Growth Index using dynamic wall surface temp T_surf(T_env, T_air, T_out)
     if (Number.isFinite(state.humidityPct)) {
@@ -882,12 +892,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       const rhSurfPct = computeSurfaceRhPct(state.temperatureC, state.humidityPct, tSurfC);
       const vttRes = stepVttMouldIndex({
         prevIndex: prev.vttMouldIndex ?? 0,
+        prevDryHours: prev.vttDryHours ?? 0,
         tSurfC,
         rhSurfPct,
         dtHours,
         sensitivityClass: this.config.comfort?.vttSensitivityClass || "medium_resistant",
       });
       nextState.vttMouldIndex = vttRes.index;
+      nextState.vttDryHours = vttRes.dryHours;
       nextState.vttUpdatedTs = now;
     }
 
@@ -929,6 +941,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       energy: {
         learned: {
           ekfParams: res.params,
+          ekfHtcWPerK: res.metrics.htcWPerK,
           ekfUncertainty: res.uncertainty,
           ekfRmseC: res.prequentialRmseC,
           ekfLastIdentifiedAt: now,
@@ -4204,12 +4217,44 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermal,
     }) || null;
 
-    const gas7dReadings = smartMeter7d?.gas?.intervals > 0
-      ? this.db.getMeterReadingsSince("gas", now - 168 * 60 * 60 * 1000)
-      : [];
-    const elec7dReadings = smartMeter7d?.electricity?.intervals > 0
-      ? this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000)
-      : [];
+    // Reuse already-watermarked smartMeter7d reading arrays (avoid re-reading trailing unpublished DCC zeros!)
+    const gasWm = smartMeter7d?.gas?.watermarkTs ?? latestGasTs ?? null;
+    const elecWm = smartMeter7d?.electricity?.watermarkTs ?? latestElecTs ?? null;
+    const gas7dReadings = Array.isArray(smartMeter7d?.gas?.readings)
+      ? smartMeter7d.gas.readings
+      : (smartMeter7d?.gas?.intervals > 0
+          ? this.db.getMeterReadingsSince("gas", now - 168 * 60 * 60 * 1000).filter((r) => !gasWm || r.ts <= gasWm)
+          : []);
+    const elec7dReadings = Array.isArray(smartMeter7d?.electricity?.readings)
+      ? smartMeter7d.electricity.readings
+      : (smartMeter7d?.electricity?.intervals > 0
+          ? this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000).filter((r) => !elecWm || r.ts <= elecWm)
+          : []);
+
+    // Compute CIBSE TM59 / BS EN 15251 7-day exponentially weighted running mean outdoor temperature T_rm (alpha=0.8)
+    let runningMeanOutdoorC = null;
+    if (readings7d.length >= 4) {
+      const dayBuckets = new Map();
+      for (const r of readings7d) {
+        if (!Number.isFinite(r?.outdoor_c) || !Number.isFinite(r?.ts)) continue;
+        const dayAgo = Math.floor((now - r.ts) / 86400000);
+        if (dayAgo < 0 || dayAgo > 6) continue;
+        const b = dayBuckets.get(dayAgo) || { sum: 0, n: 0 };
+        b.sum += r.outdoor_c;
+        b.n++;
+        dayBuckets.set(dayAgo, b);
+      }
+      let num = 0;
+      let den = 0;
+      for (let d = 0; d < 7; d++) {
+        const b = dayBuckets.get(d);
+        if (!b || b.n === 0) continue;
+        const w = Math.pow(0.8, d);
+        num += w * (b.sum / b.n);
+        den += w;
+      }
+      if (den > 0) runningMeanOutdoorC = Number((num / den).toFixed(1));
+    }
 
     const meterStartMs = gas7dReadings.length > 0 ? gas7dReadings[0].ts : null;
     const meterEndMs = gas7dReadings.length > 0 ? gas7dReadings[gas7dReadings.length - 1].ts + 30 * 60 * 1000 : null;
@@ -4249,6 +4294,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       tariffReplay,
       suggestions,
       maintenance,
+      runningMeanOutdoorC,
     };
     this._analyticsCache = { key: cacheKey, at: now, value };
     return value;
@@ -4279,10 +4325,13 @@ export class HeatingAutomationEngine extends EventEmitter {
     const watchdog = this.getWatchdogStatus(now);
     const analytics = this._getCachedHeavyAnalytics(now, primaryId, thermal);
 
+    const localHour = getLocalNow(this.config.location?.timezone || "Europe/London", new Date(now)).hour;
     const overheatingAdvisor = computeOverheatingAdvisor({
       indoorC: mState.temperatureC,
       outdoorC,
       outdoorDewPointC: airHealth?.outdoorDewPointC ?? null,
+      runningMeanOutdoorC: analytics.runningMeanOutdoorC ?? outdoorC,
+      localHour,
       weather: wData,
       flatProfile: this.config.flatProfile || {},
       activeMode: this.config.mode?.activeMode || "auto",

@@ -302,31 +302,42 @@ export function simulateFlowTemperature({
   const rHeatCur = Math.max(0.1, Number(currentHeatUpRate) || 1.5);
   const rCool = Math.max(0.05, Number(coolDownRate) || 0.45);
 
-  const lmtd = (flowC) => {
-    const dt1 = Math.max(2, flowC - roomTempC);
-    const dt2 = Math.max(1, (flowC - 14) - roomTempC);
+  const lmtdWithDt = (flowC, dtW) => {
+    const dt1 = Math.max(1.5, flowC - roomTempC);
+    const dt2 = Math.max(0.5, (flowC - dtW) - roomTempC);
     if (Math.abs(dt1 - dt2) < 0.01) return dt1;
     return (dt1 - dt2) / Math.log(dt1 / dt2);
   };
 
-  const curLmtd = lmtd(curFlow);
-  const simLmtd = lmtd(simFlow);
-  const emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
+  // Solve coupled constant-pump-flow radiator heat balance Q(LMTD) = m_dot * c_p * ΔT_w
+  // so ΔT_w narrows naturally at low flow temperatures and T_return never drops below T_room!
+  const curDesignDt = Math.max(2, Math.min(14, (curFlow - roomTempC) * 0.6));
+  const curLmtd = lmtdWithDt(curFlow, curDesignDt);
+  const maxSimDt = Math.max(1.5, (simFlow - roomTempC) * 0.85);
+  let simDtW = Math.min(curDesignDt, maxSimDt);
+  let emissionRatio = 1;
+  for (let iter = 0; iter < 6; iter++) {
+    const simLmtd = lmtdWithDt(simFlow, simDtW);
+    emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
+    simDtW = Math.max(1.5, Math.min(maxSimDt, curDesignDt * emissionRatio));
+  }
+  const simLmtd = lmtdWithDt(simFlow, simDtW);
+  emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
 
   // Gross radiator heat-up capability scales with EN 442 emissionRatio; net rise subtracts envelope loss R_cool
   const grossCur = rHeatCur + rCool;
   const simNetHeatUpRate = Number((grossCur * emissionRatio - rCool).toFixed(2));
   const underpowered = simNetHeatUpRate <= 0.05;
 
-  const curEffPct = computeBoilerCondensingEfficiency(curFlow, { controlType });
-  const simEffPct = computeBoilerCondensingEfficiency(simFlow, { controlType });
+  const curEffPct = computeBoilerCondensingEfficiency(curFlow, { controlType, designDeltaTC: curDesignDt });
+  const simEffPct = computeBoilerCondensingEfficiency(simFlow, { controlType, designDeltaTC: simDtW });
   const pctGasDelta = Number((((curEffPct / simEffPct) - 1) * 100).toFixed(1));
   const weeklyCostGbp = (Math.max(0, Number(weeklyGasKwh) || 0) * Math.max(0, Number(gasRatePence) || 6.24)) / 100;
   // Cap seasonal projection realistically (~30 heating weeks/year, not 52!)
   const heatingSeasonSavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 30).toFixed(0));
   const monthlySavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 4.33).toFixed(2));
 
-  const estReturnC = Number((simFlow - 14).toFixed(1));
+  const estReturnC = Number(Math.max(roomTempC + 0.5, simFlow - simDtW).toFixed(1));
   const condensingStatus = estReturnC <= 46
     ? "Deep Condensing"
     : estReturnC <= 54

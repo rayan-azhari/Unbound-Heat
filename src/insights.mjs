@@ -460,6 +460,7 @@ export function computeOverheatingAdvisor({
   outdoorC = null,
   outdoorDewPointC = null,
   runningMeanOutdoorC = null,
+  localHour = null,
   weather = null,
   flatProfile = {},
   activeMode = "auto",
@@ -490,10 +491,13 @@ export function computeOverheatingAdvisor({
     };
   }
 
-  // CIBSE TM59 / BS EN 15251 adaptive overheating ceiling: T_max = 0.33 * T_rm + 21.8 + 3°C (min 25.0°C)
-  const adaptiveMaxC = Number.isFinite(runningMeanOutdoorC)
-    ? Math.max(25.0, Math.min(28.5, Number((0.33 * runningMeanOutdoorC + 24.8).toFixed(1))))
+  // CIBSE TM59 / BS EN 15251 Cat II Criterion (a): T_max = 0.33 * T_rm + 18.8 + 3.0 = 0.33 * T_rm + 21.8°C
+  // Criterion (b): bedrooms overnight (22:00-07:00) capped at 26.0°C
+  const isOvernight = Number.isFinite(localHour) && (localHour >= 22 || localHour < 7);
+  const rawAdaptiveMax = Number.isFinite(runningMeanOutdoorC)
+    ? Math.max(25.0, Math.min(29.0, Number((0.33 * runningMeanOutdoorC + 21.8).toFixed(1))))
     : 25.0;
+  const adaptiveMaxC = isOvernight ? Math.min(26.0, rawAdaptiveMax) : rawAdaptiveMax;
 
   const isWarmConditions = (Number.isFinite(outdoorC) && outdoorC >= 20) || directWm2 >= 250 || next2hWm2 >= 300;
   if (indoorC < 23.5 || !isWarmConditions) {
@@ -607,8 +611,9 @@ export function computeWhatIfReplay({
     ? Math.max(10, Math.min(20, Number(awaySetbackC)))
     : baseAwayC;
   const gasRateP = Math.max(1, Number(energyCfg?.unitRatePence ?? 6.24));
-  const currency = energyCfg?.currency || "£";
-  const htcWPerK = Math.max(30, Number(energyCfg?.learned?.ekfHtcWPerK ?? energyCfg?.learned?.htcWPerK ?? 115));
+  const currency = energyCfg?.currencySymbol || energyCfg?.currency || "£";
+  const htcWPerK = Math.max(30, Number(energyCfg?.learned?.ekfHtcWPerK ?? energyCfg?.boiler?.calibratedHtcWPerK ?? energyCfg?.learned?.htcWPerK ?? 115));
+  const cTotalKwhPerK = Math.max(0.8, Number(energyCfg?.learned?.ekfParams ? (energyCfg.learned.ekfParams.cI + energyCfg.learned.ekfParams.cE) : (Number(flatProfile?.floorAreaM2 ?? 60) * 0.045)));
 
   const effAt = (fC) => {
     // Condensing curve aligned with energy.mjs (return ~ fC - 11°C)
@@ -641,6 +646,8 @@ export function computeWhatIfReplay({
   let simNetKwh = 0;
   let coveredHours = 0;
 
+  const awayDeltaC = simAwayC - baseAwayC;
+  let awayDurationHr = 0;
   for (let i = 1; i < sorted.length; i++) {
     const prev = sorted[i - 1];
     const cur = sorted[i];
@@ -651,8 +658,11 @@ export function computeWhatIfReplay({
     const outC = Number.isFinite(cur.outdoor_c) ? cur.outdoor_c : 8.0;
     const baseT = Number.isFinite(cur.indoor_c) ? cur.indoor_c : 19.5;
     const isAway = cur.presence_home === 0;
+    const wasAway = prev.presence_home === 0;
+    if (isAway) awayDurationHr += dtHr;
+    // Delta relative to baseAwayC so a 0°C no-op replay is strictly cost-neutral (no phantom savings!)
     const simT = isAway
-      ? Math.max(8, Math.min(baseT, simAwayC))
+      ? Math.max(8, Math.min(25, baseT + awayDeltaC))
       : Math.max(8, baseT + dTarget);
 
     // Steady-state fabric loss net of ~0.22 kW internal gains when heating is active or target > outdoor + 2
@@ -662,6 +672,15 @@ export function computeWhatIfReplay({
     const activeWeight = (cur.heating_inferred || (Number(cur.target_c ?? baseT) > outC + 2)) ? 1 : 0.25;
     baseNetKwh += baseLossKw * dtHr * activeWeight;
     simNetKwh += simLossKw * dtHr * activeWeight;
+
+    // Account for thermal-mass recovery reheat energy proportional to actual Away duration (bounded by lost mass energy)
+    if (wasAway && !isAway) {
+      if (awayDeltaC < -0.1 && awayDurationHr >= 1.5) {
+        const lostMassDropC = Math.min(Math.abs(awayDeltaC), awayDurationHr * 0.25);
+        simNetKwh += Math.min(2.0, 0.30 * cTotalKwhPerK * lostMassDropC);
+      }
+      awayDurationHr = 0;
+    }
   }
 
   const daysCovered = Math.max(0.25, coveredHours / 24);

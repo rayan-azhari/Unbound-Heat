@@ -768,9 +768,12 @@ export class MatterThermostatClient extends EventEmitter {
 
     if (attrPath === `${tPrefix}/0`) {
       const temp = parseMatterTemp(value);
-      if (temp !== st.temperatureC) {
-        st.temperatureC = temp;
-        changed = true;
+      if (temp != null) {
+        st.lastTempReportAt = now;
+        if (temp !== st.temperatureC) {
+          st.temperatureC = temp;
+          changed = true;
+        }
       }
     } else if (attrPath === `${tPrefix}/18`) {
       const target = parseMatterTemp(value);
