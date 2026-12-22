@@ -546,6 +546,16 @@ function renderRoomsEditor(s) {
     return;
   }
 
+  const describeRoomOffset = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || Math.abs(n) < 0.05) {
+      return "Shifts this room's target vs your global schedule (+1 = 1°C warmer, -1 = 1°C cooler; does not calibrate the sensor). Keep 0 for 1 room.";
+    }
+    return n > 0
+      ? `Targets +${n.toFixed(1)}°C warmer than your global schedule (e.g. 21° → ${(21 + n).toFixed(1)}°). Does not alter measured sensor temp.`
+      : `Targets ${n.toFixed(1)}°C cooler than your global schedule (e.g. 21° → ${(21 + n).toFixed(1)}°). Does not alter measured sensor temp.`;
+  };
+
   container.innerHTML = rooms.map((r) => {
     const nid = Number(r.nodeId);
     const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°C` : "Offline";
@@ -563,8 +573,16 @@ function renderRoomsEditor(s) {
           <label>Room Name<input type="text" value="${escapeHtml(r.name)}" data-rfield="name" /></label>
           <label>Schedule Offset (°C)<input type="number" step="0.5" min="-5" max="5" value="${offVal}" data-rfield="offsetC" /></label>
         </div>
+        <div class="muted" data-rfield="offsetHint" style="font-size:11px;margin-top:6px;">${escapeHtml(describeRoomOffset(offVal))}</div>
       </div>`;
   }).join("");
+
+  container.querySelectorAll('[data-rfield="offsetC"]').forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const hint = inp.closest(".phone-edit-card")?.querySelector('[data-rfield="offsetHint"]');
+      if (hint) hint.textContent = describeRoomOffset(inp.value);
+    });
+  });
 
   container.querySelectorAll("[data-save-room]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -3035,8 +3053,8 @@ const HELP_TOPICS = {
     tip: "Cross-midnight transitions automatically look ahead to tomorrow's schedule and adjust accurately across DST clock changes.",
   },
   roomsMatter: {
-    title: "Rooms, Matter Pairing & Multi-Room Relay",
-    body: "Pair Matter-over-Thread thermostats, TRVs, or passive temperature sensors. For local-only Matter TRVs that don't natively call your boiler receiver, switch Master Boiler Relay Mode to Aggregated.",
+    title: "Rooms, Schedule Offset, Matter Pairing & Relay",
+    body: "Pair Matter-over-Thread thermostats, TRVs, or passive temperature sensors. Schedule Offset (°C) shifts an individual room's target warmer (+1 = +1°C warmer, e.g. bathroom) or cooler (-1 = -1°C cooler, e.g. bedroom) relative to your global schedule — it does NOT calibrate the sensor's measured reading (keep 0 for a single-room flat). For local-only Matter TRVs that don't natively call your boiler receiver, switch Master Boiler Relay Mode to Aggregated.",
     tip: "Follow-Me Sensor Steering automatically excludes stale or open-window room sensors and protects the primary room from overheating.",
   },
   presencePhones: {
