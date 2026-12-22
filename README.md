@@ -181,23 +181,27 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene checks
-npm test              # Unit and integration tests (node:test, 72 tests)
+npm test              # Unit and integration tests (node:test, 111 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line coverage across src/*.mjs
 npm run check         # Both lint and test
 ```
 
 Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actions):
 1. **`lint-and-test`** on Node.js 22 (`npm run lint`, `package.json` vs Home Assistant add-on version parity check, and `npm run test:coverage` with an `80%` line-coverage gate)
-2. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
+2. **`docker-smoke`** building the container and verifying root-owned Compose bind mounts, non-root UID `1000` privilege drop, and Home Assistant `/data/options.json` custom-port boot
+3. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
+
+### Development, Verification & Transparency
+Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **111 automated unit, physics, security, and integration tests** (`~88%` line coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
 
 ---
 
 ## Detailed Documentation
 
-- **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, closed-loop learning dataflow, Matter attribute map, override echo filtering, priority stack, SQLite schema, and REST/SSE API.
-- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2-node (2R2C) cooldown Bayesian MAP wind regression, 7-stage orthogonal recursive calibration, 1-hour SMETS2/TPI anti-aliasing, solar anti-overshoot, and dew-point condensation physics.
-- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, UK Bright smart-meter & adaptive physics setup, push notifications, and zero-re-pairing migration to a Raspberry Pi.
-- **[Product Roadmap](docs/ROADMAP.md):** Shipped release milestones plus planned Octopus Home Mini / Glow local MQTT bridges, flow/return pipe temperature probes, EMS-ESP / OpenTherm gateways, thermal scatter plots, `.ics` calendar sync, and DHW cylinder support.
+- **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, closed-loop learning dataflow, Matter attribute map, override echo filtering, priority stack, SQLite `user_version = 3` schema, and REST/SSE API.
+- **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2R2C Grey-Box EKF-MLE with Kulhavý directional forgetting, VTT Mould Index & Operative Comfort, Receding-Horizon eMPC, CUSUM FDD, and Inverse-EN442 flow control.
+- **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, Everyday/Thermal Lab & Kiosk Mode (`?kiosk=1`), UK Bright smart-meter sync, Local Hardware & Ecosystem Bridges, and zero-re-pairing migration to a Raspberry Pi.
+- **[Product Roadmap](docs/ROADMAP.md):** Shipped milestones through `v3.0.0` plus planned future enhancements (strap-on pipe probes, thermal scatter plots, `.ics` calendar sync, independent per-room schedules, and Matter 1.3+ DHW cylinders).
 
 ---
 
