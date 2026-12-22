@@ -14,12 +14,18 @@ import { EventEmitter } from "node:events";
 import { isLocalLanHost, pinnedLocalHttpRequest } from "./mqtt-client.mjs";
 
 export class HomeAssistantBridge extends EventEmitter {
-  constructor({ getConfig, fetchImpl = globalThis.fetch, env = process.env } = {}) {
+  constructor({ getConfig, fetchImpl = globalThis.fetch, WebSocketImpl = globalThis.WebSocket, env = process.env } = {}) {
     super();
     this.getConfig = getConfig;
     this.fetchImpl = fetchImpl;
+    this.WebSocketImpl = WebSocketImpl || null;
     this.env = env;
     this.timer = null;
+    this.ws = null;
+    this.wsConnected = false;
+    this.wsReconnectTimer = null;
+    this.wsReconnectAttempt = 0;
+    this.stopped = true;
     this.connected = false;
     this.lastPollAt = null;
     this.lastError = null;
@@ -76,18 +82,91 @@ export class HomeAssistantBridge extends EventEmitter {
     this.stop();
     const cfg = this._cfg();
     if (!cfg.enabled) return;
+    this.stopped = false;
     const pollMs = Math.max(5000, Number(cfg.pollIntervalSec ?? 15) * 1000);
     this.poll().catch(() => {});
     this.timer = setInterval(() => this.poll().catch(() => {}), pollMs);
     this.timer.unref?.();
+    this._connectWebSocket();
   }
 
   stop() {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.ws) {
+      try { this.ws.close(); } catch {}
+      this.ws = null;
+    }
+    this.wsConnected = false;
     this.connected = false;
+  }
+
+  /**
+   * Native WebSocket subscription to Home Assistant `/api/websocket` `state_changed` events
+   * for true 0-second binary window contact shutoff & instant presence updates (falls back gracefully to HTTP poll).
+   */
+  _connectWebSocket() {
+    if (this.stopped || !this.WebSocketImpl) return;
+    let ep;
+    try {
+      ep = this._resolveEndpoint();
+    } catch {
+      return;
+    }
+    if (!ep) return;
+    const wsUrl = ep.baseUrl.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:") + "/api/websocket";
+    let ws;
+    try {
+      ws = new this.WebSocketImpl(wsUrl);
+    } catch {
+      return;
+    }
+    this.ws = ws;
+    ws.addEventListener?.("message", (ev) => {
+      if (this.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
+      if (msg.type === "auth_required") {
+        try { ws.send(JSON.stringify({ type: "auth", access_token: ep.token })); } catch {}
+      } else if (msg.type === "auth_ok") {
+        this.wsConnected = true;
+        this.connected = true;
+        this.wsReconnectAttempt = 0;
+        this.lastError = null;
+        try { ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" })); } catch {}
+      } else if (msg.type === "auth_invalid") {
+        this.lastError = msg.message || "HA WebSocket auth failed";
+        try { ws.close(); } catch {}
+      } else if (msg.type === "event" && msg.event?.data?.new_state) {
+        this.ingestEntityState(msg.event.data.new_state, Date.now());
+      }
+    });
+    ws.addEventListener?.("close", () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.wsConnected = false;
+      if (!this.stopped && !this.wsReconnectTimer) {
+        const delayMs = Math.min(60000, 2000 * Math.pow(2, Math.min(5, this.wsReconnectAttempt++)));
+        this.wsReconnectTimer = setTimeout(() => {
+          this.wsReconnectTimer = null;
+          this._connectWebSocket();
+        }, delayMs);
+        this.wsReconnectTimer.unref?.();
+      }
+    });
+    ws.addEventListener?.("error", () => {});
+  }
+
+  isAnyoneHomeFromHa() {
+    if (this.personHomeStates.size === 0) return null;
+    return [...this.personHomeStates.values()].some(Boolean);
   }
 
   /**
@@ -202,6 +281,7 @@ export class HomeAssistantBridge extends EventEmitter {
     return {
       enabled: Boolean(cfg.enabled),
       connected: this.connected,
+      wsConnected: this.wsConnected,
       openWindows: [...this.openContactEntities],
       anyWindowOpen: this.openContactEntities.size > 0,
       persons: Object.fromEntries(this.personHomeStates.entries()),

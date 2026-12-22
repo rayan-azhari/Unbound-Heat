@@ -715,7 +715,10 @@ export class MatterThermostatClient extends EventEmitter {
     // Suppress thermostat-generated target echo right after controller transitions off -> heat
     if (kind === "target") {
       const modeGraceIdx = this.recentControllerWrites.findIndex(
-        (w) => w.nodeId === nodeId && w.kind === "target_after_mode"
+        (w) =>
+          w.nodeId === nodeId &&
+          w.kind === "target_after_mode" &&
+          (w.value == null || Math.abs(w.value - value) < 0.05)
       );
       if (modeGraceIdx >= 0) {
         if (consume) this.recentControllerWrites.splice(modeGraceIdx, 1);
@@ -977,7 +980,15 @@ export class MatterThermostatClient extends EventEmitter {
     const id = Number(nodeId);
     if (!Number.isFinite(Number(celsius))) throw new Error(`Invalid target temperature: ${celsius}`);
 
+    // Coalesce rapid queued target updates per node so Thread batteries are not drained
+    if (!this._pendingTargetSeq) this._pendingTargetSeq = new Map();
+    const mySeq = (this._pendingTargetSeq.get(id) || 0) + 1;
+    this._pendingTargetSeq.set(id, mySeq);
+
     return this._enqueueNodeWrite(id, async () => {
+      if (this._pendingTargetSeq.get(id) !== mySeq) {
+        return { skipped: true, coalesced: true, nodeId: id, targetC: Number(celsius) };
+      }
       const cur = this.nodes.get(id);
       const minC = cur?.minC ?? 5.0;
       const maxC = cur?.maxC ?? 30.0;
@@ -1012,6 +1023,7 @@ export class MatterThermostatClient extends EventEmitter {
         } catch {}
       }
 
+      this._pruneEchoes(Date.now());
       const echo = { nodeId: id, kind: "target", value: clamped, ts: Date.now(), expiresAt: Date.now() + 45000, source };
       this.recentControllerWrites.push(echo);
       let res;
@@ -1057,11 +1069,13 @@ export class MatterThermostatClient extends EventEmitter {
       }
 
       const prevMode = cur?.mode;
+      this._pruneEchoes(Date.now());
       const echo = { nodeId: id, kind: "mode", value: normalized, ts: Date.now(), expiresAt: Date.now() + 45000, source };
       this.recentControllerWrites.push(echo);
       let targetGrace = null;
       if (prevMode === "off" && normalized === "heat") {
-        targetGrace = { nodeId: id, kind: "target_after_mode", value: null, ts: Date.now(), expiresAt: Date.now() + 25000, source };
+        // Bound echo grace strictly to prior known setpoint & 8s window so real user dial turns are never swallowed
+        targetGrace = { nodeId: id, kind: "target_after_mode", value: cur?.targetC ?? null, ts: Date.now(), expiresAt: Date.now() + 8000, source };
         this.recentControllerWrites.push(targetGrace);
       }
 

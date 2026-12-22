@@ -102,8 +102,8 @@ export function buildOccupancyHistograms({
   const toProb = (homeArr, totArr) => {
     const out = new Array(SLOTS_PER_DAY);
     for (let s = 0; s < SLOTS_PER_DAY; s++) {
-      // Mild Beta(0.5, 0.5) smoothing so sparse slots stay cautious
-      out[s] = totArr[s] > 0.25 ? Number((homeArr[s] / totArr[s]).toFixed(3)) : null;
+      // Mild Beta(0.5, 0.5) posterior mean so sparse slots stay cautious
+      out[s] = totArr[s] > 0.25 ? Number(((homeArr[s] + 0.5) / (totArr[s] + 1.0)).toFixed(3)) : null;
     }
     return out;
   };
@@ -162,8 +162,8 @@ export function evaluatePredictiveArrival({
     }
   }
 
-  // Genuine arrival pattern: typically away right now (or rising sharply) AND high home probability soon
-  const risingEdge = bestProb >= minConf && (bestProb - curProb >= 0.20 || bestProb >= 0.85);
+  // Genuine rising arrival transition: typically away right now (curProb <= 0.55) AND sharp jump to high home probability soon
+  const risingEdge = bestProb >= minConf && curProb <= 0.55 && (bestProb - curProb) >= 0.20;
   const shouldPreheat = Boolean(enabled && !isHome && risingEdge);
 
   const fmtSlot = (s) => {

@@ -49,6 +49,15 @@ export function computeGridShift({
   const boostC = Number.isFinite(rawBoost) ? Math.max(0, Math.min(2.0, rawBoost)) : 0.5;
   const trimC = Number.isFinite(rawTrim) ? Math.max(0, Math.min(2.0, rawTrim)) : 0.5;
 
+  // Never shift or pre-heat a gas boiler on electricity ToU or grid carbon signals!
+  if (heatingSource === "gas_boiler") {
+    return {
+      deltaC: 0,
+      state: "skipped_gas",
+      reason: "Grid / electricity ToU shifting skipped for gas boiler (electric / heat-pump only)",
+    };
+  }
+
   // 1. Dynamic half-hourly or 3-band static Time-of-Use electricity tariff takes priority if active
   if (energyTariff?.isDynamicElec && Number.isFinite(energyTariff.unitRatePence)) {
     const rate = energyTariff.unitRatePence;
@@ -83,15 +92,6 @@ export function computeGridShift({
         reason: `Peak electricity tariff (${rate.toFixed(1)}p/kWh) · coasting -${trimC}°C`,
       };
     }
-  }
-
-  // Do not pre-heat a gas boiler during low-carbon electricity (increases natural gas burn & CO2)
-  if (heatingSource === "gas_boiler") {
-    return {
-      deltaC: 0,
-      state: "skipped_gas",
-      reason: "Grid carbon shifting skipped for gas boiler (electric / heat-pump only)",
-    };
   }
 
   // 2. UK National Grid Carbon Intensity signal (reject stale data > 90m)

@@ -528,7 +528,7 @@ export class WeatherService extends EventEmitter {
       if (startIdx < 0) startIdx = 0;
 
       const upcoming = [];
-      for (let i = startIdx; i < Math.min(startIdx + 18, times.length); i++) {
+      for (let i = startIdx; i < Math.min(startIdx + 26, times.length); i++) {
         const rawTime = times[i];
         const isNum = typeof rawTime === "number" && Number.isFinite(rawTime);
         const tsMs = isNum ? rawTime * 1000 : Date.parse(String(rawTime).endsWith("Z") ? String(rawTime) : `${rawTime}Z`);

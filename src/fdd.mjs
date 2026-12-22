@@ -32,6 +32,19 @@ function median(arr) {
   return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
 }
 
+function getLocalHourForTz(tsMs, timezone = "Europe/London") {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      hour: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(tsMs));
+    const h = Number(parts.find((p) => p.type === "hour")?.value);
+    if (Number.isFinite(h)) return h % 24;
+  } catch {}
+  return new Date(tsMs).getUTCHours();
+}
+
 /**
  * Cross-fuel probabilistic gas disaggregation into Space Heating, DHW, Gas Hob/Oven, and Standby Trickle.
  */
@@ -41,6 +54,7 @@ export function disaggregateMultiFuelUsage({
   expectedSpaceBySlot = new Map(),
   boilerTelemetryBySlot = null,
   hasGasHobOrOven = false,
+  timezone = "Europe/London",
 } = {}) {
   const elecBySlot = new Map();
   const elecValues = [];
@@ -94,7 +108,7 @@ export function disaggregateMultiFuelUsage({
 
     const expSpace = Math.max(0, Number(expectedSpaceBySlot.get?.(slot) || 0));
     const elecKwh = elecBySlot.get(slot) ?? null;
-    const hourUtc = new Date(slot).getUTCHours();
+    const localHour = getLocalHourForTz(slot, timezone);
 
     // Space heating absorbs up to 1.2x expected 2R2C space demand (or all of rem when clearly space heating)
     const spaceAlloc = expSpace >= 0.05 ? Math.min(rem, expSpace * 1.15) : 0;
@@ -103,11 +117,11 @@ export function disaggregateMultiFuelUsage({
     const nonSpace = Math.max(0, rem - spaceAlloc);
     if (nonSpace <= 0.005) continue;
 
-    // Probabilistic split of non-space gas between Gas Hob/Oven vs DHW using electricity co-occurrence & meal hours
+    // Probabilistic split of non-space gas between Gas Hob/Oven vs DHW using electricity co-occurrence & local meal hours
     if (!hasGasHobOrOven) {
       dhwKwh += nonSpace;
     } else {
-      const isMealHour = (hourUtc >= 11 && hourUtc <= 14) || (hourUtc >= 17 && hourUtc <= 21);
+      const isMealHour = (localHour >= 11 && localHour <= 14) || (localHour >= 17 && localHour <= 21);
       const elecSpike = elecKwh != null && elecKwh > elecBaseline + 0.35; // Oven/extractor/kettle co-occurrence
       const pHob = clamp(
         (isMealHour ? 0.45 : 0.12) + (elecSpike ? 0.35 : 0) + (nonSpace <= 0.9 ? 0.1 : -0.15),
@@ -170,16 +184,25 @@ export function evaluateCusumFdd({
   if (recent6h.length >= 12) {
     let cycles = 0;
     let totalOnMs = 0;
+    let firstOnTs = null;
+    let lastOnTs = null;
     let prevOn = Boolean(recent6h[0].heating_inferred);
+    if (prevOn) { firstOnTs = recent6h[0].ts; lastOnTs = recent6h[0].ts; }
     for (let i = 1; i < recent6h.length; i++) {
       const curOn = Boolean(recent6h[i].heating_inferred);
       const dt = Math.min(10 * 60000, Math.max(0, recent6h[i].ts - recent6h[i - 1].ts));
-      if (curOn) totalOnMs += dt;
+      if (curOn) {
+        totalOnMs += dt;
+        if (firstOnTs === null) firstOnTs = recent6h[i].ts;
+        lastOnTs = recent6h[i].ts;
+      }
       if (curOn && !prevOn) cycles++;
       prevOn = curOn;
     }
-    const spanHrs = Math.max(1, (recent6h[recent6h.length - 1].ts - recent6h[0].ts) / 3600000);
-    const cyclesPerHr = cycles / spanHrs;
+    const activeSpanHrs = firstOnTs != null && lastOnTs != null
+      ? Math.max(1, (lastOnTs - firstOnTs) / 3600000)
+      : Math.max(1, (recent6h[recent6h.length - 1].ts - recent6h[0].ts) / 3600000);
+    const cyclesPerHr = cycles / activeSpanHrs;
     const avgBurnMin = cycles > 0 ? (totalOnMs / 60000) / cycles : 99;
     if (cyclesPerHr >= 5.5 && avgBurnMin <= 5.5 && cycles >= 6) {
       incidents.push({
@@ -196,13 +219,19 @@ export function evaluateCusumFdd({
   }
 
   // 2. Passing / Stuck-Open TRV Valve (acute -> immediatePush: true)
+  const anyOtherZoneHeating = (Array.isArray(rooms) ? rooms : []).some(
+    (rm) => rm?.thermostat?.heatingActive || rm?.thermostat?.heatingInferred || (rm?.thermostat?.mode === "heat" && rm?.thermostat?.targetC != null && rm?.thermostat?.temperatureC != null && rm.thermostat.targetC > rm.thermostat.temperatureC + 0.2)
+  );
   for (const room of (Array.isArray(rooms) ? rooms : [])) {
     const t = room?.thermostat;
     if (!t || !t.available || t.temperatureC == null || t.targetC == null) continue;
     const isSupposedOff = t.mode === "off" || (t.targetC <= t.temperatureC - 1.5);
     const solarActive = Boolean(room.solarGainActive);
     const riseRate = Number(room.riseRateCPerHr ?? 0);
-    if (isSupposedOff && !solarActive && t.temperatureC >= t.targetC + 1.5 && riseRate >= 0.45) {
+    // Avoid false alarms from cooking/oven heat when boiler is idle unless rise is unusually steep (>= 0.8°C/h) or another zone is calling
+    const boilerLikelyRunning = room.boilerActive !== undefined ? Boolean(room.boilerActive) : (rooms.length <= 1 || anyOtherZoneHeating);
+    const riseThreshold = boilerLikelyRunning ? 0.45 : 0.85;
+    if (isSupposedOff && !solarActive && t.temperatureC >= t.targetC + 1.5 && riseRate >= riseThreshold) {
       incidents.push({
         id: `fdd:passing_trv:${room.nodeId}`,
         kind: "passing_trv",
@@ -216,12 +245,19 @@ export function evaluateCusumFdd({
     }
   }
 
-  // 3. Radiator Sludge / Airlock Drift (slow -> Weekly Digest / Insights)
+  // 3. Radiator Sludge / Airlock Drift (slow -> Weekly Digest / Insights; ΔT-normalised so cold snaps don't false-alarm!)
   const heatSamples = (Array.isArray(thermalSamples) ? thermalSamples : [])
     .filter((s) => s && s.kind === "heatup" && Number.isFinite(s.rate_c_per_hr))
     .sort((a, b) => a.ts - b.ts);
   if (heatSamples.length >= 8 && baselineHeatUpRate > 0.4) {
-    const deficits = heatSamples.slice(-12).map((s) => (baselineHeatUpRate - s.rate_c_per_hr) / Math.max(0.25, baselineHeatUpRate * 0.25));
+    const deficits = heatSamples.slice(-12).map((s) => {
+      // Expected net heat-up rate scales mildly downward at extreme cold ΔT > 13°C
+      const dtFactor = Number.isFinite(s.delta_t_c) && s.delta_t_c >= 5
+        ? clamp(1 - 0.015 * (s.delta_t_c - 13), 0.72, 1.15)
+        : 1.0;
+      const expectedRate = baselineHeatUpRate * dtFactor;
+      return (expectedRate - s.rate_c_per_hr) / Math.max(0.25, expectedRate * 0.25);
+    });
     const cusum = computeCusumUpper(deficits, { target: 0, slack: 0.6 });
     if (cusum.current >= 5.0) {
       const recentAvg = heatSamples.slice(-5).reduce((a, b) => a + b.rate_c_per_hr, 0) / Math.min(5, heatSamples.length);

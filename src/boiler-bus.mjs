@@ -30,10 +30,9 @@ function numOrNull(v) {
  *
  * Given target indoor temp, outdoor temp, heat demand ratio u in [0, 1], building HTC,
  * and rated radiator output at ΔT=50K, computes the lowest condensing-safe flow temperature
- * sufficient to meet the required heat output:
- *   Q_req = HTC * max(0, T_room - T_out) * (0.65 + 0.65 * u)
- *   ΔT_mean = 50 * (Q_req / Q_rad50)^(1 / 1.3)
- *   T_flow = T_room + ΔT_mean + (radDeltaT / 2)
+ * sufficient to meet the required heat output using LMTD inversion:
+ *   Q_req = HTC * max(0, T_room - T_out) * (0.70 + 0.90 * u)   (covers >= 1.0 * steadyLoss at u >= 0.34)
+ *   ΔT_ln = 50 * (Q_req / Q_rad50)^(1 / 1.3)
  */
 export function computeOptimalFlowTempC({
   roomTempC = 20.0,
@@ -49,20 +48,24 @@ export function computeOptimalFlowTempC({
   if (u <= 0.02) {
     return {
       flowTempC: Math.round(minFlowC),
-      estReturnTempC: Math.round(minFlowC - radDeltaTC * 0.5),
+      estReturnTempC: Math.round(Math.max(Number(roomTempC) + 0.5, minFlowC - radDeltaTC * 0.4)),
       condensing: true,
       requiredKw: 0,
     };
   }
   const deltaHome = Math.max(2, Number(roomTempC) - Number(outdoorTempC));
   const steadyLossKw = (Math.max(30, Number(htcWPerK)) * deltaHome) / 1000;
-  // Scale between steady-state maintenance (u~0.3) and brisk heat-up boost (u=1.0)
-  const reqKw = steadyLossKw * (0.55 + 0.95 * u);
+  // Scale between steady-state maintenance (u~0.35 => 1.02 * steadyLoss) and brisk heat-up boost (u=1.0 => 1.60 * steadyLoss)
+  const reqKw = steadyLossKw * (0.70 + 0.90 * u);
   const ratio = clamp(reqKw / Math.max(1.5, Number(radiatorRatedKwAtDt50)), 0.08, 1.35);
-  const dtMean = 50 * Math.pow(ratio, 1 / 1.3);
-  const rawFlow = Number(roomTempC) + dtMean + radDeltaTC * 0.5;
+  const dtLmtd = 50 * Math.pow(ratio, 1 / 1.3);
+  const effDeltaT = radDeltaTC * clamp(0.5 + 0.5 * ratio, 0.45, 1.0);
+  // Invert LMTD = effDeltaT / ln((dt1) / (dt1 - effDeltaT)) => dt1 = effDeltaT / (1 - exp(-effDeltaT / dtLmtd))
+  const denom = 1 - Math.exp(-effDeltaT / Math.max(2, dtLmtd));
+  const dt1 = denom > 1e-4 ? (effDeltaT / denom) : (dtLmtd + effDeltaT * 0.5);
+  const rawFlow = Number(roomTempC) + dt1;
   const flowTempC = Math.round(clamp(rawFlow, minFlowC, maxFlowC));
-  const estReturnTempC = Number((flowTempC - radDeltaTC * clamp(0.6 + 0.4 * u, 0.6, 1.0)).toFixed(1));
+  const estReturnTempC = Number(Math.max(Number(roomTempC) + 0.5, flowTempC - effDeltaT).toFixed(1));
 
   return {
     flowTempC,
@@ -117,7 +120,10 @@ export class BoilerBusService extends EventEmitter {
     this.mqtt = mqtt;
     this.fetchImpl = fetchImpl;
     this.timer = null;
+    this.failSafeTimer = null;
     this.latest = null;
+    this.lastPersistedAt = 0;
+    this.lastPersistedKey = "";
     this.lastCommandedFlowC = null;
     this.lastCommandAt = null;
     this.failSafeReverted = false;
@@ -168,12 +174,23 @@ export class BoilerBusService extends EventEmitter {
       this.timer = setInterval(() => this.poll().catch(() => {}), pollMs);
       this.timer.unref?.();
     }
+
+    // Periodic fail-safe watchdog runs on BOTH HTTP and MQTT transports
+    const staleMs = Math.max(30000, Number(cfg.staleAfterSec ?? 120) * 1000);
+    this.failSafeTimer = setInterval(() => {
+      this.checkFailSafe();
+    }, Math.min(30000, Math.max(10000, Math.floor(staleMs / 2))));
+    this.failSafeTimer.unref?.();
   }
 
   stop() {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.failSafeTimer) {
+      clearInterval(this.failSafeTimer);
+      this.failSafeTimer = null;
     }
     if (this.mqtt && this._mqttHandler) {
       this.mqtt.off("message", this._mqttHandler);
@@ -188,9 +205,16 @@ export class BoilerBusService extends EventEmitter {
     this.latest = norm;
     this.failSafeReverted = false;
     this.lastError = null;
-    try {
-      this.db?.insertBoilerTelemetry?.(norm);
-    } catch {}
+    // Throttle SQLite telemetry inserts to >= 30s OR immediate burner/DHW/fault state transition
+    // (prevents 10s MQTT feeds from writing 3.15M+ rows/yr)
+    const stateKey = `${norm.burnerOn ? 1 : 0}:${norm.dhwActive ? 1 : 0}:${norm.faultCode || ""}`;
+    if (stateKey !== this.lastPersistedKey || (now - this.lastPersistedAt >= 30 * 1000)) {
+      this.lastPersistedKey = stateKey;
+      this.lastPersistedAt = now;
+      try {
+        this.db?.insertBoilerTelemetry?.(norm);
+      } catch {}
+    }
     this.emit("telemetry", norm);
     return norm;
   }
@@ -277,6 +301,27 @@ export class BoilerBusService extends EventEmitter {
   }
 
   /**
+   * Best-effort hardware fail-safe reset: writes safe baseline flow temperature (e.g. flatProfile.boilerFlowTempC = 55°C)
+   * back to EMS-ESP / OpenTherm so the boiler is never left pinned at a low modulated setpoint on stale telemetry or shutdown.
+   */
+  async revertToFailSafeFlow(fallbackFlowC = null) {
+    const cfg = this._cfg();
+    if (!cfg.enabled || this.lastCommandedFlowC == null) {
+      return { ok: false, skipped: true };
+    }
+    const safeFlow = Math.round(clamp(
+      Number(fallbackFlowC ?? this.getConfig?.()?.flatProfile?.boilerFlowTempC ?? 55),
+      Number(cfg.minFlowC ?? 38),
+      Number(cfg.maxFlowC ?? 68)
+    ));
+    const res = await this.setFlowTemperature(safeFlow);
+    if (res.ok) {
+      this.lastCommandedFlowC = null;
+    }
+    return { ...res, revertedFlowC: safeFlow };
+  }
+
+  /**
    * Deterministic fail-safe check: if telemetry is stale (> staleAfterSec), revert boiler control.
    */
   checkFailSafe(now = Date.now()) {
@@ -286,7 +331,11 @@ export class BoilerBusService extends EventEmitter {
     const stale = !this.latest || (now - this.latest.ts > staleMs);
     if (stale && !this.failSafeReverted) {
       this.failSafeReverted = true;
-      this.emit("failsafe", { reason: "Boiler telemetry stale — reverted to local relay / built-in boiler curve" });
+      const reason = "Boiler telemetry stale — reverted to local relay / built-in boiler curve";
+      this.emit("failsafe", { reason });
+      if (this.lastCommandedFlowC != null) {
+        this.revertToFailSafeFlow().catch(() => {});
+      }
     }
     return { healthy: !stale, reverted: this.failSafeReverted };
   }

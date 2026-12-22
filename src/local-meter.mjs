@@ -55,14 +55,20 @@ export function parseGlowCadPayload(topic, payloadStr, now = Date.now()) {
       ? Math.round(pwrUnits === "kw" ? Number(pwr) * 1000 : Number(pwr))
       : null;
     const impDay = Number(em.energy?.import?.day ?? NaN);
+    const impCum = Number(em.energy?.import?.cumulative ?? NaN);
     const expPower = em.power?.export ?? em.exportWatts ?? null;
+    // Derive export watts from explicit export field OR signed negative import power (standard Glow CAD JSON)
+    const derivedExportW = expPower != null && Number.isFinite(Number(expPower))
+      ? Math.max(0, Math.round(Number(expPower)))
+      : (powerWatts != null && powerWatts < 0 ? Math.abs(powerWatts) : 0);
     return {
       ts: now,
       fuel: "electricity",
       source: "glow_cad_mqtt",
       powerWatts,
-      exportWatts: Number.isFinite(Number(expPower)) ? Math.max(0, Math.round(Number(expPower))) : 0,
+      exportWatts: derivedExportW,
       dayKwh: Number.isFinite(impDay) ? Number(impDay.toFixed(3)) : null,
+      cumulativeKwh: Number.isFinite(impCum) ? Number(impCum.toFixed(3)) : null,
     };
   }
 
@@ -166,6 +172,9 @@ export async function syncOctopusAccountTariffs({
     });
     if (!tokenRes.ok) throw new Error(`Kraken token HTTP ${tokenRes.status}`);
     const tokenJson = await tokenRes.json();
+    if (Array.isArray(tokenJson?.errors) && tokenJson.errors.length > 0) {
+      throw new Error(`Kraken auth error: ${tokenJson.errors[0]?.message || "GraphQL error"}`);
+    }
     const jwt = tokenJson?.data?.obtainKrakenToken?.token;
     if (!jwt) throw new Error("Kraken token missing from response");
 
@@ -186,6 +195,9 @@ export async function syncOctopusAccountTariffs({
     });
     if (!acctRes.ok) throw new Error(`Octopus account HTTP ${acctRes.status}`);
     const acctJson = await acctRes.json();
+    if (Array.isArray(acctJson?.errors) && acctJson.errors.length > 0) {
+      throw new Error(`Octopus account error: ${acctJson.errors[0]?.message || "GraphQL error"}`);
+    }
     const acct = acctJson?.data?.account;
     const elecCode = acct?.electricityAgreements?.[0]?.tariff?.tariffCode || null;
     const gasCode = acct?.gasAgreements?.[0]?.tariff?.tariffCode || null;
@@ -245,7 +257,8 @@ export class LocalMeterBridgeService extends EventEmitter {
         this.latestGas = parsed;
       } else if (parsed.fuel === "electricity") {
         this.latestElec = parsed;
-        if (parsed.exportWatts > 0) this.latestExportWatts = parsed.exportWatts;
+        // Update export watts unconditionally (never latch peak export forever when clouds pass!)
+        this.latestExportWatts = parsed.exportWatts;
       }
       this.emit("reading", parsed);
     };

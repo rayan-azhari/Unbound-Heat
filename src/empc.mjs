@@ -73,9 +73,21 @@ function roundTo(v, d = 2) {
 /**
  * Check whether eMPC should automatically fall back to deterministic priority_rules.
  */
-export function shouldFallbackToPriorityRules({ ekfState = null, maxAbsZ = 4.0 } = {}) {
+export function shouldFallbackToPriorityRules({
+  ekfState = null,
+  mState = null,
+  now = Date.now(),
+  maxAbsZ = 4.0,
+  maxStaleMs = 30 * 60 * 1000,
+} = {}) {
   if (!ekfState || !Number.isFinite(ekfState.tAir) || !Number.isFinite(ekfState.tEnv)) {
     return { fallback: true, reason: "EKF state unavailable" };
+  }
+  if (mState?.stale) {
+    return { fallback: true, reason: "Thermostat telemetry stale" };
+  }
+  if (Number.isFinite(ekfState.ts) && Number.isFinite(now) && (now - ekfState.ts) > maxStaleMs) {
+    return { fallback: true, reason: `EKF state stale (${Math.round((now - ekfState.ts) / 60000)}m old)` };
   }
   const z = Number(ekfState.lastInnovationZ ?? 0);
   if (!Number.isFinite(z) || Math.abs(z) >= maxAbsZ) {
@@ -118,12 +130,16 @@ function buildLinearHorizonModel(params, steps, { flatProfile = {}, energyCfg = 
         : computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100;
 
     // Effective unit price (pence/kWh fuel) + optional carbon shadow cost for electric/heat-pump only
-    const unitPence = Math.max(0.5, Number(s.unitRatePence ?? energyCfg?.unitRatePence ?? 6.24));
-    const gco2 = Number.isFinite(s.gridGco2) ? Math.max(0, s.gridGco2) : 0;
+    const rawRate = Number(s.unitRatePence);
+    const fallbackRate = Number.isFinite(Number(energyCfg?.unitRatePence)) ? Number(energyCfg.unitRatePence) : 6.24;
+    const unitPence = Math.max(0.5, Number.isFinite(rawRate) ? rawRate : fallbackRate);
+    const gco2 = Number.isFinite(Number(s.gridGco2)) ? Math.max(0, Number(s.gridGco2)) : 0;
+    const rawTarget = Number(s.targetC);
+    const safeTargetC = Number.isFinite(rawTarget) ? clamp(rawTarget, 5, 28) : 20.0;
 
     return {
       ts: s.ts,
-      targetC: Number(s.targetC ?? 20.0),
+      targetC: safeTargetC,
       outdoorC: outC,
       solarWm2,
       windMult,
@@ -244,7 +260,8 @@ export function solveRecedingHorizonEmpc({
   iterations = 40,
 } = {}) {
   const tStart = performance.now();
-  const guard = shouldFallbackToPriorityRules({ ekfState });
+  const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
+  const guard = shouldFallbackToPriorityRules({ ekfState, now: refNow });
   if (guard.fallback || !Array.isArray(horizonSteps) || horizonSteps.length < 4) {
     return {
       ok: false,
@@ -309,9 +326,14 @@ export function solveRecedingHorizonEmpc({
       const dSwDU = 2 * presetCfg.switchWeight * (duLeft - duRight);
 
       const gk = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
-      grad[k] = gk;
-      const ag = Math.abs(gk);
-      if (ag > maxGrad) maxGrad = ag;
+      grad[k] = Number.isFinite(gk) ? gk : 0;
+      // Only include free (non-boundary-blocked) variables in maxGrad so clamped u=0/u=1 cannot stall interior steps!
+      const blockedLow = u[k] <= 1e-6 && grad[k] > 0;
+      const blockedHigh = u[k] >= 1 - 1e-6 && grad[k] < 0;
+      if (!blockedLow && !blockedHigh) {
+        const ag = Math.abs(grad[k]);
+        if (ag > maxGrad) maxGrad = ag;
+      }
 
       // Propagate adjoint backward: lam_prev = Phi_k^T * [adj0, adj1]
       lam0 = m.phi[0][0] * adj0 + m.phi[1][0] * adj1;
@@ -320,16 +342,19 @@ export function solveRecedingHorizonEmpc({
 
     if (maxGrad < 1e-4) break;
 
-    // 2. Normalized Projected Gradient Descent with Armijo Backtracking (guaranteed monotonic descent)
+    // 2. Normalized Projected Gradient Descent with true Armijo Backtracking (guaranteed monotonic descent)
     let accepted = false;
     let tryAlpha = alpha;
     for (let ls = 0; ls < 6; ls++) {
       const step = tryAlpha / maxGrad;
+      let dirDeriv = 0;
       for (let k = 0; k < H; k++) {
-        uTrial[k] = clamp(u[k] - step * grad[k], 0, 1);
+        const nextUk = clamp(u[k] - step * grad[k], 0, 1);
+        uTrial[k] = nextUk;
+        dirDeriv += grad[k] * (nextUk - u[k]);
       }
       const simTrial = simulateControlSequence(model, x0, uTrial, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
-      if (simTrial.totalObj < curSim.totalObj - 1e-4) {
+      if (Number.isFinite(simTrial.totalObj) && simTrial.totalObj <= curSim.totalObj + 1e-4 * dirDeriv) {
         u.set(uTrial);
         curSim = simTrial;
         alpha = Math.min(0.45, tryAlpha * 1.2);
@@ -366,23 +391,54 @@ export function solveRecedingHorizonEmpc({
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(bestSim.xAir[Math.min(2, H)])));
   }
 
+  if (!Number.isFinite(desiredTargetC) || !Number.isFinite(bestSim.totalObj)) {
+    return {
+      ok: false,
+      fallback: true,
+      reason: "eMPC numerical non-finite solution",
+      preset: presetKey,
+      solveMs: Number((performance.now() - tStart).toFixed(2)),
+    };
+  }
+
   const savingsPence = Number((baseline.energyCostP - bestSim.energyCostP).toFixed(2));
   const savingsPct = baseline.energyCostP > 0.5
     ? Number(((savingsPence / baseline.energyCostP) * 100).toFixed(1))
     : 0;
 
+  // Propagate real 2x2 EKF covariance P along the horizon for genuine 95% confidence bands
+  let p00 = Number(ekfState?.P?.[0]?.[0]) || 0.08;
+  let p01 = Number(ekfState?.P?.[0]?.[1]) || 0.02;
+  let p11 = Number(ekfState?.P?.[1]?.[1]) || 0.8;
+  const qStepAir = 0.06 * 2.5 * (1 - Math.exp(-STEP_HR / 2.5));
+  const qStepEnv = 0.015 * 12.0 * (1 - Math.exp(-STEP_HR / 12.0));
+
   // Compact 30-min sampled trajectory for UI Predictive Timeline & shadow audit
   const trajectory = [];
-  for (let k = 0; k < H; k += 2) {
-    trajectory.push({
-      ts: model[k].ts,
-      tAirC: roundTo(bestSim.xAir[k + 1], 2),
-      tEnvC: roundTo(bestSim.xEnv[k + 1], 2),
-      targetC: roundTo(model[k].targetC, 1),
-      u: roundTo(bestU[k], 2),
-      unitPence: roundTo(model[k].unitPence, 2),
-      gco2: Math.round(model[k].gco2),
-    });
+  for (let k = 0; k < H; k++) {
+    const phi = model[k].phi;
+    const fp00 = phi[0][0] * p00 + phi[0][1] * p01;
+    const fp01 = phi[0][0] * p01 + phi[0][1] * p11;
+    const fp10 = phi[1][0] * p00 + phi[1][1] * p01;
+    const fp11 = phi[1][0] * p01 + phi[1][1] * p11;
+    p00 = Math.max(1e-4, fp00 * phi[0][0] + fp01 * phi[0][1] + qStepAir);
+    p01 = fp00 * phi[1][0] + fp01 * phi[1][1];
+    p11 = Math.max(1e-4, fp10 * phi[1][0] + fp11 * phi[1][1] + qStepEnv);
+
+    if (k % 2 === 0) {
+      const ci95 = 1.96 * Math.sqrt(p00);
+      trajectory.push({
+        ts: model[k].ts,
+        tAirC: roundTo(bestSim.xAir[k + 1], 2),
+        tEnvC: roundTo(bestSim.xEnv[k + 1], 2),
+        tAirLow95C: roundTo(bestSim.xAir[k + 1] - ci95, 2),
+        tAirHigh95C: roundTo(bestSim.xAir[k + 1] + ci95, 2),
+        targetC: roundTo(model[k].targetC, 1),
+        u: roundTo(bestU[k], 2),
+        unitPence: roundTo(model[k].unitPence, 2),
+        gco2: Math.round(model[k].gco2),
+      });
+    }
   }
 
   return {

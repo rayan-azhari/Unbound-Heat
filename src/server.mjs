@@ -1102,7 +1102,7 @@ export function createAppServer({
       if (req.method === "GET" && pathname === "/api/empc/plan") {
         const rawHours = Number(url.searchParams.get("hours") || 24);
         const horizonHours = Number.isFinite(rawHours) ? Math.min(24, Math.max(4, rawHours)) : 24;
-        const plan = engine.computeEmpcPlan(engine.getPrimaryNodeId(), { horizonHours, persistShadow: false });
+        const plan = engine.computeEmpcPlan(engine.getPrimaryNodeId(), { horizonHours, persistShadow: false, mutateCache: false });
         return sendJson(res, 200, plan);
       }
 
@@ -1137,6 +1137,11 @@ export function createAppServer({
         }
         const out = await engine.boilerBus.setFlowTemperature(flowTempC);
         return sendJson(res, out.ok ? 200 : 400, out);
+      }
+
+      if (req.method === "POST" && pathname === "/api/bridges/octopus/sync") {
+        const out = await engine.syncOctopusTariffs();
+        return sendJson(res, out.ok ? 200 : 400, { ...out, status: engine.getFullStatus() });
       }
 
       if (req.method === "POST" && pathname === "/api/notifications/test") {
@@ -1709,7 +1714,12 @@ if (isMain) {
     // 1. Stop accepting new HTTP connections first
     const serverClosed = new Promise((resolve) => server.close(() => resolve()));
 
-    // 2. Stop periodic timers so no new background work starts
+    // 2. Best-effort revert of temporary elevated setpoints & modulated boiler flow temp before stopping timers
+    try {
+      await Promise.race([engine.prepareShutdown?.() || Promise.resolve(), new Promise((r) => setTimeout(r, 1500))]);
+    } catch {}
+
+    // 3. Stop periodic timers so no new background work starts
     engine.stop();
     smartMeter.stop();
     grid.stop();
