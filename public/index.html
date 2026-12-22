@@ -358,10 +358,13 @@
             <span class="head-with-help">Past 12h → Next 24h Predictive Plan <button type="button" class="help-btn" data-help="empcPlan" aria-label="About Predictive Plan and eMPC">i</button></span>
             <span class="pill pill-away" id="empcStrategyBadge">Rules</span>
           </div>
-          <div class="pred-legend">
-            <span><i class="dot amber"></i>Air Temp (Actual / Forecast)</span>
-            <span class="lab-only" id="predFabricLegend"><i class="dot blue"></i>Wall Fabric (T_env)</span>
-            <span><i class="dot white"></i>Target</span>
+          <div class="pred-legend" aria-label="Predictive chart legend">
+            <span><i class="pred-swatch line-past"></i>Past Air</span>
+            <span><i class="pred-swatch line-forecast"></i>Forecast Air</span>
+            <span><i class="pred-swatch band-ci"></i>95% Range</span>
+            <span id="predFabricLegend"><i class="pred-swatch line-fabric"></i>Wall Fabric</span>
+            <span><i class="pred-swatch line-target"></i>Target</span>
+            <span><i class="pred-swatch bar-heat"></i>Heating</span>
           </div>
           <div class="chart-box">
             <canvas id="predictiveCanvas" height="215" role="img" aria-label="Past 12 hours and next 24 hours predicted temperature and tariff timeline"></canvas>

@@ -1538,12 +1538,22 @@ body.ui-lab .mode-pill-btn {
 .pred-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px 12px;
   font-size: 11px;
   color: var(--muted);
   margin-bottom: 8px;
 }
 .pred-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.pred-swatch { display: inline-block; flex-shrink: 0; }
+.pred-swatch.line-past { width: 14px; height: 2.5px; border-radius: 2px; background: #ff7a3d; }
+.pred-swatch.line-forecast { width: 14px; height: 2.5px; border-radius: 2px; background: #ffb347; }
+.pred-swatch.line-fabric { width: 14px; height: 0; border-top: 2px dashed #38bdf8; }
+[data-theme="light"] .pred-swatch.line-fabric { border-top-color: #0284c7; }
+.pred-swatch.line-target { width: 14px; height: 0; border-top: 2px dashed rgba(255,255,255,0.55); }
+[data-theme="light"] .pred-swatch.line-target { border-top-color: rgba(15,23,42,0.48); }
+.pred-swatch.band-ci { width: 14px; height: 8px; border-radius: 2px; background: rgba(255,159,67,0.28); border: 1px solid rgba(255,159,67,0.45); }
+.pred-swatch.bar-heat { width: 10px; height: 8px; border-radius: 2px; background: rgba(255,138,76,0.48); }
+[data-theme="light"] .pred-swatch.bar-heat { background: rgba(234,88,12,0.38); }
 .empc-controls {
   margin-top: 10px;
   padding-top: 10px;
