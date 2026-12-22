@@ -48,6 +48,7 @@ import {
 } from "./js/backup-io.mjs";
 import {
   extractEverydaySummary,
+  buildAdaptiveBoostPresets,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
 } from "./js/status-adapter.mjs";
@@ -1337,7 +1338,32 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   }
 
   renderAirHealth(activeRoom.airHealth || s.airHealth);
-  $("boostMeta").textContent = activeRoom.boost ? `Active: ${activeRoom.boost.label}` : "Timed warm-up";
+  const boostModel = buildAdaptiveBoostPresets(s, activeRoom);
+  $("boostMeta").textContent = activeRoom.boost
+    ? `Active: ${activeRoom.boost.label}`
+    : boostModel.metaLabel;
+  const boostRow = $("boostChipRow");
+  if (boostRow) {
+    const btns = [...boostRow.querySelectorAll(".chip-btn")];
+    boostModel.presets.forEach((preset, idx) => {
+      const btn = btns[idx];
+      if (!btn) return;
+      btn.dataset.boostMin = String(preset.minutes);
+      if (preset.targetC != null) {
+        btn.dataset.boostTarget = String(preset.targetC);
+        delete btn.dataset.boostDelta;
+      } else {
+        btn.dataset.boostDelta = String(preset.deltaC ?? 1.0);
+        delete btn.dataset.boostTarget;
+      }
+      btn.dataset.boostToast = preset.toastText;
+      btn.title = preset.title;
+      const strongEl = btn.querySelector("strong");
+      const spanEl = btn.querySelector("span");
+      if (strongEl && strongEl.textContent !== preset.primaryLabel) strongEl.textContent = preset.primaryLabel;
+      if (spanEl && spanEl.textContent !== preset.subLabel) spanEl.textContent = preset.subLabel;
+    });
+  }
 
   const activeMode = s.config?.mode?.activeMode || "auto";
   document.querySelectorAll("#modeSegmented button").forEach((b) => {
@@ -1617,16 +1643,16 @@ $("btnResume")?.addEventListener("click", async () => {
   } catch (e) { showToast(e.message); }
 });
 
-document.querySelectorAll("[data-boost-min]").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const payload = { minutes: Number(btn.dataset.boostMin), nodeId: selectedNodeId };
-    if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
-    if (btn.dataset.boostTarget) payload.targetC = Number(btn.dataset.boostTarget);
-    try {
-      renderStatus(await api("POST", "/api/boost", payload));
-      showToast(`Boost active for ${payload.minutes}m`);
-    } catch (e) { showToast(e.message); }
-  });
+$("boostChipRow")?.addEventListener("click", async (e) => {
+  const btn = e.target.closest?.(".chip-btn[data-boost-min]");
+  if (!btn) return;
+  const payload = { minutes: Number(btn.dataset.boostMin), nodeId: selectedNodeId };
+  if (btn.dataset.boostTarget) payload.targetC = Number(btn.dataset.boostTarget);
+  else if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
+  try {
+    renderStatus(await api("POST", "/api/boost", payload));
+    showToast(btn.dataset.boostToast || `Boost active for ${payload.minutes}m`);
+  } catch (err) { showToast(err.message); }
 });
 
 document.querySelectorAll("#modeSegmented button").forEach((btn) => {
@@ -2944,9 +2970,9 @@ const HELP_TOPICS = {
     tip: "Connect UK Smart Meters (Bright / DCC) to auto-calibrate your calm HTC and boiler warm-up output directly from half-hourly gas readings.",
   },
   quickBoost: {
-    title: "Quick Boost",
-    body: "Starts an immediate timed warm-up for the currently selected room without changing your underlying schedule. Boost timers are saved in SQLite so they survive service restarts.",
-    tip: "Boost cancels automatically if everyone leaves home (Auto-Away) so you never heat an empty home by mistake.",
+    title: "Hybrid Physics-Adaptive Quick Boost",
+    body: "Adapts automatically to your home's learned heat-up rate, current outdoor coldness, wind chill, and cold-loop warm-up lag. The left two chips run timed bursts (30 min / 1 hour) showing your realistic predicted temperature gain; the right two chips warm to a target (+1.0° or a cozy setpoint always above current room temp) with the realistic duration needed to get there and hold briefly.",
+    tip: "Boost timers are saved in SQLite across restarts and cancel automatically if everyone leaves home (Auto-Away).",
   },
   operatingMode: {
     title: "Operating Modes & WFH Schedule",

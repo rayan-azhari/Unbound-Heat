@@ -30,6 +30,7 @@ import {
 import { buildBackupExportRequest, classifyBackupUpload } from "../public/js/backup-io.mjs";
 import {
   extractEverydaySummary,
+  buildAdaptiveBoostPresets,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
 } from "../public/js/status-adapter.mjs";
@@ -569,5 +570,54 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
       })
     );
     assert.equal(summarizePredictiveTimeline(null).ready, false);
+  });
+
+  it("computes Hybrid physics-adaptive Quick Boost chips from learned heat-up rate, weather & loop state", () => {
+    // Realistic flat at 1.24 °C/hr, cold loop, 19.5°C room, 7.5°C outside
+    const coldModel = buildAdaptiveBoostPresets(
+      {
+        thermal: { heatUpRateCPerHour: 1.24, heatupRefDeltaT: 13.0, heatupRefWindMult: 1.0 },
+        weather: { current: { tempC: 7.5 }, exposure: { windHeatLossMultiplier: 1.0 } },
+        config: { temperatures: { dayC: 21.0 } },
+      },
+      { thermostat: { temperatureC: 19.5, targetC: 19.5, heatingInferred: false } }
+    );
+    assert.equal(coldModel.presets.length, 4);
+    assert.equal(coldModel.loopWarm, false);
+    assert.equal(coldModel.presets[0].primaryLabel, "30 min");
+    assert.ok(coldModel.presets[0].predictedRiseC >= 0.4 && coldModel.presets[0].predictedRiseC <= 0.6,
+      `30m cold burst at 1.24°/hr should predict ~0.5°C, got ${coldModel.presets[0].predictedRiseC}`);
+    assert.equal(coldModel.presets[1].primaryLabel, "1 hour");
+    assert.ok(coldModel.presets[1].predictedRiseC >= 1.0 && coldModel.presets[1].predictedRiseC <= 1.2);
+    assert.equal(coldModel.presets[2].primaryLabel, "+1.0°");
+    assert.ok(coldModel.presets[2].minutes >= 55 && coldModel.presets[2].minutes <= 75,
+      `+1.0° at 1.24°/hr cold should take ~65m, got ${coldModel.presets[2].minutes}m`);
+    assert.equal(coldModel.presets[3].primaryLabel, "22.0°");
+    assert.ok(coldModel.presets[3].minutes > coldModel.presets[2].minutes);
+
+    // Warm loop gets higher 30m gain and shorter +1.0° duration than cold loop
+    const warmModel = buildAdaptiveBoostPresets(
+      {
+        thermal: { heatUpRateCPerHour: 1.24, heatupRefDeltaT: 13.0, heatupRefWindMult: 1.0 },
+        weather: { current: { tempC: 7.5 }, exposure: { windHeatLossMultiplier: 1.0 } },
+        config: { temperatures: { dayC: 21.0 } },
+      },
+      { thermostat: { temperatureC: 19.5, targetC: 20.5, heatingInferred: true } }
+    );
+    assert.equal(warmModel.loopWarm, true);
+    assert.ok(warmModel.presets[0].predictedRiseC >= coldModel.presets[0].predictedRiseC);
+    assert.ok(warmModel.presets[2].minutes <= coldModel.presets[2].minutes);
+
+    // Already warm room (21.8°C) shifts smart cozy target above indoor temp (never cools!)
+    const alreadyWarm = buildAdaptiveBoostPresets(
+      { thermal: { heatUpRateCPerHour: 1.24 } },
+      { thermostat: { temperatureC: 21.8, targetC: 21.5 } }
+    );
+    assert.ok(alreadyWarm.presets[3].targetC >= 23.0, `Cozy target should shift above 21.8°C, got ${alreadyWarm.presets[3].targetC}`);
+
+    // Null/empty status still returns safe fallback chips
+    const fallback = buildAdaptiveBoostPresets(null);
+    assert.equal(fallback.presets.length, 4);
+    assert.ok(fallback.presets.every((p) => p.minutes >= 25));
   });
 });
