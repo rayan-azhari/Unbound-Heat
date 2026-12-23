@@ -37,15 +37,30 @@ export function computeAxisBounds(readings, series = {}) {
     }
   }
 
-  const minY = Number.isFinite(minTemp) ? Math.floor(minTemp - 1) : 10;
-  const maxY = Number.isFinite(maxTemp) ? Math.ceil(maxTemp + 1) : 23;
-  const spanY = Math.max(2, maxY - minY);
+  let minY = Number.isFinite(minTemp) ? Math.floor(minTemp - 1) : 10;
+  let maxY = Number.isFinite(maxTemp) ? Math.ceil(maxTemp + 1) : 22;
+  // Snap temperature bounds so all 4 grid intervals fall on exact integer degrees (zero label rounding drift)
+  const rawSpanY = Math.max(4, maxY - minY);
+  const stepY = Math.max(1, Math.ceil(rawSpanY / 4));
+  const remY = 4 * stepY - (maxY - minY);
+  if (remY > 0) {
+    let addBottom = Math.floor(remY / 2);
+    if (stepY % 2 === 0 && Math.abs(minY - addBottom) % 2 === 1) {
+      addBottom = addBottom > 0 ? addBottom - 1 : (remY >= 1 ? 1 : 0);
+    }
+    minY -= addBottom;
+    maxY = minY + 4 * stepY;
+  }
+  const spanY = maxY - minY;
 
-  const minHum = Number.isFinite(minHumRaw) ? Math.max(0, Math.min(20, Math.floor((minHumRaw - 5) / 10) * 10)) : 20;
+  let minHum = Number.isFinite(minHumRaw) ? Math.max(0, Math.min(20, Math.floor((minHumRaw - 5) / 10) * 10)) : 20;
   const maxHum = Number.isFinite(maxHumRaw) ? Math.min(100, Math.max(80, Math.ceil((maxHumRaw + 5) / 10) * 10)) : 80;
+  if ((maxHum - minHum) % 4 !== 0) {
+    minHum = Math.max(0, minHum - 10);
+  }
   const spanHum = Math.max(20, maxHum - minHum);
 
-  return { minY, maxY, spanY, minHum, maxHum, spanHum };
+  return { minY, maxY, spanY, stepY, minHum, maxHum, spanHum };
 }
 
 export function findNearestReadingIndex(readings, targetTs) {

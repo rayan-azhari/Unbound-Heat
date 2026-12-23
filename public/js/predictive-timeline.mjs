@@ -120,7 +120,8 @@ export function renderPredictiveTimelineCanvas(
     .filter((p) => p && Number.isFinite(p.ts) && p.ts >= nowMs - 15 * 60000 && p.ts <= tMax + 30 * 60000)
     .sort((a, b) => a.ts - b.ts);
 
-  // Determine vertical temperature bounds across both past and predicted series
+  // Determine vertical temperature bounds across both past and predicted series (including 95% CI ribbon)
+  // and snap [yMin, yMax] to exact integer multiples of yStep so gridline labels never drift via rounding.
   const temps = [];
   for (const r of hist) {
     temps.push(r.indoor_c);
@@ -130,11 +131,17 @@ export function renderPredictiveTimelineCanvas(
     if (Number.isFinite(p.tAirC)) temps.push(p.tAirC);
     if (Number.isFinite(p.tEnvC)) temps.push(p.tEnvC);
     if (Number.isFinite(p.targetC)) temps.push(p.targetC);
+    if (Number.isFinite(p.tAirLow95C)) temps.push(p.tAirLow95C);
+    if (Number.isFinite(p.tAirHigh95C)) temps.push(p.tAirHigh95C);
   }
-  const minVal = temps.length ? Math.floor(Math.min(...temps) - 1.2) : 14;
-  const maxVal = temps.length ? Math.ceil(Math.max(...temps) + 1.2) : 24;
-  const yMin = clamp(minVal, 6, 22);
-  const yMax = Math.max(yMin + 4, clamp(maxVal, 16, 28));
+  const dataMin = temps.length ? Math.min(...temps) : 15;
+  const dataMax = temps.length ? Math.max(...temps) : 23;
+  const padMin = clamp(dataMin - 0.6, 4, 22);
+  const padMax = Math.max(padMin + 3.5, clamp(dataMax + 0.6, 16, 28));
+  const rawSpan = padMax - padMin;
+  const yStep = rawSpan <= 5 ? 1 : rawSpan <= 11 ? 2 : rawSpan <= 16 ? 3 : rawSpan <= 22 ? 4 : 5;
+  const yMin = Math.floor(padMin / yStep) * yStep;
+  const yMax = Math.max(yMin + yStep * 3, Math.ceil(padMax / yStep) * yStep);
 
   const xOf = (ts) => padL + clamp((ts - tMin) / tSpan, 0, 1) * plotW;
   const yOf = (temp) => padT + (1 - clamp((temp - yMin) / (yMax - yMin), 0, 1)) * plotH;
@@ -176,13 +183,13 @@ export function renderPredictiveTimelineCanvas(
     }
   }
 
-  // 3. Horizontal grid lines + Y temperature labels
+  // 3. Horizontal grid lines + exact integer Y temperature labels
   ctx.font = "10px system-ui, -apple-system, sans-serif";
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
-  const ySteps = 4;
+  const ySteps = Math.round((yMax - yMin) / yStep);
   for (let i = 0; i <= ySteps; i++) {
-    const val = yMin + ((yMax - yMin) * i) / ySteps;
+    const val = yMin + i * yStep;
     const y = yOf(val);
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1;
@@ -191,7 +198,7 @@ export function renderPredictiveTimelineCanvas(
     ctx.lineTo(padL + plotW, y);
     ctx.stroke();
     ctx.fillStyle = textCol;
-    ctx.fillText(`${Math.round(val)}°`, padL - 5, y);
+    ctx.fillText(`${val}°`, padL - 5, y);
   }
 
   // 4. Historical heating shading + planned eMPC modulation bars at bottom
@@ -336,5 +343,5 @@ export function renderPredictiveTimelineCanvas(
   }
 
   ctx.restore();
-  return { width: cssW, height: cssH, yMin, yMax, histCount: hist.length, trajCount: traj.length };
+  return { width: cssW, height: cssH, yMin, yMax, yStep, histCount: hist.length, trajCount: traj.length };
 }

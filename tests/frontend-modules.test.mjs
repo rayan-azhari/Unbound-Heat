@@ -207,6 +207,65 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     assert.equal(out.histCount, 24);
     assert.equal(out.trajCount, 48);
     assert.ok(strokes >= 8 && fills >= 6);
+    assert.equal((out.yMax - out.yMin) % out.yStep, 0, "Predictive timeline Y-axis must divide evenly by exact integer yStep");
+  });
+
+  it("snaps Predictive Timeline and History Chart Y-axes to exact integer gridlines (zero fractional label rounding drift)", () => {
+    // Regression: previously a 7C span (16..23) divided by 4 produced fractional ticks (17.75, 19.5, 21.25)
+    // rounded to 18, 20, 21 — making a constant 21.0C target look like ~20.75C and jump between Eco/Balanced/Comfort!
+    const now = Date.UTC(2026, 11, 23, 13, 45, 0);
+    const hist = [
+      { ts: now - 6 * 3600000, indoor_c: 18.6, target_c: 17.5, heating_inferred: 0 },
+      { ts: now - 2 * 3600000, indoor_c: 21.5, target_c: 21.0, heating_inferred: 1 },
+      { ts: now - 60000, indoor_c: 20.9, target_c: 21.0, heating_inferred: 0 },
+    ];
+    const makeTraj = (minEnvC, maxHigh95C) => [
+      { ts: now + 30 * 60000, tAirC: 20.8, tEnvC: 19.0, targetC: 21.0, tAirLow95C: 20.2, tAirHigh95C: maxHigh95C, u: 0.2 },
+      { ts: now + 14 * 3600000, tAirC: 18.8, tEnvC: minEnvC, targetC: 17.5, tAirLow95C: 17.6, tAirHigh95C: 20.0, u: 0 },
+      { ts: now + 20 * 3600000, tAirC: 20.9, tEnvC: 18.4, targetC: 21.0, tAirLow95C: 19.8, tAirHigh95C: maxHigh95C, u: 0.4 },
+    ];
+    const captureLabels = (trajectory) => {
+      const yLabels = [];
+      const mockCtx = {
+        save() {}, restore() {}, scale() {}, clearRect() {},
+        beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+        stroke() {}, fill() {}, fillRect() {}, setLineDash() {},
+        fillText(txt, x, y) { if (String(txt).endsWith("°")) yLabels.push({ txt, x, y }); },
+      };
+      const canvas = { width: 480, height: 215, clientWidth: 480, clientHeight: 215, getContext: () => mockCtx };
+      const out = renderPredictiveTimelineCanvas(canvas, { historyReadings: hist, trajectory, nowMs: now, isDark: true });
+      return { out, yLabels };
+    };
+
+    const comfort = captureLabels(makeTraj(17.53, 22.42));
+    const balanced = captureLabels(makeTraj(17.30, 22.10));
+    const eco = captureLabels(makeTraj(16.90, 21.80));
+
+    for (const [name, res] of [["comfort", comfort], ["balanced", balanced], ["eco", eco]]) {
+      const nums = res.yLabels.map((l) => Number(l.txt.replace("°", "")));
+      assert.ok(nums.length >= 4 && nums.length <= 6, `${name}: expected 4-6 Y ticks, got ${nums}`);
+      for (let i = 1; i < nums.length; i++) {
+        assert.equal(nums[i] - nums[i - 1], res.out.yStep, `${name}: uneven Y-axis step in ${nums.join(",")}`);
+      }
+      assert.equal(nums[0], res.out.yMin);
+      assert.equal(nums.at(-1), res.out.yMax);
+    }
+    // Identical Y-axis bounds across all 3 presets => constant 21.0C Target line stays pixel-locked!
+    assert.equal(comfort.out.yMin, eco.out.yMin);
+    assert.equal(comfort.out.yMax, eco.out.yMax);
+    assert.equal(balanced.out.yMin, eco.out.yMin);
+    assert.equal(balanced.out.yMax, eco.out.yMax);
+
+    // History chart computeAxisBounds: spanY is ALWAYS divisible by 4 across odd/even temp ranges
+    for (const [lo, hi] of [[17.5, 21.5], [16.8, 21.5], [17.5, 21.0], [3.0, 22.9], [19.5, 20.5]]) {
+      const b = computeAxisBounds(
+        [{ ts: 1, indoor_c: lo, target_c: hi, humidity_pct: 45 }, { ts: 2, indoor_c: hi, target_c: lo, humidity_pct: 72 }],
+        { indoor: true, target: true, humidity: true }
+      );
+      assert.equal(b.spanY % 4, 0, `chart.mjs spanY=${b.spanY} (${b.minY}..${b.maxY}) not divisible by 4`);
+      assert.equal(b.spanHum % 4, 0, `chart.mjs spanHum=${b.spanHum} not divisible by 4`);
+      assert.ok(b.minY <= lo && b.maxY >= hi);
+    }
   });
 
   it("builds Whole-Home Room Grid cards, escapes XSS, and renders FDD stacked gas breakdown", () => {
