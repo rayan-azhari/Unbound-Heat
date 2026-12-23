@@ -333,13 +333,33 @@ describe("Layer 2B: Adversarial Multi-Home × Multi-Weather 24h eMPC Invariants 
             `${label}: missed morning 08:15 arrival (${pt0815.tAirC}C < 20.45C)`
           );
 
-          // 4. No runaway overshoot (fixed-rate gas <= 21.35C; Agile HP may pre-charge within upperTolC <= 22.15C)
+          // 4. No morning overshoot (fixed-rate gas <= 21.15C; Agile HP may pre-charge within upperTolC <= 22.15C)
           const maxAirC = Math.max(...plan.trajectory.map((pt) => pt.tAirC));
-          const maxAllowed = sys.agileTariff ? 22.15 : 21.35;
+          const maxAllowed = sys.agileTariff ? 22.15 : 21.15;
           assert.ok(
             maxAirC <= maxAllowed,
-            `${label}: runaway overshoot maxAirC=${maxAirC}C > ${maxAllowed}C`
+            `${label}: overshoot maxAirC=${maxAirC}C > ${maxAllowed}C`
           );
+
+          // 4b. Comfort First on fixed-rate gas must ALSO land cleanly without morning overshoot (<= 21.15C)
+          if (!sys.agileTariff) {
+            const comfPlan = solveRecedingHorizonEmpc({
+              ekfState,
+              horizonSteps: steps,
+              preset: "comfort",
+              carbonWeight: sys.carbonWeight,
+              flatProfile: sys.flatProfile,
+              energyCfg: sys.energyCfg,
+              boilerBusCfg: sys.boilerBusCfg,
+              boilerBusHealthy: sys.boilerBusHealthy,
+            });
+            assert.equal(comfPlan.ok, true, `${label}/comfort: eMPC must succeed`);
+            const comfMaxAirC = Math.max(...comfPlan.trajectory.map((pt) => pt.tAirC));
+            assert.ok(
+              comfMaxAirC <= 21.15,
+              `${label}/comfort: morning overshoot comfMaxAirC=${comfMaxAirC}C > 21.15C`
+            );
+          }
 
           // 5. Comfort RMSE remains tight vs reactive baseline
           assert.ok(
@@ -376,6 +396,52 @@ describe("Layer 2B: Adversarial Multi-Home × Multi-Weather 24h eMPC Invariants 
     assert.ok(bal.projectedCostPence <= com.projectedCostPence + 0.5, `bal=${bal.projectedCostPence} > com=${com.projectedCostPence}`);
     assert.ok(com.comfortRmseC <= bal.comfortRmseC + 0.02, `comRmse=${com.comfortRmseC} > balRmse=${bal.comfortRmseC}`);
     assert.ok(bal.comfortRmseC <= eco.comfortRmseC + 0.02, `balRmse=${bal.comfortRmseC} > ecoRmse=${eco.comfortRmseC}`);
+  });
+
+  it("handles cold start at k=0, underpowered -12C blizzard saturation, and double-peak weekday schedules safely", () => {
+    const gasCfg = { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } };
+    const doublePeakSteps = Array.from({ length: 96 }, (_, k) => {
+      const ts = startTs + k * 15 * 60000;
+      const hr = new Date(ts + 15 * 60000).getUTCHours();
+      const targetC = ((hr >= 7 && hr < 9) || (hr >= 17 && hr < 23)) ? 21.0 : 16.5;
+      return { ts, targetC, outdoorC: 4.0, windKmh: 10, solarWm2: (hr >= 10 && hr <= 15) ? 60 : 0, unitRatePence: 6.24, gridGco2: 160 };
+    });
+
+    const cases = [
+      {
+        name: "coldStart@k=0",
+        ekfState: { tAir: 14.5, tEnv: 14.0, ts: startTs, P: [[0.08, 0.02], [0.02, 0.75]], lastInnovationZ: 0.1, params: homes[0].params },
+        steps: build24hHorizon({ startTs, outdoorC: 2.0, windKmh: 12, daySolarWm2: 0 }),
+        flowC: 55,
+      },
+      {
+        name: "blizzard_-12C",
+        ekfState: { tAir: 18.0, tEnv: 16.0, ts: startTs, P: [[0.08, 0.02], [0.02, 0.75]], lastInnovationZ: 0.1, params: homes[1].params },
+        steps: build24hHorizon({ startTs, outdoorC: -12.0, windKmh: 35, daySolarWm2: 0 }),
+        flowC: 45,
+      },
+      {
+        name: "doublePeak_weekday",
+        ekfState: { tAir: 20.8, tEnv: 19.2, ts: startTs, P: [[0.08, 0.02], [0.02, 0.75]], lastInnovationZ: 0.1, params: homes[0].params },
+        steps: doublePeakSteps,
+        flowC: 55,
+      },
+    ];
+
+    for (const c of cases) {
+      const plan = solveRecedingHorizonEmpc({
+        ekfState: c.ekfState,
+        horizonSteps: c.steps,
+        preset: "comfort",
+        flatProfile: { boilerFlowTempC: c.flowC },
+        energyCfg: gasCfg,
+      });
+      assert.equal(plan.ok, true, `${c.name}: must succeed`);
+      assert.ok(plan.solveMs < 150, `${c.name}: solveMs=${plan.solveMs}ms exceeded guard`);
+      assert.ok(Number.isFinite(plan.desiredTargetC) && Number.isFinite(plan.projectedCostPence));
+      const maxAirC = Math.max(...plan.trajectory.map((pt) => pt.tAirC));
+      assert.ok(maxAirC <= 21.15, `${c.name}: overshoot maxAirC=${maxAirC}C > 21.15C`);
+    }
   });
 
   it("satisfies BS EN 442 round-trip identity (deriveRadiatorRatedKwAtDt50 <-> computeOptimalFlowTempC) within +/-2C at 45/55/65C", () => {
@@ -466,12 +532,13 @@ describe("Layer 2C: Exhaustive Priority x Strategy x BoilerBus Auto-Modulation M
       return { ok: true, status: 200, json: async () => EMS_FIXTURES.chModulating };
     };
     engine.boilerBus._ingest(EMS_FIXTURES.chModulating, Date.now());
-    // Ensure EKF is fresh and healthy for eMPC
+    // Ensure EKF is fresh, healthy, and has realistic flat HTC (~111 W/K) for eMPC
     const ekfSt = engine.ensureEkfState(1);
     ekfSt.ts = Date.now();
     ekfSt.tAir = roomTempC;
     ekfSt.tEnv = roomTempC - 1.0;
     ekfSt.lastInnovationZ = 0.1;
+    ekfSt.params = { rIe: 2.2, rEa: 6.8, cI: 0.55, cE: 2.4, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 };
 
     return { engine, db, matter, boilerWrites, cleanup };
   }

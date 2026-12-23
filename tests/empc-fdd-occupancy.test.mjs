@@ -183,9 +183,19 @@ describe("v3.0.0 Pillar 2: Receding-Horizon eMPC Solver, Presets, Batching & Fai
     assert.ok(bal.comfortRmseC <= 0.20, `Balanced comfort RMSE should be <= 0.20°C, got ${bal.comfortRmseC}°C`);
     assert.ok(comf.comfortRmseC <= 0.05, `Comfort First RMSE should be <= 0.05°C, got ${comf.comfortRmseC}°C`);
 
-    // 4. Morning post-ramp (08:45): no runaway overshoot above target + 0.35°C
-    const postBal = ptAt(bal, "08:45");
-    assert.ok(postBal && postBal.tAirC <= 21.25, `Balanced 08:45 must not overshoot (>21.25°C), got ${postBal?.tAirC}°C`);
+    // 4. Morning post-ramp (08:00–10:30): no overshoot spike in Balanced (<= 21.05°C) or Comfort First (<= 21.15°C)
+    const morningPeak = (plan) => Math.max(
+      ...plan.trajectory
+        .filter((p) => {
+          const h = new Date(p.ts).getUTCHours();
+          return h >= 8 && h <= 10;
+        })
+        .map((p) => p.tAirC)
+    );
+    const balMornPeak = morningPeak(bal);
+    const comfMornPeak = morningPeak(comf);
+    assert.ok(balMornPeak <= 21.05, `Balanced 08:00-10:30 must not overshoot (>21.05°C), got ${balMornPeak}°C`);
+    assert.ok(comfMornPeak <= 21.15, `Comfort First 08:00-10:30 must not overshoot (>21.15°C), got ${comfMornPeak}°C`);
 
     // 5. Constant Away (16°C) still caps upper temperature and burns minimal fuel
     const awayEkf = createEkfState({ tAirC: 16.0, outdoorC: 5.0, ts: t0 });

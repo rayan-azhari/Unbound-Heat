@@ -291,12 +291,10 @@ function attachComfortBounds(model, x0, presetCfg) {
 }
 
 /**
- * Forward simulate a control sequence u[0..H-1] over the precomputed linear 2R2C model.
+ * Zero-allocation inner-loop forward simulator writing xAir[0..H] and xEnv[0..H] into preallocated buffers.
  */
-function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNetKw, prevU0 = 0 }) {
+function simulateControlSequenceInto(model, x0, u, xAir, xEnv, { presetCfg, carbonWeight, pMaxNetKw, prevU0 = 0 }) {
   const H = model.length;
-  const xAir = new Float64Array(H + 1);
-  const xEnv = new Float64Array(H + 1);
   xAir[0] = x0[0];
   xEnv[0] = x0[1];
 
@@ -348,6 +346,77 @@ function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNe
     comfortRmseC: H > 0 ? Math.sqrt(comfortErrSqSum / H) : 0,
     fuelKwh,
   };
+}
+
+/**
+ * Forward simulate a control sequence u[0..H-1] over the precomputed linear 2R2C model.
+ */
+function simulateControlSequence(model, x0, u, opts) {
+  const H = model.length;
+  const xAir = new Float64Array(H + 1);
+  const xEnv = new Float64Array(H + 1);
+  return simulateControlSequenceInto(model, x0, u, xAir, xEnv, opts);
+}
+
+/**
+ * Fast O(H) causal-rewind 2R2C deadbeat warm-start:
+ * Computes exact per-step duty to hit tMin with zero overshoot; whenever an upward transition
+ * requires u > 1.0, adds the exact decay-adjusted deficit to the nearest preceding slot with
+ * headroom (up to 6h back) and rewinds cleanly. Bounded by maxRewinds = H * 4.
+ */
+function buildDeadbeatWarmStart(model, x0) {
+  const H = model.length;
+  const u = new Float64Array(H);
+  const xAir = new Float64Array(H + 1);
+  const xEnv = new Float64Array(H + 1);
+  const locked = new Uint8Array(H);
+  xAir[0] = x0[0];
+  xEnv[0] = x0[1];
+
+  const maxRewinds = H * 4;
+  let k = 0;
+  let rewinds = 0;
+  while (k < H) {
+    const m = model[k];
+    const freeAir = m.phi[0][0] * xAir[k] + m.phi[0][1] * xEnv[k] + m.g0[0];
+    const b0 = m.bU[0];
+    if (!locked[k]) {
+      if (b0 <= 1e-4) {
+        u[k] = 0;
+      } else {
+        const neededU = (m.tMin - freeAir) / b0;
+        if (neededU > 1.0 + 1e-3 && rewinds < maxRewinds) {
+          let j = k - 1;
+          let decay = 1.0;
+          const minJ = Math.max(0, k - 24);
+          while (j >= minJ && u[j] >= 1.0 - 1e-4) {
+            decay *= Math.max(0.5, model[j + 1].phi[0][0]);
+            j--;
+          }
+          if (j >= minJ) {
+            decay *= Math.max(0.5, model[j + 1].phi[0][0]);
+            const defC = (neededU - 1.0) * b0;
+            const bJ = Math.max(1e-4, model[j].bU[0]);
+            const addU = Math.min(1.0 - u[j], defC / (bJ * decay));
+            if (addU > 1e-4) {
+              u[j] = clamp(u[j] + addU, 0, 1);
+              locked[j] = 1;
+              rewinds++;
+              k = j;
+              continue;
+            }
+          }
+          u[k] = 1.0;
+        } else {
+          u[k] = clamp(neededU, 0, 1);
+        }
+      }
+    }
+    xAir[k + 1] = freeAir + b0 * u[k];
+    xEnv[k + 1] = m.phi[1][0] * xAir[k] + m.phi[1][1] * xEnv[k] + m.g0[1] + m.bU[1] * u[k];
+    k++;
+  }
+  return u;
 }
 
 /**
@@ -539,7 +608,7 @@ export function solveRecedingHorizonEmpc({
   boilerBusHealthy = false,
   prevU0 = 0,
   frostMinC = 8.0,
-  iterations = 120,
+  iterations = 180,
 } = {}) {
   const tStart = performance.now();
   const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
@@ -567,11 +636,20 @@ export function solveRecedingHorizonEmpc({
 
   const simOpts = { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 };
 
-  // Warm-start from reactive baseline (or 2-pass smoothed copy to damp 15-min high-kW chattering)
-  // while keeping unsmoothed reactive baseline for honest counterfactual savings & strict bestSim <= baseline
+  // Warm-start from the lowest-objective candidate among:
+  //   1) Reactive baseline (preserved untouched for honest counterfactual savings & strict bestSim <= baseline)
+  //   2) 2-pass smoothed baseline (damps 15-min high-kW chattering)
+  //   3) Causal-rewind 2R2C deadbeat trajectory (eliminates morning ramp lag & post-ramp overshoot)
   const baseline = simulateReactiveBaseline(model, x0, simOpts);
+  const curXAir = Float64Array.from(baseline.xAir);
+  const curXEnv = Float64Array.from(baseline.xEnv);
+  const trialXAir = new Float64Array(H + 1);
+  const trialXEnv = new Float64Array(H + 1);
+  const bestXAir = Float64Array.from(baseline.xAir);
+  const bestXEnv = Float64Array.from(baseline.xEnv);
+
   let u = Float64Array.from(baseline.u);
-  let curSim = baseline;
+  let curSim = { ...baseline, xAir: curXAir, xEnv: curXEnv };
   if (H >= 3) {
     let sPrev = Float64Array.from(baseline.u);
     let sNext = new Float64Array(H);
@@ -585,21 +663,34 @@ export function solveRecedingHorizonEmpc({
       sPrev = sNext;
       sNext = tmp;
     }
-    const smoothSim = simulateControlSequence(model, x0, sPrev, simOpts);
-    if (Number.isFinite(smoothSim.totalObj) && smoothSim.totalObj < baseline.totalObj) {
+    const smoothSim = simulateControlSequenceInto(model, x0, sPrev, trialXAir, trialXEnv, simOpts);
+    if (Number.isFinite(smoothSim.totalObj) && smoothSim.totalObj < curSim.totalObj) {
       u = sPrev;
-      curSim = smoothSim;
+      curXAir.set(trialXAir);
+      curXEnv.set(trialXEnv);
+      curSim = { ...smoothSim, xAir: curXAir, xEnv: curXEnv };
     }
   }
+  const deadbeatU = buildDeadbeatWarmStart(model, x0);
+  const deadbeatSim = simulateControlSequenceInto(model, x0, deadbeatU, trialXAir, trialXEnv, simOpts);
+  if (Number.isFinite(deadbeatSim.totalObj) && deadbeatSim.totalObj < curSim.totalObj) {
+    u = deadbeatU;
+    curXAir.set(trialXAir);
+    curXEnv.set(trialXEnv);
+    curSim = { ...deadbeatSim, xAir: curXAir, xEnv: curXEnv };
+  }
+
   const prevU = new Float64Array(H);
   const uTrial = new Float64Array(H);
   const projDir = new Float64Array(H);
   const grad = new Float64Array(H);
   const prevGrad = new Float64Array(H);
 
-  let bestU = Float64Array.from(u);
-  let bestSim = curSim;
-  const nIter = Math.max(15, Math.min(200, Math.round(Number(iterations) || 120)));
+  const bestU = Float64Array.from(u);
+  bestXAir.set(curXAir);
+  bestXEnv.set(curXEnv);
+  let bestSim = { ...curSim, xAir: bestXAir, xEnv: bestXEnv };
+  const nIter = Math.max(15, Math.min(300, Math.round(Number(iterations) || 180)));
 
   let maxFreeGrad = computeAdjointGradient(model, curSim, u, grad, simOpts);
   let stepLen = maxFreeGrad > 1e-8 ? Math.min(0.2 / maxFreeGrad, 0.5) : 0.01;
@@ -623,14 +714,14 @@ export function solveRecedingHorizonEmpc({
       if (recentObjs[i] > refObj) refObj = recentObjs[i];
     }
     let lsAlpha = 1.0;
-    let nextSim = simulateControlSequence(model, x0, uTrial, simOpts);
+    let nextSim = simulateControlSequenceInto(model, x0, uTrial, trialXAir, trialXEnv, simOpts);
     let accepted = Number.isFinite(nextSim.totalObj) && nextSim.totalObj <= refObj + 1e-4 * dirDeriv;
     for (let ls = 0; ls < 7 && !accepted; ls++) {
       lsAlpha *= 0.4;
       for (let k = 0; k < H; k++) {
         uTrial[k] = clamp(u[k] + lsAlpha * projDir[k], 0, 1);
       }
-      nextSim = simulateControlSequence(model, x0, uTrial, simOpts);
+      nextSim = simulateControlSequenceInto(model, x0, uTrial, trialXAir, trialXEnv, simOpts);
       if (Number.isFinite(nextSim.totalObj) && nextSim.totalObj <= refObj + 1e-4 * lsAlpha * dirDeriv) {
         accepted = true;
       }
@@ -644,10 +735,14 @@ export function solveRecedingHorizonEmpc({
     prevU.set(u);
     prevGrad.set(grad);
     u.set(uTrial);
-    curSim = nextSim;
+    curXAir.set(trialXAir);
+    curXEnv.set(trialXEnv);
+    curSim = { ...nextSim, xAir: curXAir, xEnv: curXEnv };
     if (curSim.totalObj < bestSim.totalObj) {
-      bestSim = curSim;
-      bestU = Float64Array.from(u);
+      bestU.set(u);
+      bestXAir.set(curXAir);
+      bestXEnv.set(curXEnv);
+      bestSim = { ...curSim, xAir: bestXAir, xEnv: bestXEnv };
     }
     recentObjs.push(curSim.totalObj);
     if (recentObjs.length > 5) recentObjs.shift();
