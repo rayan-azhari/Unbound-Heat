@@ -167,6 +167,52 @@ describe("Optimal Settings Advisor (insights, automation, HTTP API & UI renderer
     assert.ok(!hpAdv.recommendations.some((r) => r.id === "boiler_flow"));
     assert.ok(!hpAdv.recommendations.some((r) => r.id === "empc_promote"));
     assert.ok(hpAdv.learningNotes.some((n) => /warming up/i.test(n)));
+
+    // 4. empc_promote snooze fingerprint stays stable across daily savings fluctuations,
+    //    and only invalidates when strategy or empcPreset changes
+    const empcBaseArgs = {
+      config: deepMerge(DEFAULT_CONFIG, {
+        control: { strategy: "empc_shadow", empcPreset: "balanced" },
+      }),
+      readings,
+      ekf: { healthy: true, rmseC: 0.05, lastInnovationZ: 0.1, htcWPerK: 130 },
+      now,
+    };
+    const empcFirst = computeOptimalSettingsAdvisor({
+      ...empcBaseArgs,
+      empcPlan: { ok: true, counterfactualSavingsPence: 6.4 },
+    });
+    const empcRec = empcFirst.recommendations.find((r) => r.id === "empc_promote");
+    assert.ok(empcRec, "Expected empc_promote recommendation");
+    assert.equal(empcRec.fingerprint, "empc:empc_shadow:balanced");
+
+    const snoozedAdvice = {
+      empc_promote: { snoozedUntil: now + 14 * 86400000, fingerprint: empcRec.fingerprint },
+    };
+    // Savings swing from 6.4p -> 19.2p -> 3.1p must NOT break the 14-day snooze
+    for (const driftedPence of [19.2, 3.1, 11.7]) {
+      const drifted = computeOptimalSettingsAdvisor({
+        ...empcBaseArgs,
+        empcPlan: { ok: true, counterfactualSavingsPence: driftedPence },
+        snoozedAdvice,
+      });
+      assert.ok(
+        !drifted.recommendations.some((r) => r.id === "empc_promote"),
+        `empc_promote must remain snoozed when projected savings drift to ${driftedPence}p/day`
+      );
+      assert.equal(drifted.snoozedCount, 1);
+    }
+    // Switching empcPreset balanced -> eco MUST invalidate the snooze
+    const changedPreset = computeOptimalSettingsAdvisor({
+      ...empcBaseArgs,
+      config: deepMerge(DEFAULT_CONFIG, {
+        control: { strategy: "empc_shadow", empcPreset: "eco" },
+      }),
+      empcPlan: { ok: true, counterfactualSavingsPence: 19.2 },
+      snoozedAdvice,
+    });
+    assert.ok(changedPreset.recommendations.some((r) => r.id === "empc_promote"));
+    assert.equal(changedPreset.snoozedCount, 0);
   });
 
   it("persists 14-day snooze in SQLite runtime, auto-clears on fingerprint change, and applies allowlisted advisor patches over HTTP", async () => {

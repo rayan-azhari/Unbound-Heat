@@ -71,7 +71,7 @@ export function disaggregateMultiFuelUsage({
   for (const g of (Array.isArray(gasMeterReadings) ? gasMeterReadings : [])) {
     if (!g || !Number.isFinite(g.ts) || !Number.isFinite(g.kwh) || g.kwh < 0) continue;
     const slot = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
-    const expSpace = Number(expectedSpaceBySlot.get?.(slot) || 0);
+    const expSpace = Number(expectedSpaceBySlot?.get?.(slot) || 0);
     if (expSpace < 0.04 && g.kwh >= 0.008 && g.kwh <= 0.06) {
       idleTrickleSamples.push(g.kwh);
     }
@@ -106,7 +106,7 @@ export function disaggregateMultiFuelUsage({
     const rem = Math.max(0, kwh - trickle);
     if (rem <= 0.005) continue;
 
-    const expSpace = Math.max(0, Number(expectedSpaceBySlot.get?.(slot) || 0));
+    const expSpace = Math.max(0, Number(expectedSpaceBySlot?.get?.(slot) || 0));
     const elecKwh = elecBySlot.get(slot) ?? null;
     const localHour = getLocalHourForTz(slot, timezone);
 

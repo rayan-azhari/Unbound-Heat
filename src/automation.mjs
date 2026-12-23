@@ -23,7 +23,11 @@ import {
   computeOptimalSettingsAdvisor,
 } from "./insights.mjs";
 import { computeForecastWindowWeather } from "./weather.mjs";
-import { SmartMeterService } from "./smart-meter.mjs";
+import {
+  SmartMeterService,
+  resolveFuelWatermarkBounds,
+  filterPublishedMeterRows,
+} from "./smart-meter.mjs";
 import { learnEnvelopeDynamics, runRecursiveCalibration } from "./physics-learner.mjs";
 import {
   warmStartEkfParams,
@@ -849,6 +853,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.pruneTimer.unref?.();
 
     this.startupTimer = setTimeout(() => {
+      this.runDbIntegrityCheck();
       this.evaluateAndApply("startup");
       this.logTelemetrySnapshot();
       if (this.config.bridges?.octopus?.enabled && this.config.bridges.octopus.apiKey && this.config.bridges.octopus.accountNumber) {
@@ -913,9 +918,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const nid = this.getPrimaryNodeId();
     const since14d = now - 14 * 86400 * 1000;
     const since60d = now - 60 * 86400 * 1000;
-    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.("gas") ?? this.db.getLatestNonZeroMeterTs?.() ?? null;
+    const gasBounds = resolveFuelWatermarkBounds(this.db, this.config.smartMeter || {}, "gas");
     const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
-    const gas14d = latestPublishedTs != null ? rawGas14d.filter((r) => r.ts <= latestPublishedTs) : rawGas14d;
+    const gas14d = filterPublishedMeterRows(rawGas14d, gasBounds);
     const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
     const thermalSamples = this.db.getThermalSamplesSince?.(since60d) || [];
 
@@ -1090,9 +1095,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const since14d = now - 14 * 86400 * 1000;
     const readings = this.db.getReadingsSince?.(since14d, 12000, id) || [];
-    const latestPublishedTs = this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
+    const gasBounds = resolveFuelWatermarkBounds(this.db, this.config.smartMeter || {}, "gas");
     const rawGas = this.db.getMeterReadingsSince?.("gas", since14d) || [];
-    const gas = latestPublishedTs != null ? rawGas.filter((r) => r.ts <= latestPublishedTs) : rawGas;
+    const gas = filterPublishedMeterRows(rawGas, gasBounds);
     const prior = this.ensureEkfState(id, { allowReplay: false });
     const thermal = this.getEffectiveThermalRates();
 
@@ -1411,13 +1416,18 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // Cross-fuel probabilistic gas breakdown (7d) + clean daily-median boiler efficiency ratio samples (30d)
     const since7d = now - 7 * 86400000;
-    const gas7d = this.db.getMeterReadingsSince?.("gas", since7d) || [];
-    const elec7d = this.db.getMeterReadingsSince?.("electricity", since7d) || [];
+    const smCfg = this.config.smartMeter || {};
+    const gasBounds = resolveFuelWatermarkBounds(this.db, smCfg, "gas");
+    const elecBounds = resolveFuelWatermarkBounds(this.db, smCfg, "electricity");
+    const gas7d = filterPublishedMeterRows(this.db.getMeterReadingsSince?.("gas", since7d) || [], gasBounds);
+    const elec7d = filterPublishedMeterRows(this.db.getMeterReadingsSince?.("electricity", since7d) || [], elecBounds);
     let expectedSpaceBySlot = null;
+    let firstThSlot7d = null;
     const gasRatioSamples = [];
     if (gas7d.length > 0) {
       const th7d = this.db.getReadingsSince?.(since7d, 10000, primaryId) || [];
       if (th7d.length >= 2) {
+        firstThSlot7d = Math.floor(Number(th7d[0].ts) / 1800000) * 1800000;
         const sim = simulateModulatingBoiler({
           readings: th7d,
           flatProfile: this.getEffectiveFlatProfile(),
@@ -1429,7 +1439,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
       // Aggregate clean space-heating slot ratios by day over up to 30d (immune to individual shower/cooking slots)
-      const gas30d = this.db.getMeterReadingsSince?.("gas", since30d) || [];
+      const gas30d = filterPublishedMeterRows(this.db.getMeterReadingsSince?.("gas", since30d) || [], gasBounds);
       const th30d = gas30d.length >= 48 ? (this.db.getReadingsSince?.(since30d, 15000, primaryId) || []) : [];
       if (th30d.length >= 10) {
         const sim30 = simulateModulatingBoiler({
@@ -1509,9 +1519,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    const disaggregation = gas7d.length > 0
+    const alignedGas7d = firstThSlot7d != null
+      ? gas7d.filter((r) => r.ts >= firstThSlot7d)
+      : gas7d;
+    const disaggGas = alignedGas7d.length > 0 ? alignedGas7d : gas7d;
+    const disaggregation = disaggGas.length > 0
       ? disaggregateMultiFuelUsage({
-          gasMeterReadings: gas7d,
+          gasMeterReadings: disaggGas,
           elecMeterReadings: elec7d,
           expectedSpaceBySlot,
           boilerTelemetryBySlot,
@@ -4536,18 +4550,23 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermal,
     }) || null;
 
-    // Reuse already-watermarked smartMeter7d reading arrays (avoid re-reading trailing unpublished DCC zeros!)
-    const gasWm = smartMeter7d?.gas?.watermarkTs ?? latestGasTs ?? null;
-    const elecWm = smartMeter7d?.electricity?.watermarkTs ?? latestElecTs ?? null;
+    // Reuse already-watermarked smartMeter7d reading arrays (avoid re-reading pre-enrolment or trailing unpublished DCC zeros!)
+    const smCfg = this.config.smartMeter || {};
     const gas7dReadings = Array.isArray(smartMeter7d?.gas?.readings)
       ? smartMeter7d.gas.readings
       : (smartMeter7d?.gas?.intervals > 0
-          ? this.db.getMeterReadingsSince("gas", now - 168 * 60 * 60 * 1000).filter((r) => !gasWm || r.ts <= gasWm)
+          ? filterPublishedMeterRows(
+              this.db.getMeterReadingsSince("gas", now - 168 * 60 * 60 * 1000),
+              resolveFuelWatermarkBounds(this.db, smCfg, "gas")
+            )
           : []);
     const elec7dReadings = Array.isArray(smartMeter7d?.electricity?.readings)
       ? smartMeter7d.electricity.readings
       : (smartMeter7d?.electricity?.intervals > 0
-          ? this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000).filter((r) => !elecWm || r.ts <= elecWm)
+          ? filterPublishedMeterRows(
+              this.db.getMeterReadingsSince("electricity", now - 168 * 60 * 60 * 1000),
+              resolveFuelWatermarkBounds(this.db, smCfg, "electricity")
+            )
           : []);
 
     // Compute CIBSE TM59 / BS EN 15251 7-day exponentially weighted running mean outdoor temperature T_rm (alpha=0.8)

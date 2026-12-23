@@ -883,7 +883,7 @@ export function computeOptimalSettingsAdvisor({
       detail: `Your 2R2C thermal twin is converged (RMSE ${Number(ekf.rmseC).toFixed(2)}°C, HTC ${ekf.htcWPerK} W/K). Shadow mode projects ~${empcDailySavP.toFixed(0)}p/day cheaper than reactive rules with automatic fail-safe fallback.`,
       actionLabel: "Promote Active eMPC",
       monthlySavingsGbp,
-      fingerprint: `empc:${strategy}:${targetPreset}:${Math.round(empcDailySavP)}`,
+      fingerprint: `empc:${strategy}:${targetPreset}`,
       applyStrategy: { strategy: "empc_active", empcPreset: targetPreset },
     });
   } else {

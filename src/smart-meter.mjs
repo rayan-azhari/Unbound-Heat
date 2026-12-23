@@ -516,6 +516,95 @@ export function computeEmpiricalHTC({
   };
 }
 
+/**
+ * Resolve per-fuel published timestamp bounds so stale provider `/first-time`
+ * (e.g. account/tariff creation dates before SMETS2 enrolment) cannot leak
+ * pre-enrolment zero slots into summaries, billing, physics, EKF, or FDD.
+ * Genuine 0.0 kWh slots AFTER the database-wide first non-zero reading are kept.
+ */
+export function resolveFuelWatermarkBounds(db, sm = {}, fuel = "gas") {
+  const isGas = fuel === "gas";
+  const cfgFirst = isGas ? sm?.gasFirstPublishedTs : sm?.elecFirstPublishedTs;
+  const cfgLast = isGas ? sm?.gasLastPublishedTs : sm?.elecLastPublishedTs;
+  const dbFirstNonZero = db?.getFirstNonZeroMeterTs?.(fuel) ?? null;
+  const dbLastNonZero = db?.getLatestNonZeroMeterTs?.(fuel) ?? null;
+
+  let firstPub = null;
+  if (dbFirstNonZero != null && cfgFirst != null) {
+    firstPub = Math.max(Number(cfgFirst), Number(dbFirstNonZero));
+  } else if (dbFirstNonZero != null) {
+    firstPub = Number(dbFirstNonZero);
+  } else if (cfgFirst != null) {
+    firstPub = Number(cfgFirst);
+  }
+
+  const lastPub = cfgLast ?? dbLastNonZero ?? null;
+  const hasAnyNonZero = dbFirstNonZero != null;
+  return { firstPub, lastPub, hasAnyNonZero };
+}
+
+export function filterPublishedMeterRows(rows, { firstPub = null, lastPub = null, hasAnyNonZero = true } = {}) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return rows.filter((r) => {
+    if (!hasAnyNonZero || lastPub == null) return Number(r.kwh) > 0;
+    if (r.ts > lastPub) return false;
+    if (firstPub != null && r.ts < firstPub) return false;
+    return true;
+  });
+}
+
+/**
+ * Compute routine Glowmarkt sync lookback (3..7 days) that automatically widens
+ * to heal DCC publishing lags and internal missing-slot gaps within the last 7 days.
+ * Still fits inside a single 7-day Glowmarkt API chunk (zero extra HTTP requests).
+ */
+export function computeRoutineLookbackDays({
+  db,
+  sm = {},
+  gasId = "",
+  elecId = "",
+  alignedEndMs,
+  explicitDays = null,
+} = {}) {
+  if (explicitDays != null) return explicitDays;
+  const existing = db?.getMeterSummary?.(0);
+  if (!existing || (existing.gasIntervals === 0 && existing.elecIntervals === 0)) {
+    return 7;
+  }
+
+  const DAY_MS = 86400 * 1000;
+  const since7d = alignedEndMs - 7 * DAY_MS;
+  const fuels = [];
+  if (gasId) fuels.push("gas");
+  if (elecId) fuels.push("electricity");
+  if (fuels.length === 0) fuels.push("gas", "electricity");
+
+  let maxLagDays = 0;
+  let maxGapDays = 0;
+
+  for (const fuel of fuels) {
+    const dbLatestTs = db?.getLatestNonZeroMeterTs?.(fuel) ?? db?.getLatestMeterTs?.(fuel) ?? null;
+    if (dbLatestTs != null && dbLatestTs < alignedEndMs) {
+      const lagDays = Math.ceil((alignedEndMs - dbLatestTs) / DAY_MS);
+      if (lagDays > maxLagDays) maxLagDays = lagDays;
+    }
+
+    const bounds = resolveFuelWatermarkBounds(db, sm, fuel);
+    const rawRows = db?.getMeterReadingsSince?.(fuel, since7d) || [];
+    const rows = filterPublishedMeterRows(rawRows, bounds);
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i].ts - rows[i - 1].ts > SLOT_MS) {
+        const earliestGapTs = rows[i - 1].ts + SLOT_MS;
+        const gapDays = Math.ceil(Math.max(0, alignedEndMs - earliestGapTs) / DAY_MS) + 1;
+        if (gapDays > maxGapDays) maxGapDays = gapDays;
+        break;
+      }
+    }
+  }
+
+  return Math.min(7, Math.max(3, maxLagDays + 1, maxGapDays));
+}
+
 export class SmartMeterService extends EventEmitter {
   constructor({ getConfig, saveConfig, db, energyService, fetchImpl = fetch }) {
     super();
@@ -764,9 +853,21 @@ export class SmartMeterService extends EventEmitter {
       }
 
       // Align 7-day chunks strictly to UTC half-hour boundaries (:00:00 / :29:59) so chunk edges never clip/overwrite buckets
-      const existing = this.db.getMeterSummary(0);
-      const lookbackDays = days != null ? days : (existing.gasIntervals === 0 && existing.elecIntervals === 0 ? 7 : 2);
       const alignedEndMs = Math.floor(nowMs / SLOT_MS) * SLOT_MS;
+      const lookbackDays = computeRoutineLookbackDays({
+        db: this.db,
+        sm: {
+          ...sm,
+          gasFirstPublishedTs: gasFirstPub,
+          gasLastPublishedTs: gasLastPub,
+          elecFirstPublishedTs: elecFirstPub,
+          elecLastPublishedTs: elecLastPub,
+        },
+        gasId,
+        elecId,
+        alignedEndMs,
+        explicitDays: days,
+      });
       const alignedStartMs = alignedEndMs - lookbackDays * 86400 * 1000;
       const CHUNK_MS = 7 * 86400 * 1000;
 
@@ -858,12 +959,9 @@ export class SmartMeterService extends EventEmitter {
     const nid = Number(nodeId ?? fullCfg.matter?.nodeId ?? 1);
     const since14d = nowMs - 14 * 86400 * 1000;
     const since365d = nowMs - 365 * 86400 * 1000;
-    const latestGasPublishedTs = sm.gasLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
-
+    const gasBounds = resolveFuelWatermarkBounds(this.db, sm, "gas");
     const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
-    const gas14d = latestGasPublishedTs != null
-      ? rawGas14d.filter((r) => r.ts <= latestGasPublishedTs)
-      : rawGas14d;
+    const gas14d = filterPublishedMeterRows(rawGas14d, gasBounds);
 
     // Never downsample telemetry fed to physics calibration, and aggregate across all Matter rooms!
     const allNodes14d = typeof this.db.getAllNodesReadingsSince === "function"
@@ -918,11 +1016,11 @@ export class SmartMeterService extends EventEmitter {
     const currency = eCfg.currencySymbol || "£";
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
 
-    // Per-fuel watermarks prevent electricity ahead-of-gas lag from contaminating gas data
-    const gasFirstPub = sm.gasFirstPublishedTs ?? this.db.getFirstNonZeroMeterTs?.("gas") ?? null;
-    const gasLatestPub = sm.gasLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("gas") ?? null;
-    const elecFirstPub = sm.elecFirstPublishedTs ?? this.db.getFirstNonZeroMeterTs?.("electricity") ?? null;
-    const elecLatestPub = sm.elecLastPublishedTs ?? this.db.getLatestNonZeroMeterTs?.("electricity") ?? null;
+    // Per-fuel watermarks prevent electricity ahead-of-gas lag and pre-enrolment zeros from contaminating data
+    const gasBounds = resolveFuelWatermarkBounds(this.db, sm, "gas");
+    const elecBounds = resolveFuelWatermarkBounds(this.db, sm, "electricity");
+    const gasLatestPub = gasBounds.lastPub;
+    const elecLatestPub = elecBounds.lastPub;
 
     const latestPublishedTs = Math.max(gasLatestPub || 0, elecLatestPub || 0) || null;
     const gasPublishedEndMs = gasLatestPub != null ? gasLatestPub + SLOT_MS : null;
@@ -934,14 +1032,8 @@ export class SmartMeterService extends EventEmitter {
       ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
       : null;
 
-    const filterFuel = (rows, firstPub, lastPub) => rows.filter((r) => {
-      if (lastPub == null) return Number(r.kwh) > 0;
-      if (r.ts > lastPub) return false;
-      if (firstPub != null && r.ts < firstPub) return false;
-      return true;
-    });
-    const gasReadings = filterFuel(this.db.getMeterReadingsSince("gas", sinceMs, untilMs), gasFirstPub, gasLatestPub);
-    const elecReadings = filterFuel(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs), elecFirstPub, elecLatestPub);
+    const gasReadings = filterPublishedMeterRows(this.db.getMeterReadingsSince("gas", sinceMs, untilMs), gasBounds);
+    const elecReadings = filterPublishedMeterRows(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs), elecBounds);
 
     const awaitingDcc = gasReadings.length === 0 && elecReadings.length === 0;
     const gasCoveredHours = Number((gasReadings.length * 0.5).toFixed(1));
@@ -997,7 +1089,12 @@ export class SmartMeterService extends EventEmitter {
       const alignedGas = gasReadings.filter((r) => r.ts >= alignedStartMs && r.ts < alignedEndMs);
 
       if (alignedGas.length > 0 && alignedEndMs > alignedStartMs) {
-        const alignedHours = Number(Math.max(0.5, (alignedEndMs - alignedStartMs) / 3600000).toFixed(1));
+        const meteredSlotSet = new Set(
+          alignedGas.map((r) => Math.floor(Number(r.ts) / SLOT_MS) * SLOT_MS)
+        );
+        const expectedSlots = Math.max(1, Math.round((alignedEndMs - alignedStartMs) / SLOT_MS));
+        const missingMeterSlots = Math.max(0, expectedSlots - meteredSlotSet.size);
+        const alignedHours = Number(Math.max(0.5, meteredSlotSet.size * 0.5).toFixed(1));
         const thAligned = thWindow.filter((r) => r.ts >= alignedStartMs && r.ts <= alignedEndMs);
         const simAligned = simulateModulatingBoiler({
           readings: thAligned,
@@ -1010,10 +1107,12 @@ export class SmartMeterService extends EventEmitter {
         let estSpaceGasKwh = 0;
         const estBySlot = new Map();
         if (simAligned.available) {
-          estSpaceGasKwh = simAligned.totalGasKwh;
           for (const [k, v] of simAligned.estBySlot.entries()) {
+            if (!meteredSlotSet.has(k)) continue;
             estBySlot.set(k, v);
+            estSpaceGasKwh += v;
           }
+          estSpaceGasKwh = Number(estSpaceGasKwh.toFixed(2));
         } else {
           for (let i = 1; i < thAligned.length; i++) {
             const prev = thAligned[i - 1];
@@ -1021,9 +1120,10 @@ export class SmartMeterService extends EventEmitter {
             if (!cur?.heating_inferred) continue;
             const dtHr = Math.min(cur.ts - prev.ts, 5 * 60 * 1000) / 3600000;
             if (dtHr <= 0) continue;
+            const sKey = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
+            if (!meteredSlotSet.has(sKey)) continue;
             const k = dtHr * boilerKw;
             estSpaceGasKwh += k;
-            const sKey = Math.floor(cur.ts / SLOT_MS) * SLOT_MS;
             estBySlot.set(sKey, (estBySlot.get(sKey) || 0) + k);
           }
           estSpaceGasKwh = Number(estSpaceGasKwh.toFixed(2));
@@ -1038,10 +1138,22 @@ export class SmartMeterService extends EventEmitter {
           thermal,
         });
         const meteredAlignedKwh = Number(alignedGas.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
-        const nonHeatEstAligned = simAligned.available && (simAligned.weekdayHours + simAligned.weekendHours) > 0
-          ? (simAligned.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay +
-            (simAligned.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay
-          : (specs.nonHeatingBaseKwhPerDay / 48) * alignedGas.length;
+        let weekdayFmt;
+        try {
+          weekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "short" });
+        } catch {
+          weekdayFmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short" });
+        }
+        let meteredWeekdaySlots = 0;
+        let meteredWeekendSlots = 0;
+        for (const sKey of meteredSlotSet) {
+          const dayStr = weekdayFmt.format(new Date(sKey));
+          if (dayStr === "Sat" || dayStr === "Sun") meteredWeekendSlots++;
+          else meteredWeekdaySlots++;
+        }
+        const nonHeatEstAligned =
+          (meteredWeekdaySlots / 48) * specs.nonHeatingWeekdayKwhPerDay +
+          (meteredWeekendSlots / 48) * specs.nonHeatingWeekendKwhPerDay;
         const estTotalGasKwh = Number((estSpaceGasKwh + nonHeatEstAligned).toFixed(2));
 
         const bucketCount = Math.min(8, Math.max(1, alignedGas.length));
@@ -1090,6 +1202,7 @@ export class SmartMeterService extends EventEmitter {
           alignedStartMs,
           alignedEndMs,
           alignedHours,
+          missingMeterSlots,
           meteredGasKwh: meteredAlignedKwh,
           meteredSpaceGasKwh: alignedDisagg.spaceHeatingKwh,
           meteredDhwGasKwh: alignedDisagg.dhwKwh,
@@ -1105,7 +1218,7 @@ export class SmartMeterService extends EventEmitter {
     }
 
     const since7d = Date.now() - 7 * 86400 * 1000;
-    const gas7d = filterFuel(this.db.getMeterReadingsSince("gas", since7d), gasFirstPub, gasLatestPub);
+    const gas7d = filterPublishedMeterRows(this.db.getMeterReadingsSince("gas", since7d), gasBounds);
     const rawAll7d = gas7d.length >= 3
       ? (typeof this.db.getAllNodesReadingsSince === "function"
           ? this.db.getAllNodesReadingsSince(since7d)
