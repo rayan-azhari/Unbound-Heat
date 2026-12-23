@@ -19,7 +19,7 @@ All contributions should preserve the project's core architecture:
 git clone https://github.com/rayan-azhari/Unbound-Heat.git
 cd Unbound-Heat
 npm run lint           # Syntax, JSON, SW precache, help-topic parity & secret-hygiene checks
-npm test               # Fast native node:test suite (143 tests)
+npm test               # Fast native node:test suite (145 tests)
 npm run test:coverage  # Full suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 ```
 

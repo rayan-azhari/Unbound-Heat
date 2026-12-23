@@ -26,13 +26,13 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 
 - **100% Local Matter-over-Thread Control:** Talks directly to your thermostat over IPv6 through your existing Thread Border Router (such as a tado° Wireless Receiver X or Bridge X), with `matter-server` bound strictly to loopback (`127.0.0.1:5580`). Zero cloud API quotas and zero external npm dependencies.
 - **2R2C Grey-Box Thermal Digital Twin (EKF-MLE):** Continuous-discrete Extended Kalman Filter (`src/ekf-2r2c.mjs`) with exact closed-form $2\times 2$ matrix exponential transitions tracking fast indoor air ($T_{\text{air}}$) and slow wall/fabric mass ($T_{\text{env}}$), Fisher 95% credible intervals on whole-home heat loss (`HTC ± CI95 W/K`), and Kulhavý directional forgetting to preserve winter physics across summer months.
-- **Receding-Horizon Economic MPC (`src/empc.mjs`):** 12–24h convex optimal control solver with exact analytical adjoint backpropagation and Armijo backtracking (`< 16 ms` per 96-step solve), three plain-English presets (**Eco Saver**, **Balanced**, **Comfort First**), Shadow Mode counterfactual savings audit with 1-tap promotion, multi-zone `minChKw` TRV load batching, and automatic fail-safe reversion to deterministic priority rules on sensor anomalies.
+- **Receding-Horizon Economic MPC (`src/empc.mjs`):** 12–24h convex optimal control solver with exact analytical adjoint backpropagation, Barzilai-Borwein Spectral Projected Gradient (SPG) optimization (`< 16 ms` per 96-step solve), heating-only transition-envelope bounds, load-dependent condensing & relay-TPI short-cycling efficiency curves (automatically adapting when EMS-ESP modulation is active), three plain-English presets (**Eco Saver** `0.6 °C`, **Balanced** `0.2 °C`, **Comfort First** `0.0 °C`), Shadow Mode counterfactual savings audit with comfort-gated 1-tap promotion, multi-zone `minChKw` TRV load batching, and automatic fail-safe reversion to deterministic priority rules on sensor anomalies.
 - **Dynamic VTT Mould Growth Index & Operative Comfort (`src/hygrothermal.mjs`):** Two-stage Ojanen et al. (2010) VTT Mould Index $M(t) \in [0, 6]$ driven by latent wall temperature (immune to brief shower spikes), plus opt-in Operative Temperature ($T_{\text{op}} = 0.5\,T_{\text{air}} + 0.5\,T_{\text{env}}$) cold-wall comfort boost capped at `+0.5°C`.
 - **Cross-Fuel Gas Disaggregation & CUSUM Fault Diagnostics (`src/fdd.mjs`):** Splits 7-day metered gas into **Space Heating**, **Hot Water (DHW)**, **Gas Hob/Oven** (via electricity co-occurrence), and **Boiler Standby Trickle**, alongside 5 CUSUM hardware diagnostics (immediate push alerts only for acute short-cycling or passing/stuck-open TRV valves; gradual sludge, scale, or envelope drift summarized in your Weekly Digest).
 - **Probabilistic Occupancy Learner (`src/occupancy-learner.mjs`):** Passively builds exponentially weighted 96-slot weekday/weekend occupancy histograms with opt-in predictive arrival pre-heating (`>= 75%` confidence after `>= 14` days, 30m auto-cancel).
 - **Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX:** Calm **Everyday Mode** default across Home, Insights & Settings with a 1-tap header toggle to **Thermal Lab**, **Hybrid Physics-Adaptive Quick Boost** (timed bursts with predicted °C gain + target warm-ups with realistic ETA), **Optimal Settings Advisor** (ranked zero-comfort-loss cost plan with 1-tap apply & 14-day SQLite snooze), continuous **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, interactive **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px` + overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, contextual `i` help guides, and offline-ready PWA (`sw.js`).
 - **Zero-Dependency Local Hardware & Ecosystem Bridges:** Opt-in pure-JS **MQTT 3.1.1** client (`src/mqtt-client.mjs`), **EMS-ESP / OpenTherm** direct boiler flow modulation with inverse-EN442 condensing control & fail-safe reversion (`src/boiler-bus.mjs`), **Glow CAD 10s Local MQTT**, **Octopus Account GraphQL** tariff sync, **Solar PV** thermal-mass dumping (`src/local-meter.mjs`), and **Home Assistant Bridge** (`src/ha-bridge.mjs`) for 0-second binary window contact shutoff — all local-LAN guarded and secret-redacted.
-- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), immediate startup SQLite `PRAGMA quick_check` (`GET /healthz`), Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`143` native `node:test` tests).
+- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), immediate startup SQLite `PRAGMA quick_check` (`GET /healthz`), Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`145` native `node:test` tests).
 
 ---
 
@@ -133,11 +133,11 @@ Unbound-Heat/
 │   ├── physics-learner.mjs   # 2-node cooldown Bayesian MAP wind regression & 7-stage recursive closed-loop calibration
 │   ├── ekf-2r2c.mjs          # Continuous-discrete 2R2C Grey-Box EKF-MLE with directional forgetting & 95% CI
 │   ├── hygrothermal.mjs      # Dynamic cold-wall VTT Mould Growth Index (Ojanen 2010) & Operative Temp T_op boost
-│   ├── empc.mjs              # 12-24h Receding-Horizon eMPC (adjoint backprop + Armijo descent), presets & TRV batching
+│   ├── empc.mjs              # 12-24h Receding-Horizon eMPC (adjoint backprop + BB-SPG, boiler curves, presets & TRV batching)
 │   ├── fdd.mjs               # Multi-fuel gas disaggregation (Space/DHW/Hob/Standby) & 5 CUSUM fault detectors
 │   ├── occupancy-learner.mjs # 96-slot weekday/weekend occupancy histograms & opt-in predictive arrival pre-heat
 │   ├── mqtt-client.mjs       # Lean zero-dependency pure-JS MQTT 3.1.1 client over node:net/node:tls
-│   ├── boiler-bus.mjs        # EMS-ESP / OpenTherm bridge, Inverse-EN442 flow control & fail-safe reversion
+│   ├── boiler-bus.mjs        # EMS-ESP / OpenTherm bridge, Inverse-EN442 flow control (60s keep-alive) & fail-safe reversion
 │   ├── local-meter.mjs       # Glow CAD 10s MQTT, Octopus Account GraphQL sync, Solar PV dump & HP Legionella
 │   ├── ha-bridge.mjs         # Home Assistant bridge (SUPERVISOR_TOKEN/LLAT) for 0s binary window shutoff & presence
 │   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC sync, auto-healing 3-7d gap lookback, watermark bounds, DHW split & slot-aligned reconciliation
@@ -156,7 +156,7 @@ Unbound-Heat/
 ├── scripts/
 │   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
 ├── tests/
-│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (143 tests)
+│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (145 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -181,7 +181,7 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene/content checks
-npm test              # Unit and integration tests (node:test, 143 tests)
+npm test              # Unit and integration tests (node:test, 145 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 npm run check         # Both lint and test
 ```
@@ -192,7 +192,7 @@ Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actio
 3. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ### Development, Verification & Transparency
-Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **143 automated unit, physics, security, and integration tests** (`~89.5%` line / `~71.5%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
+Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **145 automated unit, physics, security, and integration tests** (`~89.5%` line / `~71.6%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
 
 ---
 
