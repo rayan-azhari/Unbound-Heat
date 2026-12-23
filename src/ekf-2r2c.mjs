@@ -363,7 +363,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
  * When Matter PIHeatingDemand is absent (e.g. tado° X), blends weather-dependent steady-state maintenance load
  * at target setpoint so mild and freezing winter days are not given identical constant TPI power.
  */
-export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null } = {}) {
+export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null, boilerTelemetry = null } = {}) {
   if (!reading || reading.mode === "off" || reading.reason === "open_window" || reading.reason === "system_off") {
     return 0;
   }
@@ -373,6 +373,29 @@ export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg
     ? computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100
     : 1.0;
   const maxWarmupNetKw = Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
+
+  // Prefer live ground-truth EMS-ESP / OpenTherm boiler telemetry when healthy
+  if (boilerTelemetry && typeof boilerTelemetry === "object") {
+    if (boilerTelemetry.dhwActive || boilerTelemetry.heatingActive === false || !boilerTelemetry.burnerOn) {
+      return 0;
+    }
+    if (boilerTelemetry.modulationPct != null && Number.isFinite(Number(boilerTelemetry.modulationPct))) {
+      const pct = clamp(Number(boilerTelemetry.modulationPct), 0, 100);
+      if (pct <= 0) return 0;
+      const grossKw = Math.max(specs.minChKw, (specs.maxChKw * pct) / 100);
+      const measFlow = Number.isFinite(Number(boilerTelemetry.flowTempC))
+        ? Number(boilerTelemetry.flowTempC)
+        : (Number.isFinite(Number(boilerTelemetry.returnTempC)) ? Number(boilerTelemetry.returnTempC) + 11 : flowC);
+      const measEff = specs.heatingSource === "gas_boiler"
+        ? computeBoilerCondensingEfficiency(measFlow, {
+            controlType: "modulating",
+            regime: pct < 40 ? "tpi_maintenance" : "nominal",
+            loadRatio: Math.max(0.15, pct / 100),
+          }) / 100
+        : 1.0;
+      return clamp(grossKw * measEff, 0, specs.maxChKw);
+    }
+  }
 
   // Prefer native Matter 513/8 PIHeatingDemand (0..100%) when reported
   if (reading.pi_heating_demand != null && Number.isFinite(Number(reading.pi_heating_demand))) {

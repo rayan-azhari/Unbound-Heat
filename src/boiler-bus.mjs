@@ -38,14 +38,16 @@ export function computeOptimalFlowTempC({
   roomTempC = 20.0,
   outdoorTempC = 5.0,
   demandRatio = 0.5,
+  requiredKw = null,
   htcWPerK = 115,
   radiatorRatedKwAtDt50 = 6.5,
   minFlowC = 38,
   maxFlowC = 68,
   radDeltaTC = 11,
 } = {}) {
+  const hasDirectKw = requiredKw != null && Number.isFinite(Number(requiredKw));
   const u = clamp(Number(demandRatio ?? 0), 0, 1);
-  if (u <= 0.02) {
+  if ((hasDirectKw && Number(requiredKw) <= 0.05) || (!hasDirectKw && u <= 0.02)) {
     return {
       flowTempC: Math.round(minFlowC),
       estReturnTempC: Math.round(Math.max(Number(roomTempC) + 0.5, minFlowC - radDeltaTC * 0.4)),
@@ -55,8 +57,8 @@ export function computeOptimalFlowTempC({
   }
   const deltaHome = Math.max(2, Number(roomTempC) - Number(outdoorTempC));
   const steadyLossKw = (Math.max(30, Number(htcWPerK)) * deltaHome) / 1000;
-  // Scale between steady-state maintenance (u~0.35 => 1.02 * steadyLoss) and brisk heat-up boost (u=1.0 => 1.60 * steadyLoss)
-  const reqKw = steadyLossKw * (0.70 + 0.90 * u);
+  // Direct net kW from eMPC (avoids double-counting steadyLossKw) OR weather-compensated demandRatio
+  const reqKw = hasDirectKw ? Math.max(0.1, Number(requiredKw)) : steadyLossKw * (0.70 + 0.90 * u);
   const ratio = clamp(reqKw / Math.max(1.5, Number(radiatorRatedKwAtDt50)), 0.08, 1.35);
   const dtLmtd = 50 * Math.pow(ratio, 1 / 1.3);
   const effDeltaT = radDeltaTC * clamp(0.5 + 0.5 * ratio, 0.45, 1.0);
@@ -81,29 +83,46 @@ export function computeOptimalFlowTempC({
 export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = Date.now()) {
   if (!raw || typeof raw !== "object") return null;
   if (protocol === "opentherm") {
+    const modulationPct = numOrNull(raw.modulationPct ?? raw.rel_mod_level ?? raw.modulation);
+    const burnerOn = Boolean(raw.burnerOn ?? raw.flame ?? raw.flame_on ?? (Number(modulationPct ?? 0) > 0));
+    const dhwActive = Boolean(raw.dhwActive ?? raw.dhw_active ?? raw.dhw_mode);
+    const rawHeat = raw.heatingActive ?? raw.ch_active ?? raw.ch_mode;
+    const heatingActive = rawHeat != null
+      ? Boolean(rawHeat === true || rawHeat === "on" || rawHeat === 1)
+      : Boolean(burnerOn && !dhwActive);
     return {
       ts: now,
       protocol: "opentherm",
       flowTempC: numOrNull(raw.flowTempC ?? raw.boiler_temp ?? raw.tBoiler ?? raw.ch_temp),
       returnTempC: numOrNull(raw.returnTempC ?? raw.return_temp ?? raw.tRet),
-      modulationPct: numOrNull(raw.modulationPct ?? raw.rel_mod_level ?? raw.modulation),
-      burnerOn: Boolean(raw.burnerOn ?? raw.flame ?? raw.flame_on ?? (Number(raw.modulation ?? 0) > 0)),
-      dhwActive: Boolean(raw.dhwActive ?? raw.dhw_active ?? raw.dhw_mode),
+      modulationPct,
+      burnerOn,
+      heatingActive,
+      dhwActive,
       pressureBar: numOrNull(raw.pressureBar ?? raw.ch_pressure ?? raw.pressure),
       faultCode: raw.faultCode ?? raw.oem_fault ?? (raw.fault ? "OT_FAULT" : null),
     };
   }
   // EMS-ESP (Worcester Bosch / Buderus / Junkers)
-  const burnerRaw = raw.burngas ?? raw.burner ?? raw.flame ?? raw.heatingactive;
+  // Note: curburnpow is 0-100% burner modulation; never let Stage-2 flag burngas2 mask it!
+  const modulationPct = numOrNull(raw.curburnpow ?? raw.burnpow ?? raw.modulationPct);
+  const burnerRaw = raw.burngas ?? raw.burner ?? raw.flame;
   const dhwRaw = raw.wwactive ?? raw.dhwactive ?? raw.tapwateractive ?? raw.dhw?.active;
+  const heatRaw = raw.heatingactive ?? raw.heatingActive;
+  const dhwActive = dhwRaw === true || dhwRaw === "on" || dhwRaw === 1;
+  const burnerOn = burnerRaw === true || burnerRaw === "on" || burnerRaw === 1 || Number(modulationPct ?? 0) > 0;
+  const heatingActive = heatRaw != null
+    ? (heatRaw === true || heatRaw === "on" || heatRaw === 1)
+    : Boolean(burnerOn && !dhwActive);
   return {
     ts: now,
     protocol: "ems_esp",
     flowTempC: numOrNull(raw.curflowtemp ?? raw.flowtemp ?? raw.flowTempC),
     returnTempC: numOrNull(raw.rettemp ?? raw.returntemp ?? raw.returnTempC),
-    modulationPct: numOrNull(raw.burngas2 ?? raw.curburnpow ?? raw.burnpow ?? raw.modulationPct),
-    burnerOn: burnerRaw === true || burnerRaw === "on" || burnerRaw === 1 || Number(raw.curburnpow ?? 0) > 0,
-    dhwActive: dhwRaw === true || dhwRaw === "on" || dhwRaw === 1,
+    modulationPct,
+    burnerOn,
+    heatingActive,
+    dhwActive,
     pressureBar: numOrNull(raw.syspress ?? raw.pressure ?? raw.pressureBar),
     faultCode: raw.servicecode && raw.servicecode !== "0H" && raw.servicecode !== "200" ? String(raw.servicecode) : (raw.faultCode || null),
   };
@@ -207,7 +226,7 @@ export class BoilerBusService extends EventEmitter {
     this.lastError = null;
     // Throttle SQLite telemetry inserts to >= 30s OR immediate burner/DHW/fault state transition
     // (prevents 10s MQTT feeds from writing 3.15M+ rows/yr)
-    const stateKey = `${norm.burnerOn ? 1 : 0}:${norm.dhwActive ? 1 : 0}:${norm.faultCode || ""}`;
+    const stateKey = `${norm.burnerOn ? 1 : 0}:${norm.heatingActive ? 1 : 0}:${norm.dhwActive ? 1 : 0}:${norm.faultCode || ""}`;
     if (stateKey !== this.lastPersistedKey || (now - this.lastPersistedAt >= 30 * 1000)) {
       this.lastPersistedKey = stateKey;
       this.lastPersistedAt = now;

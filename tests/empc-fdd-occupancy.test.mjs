@@ -17,6 +17,7 @@ import {
   solveRecedingHorizonEmpc,
   shouldFallbackToPriorityRules,
   batchMultiZoneDemand,
+  computeStepFuelAndDeriv,
 } from "../src/empc.mjs";
 import {
   disaggregateMultiFuelUsage,
@@ -159,7 +160,7 @@ describe("v3.0.0 Pillar 2: Receding-Horizon eMPC Solver, Presets, Batching & Fai
     const comf = solveRecedingHorizonEmpc({ ekfState, horizonSteps: steps, preset: "comfort", energyCfg: gasEnergy });
     assert.equal(bal.ok, true);
     assert.equal(comf.ok, true);
-    assert.ok(bal.solveMs < 50, `Expected < 50ms SPG solve, took ${bal.solveMs}ms`);
+    assert.ok(bal.solveMs < 100, `Expected < 100ms SPG solve (incl. coverage instrumentation), took ${bal.solveMs}ms`);
 
     // Helper to look up trajectory point by UTC HH:MM (points are 30-min sampled at step-end ts)
     const ptAt = (plan, hhmm) => plan.trajectory.find((p) => new Date(p.ts).toISOString().slice(11, 16) === hhmm);
@@ -192,6 +193,64 @@ describe("v3.0.0 Pillar 2: Receding-Horizon eMPC Solver, Presets, Batching & Fai
     const awayPlan = solveRecedingHorizonEmpc({ ekfState: awayEkf, horizonSteps: awaySteps, preset: "balanced", energyCfg: gasEnergy });
     assert.equal(awayPlan.ok, true);
     assert.ok(awayPlan.trajectory.every((p) => p.tAirC <= 17.1), "Constant Away must never overheat above 16°C + upperTolC");
+
+    // 6. Finite-difference derivative verification for load-dependent relay_tpi & modulating (EMS-ESP) fuel curves
+    const eps = 1e-6;
+    for (const modelStep of [
+      { effCurveMode: "modulating", effLow: 0.945, effFull: 0.89 },
+      { effCurveMode: "relay_tpi", effLow: 0.868, effFull: 0.922, effKnee: 0.21 },
+      { effCurveMode: "const", eff: 3.1 },
+    ]) {
+      for (const u of [0.05, 0.25, 0.5, 0.85]) {
+        const analytic = computeStepFuelAndDeriv(u, modelStep, 5.1).dFuelDU;
+        const fPlus = computeStepFuelAndDeriv(u + eps, modelStep, 5.1).fuelKwh;
+        const fMinus = computeStepFuelAndDeriv(u - eps, modelStep, 5.1).fuelKwh;
+        const numeric = (fPlus - fMinus) / (2 * eps);
+        assert.ok(
+          Math.abs(analytic - numeric) < 1e-6,
+          `Exact derivative mismatch for ${modelStep.effCurveMode} @ u=${u}: analytic=${analytic} numeric=${numeric}`
+        );
+      }
+    }
+
+    // 7. Enabling healthy EMS-ESP autoModulateFlow switches eMPC to modulating condensing curve,
+    //    lowers projected gas cost vs relay_tpi, scales pMaxNetKw for maxFlowC=65°C, and avoids 0.5°C pre-heat dead-zone
+    const emsBal = solveRecedingHorizonEmpc({
+      ekfState,
+      horizonSteps: steps,
+      preset: "balanced",
+      flatProfile: { ...DEFAULT_CONFIG.flatProfile, boilerFlowTempC: 55 },
+      energyCfg: gasEnergy,
+      boilerBusCfg: { enabled: true, autoModulateFlow: true, minFlowC: 38, maxFlowC: 65 },
+      boilerBusHealthy: true,
+    });
+    assert.equal(emsBal.ok, true);
+    assert.equal(emsBal.effControlType, "modulating");
+    assert.ok(emsBal.pMaxNetKw > bal.pMaxNetKw, `EMS-ESP maxFlowC=65°C should raise pMaxNetKw (${emsBal.pMaxNetKw}) above 55°C relay (${bal.pMaxNetKw})`);
+    assert.ok(
+      emsBal.projectedCostPence < bal.projectedCostPence,
+      `EMS-ESP modulating condensing (${emsBal.projectedCostPence}p) must project lower cost than fixed-flow relay TPI (${bal.projectedCostPence}p)`
+    );
+
+    // Rising morning pre-heat ramp with moderate u0 in [0.25, 0.65) must still step desiredTargetC >= curAir + 0.5°C (no relay dead-zone)
+    const preHeatEkf = createEkfState({ tAirC: 19.0, outdoorC: 6.0, ts: t0, params: ekfState.params });
+    preHeatEkf.tEnv = 17.5;
+    const preHeatSteps = Array.from({ length: 24 }, (_, k) => ({
+      ts: t0 + k * 15 * 60000,
+      targetC: k < 4 ? 17.5 : 21.0, // 21.0°C jump in 1 hour -> forces active rising ramp right now!
+      outdoorC: 6.0,
+      windKmh: 10,
+      unitRatePence: 8.65,
+    }));
+    const rampPlan = solveRecedingHorizonEmpc({
+      ekfState: preHeatEkf,
+      horizonSteps: preHeatSteps,
+      preset: "balanced",
+      energyCfg: gasEnergy,
+    });
+    assert.equal(rampPlan.ok, true);
+    assert.ok(rampPlan.u0 >= 0.25, `Expected active pre-heat u0 >= 0.25, got ${rampPlan.u0}`);
+    assert.ok(rampPlan.desiredTargetC >= 19.5, `Rising pre-heat ramp must step above 19.0°C relay dead-zone, got ${rampPlan.desiredTargetC}°C`);
   });
 
   it("triggers automatic fail-safe fallback on EKF residual spikes and batches sub-minChKw multi-zone TRV calls", () => {

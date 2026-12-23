@@ -1377,9 +1377,11 @@ export class ThermostatDB {
     modulationPct = null,
     pressureBar = null,
     dhwActive = false,
+    heatingActive = null,
     burnerOn = false,
     faultCode = null,
   } = {}) {
+    const heatFlag = heatingActive != null ? Boolean(heatingActive) : Boolean(burnerOn && !dhwActive);
     this.db.prepare(`
       INSERT OR REPLACE INTO boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1390,7 +1392,7 @@ export class ThermostatDB {
       finiteNumOrNull(modulationPct),
       finiteNumOrNull(pressureBar),
       dhwActive ? 1 : 0,
-      burnerOn ? 1 : 0,
+      heatFlag ? 1 : 0,
       faultCode != null ? String(faultCode).slice(0, 32) : null
     );
   }

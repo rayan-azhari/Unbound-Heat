@@ -21,7 +21,12 @@
  */
 
 import { discretize2R2CExact, createEkfState, sanitizeEkfParams } from "./ekf-2r2c.mjs";
-import { computeBoilerCondensingEfficiency, computeHeatPumpCop, resolveBoilerSpecs } from "./energy.mjs";
+import {
+  computeBoilerCondensingEfficiency,
+  computeHeatPumpCop,
+  resolveBoilerSpecs,
+  deriveRadiatorRatedKwAtDt50,
+} from "./energy.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
 
 const STEP_MIN = 15;
@@ -97,15 +102,117 @@ export function shouldFallbackToPriorityRules({
 }
 
 /**
+ * Zero-allocation inner-loop fuel consumption (kWh) and exact derivative d(fuel)/du
+ * using load-dependent condensing / short-cycling efficiency curves.
+ */
+function stepFuelKwh(u, m, pMaxNetKw) {
+  const uk = u > 0 ? u : 0;
+  const baseScale = pMaxNetKw * STEP_HR;
+  const mode = m.effCurveMode;
+  if (mode === "modulating") {
+    const eff = m.effLow + (m.effFull - m.effLow) * uk;
+    return (baseScale * uk) / (eff > 0.5 ? eff : 0.5);
+  }
+  if (mode === "relay_tpi") {
+    const kKnee = m.effKnee || 0.2;
+    const s = uk / (uk + kKnee);
+    const eff = m.effLow + (m.effFull - m.effLow) * s;
+    return (baseScale * uk) / (eff > 0.5 ? eff : 0.5);
+  }
+  return (baseScale * uk) / (m.eff > 0.5 ? m.eff : 0.5);
+}
+
+function stepFuelDerivDU(u, m, pMaxNetKw) {
+  const uk = u > 0 ? u : 0;
+  const baseScale = pMaxNetKw * STEP_HR;
+  const mode = m.effCurveMode;
+  if (mode === "modulating") {
+    const eff = m.effLow + (m.effFull - m.effLow) * uk;
+    const e = eff > 0.5 ? eff : 0.5;
+    return (baseScale * m.effLow) / (e * e);
+  }
+  if (mode === "relay_tpi") {
+    const kKnee = m.effKnee || 0.2;
+    const denom = uk + kKnee;
+    const s = uk / denom;
+    const dsDU = kKnee / (denom * denom);
+    const eff = m.effLow + (m.effFull - m.effLow) * s;
+    const e = eff > 0.5 ? eff : 0.5;
+    const dEffDU = (m.effFull - m.effLow) * dsDU;
+    return (baseScale * (e - uk * dEffDU)) / (e * e);
+  }
+  return baseScale / (m.eff > 0.5 ? m.eff : 0.5);
+}
+
+/**
+ * Compute 15-min step fuel consumption (kWh) and exact analytical derivative d(fuel)/du
+ * using load-dependent condensing / short-cycling efficiency curves.
+ */
+export function computeStepFuelAndDeriv(u, m, pMaxNetKw) {
+  const uk = Math.max(0, Number(u) || 0);
+  const fuelKwh = stepFuelKwh(uk, m, pMaxNetKw);
+  const dFuelDU = stepFuelDerivDU(uk, m, pMaxNetKw);
+  const eff = uk > 0 ? (pMaxNetKw * STEP_HR * uk) / Math.max(1e-12, fuelKwh) : (m.effLow ?? m.eff ?? 1.0);
+  return { fuelKwh, dFuelDU, eff };
+}
+
+/**
  * Build precomputed 2R2C affine transition coefficients for each 15-minute horizon step:
  *   x_{k+1} = Phi_k * x_k + g0_k + b_u_k * u_k
  */
-function buildLinearHorizonModel(params, steps, { flatProfile = {}, energyCfg = {}, pMaxNetKw }) {
+function buildLinearHorizonModel(params, steps, {
+  flatProfile = {},
+  energyCfg = {},
+  pMaxNetKw,
+  effControlType = null,
+  minFlowC = null,
+  maxFlowC = null,
+}) {
   const specs = resolveBoilerSpecs(energyCfg);
-  const flowC = Number(flatProfile?.boilerFlowTempC ?? 58);
+  const refFlowC = Number(flatProfile?.boilerFlowTempC ?? 58);
+  const ctrlType = effControlType || specs.controlType;
+  const lowFlow = Number.isFinite(Number(minFlowC)) ? Number(minFlowC) : refFlowC;
+  const highFlow = Number.isFinite(Number(maxFlowC)) ? Number(maxFlowC) : refFlowC;
   const isHeatPump = specs.heatingSource === "heat_pump";
   const isElec = specs.heatingSource === "electric_direct";
   const isGas = !isHeatPump && !isElec;
+
+  // Precompute boiler efficiency curve endpoints once per horizon
+  let effCurveMode = "const";
+  let gasEffLow = 0.9;
+  let gasEffFull = 0.9;
+  let gasEffKnee = 0.2;
+  if (isGas) {
+    if (ctrlType === "modulating") {
+      effCurveMode = "modulating";
+      gasEffFull = computeBoilerCondensingEfficiency(highFlow, {
+        controlType: "modulating",
+        regime: "nominal",
+        loadRatio: 1.0,
+      }) / 100;
+      const rawLow = computeBoilerCondensingEfficiency(lowFlow, {
+        controlType: "modulating",
+        regime: "tpi_maintenance",
+        loadRatio: 0.25,
+      }) / 100;
+      gasEffLow = Math.max(gasEffFull, rawLow);
+    } else {
+      effCurveMode = "relay_tpi";
+      gasEffFull = computeBoilerCondensingEfficiency(refFlowC, {
+        controlType: "relay_tpi",
+        regime: "nominal",
+        loadRatio: 1.0,
+      }) / 100;
+      const rawLow = computeBoilerCondensingEfficiency(refFlowC, {
+        controlType: "relay_tpi",
+        regime: "tpi_maintenance",
+        loadRatio: 0.2,
+      }) / 100;
+      gasEffLow = Math.min(gasEffFull, Math.max(0.75, rawLow));
+      const uMinMod = clamp(specs.minChKw / Math.max(1.5, pMaxNetKw), 0.2, 0.85);
+      gasEffKnee = 0.35 * uMinMod;
+    }
+  }
 
   return steps.map((s) => {
     const outC = Number.isFinite(s.outdoorC) ? s.outdoorC : 7.0;
@@ -124,10 +231,10 @@ function buildLinearHorizonModel(params, steps, { flatProfile = {}, energyCfg = 
     const bU1 = fullHeat.g[1] - zeroHeat.g[1];
 
     const eff = isHeatPump
-      ? computeHeatPumpCop(outC, flowC)
+      ? computeHeatPumpCop(outC, refFlowC)
       : isElec
         ? 1.0
-        : computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100;
+        : gasEffFull;
 
     // Effective unit price (pence/kWh fuel) + optional carbon shadow cost for electric/heat-pump only
     const rawRate = Number(s.unitRatePence);
@@ -147,6 +254,10 @@ function buildLinearHorizonModel(params, steps, { flatProfile = {}, energyCfg = 
       g0: zeroHeat.g,
       bU: [bU0, bU1],
       eff: Math.max(0.5, eff),
+      effCurveMode,
+      effLow: gasEffLow,
+      effFull: gasEffFull,
+      effKnee: gasEffKnee,
       unitPence,
       gco2: isGas ? 0 : gco2, // Never carbon-shift a gas boiler on electricity grid carbon!
       isAway: Boolean(s.isAway),
@@ -203,11 +314,11 @@ function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNe
     xAir[k + 1] = nextAir;
     xEnv[k + 1] = nextEnv;
 
-    const stepFuelKwh = (pMaxNetKw * uk * STEP_HR) / m.eff;
-    fuelKwh += stepFuelKwh;
+    const fuel = stepFuelKwh(uk, m, pMaxNetKw);
+    fuelKwh += fuel;
     // Carbon shadow price: 0.04p per gCO2/kWh at carbonWeight=1 (~10p/kWh penalty at 250 gCO2)
     const effUnitPence = m.unitPence + carbonWeight * 0.04 * m.gco2;
-    energyCostP += stepFuelKwh * effUnitPence;
+    energyCostP += fuel * effUnitPence;
 
     const tMin = m.tMin ?? (m.targetC - presetCfg.lowerTolC);
     const tMax = m.tMax ?? (m.targetC + presetCfg.upperTolC);
@@ -264,7 +375,7 @@ function computeAdjointGradient(model, simRes, u, grad, { presetCfg, carbonWeigh
     const adj1 = lam1;
 
     const effUnitPence = m.unitPence + carbonWeight * 0.04 * m.gco2;
-    const dCostDU = ((pMaxNetKw * STEP_HR) / m.eff) * effUnitPence;
+    const dCostDU = stepFuelDerivDU(u[k], m, pMaxNetKw) * effUnitPence;
 
     const duLeft = u[k] - (k === 0 ? prevU0 : u[k - 1]);
     const duRight = k + 1 < H ? (u[k + 1] - u[k]) : 0;
@@ -327,6 +438,8 @@ export function solveRecedingHorizonEmpc({
   carbonWeight = 0.15,
   flatProfile = {},
   energyCfg = {},
+  boilerBusCfg = null,
+  boilerBusHealthy = false,
   prevU0 = 0,
   frostMinC = 8.0,
   iterations = 120,
@@ -346,16 +459,36 @@ export function solveRecedingHorizonEmpc({
   const params = sanitizeEkfParams(ekfState.params || {});
   const specs = resolveBoilerSpecs(energyCfg);
   const flowC = Number(flatProfile?.boilerFlowTempC ?? 58);
+  const isBusModulating = Boolean(boilerBusCfg?.enabled && boilerBusCfg?.autoModulateFlow && boilerBusHealthy);
+  const effControlType = isBusModulating ? "modulating" : specs.controlType;
+  const minFlowC = isBusModulating ? Math.max(30, Math.min(55, Number(boilerBusCfg?.minFlowC ?? 38))) : flowC;
+  const maxFlowC = isBusModulating ? Math.max(flowC, Math.min(80, Number(boilerBusCfg?.maxFlowC ?? 68))) : flowC;
+
   const nomEff = specs.heatingSource === "gas_boiler"
-    ? computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100
+    ? computeBoilerCondensingEfficiency(flowC, { controlType: effControlType }) / 100
     : 1.0;
-  const pMaxNetKw = Math.min(specs.maxChKw, Math.max(1.5, specs.warmupGasKw * nomEff));
+  let pMaxNetKw = Math.min(specs.maxChKw, Math.max(1.5, specs.warmupGasKw * nomEff));
+  if (isBusModulating && specs.heatingSource === "gas_boiler" && maxFlowC > flowC + 0.5) {
+    const qRad50 = deriveRadiatorRatedKwAtDt50({ flatProfile, energyCfg });
+    const dt1 = Math.max(2, maxFlowC - 20);
+    const dt2 = Math.max(1, Math.min(dt1 - 0.5, maxFlowC - 11 - 20));
+    const lmtdMax = Math.abs(dt1 - dt2) < 0.01 ? dt1 : (dt1 - dt2) / Math.log(dt1 / dt2);
+    const scaledMaxKw = qRad50 * Math.pow(lmtdMax / 50, 1.3);
+    pMaxNetKw = Math.min(specs.maxChKw, Math.max(pMaxNetKw, scaledMaxKw));
+  }
 
   const presetKey = EMPC_PRESETS[preset] ? preset : "balanced";
   const presetCfg = EMPC_PRESETS[presetKey];
   const cWeight = clamp(Number(carbonWeight ?? 0.15), 0, 1);
 
-  const model = buildLinearHorizonModel(params, horizonSteps, { flatProfile, energyCfg, pMaxNetKw });
+  const model = buildLinearHorizonModel(params, horizonSteps, {
+    flatProfile,
+    energyCfg,
+    pMaxNetKw,
+    effControlType,
+    minFlowC,
+    maxFlowC,
+  });
   const H = model.length;
   const x0 = [Number(ekfState.tAir), Number(ekfState.tEnv)];
   attachComfortBounds(model, x0, presetCfg);
@@ -452,6 +585,12 @@ export function solveRecedingHorizonEmpc({
   const u0 = bestU[0];
   const curTarget = model[0].targetC;
   const curAir = x0[0];
+  const nextAir2 = bestSim.xAir[Math.min(2, H)];
+  const peakUpcoming = Math.max(
+    curTarget,
+    model[Math.min(4, H - 1)]?.targetC ?? curTarget,
+    model[Math.min(8, H - 1)]?.targetC ?? curTarget
+  );
   let desiredMode = "heat";
   let desiredTargetC;
 
@@ -462,9 +601,13 @@ export function solveRecedingHorizonEmpc({
     // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory
     const peakPlanned = Math.max(bestSim.xAir[1], bestSim.xAir[Math.min(4, H)], curTarget);
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(Math.max(peakPlanned, curAir + 0.5))));
+  } else if (u0 >= 0.25 && nextAir2 > curAir + 0.08) {
+    // Rising pre-heat ramp: prevent 0.5°C relay dead-zone (roundHalf(curAir+0.2) === curAir) so relay/EMS-ESP actually fires
+    const rampTarget = Math.min(peakUpcoming, Math.max(nextAir2, curAir + 0.5));
+    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(rampTarget)));
   } else {
     // Steady modulation / gentle coast: track planned trajectory temperature
-    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(bestSim.xAir[Math.min(2, H)])));
+    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(nextAir2)));
   }
 
   if (!Number.isFinite(desiredTargetC) || !Number.isFinite(bestSim.totalObj)) {
@@ -523,6 +666,8 @@ export function solveRecedingHorizonEmpc({
     fallback: false,
     preset: presetKey,
     presetLabel: presetCfg.label,
+    effControlType,
+    pMaxNetKw: roundTo(pMaxNetKw, 2),
     solveMs: Number((performance.now() - tStart).toFixed(2)),
     horizonHours: Number(((H * STEP_MIN) / 60).toFixed(1)),
     u0: roundTo(u0, 3),

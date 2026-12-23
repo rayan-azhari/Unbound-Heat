@@ -283,6 +283,30 @@ export function computeBoilerCondensingEfficiency(
 }
 
 /**
+ * Derive home radiator system rated net output at BS EN 442 ΔT = 50 K from calibrated
+ * warmupGasKw and reference boiler flow temperature. Guarantees round-trip consistency
+ * across energy.mjs, boiler-bus.mjs (computeOptimalFlowTempC), and empc.mjs.
+ */
+export function deriveRadiatorRatedKwAtDt50({
+  flatProfile = {},
+  energyCfg = {},
+  roomTempC = 20,
+  designDeltaTC = 11,
+} = {}) {
+  const specs = resolveBoilerSpecs(energyCfg);
+  const refFlowC = Math.max(35, Math.min(80, Number(flatProfile?.boilerFlowTempC ?? 58)));
+  const refEff = specs.heatingSource === "gas_boiler"
+    ? computeBoilerCondensingEfficiency(refFlowC, { controlType: specs.controlType }) / 100
+    : 1.0;
+  const refNetKw = Math.min(specs.maxChKw, Math.max(1.5, specs.warmupGasKw * refEff));
+  const dt1 = Math.max(2, refFlowC - roomTempC);
+  const dt2 = Math.max(1, Math.min(dt1 - 0.5, refFlowC - designDeltaTC - roomTempC));
+  const lmtdRef = Math.abs(dt1 - dt2) < 0.01 ? dt1 : (dt1 - dt2) / Math.log(dt1 / dt2);
+  const qRad50 = refNetKw * Math.pow(50 / Math.max(5, lmtdRef), 1.3);
+  return Number(Math.max(2.0, Math.min(Math.max(12, specs.maxChKw * 1.15), qRad50)).toFixed(2));
+}
+
+/**
  * Shared BS EN 442 Gross-Output Boiler Flow Temperature Simulator (used by both backend API & frontend UI).
  * Scales GROSS radiator heat output (R_heat + R_cool) by (ΔT_ln_sim / ΔT_ln_cur)^1.3, then subtracts R_cool
  * so lowering flow temperature below building heat loss honestly flags underpowered / cooling conditions.

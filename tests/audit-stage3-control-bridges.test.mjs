@@ -10,7 +10,9 @@ import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { computeGridShift } from "../src/grid.mjs";
 import { evaluatePredictiveArrival, buildOccupancyHistograms } from "../src/occupancy-learner.mjs";
 import { solveRecedingHorizonEmpc, shouldFallbackToPriorityRules } from "../src/empc.mjs";
-import { BoilerBusService, computeOptimalFlowTempC } from "../src/boiler-bus.mjs";
+import { BoilerBusService, computeOptimalFlowTempC, normalizeBoilerTelemetry } from "../src/boiler-bus.mjs";
+import { deriveRadiatorRatedKwAtDt50 } from "../src/energy.mjs";
+import { estimateNetHeatingPowerKw } from "../src/ekf-2r2c.mjs";
 import { LocalMeterBridgeService, parseGlowCadPayload, evaluateSolarPvDump, planHeatPumpLegionellaCycle } from "../src/local-meter.mjs";
 import { HomeAssistantBridge } from "../src/ha-bridge.mjs";
 
@@ -406,5 +408,149 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
     assert.equal(winEvents[0].open, true);
     assert.equal(winEvents[1].open, false);
     ha.stop();
+  });
+
+  it("handles Worcester Greenstar EMS-ESP curburnpow/DHW separation, EN442 radiator rating, steady-state keep-alive, override-safe autoModulateFlow, live EKF power & empc_active priority handoffs", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      // 1. EMS-ESP telemetry: burngas2=0 must NOT mask curburnpow=42; shower sets heatingActive=false & dhwActive=true
+      const showerNorm = normalizeBoilerTelemetry({
+        curflowtemp: 58.2,
+        rettemp: 44.1,
+        burngas2: 0,
+        curburnpow: 42,
+        burngas: "on",
+        tapwateractive: "on",
+        heatingactive: "off",
+        syspress: 1.5,
+      }, "ems_esp");
+      assert.equal(showerNorm.modulationPct, 42, "curburnpow must not be masked by numeric burngas2=0");
+      assert.equal(showerNorm.burnerOn, true);
+      assert.equal(showerNorm.dhwActive, true);
+      assert.equal(showerNorm.heatingActive, false);
+
+      db.insertBoilerTelemetry(showerNorm);
+      const btRows = db.getBoilerTelemetrySince(Date.now() - 60000);
+      assert.equal(btRows.length, 1);
+      assert.equal(btRows[0].dhw_active, 1);
+      assert.equal(btRows[0].heating_active, 0, "Shower telemetry must store heating_active=0 so FDD classifies 100% DHW");
+
+      // 2. EN 442 deriveRadiatorRatedKwAtDt50 round-trips 5.07 kW @ 55°C -> ~10.2 kW @ dT50 -> 55°C flow
+      const qRad50 = deriveRadiatorRatedKwAtDt50({
+        flatProfile: { boilerFlowTempC: 55 },
+        energyCfg: { boilerOutputKw: 5.5, heatingSource: "gas_boiler", boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+      });
+      assert.ok(qRad50 > 9.0 && qRad50 < 11.5, `Expected ~10.2 kW radiator rating @ dT50, got ${qRad50}`);
+      const rt = computeOptimalFlowTempC({
+        roomTempC: 20,
+        outdoorTempC: 5,
+        requiredKw: 5.07,
+        radiatorRatedKwAtDt50: qRad50,
+        minFlowC: 38,
+        maxFlowC: 68,
+      });
+      assert.ok(Math.abs(rt.flowTempC - 55) <= 2, `Direct requiredKw=5.07 should round-trip near 55°C flow, got ${rt.flowTempC}°C`);
+      const zeroOpt = computeOptimalFlowTempC({ roomTempC: 20, outdoorTempC: 5, requiredKw: 0, minFlowC: 38, maxFlowC: 68 });
+      assert.equal(zeroOpt.flowTempC, 38);
+      assert.equal(zeroOpt.requiredKw, 0);
+
+      // 3. Live EKF estimateNetHeatingPowerKw uses ground-truth EMS-ESP telemetry (0 kW on DHW, measured kW on CH)
+      const energyCfg = { heatingSource: "gas_boiler", boilerOutputKw: 5.5, boiler: { preset: "worcester_greenstar_4000_25", minChKw: 3.0, maxChKw: 24.0 } };
+      const pShower = estimateNetHeatingPowerKw(
+        { indoor_c: 20, target_c: 21, mode: "heat", heating_inferred: 1 },
+        { flatProfile: { boilerFlowTempC: 55 }, energyCfg, boilerTelemetry: showerNorm }
+      );
+      assert.equal(pShower, 0, "EKF net space heat must be 0 kW during DHW shower");
+      const chNorm = normalizeBoilerTelemetry({
+        curflowtemp: 44.0,
+        rettemp: 35.0,
+        curburnpow: 20,
+        burngas: "on",
+        tapwateractive: "off",
+        heatingactive: "on",
+      }, "ems_esp");
+      const pCh = estimateNetHeatingPowerKw(
+        { indoor_c: 20.9, target_c: 21.0, mode: "heat", heating_inferred: 0 },
+        { flatProfile: { boilerFlowTempC: 55 }, energyCfg, boilerTelemetry: chNorm }
+      );
+      // 20% of 24 kW = 4.8 kW gross * ~0.94 eff ≈ 4.5 kW net
+      assert.ok(pCh > 4.1 && pCh < 4.9, `Expected ~4.5 kW net CH power at 20% of 24kW, got ${pCh}`);
+
+      // 4. autoModulateFlow: steady-state TPI hold keeps weather-comp flow + 60s keep-alive (not 38°C drop!),
+      //    and Open Window override supersedes stale empc_active u0!
+      const matter = new MultiRoomMatter([{ nodeId: 1, temperatureC: 20.95, targetC: 21.0, humidityPct: 48, mode: "heat" }]);
+      const weather = Object.assign(new EventEmitter(), {
+        getData: () => ({ current: { tempC: 0.0, windKmh: 10 }, exposure: { windHeatLossMultiplier: 1.05 } }),
+        refresh() {},
+      });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), isAnyoneHome: () => true, poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.updateConfig({
+        flatProfile: { boilerFlowTempC: 55 },
+        energy: energyCfg,
+        bridges: {
+          boilerBus: {
+            enabled: true,
+            protocol: "ems_esp",
+            transport: "http",
+            baseUrl: "http://192.168.1.99",
+            autoModulateFlow: true,
+            minFlowC: 38,
+            maxFlowC: 65,
+          },
+        },
+      });
+      const writes = [];
+      engine.boilerBus.fetchImpl = async (_u, opts) => {
+        if (opts?.method === "POST") writes.push(JSON.parse(opts.body).value);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      };
+      engine.boilerBus._ingest({ curflowtemp: 46, rettemp: 37, curburnpow: 20, burngas: "on", heatingactive: "on", tapwateractive: "off" });
+
+      // Steady-state daytime hold (20.95°C vs 21.0°C, 0°C outdoor): must command weather-comp flow (> 38°C) & keep-alive!
+      await engine.evaluateAndApply("steady_hold_test");
+      assert.ok(writes.length === 1 && writes[0] > 38, `Steady 0°C hold must command weather-comp flow > 38°C, got ${writes[0]}°C`);
+      const firstFlow = writes[0];
+      engine._lastAutoFlowCommandAt = Date.now() - 65 * 1000;
+      await engine.evaluateAndApply("steady_keepalive_test");
+      assert.equal(writes.length, 2, "60s Worcester/Bosch selflowtemp keep-alive must fire during steady-state hold");
+      assert.equal(writes[1], firstFlow);
+
+      // Under empc_active, Open Window (mode=off) must immediately command minFlowC=38 instead of stale u0=0.85!
+      engine.updateConfig({ control: { strategy: "empc_active", empcPreset: "balanced" } });
+      engine.lastEmpcPlan = { ok: true, u0: 0.85, pMaxNetKw: 5.5, desiredTargetC: 21.0, projectedCostPence: 210, preset: "balanced", presetLabel: "Balanced", computedAt: Date.now() };
+      engine.openWindow = { startedAt: Date.now(), expiresAt: Date.now() + 15 * 60000, minTempC: 19.5 };
+      await engine.evaluateAndApply("open_window_override_test");
+      assert.equal(writes[writes.length - 1], 38, "Open Window override must drop boiler flow to minFlowC=38 even with cached empc u0=0.85");
+      engine.openWindow = null;
+
+      // 5. computeDecision() under empc_active preserves pre_arrival, solarPvDump, and operativeBoostC
+      const nowDay = Date.UTC(2026, 0, 15, 13, 0, 0);
+      engine.lastEmpcPlan = { ok: true, u0: 0.25, pMaxNetKw: 5.5, desiredTargetC: 20.5, projectedCostPence: 200, preset: "balanced", presetLabel: "Balanced", computedAt: nowDay };
+      engine.ekfStates.set(1, { tAir: 20.5, tEnv: 16.0, ts: nowDay, P: [[0.09, 0], [0, 0.8]], lastInnovationZ: 0.1, params: { rIe: 1.6, rEa: 6.1, cI: 2.5, cE: 2.3, aSol: 1.5, kWind: 0.03, qIntKw: 0.21 } });
+      matter.nodes.get(1).temperatureC = 20.5;
+      // 5a. Operative Cold-Wall Boost (+0.5°C when tEnv=16.0°C is cold) is preserved on top of empc_active target!
+      engine.updateConfig({ comfort: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 } });
+      const opDec = engine.computeDecision(1, nowDay, { dryRun: true });
+      assert.equal(opDec.reasonCode, "empc_active");
+      assert.equal(opDec.desiredTargetC, 21.0, "Operative cold-wall boost (+0.5°C) must be preserved under empc_active");
+
+      // 5b. Explicit pre_arrival is NOT overwritten by empc_active
+      engine.preArrival = { person: "Alex", startedAt: nowDay - 60000, expiresAt: nowDay + 20 * 60000 };
+      const preDec = engine.computeDecision(1, nowDay, { dryRun: true });
+      assert.equal(preDec.reasonCode, "pre_arrival", "empc_active must defer to active GPS pre_arrival");
+      engine.preArrival = null;
+
+      // 5c. Solar PV thermal-mass dump (heat pump) is NOT overwritten by empc_active
+      engine.updateConfig({
+        energy: { heatingSource: "heat_pump" },
+        bridges: { solarPv: { enabled: true, minExportWatts: 1200, maxBoostC: 1.5, maxIndoorC: 23.0 } },
+      });
+      engine.localMeter.latestExportWatts = 2800;
+      const pvDec = engine.computeDecision(1, nowDay, { dryRun: true });
+      assert.equal(pvDec.reasonCode, "solar_pv_dump", "empc_active must defer to active Solar PV thermal dump");
+    } finally {
+      cleanup();
+    }
   });
 });

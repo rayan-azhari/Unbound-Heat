@@ -8,6 +8,7 @@ import {
   EnergyCostService,
   computeBoilerCondensingEfficiency,
   resolveBoilerSpecs,
+  deriveRadiatorRatedKwAtDt50,
   deriveHomeThermalParams,
   simulateModulatingBoiler,
 } from "./energy.mjs";
@@ -769,11 +770,19 @@ export class HeatingAutomationEngine extends EventEmitter {
     const wOut = this.weather?.getData?.()?.current?.tempC ?? 7.0;
     const htc = this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.boiler?.calibratedHtcWPerK ?? this.config.energy?.learned?.htcWPerK ?? 115;
     const u0 = this.lastEmpcPlan?.u0 ?? (pState?.mode === "heat" ? 0.5 : 0);
+    const radiatorRatedKwAtDt50 = deriveRadiatorRatedKwAtDt50({
+      flatProfile: this.getEffectiveFlatProfile(),
+      energyCfg: this.config.energy,
+    });
     const recommendedFlow = computeOptimalFlowTempC({
       roomTempC: pState?.temperatureC ?? 20,
       outdoorTempC: wOut,
       demandRatio: u0,
+      requiredKw: this.lastEmpcPlan?.ok && this.config.control?.strategy === "empc_active" && this.lastEmpcPlan.pMaxNetKw
+        ? u0 * this.lastEmpcPlan.pMaxNetKw
+        : null,
       htcWPerK: htc,
+      radiatorRatedKwAtDt50,
       minFlowC: this.config.bridges?.boilerBus?.minFlowC ?? 38,
       maxFlowC: this.config.bridges?.boilerBus?.maxFlowC ?? 68,
     });
@@ -1028,6 +1037,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const solarWm2 = wData?.exposure?.currentTiltedWm2 ?? wData?.current?.directWm2 ?? 0;
     const fp = this.getEffectiveFlatProfile();
 
+    const bbHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
     const pHeatNetKw = estimateNetHeatingPowerKw({
       indoor_c: state.temperatureC,
       target_c: state.targetC,
@@ -1038,7 +1048,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       mode: state.mode,
       pi_heating_demand: state.piHeatingDemand,
       heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
-    }, { flatProfile: fp, energyCfg: this.config.energy, params: prev.params });
+    }, {
+      flatProfile: fp,
+      energyCfg: this.config.energy,
+      params: prev.params,
+      boilerTelemetry: bbHealthy ? this.boilerBus.latest : null,
+    });
 
     // Gate EKF measurement update strictly on fresh temperature reports (predict-only on non-temp events)
     const hasTempTs = Number.isFinite(state.lastTempReportAt);
@@ -1259,6 +1274,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     const steps = this.buildEmpcHorizonSteps(id, { now, horizonHours });
     const prevU0 = this.lastEmpcPlan?.u0 ?? 0;
 
+    const bbCfg = this.config.bridges?.boilerBus || null;
+    const bbHealthy = Boolean(bbCfg?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
     const plan = solveRecedingHorizonEmpc({
       ekfState,
       horizonSteps: steps,
@@ -1266,6 +1283,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       carbonWeight: this.config.control?.empcCarbonWeight ?? 0.15,
       flatProfile: this.getEffectiveFlatProfile(),
       energyCfg: this.config.energy,
+      boilerBusCfg: bbCfg,
+      boilerBusHealthy: bbHealthy,
       prevU0,
       frostMinC,
     });
@@ -3685,13 +3704,21 @@ export class HeatingAutomationEngine extends EventEmitter {
         const plan = (!dryRun && cacheStale) || !this.lastEmpcPlan
           ? this.computeEmpcPlan(id, { now, persistShadow: !dryRun, mutateCache: !dryRun })
           : this.lastEmpcPlan;
-        if (plan?.ok && Number.isFinite(plan.desiredTargetC) && strategy === "empc_active") {
-          targetC = Math.max(frostC, Math.min(26.0, roundHalf(plan.desiredTargetC)));
+        const explicitOverrideActive = Boolean(preArrivalActive || predictiveArrivalActive || solarPvDump?.active);
+        if (plan?.ok && Number.isFinite(plan.desiredTargetC) && strategy === "empc_active" && !explicitOverrideActive) {
+          targetC = Math.max(frostC, Math.min(26.0, roundHalf(plan.desiredTargetC + operativeBoostC)));
           reasonCode = "empc_active";
-          reasonText = `eMPC (${plan.presetLabel}) · optimal target ${targetC.toFixed(1)}°C (est. 24h ${plan.projectedCostPence.toFixed(0)}p)`;
+          const opTag = operativeBoostC > 0 ? ` · Operative cold-wall boost +${operativeBoostC.toFixed(1)}°C` : "";
+          reasonText = `eMPC (${plan.presetLabel}) · optimal target ${targetC.toFixed(1)}°C (est. 24h ${plan.projectedCostPence.toFixed(0)}p)${opTag}`;
           empcApplied = { active: true, fallback: false, preset: plan.preset, u0: plan.u0, solveMs: plan.solveMs };
         } else {
-          empcApplied = { active: false, shadow: strategy === "empc_shadow", fallback: !plan?.ok, reason: plan?.reason || null };
+          empcApplied = {
+            active: false,
+            shadow: strategy === "empc_shadow",
+            fallback: !plan?.ok,
+            deferredTo: explicitOverrideActive ? reasonCode : null,
+            reason: plan?.reason || null,
+          };
         }
       } else {
         empcApplied = { active: false, fallback: true, reason: fbGuard.reason };
@@ -3932,21 +3959,52 @@ export class HeatingAutomationEngine extends EventEmitter {
         const pState = this.getRoomState(primaryId);
         const wOut = this.weather?.getData?.()?.current?.tempC ?? 7.0;
         const htc = this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.boiler?.calibratedHtcWPerK ?? 115;
-        const calling = primaryDecision.desiredMode === "heat" && pState?.temperatureC != null && (primaryDecision.desiredTargetC - pState.temperatureC >= 0.2);
-        const gap = pState?.temperatureC != null ? Math.max(0, primaryDecision.desiredTargetC - pState.temperatureC) : 0;
-        const demandRatio = this.lastEmpcPlan?.ok && this.config.control?.strategy === "empc_active"
-          ? this.lastEmpcPlan.u0
-          : (calling ? Math.min(1.0, Math.max(0.35, gap / 1.5)) : 0);
+        const radiatorRatedKwAtDt50 = deriveRadiatorRatedKwAtDt50({
+          flatProfile: this.getEffectiveFlatProfile(),
+          energyCfg: this.config.energy,
+        });
+        const indoorNow = pState?.temperatureC ?? 20;
+        const gap = primaryDecision.desiredTargetC - indoorNow;
+        const isIdleOrOff =
+          primaryDecision.desiredMode === "off" ||
+          ["system_off", "open_window", "optimal_stop"].includes(primaryDecision.reasonCode) ||
+          gap <= -0.45;
+
+        let isActiveCh = false;
+        let demandRatio = 0;
+        let requiredKw = null;
+        if (isIdleOrOff) {
+          isActiveCh = false;
+          requiredKw = 0;
+        } else if (primaryDecision.reasonCode === "empc_active" && this.lastEmpcPlan?.ok) {
+          isActiveCh = this.lastEmpcPlan.u0 > 0.04;
+          demandRatio = this.lastEmpcPlan.u0;
+          requiredKw = isActiveCh
+            ? this.lastEmpcPlan.u0 * (this.lastEmpcPlan.pMaxNetKw || 5.0)
+            : 0;
+        } else if (gap >= 0.4) {
+          // Active warm-up / boost / pre-heat / frost-guard
+          isActiveCh = true;
+          demandRatio = Math.min(1.0, Math.max(0.45, 0.45 + gap / 1.5));
+        } else {
+          // Steady-state TPI maintenance (-0.45 < gap < 0.4): hold weather-compensated condensing flow
+          // AND keep the 60s Worcester/Bosch selflowtemp keep-alive active so boiler does not time out!
+          isActiveCh = true;
+          demandRatio = 0.35;
+        }
+
         const opt = computeOptimalFlowTempC({
-          roomTempC: pState?.temperatureC ?? 20,
+          roomTempC: indoorNow,
           outdoorTempC: wOut,
           demandRatio,
+          requiredKw,
           htcWPerK: htc,
+          radiatorRatedKwAtDt50,
           minFlowC: bbCfg.minFlowC ?? 38,
           maxFlowC: bbCfg.maxFlowC ?? 68,
         });
         const flowDelta = this._lastAutoFlowC == null ? 99 : Math.abs(opt.flowTempC - this._lastAutoFlowC);
-        const keepAliveDue = calling && (now - this._lastAutoFlowCommandAt >= 60 * 1000);
+        const keepAliveDue = isActiveCh && (now - this._lastAutoFlowCommandAt >= 60 * 1000);
         if (flowDelta >= 1 || keepAliveDue) {
           const cmdRes = await this.boilerBus.setFlowTemperature(opt.flowTempC);
           if (cmdRes?.ok) {
