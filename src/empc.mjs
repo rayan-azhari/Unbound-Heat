@@ -14,7 +14,7 @@
  * Key Properties:
  *  - Precomputes exact closed-form 2R2C step matrices (Phi_k, g_base_k, b_heat_k) once per solve.
  *  - Exact analytical adjoint backpropagation computes exact dJ/du in O(H) time (< 1-3 ms for 96 steps!).
- *  - Supports 3 plain-English presets: "eco" (±0.6°C), "balanced" (±0.3°C), "comfort" (0.0°C dip floor).
+ *  - Supports 3 plain-English presets: "eco" (±0.6°C), "balanced" (±0.2°C), "comfort" (0.0°C dip floor).
  *  - Multi-zone minChKw load batching synchronizes small TRV calls to avoid boiler short-cycling.
  *  - Runs safely in "empc_shadow" by default with counterfactual cost/comfort scoring and automatic
  *    fail-safe fallback to "priority_rules" if EKF innovation residuals spike or solver fails.
@@ -35,16 +35,16 @@ export const EMPC_PRESETS = {
     upperTolC: 1.4,
     comfortLowWeight: 22,
     comfortHighWeight: 12,
-    switchWeight: 5.0,
+    switchWeight: 1.5,
   },
   balanced: {
     label: "Balanced",
-    description: "Keeps temperature within 0.3°C of schedule while smoothing burner cycles and trimming overshoot.",
-    lowerTolC: 0.3,
+    description: "Keeps temperature within 0.2°C of schedule while smoothing burner cycles and trimming overshoot.",
+    lowerTolC: 0.2,
     upperTolC: 1.0,
-    comfortLowWeight: 60,
+    comfortLowWeight: 80,
     comfortHighWeight: 18,
-    switchWeight: 6.0,
+    switchWeight: 2.0,
   },
   comfort: {
     label: "Comfort First",
@@ -53,7 +53,7 @@ export const EMPC_PRESETS = {
     upperTolC: 0.8,
     comfortLowWeight: 180,
     comfortHighWeight: 25,
-    switchWeight: 6.5,
+    switchWeight: 2.2,
   },
 };
 
@@ -155,6 +155,31 @@ function buildLinearHorizonModel(params, steps, { flatProfile = {}, energyCfg = 
 }
 
 /**
+ * Precompute heating-only transition-envelope comfort bounds [tMin, tMax] per step.
+ * In a heating-only system (no AC), a lower setback (e.g. 17.5°C) is a minimum floor,
+ * never a cooling target to starve the preceding evening or penalize morning pre-heat:
+ * tMax allows passive cooldown from earlier higher blocks (up to 12h back), active
+ * pre-heat ramps into upcoming higher blocks (up to 3h ahead), and warm initial air x0[0].
+ * Independent of u -> preserves strict convexity and exact analytical adjoint gradients.
+ */
+function attachComfortBounds(model, x0, presetCfg) {
+  const H = model.length;
+  for (let k = 0; k < H; k++) {
+    let upperTarget = model[k].targetC;
+    const backStart = Math.max(0, k - 48);
+    const fwdEnd = Math.min(H - 1, k + 12);
+    for (let j = backStart; j <= fwdEnd; j++) {
+      if (model[j].targetC > upperTarget) upperTarget = model[j].targetC;
+    }
+    if (k < 48 && Number.isFinite(x0[0]) && x0[0] > upperTarget) {
+      upperTarget = x0[0];
+    }
+    model[k].tMin = model[k].targetC - presetCfg.lowerTolC;
+    model[k].tMax = upperTarget + presetCfg.upperTolC;
+  }
+}
+
+/**
  * Forward simulate a control sequence u[0..H-1] over the precomputed linear 2R2C model.
  */
 function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNetKw, prevU0 = 0 }) {
@@ -184,8 +209,8 @@ function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNe
     const effUnitPence = m.unitPence + carbonWeight * 0.04 * m.gco2;
     energyCostP += stepFuelKwh * effUnitPence;
 
-    const tMin = m.targetC - presetCfg.lowerTolC;
-    const tMax = m.targetC + presetCfg.upperTolC;
+    const tMin = m.tMin ?? (m.targetC - presetCfg.lowerTolC);
+    const tMax = m.tMax ?? (m.targetC + presetCfg.upperTolC);
     if (nextAir < tMin) {
       const def = tMin - nextAir;
       comfortPenalty += presetCfg.comfortLowWeight * def * def;
@@ -212,6 +237,52 @@ function simulateControlSequence(model, x0, u, { presetCfg, carbonWeight, pMaxNe
     comfortRmseC: H > 0 ? Math.sqrt(comfortErrSqSum / H) : 0,
     fuelKwh,
   };
+}
+
+/**
+ * Exact O(H) analytical adjoint backward pass computing dJ/du_k and free-variable max|grad|.
+ */
+function computeAdjointGradient(model, simRes, u, grad, { presetCfg, carbonWeight, pMaxNetKw, prevU0 = 0 }) {
+  const H = model.length;
+  let lam0 = 0;
+  let lam1 = 0;
+  let maxFreeGrad = 0;
+  for (let k = H - 1; k >= 0; k--) {
+    const m = model[k];
+    const tAirNext = simRes.xAir[k + 1];
+    const tMin = m.tMin ?? (m.targetC - presetCfg.lowerTolC);
+    const tMax = m.tMax ?? (m.targetC + presetCfg.upperTolC);
+
+    let dComfortDAir = 0;
+    if (tAirNext < tMin) {
+      dComfortDAir = -2 * presetCfg.comfortLowWeight * (tMin - tAirNext);
+    } else if (tAirNext > tMax) {
+      dComfortDAir = 2 * presetCfg.comfortHighWeight * (tAirNext - tMax);
+    }
+
+    const adj0 = lam0 + dComfortDAir;
+    const adj1 = lam1;
+
+    const effUnitPence = m.unitPence + carbonWeight * 0.04 * m.gco2;
+    const dCostDU = ((pMaxNetKw * STEP_HR) / m.eff) * effUnitPence;
+
+    const duLeft = u[k] - (k === 0 ? prevU0 : u[k - 1]);
+    const duRight = k + 1 < H ? (u[k + 1] - u[k]) : 0;
+    const dSwDU = 2 * presetCfg.switchWeight * (duLeft - duRight);
+
+    const gk = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
+    grad[k] = Number.isFinite(gk) ? gk : 0;
+    const blockedLow = u[k] <= 1e-6 && grad[k] > 0;
+    const blockedHigh = u[k] >= 1 - 1e-6 && grad[k] < 0;
+    if (!blockedLow && !blockedHigh) {
+      const ag = Math.abs(grad[k]);
+      if (ag > maxFreeGrad) maxFreeGrad = ag;
+    }
+
+    lam0 = m.phi[0][0] * adj0 + m.phi[1][0] * adj1;
+    lam1 = m.phi[0][1] * adj0 + m.phi[1][1] * adj1;
+  }
+  return maxFreeGrad;
 }
 
 /**
@@ -246,7 +317,8 @@ function simulateReactiveBaseline(model, x0, { presetCfg, carbonWeight, pMaxNetK
 }
 
 /**
- * Solve the 12–24h Receding-Horizon eMPC via Projected Nesterov Accelerated Gradient with Exact Adjoint Backprop.
+ * Solve the 12–24h Receding-Horizon eMPC via Barzilai-Borwein Spectral Projected Gradient (SPG)
+ * with exact O(H) analytical adjoint backpropagation and non-monotone Armijo line search.
  */
 export function solveRecedingHorizonEmpc({
   ekfState,
@@ -257,7 +329,7 @@ export function solveRecedingHorizonEmpc({
   energyCfg = {},
   prevU0 = 0,
   frostMinC = 8.0,
-  iterations = 40,
+  iterations = 120,
 } = {}) {
   const tStart = performance.now();
   const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
@@ -286,91 +358,95 @@ export function solveRecedingHorizonEmpc({
   const model = buildLinearHorizonModel(params, horizonSteps, { flatProfile, energyCfg, pMaxNetKw });
   const H = model.length;
   const x0 = [Number(ekfState.tAir), Number(ekfState.tEnv)];
+  attachComfortBounds(model, x0, presetCfg);
 
-  // Warm-start from reactive baseline so we never do worse than baseline!
-  const baseline = simulateReactiveBaseline(model, x0, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
+  const simOpts = { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 };
+
+  // Warm-start from reactive baseline so bestSim.totalObj <= baseline.totalObj is strictly guaranteed
+  const baseline = simulateReactiveBaseline(model, x0, simOpts);
   const u = Float64Array.from(baseline.u);
+  const prevU = new Float64Array(H);
   const uTrial = new Float64Array(H);
+  const projDir = new Float64Array(H);
   const grad = new Float64Array(H);
+  const prevGrad = new Float64Array(H);
 
   let curSim = baseline;
-  const nIter = Math.max(15, Math.min(80, Math.round(Number(iterations) || 45)));
-  let alpha = 0.28; // Max per-step u adjustment (normalized by max|grad| with Armijo backtracking)
+  let bestU = Float64Array.from(u);
+  let bestSim = baseline;
+  const nIter = Math.max(15, Math.min(200, Math.round(Number(iterations) || 120)));
+
+  let maxFreeGrad = computeAdjointGradient(model, curSim, u, grad, simOpts);
+  let stepLen = maxFreeGrad > 1e-8 ? Math.min(0.2 / maxFreeGrad, 0.5) : 0.01;
+  const recentObjs = [curSim.totalObj];
 
   for (let it = 0; it < nIter; it++) {
-    // 1. Exact adjoint backward pass at current u: compute dJ/dx_{k+1} = [lam0, lam1] and dJ/du_k
-    let lam0 = 0;
-    let lam1 = 0;
-    let maxGrad = 0;
-    for (let k = H - 1; k >= 0; k--) {
-      const m = model[k];
-      const tAirNext = curSim.xAir[k + 1];
-      const tMin = m.targetC - presetCfg.lowerTolC;
-      const tMax = m.targetC + presetCfg.upperTolC;
+    if (maxFreeGrad < 1e-2) break;
 
-      let dComfortDAir = 0;
-      if (tAirNext < tMin) {
-        dComfortDAir = -2 * presetCfg.comfortLowWeight * (tMin - tAirNext);
-      } else if (tAirNext > tMax) {
-        dComfortDAir = 2 * presetCfg.comfortHighWeight * (tAirNext - tMax);
-      }
-
-      const adj0 = lam0 + dComfortDAir;
-      const adj1 = lam1;
-
-      const effUnitPence = m.unitPence + cWeight * 0.04 * m.gco2;
-      const dCostDU = ((pMaxNetKw * STEP_HR) / m.eff) * effUnitPence;
-
-      const duLeft = u[k] - (k === 0 ? prevU0 : u[k - 1]);
-      const duRight = k + 1 < H ? (u[k + 1] - u[k]) : 0;
-      const dSwDU = 2 * presetCfg.switchWeight * (duLeft - duRight);
-
-      const gk = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
-      grad[k] = Number.isFinite(gk) ? gk : 0;
-      // Only include free (non-boundary-blocked) variables in maxGrad so clamped u=0/u=1 cannot stall interior steps!
-      const blockedLow = u[k] <= 1e-6 && grad[k] > 0;
-      const blockedHigh = u[k] >= 1 - 1e-6 && grad[k] < 0;
-      if (!blockedLow && !blockedHigh) {
-        const ag = Math.abs(grad[k]);
-        if (ag > maxGrad) maxGrad = ag;
-      }
-
-      // Propagate adjoint backward: lam_prev = Phi_k^T * [adj0, adj1]
-      lam0 = m.phi[0][0] * adj0 + m.phi[1][0] * adj1;
-      lam1 = m.phi[0][1] * adj0 + m.phi[1][1] * adj1;
+    let dirDeriv = 0;
+    for (let k = 0; k < H; k++) {
+      const pk = clamp(u[k] - stepLen * grad[k], 0, 1);
+      projDir[k] = pk - u[k];
+      uTrial[k] = pk;
+      dirDeriv += grad[k] * projDir[k];
     }
+    if (!Number.isFinite(dirDeriv) || dirDeriv >= -1e-9) break;
 
-    if (maxGrad < 1e-4) break;
-
-    // 2. Normalized Projected Gradient Descent with true Armijo Backtracking (guaranteed monotonic descent)
-    let accepted = false;
-    let tryAlpha = alpha;
-    for (let ls = 0; ls < 6; ls++) {
-      const step = tryAlpha / maxGrad;
-      let dirDeriv = 0;
+    // Non-monotone Armijo line search (window M = 5, Birgin-Martinez-Raydan SPG)
+    let refObj = recentObjs[0];
+    for (let i = 1; i < recentObjs.length; i++) {
+      if (recentObjs[i] > refObj) refObj = recentObjs[i];
+    }
+    let lsAlpha = 1.0;
+    let nextSim = simulateControlSequence(model, x0, uTrial, simOpts);
+    let accepted = Number.isFinite(nextSim.totalObj) && nextSim.totalObj <= refObj + 1e-4 * dirDeriv;
+    for (let ls = 0; ls < 7 && !accepted; ls++) {
+      lsAlpha *= 0.4;
       for (let k = 0; k < H; k++) {
-        const nextUk = clamp(u[k] - step * grad[k], 0, 1);
-        uTrial[k] = nextUk;
-        dirDeriv += grad[k] * (nextUk - u[k]);
+        uTrial[k] = clamp(u[k] + lsAlpha * projDir[k], 0, 1);
       }
-      const simTrial = simulateControlSequence(model, x0, uTrial, { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 });
-      if (Number.isFinite(simTrial.totalObj) && simTrial.totalObj <= curSim.totalObj + 1e-4 * dirDeriv) {
-        u.set(uTrial);
-        curSim = simTrial;
-        alpha = Math.min(0.45, tryAlpha * 1.2);
+      nextSim = simulateControlSequence(model, x0, uTrial, simOpts);
+      if (Number.isFinite(nextSim.totalObj) && nextSim.totalObj <= refObj + 1e-4 * lsAlpha * dirDeriv) {
         accepted = true;
-        break;
       }
-      tryAlpha *= 0.45;
     }
     if (!accepted) {
-      alpha *= 0.4;
-      if (alpha < 1e-4) break;
+      stepLen *= 0.25;
+      if (stepLen < 1e-5) break;
+      continue;
+    }
+
+    prevU.set(u);
+    prevGrad.set(grad);
+    u.set(uTrial);
+    curSim = nextSim;
+    if (curSim.totalObj < bestSim.totalObj) {
+      bestSim = curSim;
+      bestU = Float64Array.from(u);
+    }
+    recentObjs.push(curSim.totalObj);
+    if (recentObjs.length > 5) recentObjs.shift();
+
+    maxFreeGrad = computeAdjointGradient(model, curSim, u, grad, simOpts);
+
+    // Alternating Barzilai-Borwein (BB1 / BB2) spectral step length
+    let ss = 0;
+    let sy = 0;
+    let yy = 0;
+    for (let k = 0; k < H; k++) {
+      const sk = u[k] - prevU[k];
+      const yk = grad[k] - prevGrad[k];
+      ss += sk * sk;
+      sy += sk * yk;
+      yy += yk * yk;
+    }
+    if (sy > 1e-12 && Number.isFinite(sy)) {
+      const bb = (it % 2 === 0) ? (ss / sy) : (sy / Math.max(1e-12, yy));
+      stepLen = clamp(bb, 1e-5, 2.0);
+    } else {
+      stepLen = maxFreeGrad > 1e-8 ? Math.min(0.1 / maxFreeGrad, 0.5) : 0.01;
     }
   }
-
-  const bestU = u;
-  const bestSim = curSim;
 
   // Translate optimal immediate action bestU[0] into a safe quantized Matter thermostat target
   const u0 = bestU[0];
@@ -413,7 +489,7 @@ export function solveRecedingHorizonEmpc({
   const qStepAir = 0.06 * 2.5 * (1 - Math.exp(-STEP_HR / 2.5));
   const qStepEnv = 0.015 * 12.0 * (1 - Math.exp(-STEP_HR / 12.0));
 
-  // Compact 30-min sampled trajectory for UI Predictive Timeline & shadow audit
+  // Compact 30-min sampled trajectory stamped at step-end (matching xAir[k + 1] & targetC)
   const trajectory = [];
   for (let k = 0; k < H; k++) {
     const phi = model[k].phi;
@@ -427,14 +503,15 @@ export function solveRecedingHorizonEmpc({
 
     if (k % 2 === 0) {
       const ci95 = 1.96 * Math.sqrt(p00);
+      const avgDuty = k + 1 < H ? (bestU[k] + bestU[k + 1]) / 2 : bestU[k];
       trajectory.push({
-        ts: model[k].ts,
+        ts: model[k].ts + STEP_MIN * 60000,
         tAirC: roundTo(bestSim.xAir[k + 1], 2),
         tEnvC: roundTo(bestSim.xEnv[k + 1], 2),
         tAirLow95C: roundTo(bestSim.xAir[k + 1] - ci95, 2),
         tAirHigh95C: roundTo(bestSim.xAir[k + 1] + ci95, 2),
         targetC: roundTo(model[k].targetC, 1),
-        u: roundTo(bestU[k], 2),
+        u: roundTo(avgDuty, 2),
         unitPence: roundTo(model[k].unitPence, 2),
         gco2: Math.round(model[k].gco2),
       });

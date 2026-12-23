@@ -1203,7 +1203,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (let k = 0; k < stepCount; k++) {
       const ts = now + k * 15 * 60 * 1000;
       const dObj = new Date(ts);
-      const sched = this.getScheduleEvaluation(dObj);
+      // Step k drives xAir[k + 1] at interval end (ts + 15m), so evaluate schedule target at ts + 15m
+      const sched = this.getScheduleEvaluation(new Date(ts + 15 * 60 * 1000));
       const targetC = Math.max(frostC, Math.min(26, roundHalf((sched.currentBlock?.targetC ?? 20) + room.offsetC)));
 
       // Match nearest hourly weather slot by timestamp

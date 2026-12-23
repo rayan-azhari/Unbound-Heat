@@ -868,12 +868,18 @@ export function computeOptimalSettingsAdvisor({
     Math.abs(Number(ekf.lastInnovationZ ?? 99)) < 2.0
   );
   const empcDailySavP = Number(empcPlan?.counterfactualSavingsPence ?? 0);
+  const targetPreset = ctrl.empcPreset || "balanced";
+  const presetTolC = targetPreset === "eco" ? 0.6 : targetPreset === "comfort" ? 0.0 : 0.2;
+  const maxComfortRmseC = Math.max(0.25, presetTolC + 0.15);
+  const empcComfortOk =
+    empcPlan?.comfortRmseC == null ||
+    !Number.isFinite(Number(empcPlan.comfortRmseC)) ||
+    Number(empcPlan.comfortRmseC) <= maxComfortRmseC;
 
   if (strategy === "empc_active") {
     alreadyOptimal.push(`Active eMPC (${ctrl.empcPreset || "balanced"}) running autonomously`);
-  } else if (ekfHealthy && distinctDays >= 3 && empcPlan?.ok && empcDailySavP >= 2) {
+  } else if (ekfHealthy && distinctDays >= 3 && empcPlan?.ok && empcComfortOk && empcDailySavP >= 2) {
     const monthlySavingsGbp = Number(((empcDailySavP * 30) / 100).toFixed(2));
-    const targetPreset = ctrl.empcPreset || "balanced";
     const presetName = targetPreset === "eco" ? "Eco Saver" : targetPreset === "comfort" ? "Comfort First" : "Balanced";
     rawItems.push({
       id: "empc_promote",
@@ -891,6 +897,8 @@ export function computeOptimalSettingsAdvisor({
       learningNotes.push(`eMPC Shadow warming up (${distinctDays}/3 days telemetry needed before recommending Active promotion).`);
     } else if (!ekfHealthy) {
       learningNotes.push("eMPC Shadow waiting for 2R2C EKF twin convergence (RMSE ≤ 0.35°C) before recommending promotion.");
+    } else if (empcPlan?.ok && !empcComfortOk) {
+      learningNotes.push(`eMPC Shadow tracking RMSE (${Number(empcPlan.comfortRmseC).toFixed(2)}°C) exceeds ${targetPreset} comfort bound (≤ ${maxComfortRmseC.toFixed(2)}°C); withholding Active promotion.`);
     }
   }
 

@@ -3120,7 +3120,7 @@ const HELP_TOPICS = {
   },
   empcPresets: {
     title: "eMPC Presets & Carbon Weight",
-    body: "Eco Saver allows indoor air to coast up to 0.6°C below target (coasting earlier before night setback and trimming peaks) for maximum bill savings. Balanced holds within 0.3°C of schedule while eliminating burner sawtoothing and overshoot. Comfort First enforces a strict 0.0°C dip floor — pre-heating earlier so rooms hit target right on time.",
+    body: "Eco Saver allows indoor air to coast up to 0.6°C below target (coasting earlier before night setback and trimming peaks) for maximum bill savings. Balanced holds within 0.2°C of schedule while eliminating burner sawtoothing and overshoot. Comfort First enforces a strict 0.0°C dip floor — pre-heating earlier so rooms hit target right on time.",
     tip: "Carbon Weight shifts heating into greener UK National Grid windows for heat pumps and electric tariffs. For gas boilers it is safely ignored so the controller never wastes gas chasing electricity grid carbon.",
   },
   ekfLab: {
@@ -3261,7 +3261,7 @@ let activeQrTargetId = null;
 
 const EMPC_PRESET_HINTS = {
   eco: "Eco Saver: allows up to 0.6°C dip/coast below target to cut fuel use and coast early into setbacks.",
-  balanced: "Balanced: keeps within 0.3°C of schedule while smoothing burner cycles and trimming overshoot.",
+  balanced: "Balanced: keeps within 0.2°C of schedule while smoothing burner cycles and trimming overshoot.",
   comfort: "Comfort First: strict 0.0°C dip floor — pre-heats earlier and holds tightly at target.",
 };
 

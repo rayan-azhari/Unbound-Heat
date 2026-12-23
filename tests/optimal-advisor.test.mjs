@@ -213,6 +213,14 @@ describe("Optimal Settings Advisor (insights, automation, HTTP API & UI renderer
     });
     assert.ok(changedPreset.recommendations.some((r) => r.id === "empc_promote"));
     assert.equal(changedPreset.snoozedCount, 0);
+
+    // 5. empc_promote is withheld if eMPC Shadow comfort RMSE exceeds preset tolerance
+    const poorComfort = computeOptimalSettingsAdvisor({
+      ...empcBaseArgs,
+      empcPlan: { ok: true, counterfactualSavingsPence: 22, comfortRmseC: 0.48, baselineComfortRmseC: 0.17 },
+    });
+    assert.ok(!poorComfort.recommendations.some((r) => r.id === "empc_promote"), "Must withhold Active eMPC promotion when shadow comfort RMSE exceeds balanced bound");
+    assert.ok(poorComfort.learningNotes.some((n) => /comfort bound/i.test(n)));
   });
 
   it("persists 14-day snooze in SQLite runtime, auto-clears on fingerprint change, and applies allowlisted advisor patches over HTTP", async () => {

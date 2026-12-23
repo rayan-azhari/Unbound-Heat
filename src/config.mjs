@@ -354,7 +354,7 @@ export const DEFAULT_CONFIG = {
   control: {
     // v3.0 strategy seam: "priority_rules" | "empc_shadow" | "empc_active"
     strategy: "priority_rules",
-    empcPreset: "balanced",       // "eco" (±0.6°C) | "balanced" (±0.3°C) | "comfort" (0.0°C floor)
+    empcPreset: "balanced",       // "eco" (±0.6°C) | "balanced" (±0.2°C) | "comfort" (0.0°C floor)
     empcCarbonWeight: 0.15,       // Relative weight on grid carbon intensity [0..1]
     minOnMinutes: 6,
     minOffMinutes: 5,

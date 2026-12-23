@@ -123,6 +123,77 @@ describe("v3.0.0 Pillar 2: Receding-Horizon eMPC Solver, Presets, Batching & Fai
     assert.ok(comfPlan.comfortRmseC <= ecoPlan.comfortRmseC + 0.05);
   });
 
+  it("holds evening comfort without premature setback drop, pre-heats on time for morning, and avoids morning overshoot on a slow-cooling flat", () => {
+    const t0 = Date.UTC(2026, 11, 23, 12, 30, 0);
+    // Concrete high-rise flat parameters matching live flat (HTC ~130 W/K, tau_env ~31h, flat-rate gas)
+    const ekfState = createEkfState({
+      tAirC: 21.0,
+      outdoorC: 7.0,
+      ts: t0,
+      params: { rIe: 1.61, rEa: 6.10, cI: 2.5, cE: 2.26, aSol: 1.54, kWind: 0.025, qIntKw: 0.21 },
+    });
+    ekfState.tEnv = 18.6;
+
+    // 21.0°C (07:45–23:00) / 17.5°C (23:00–07:45) schedule, evaluated at step-end ts + 15m
+    const steps = [];
+    for (let k = 0; k < 96; k++) {
+      const tsStart = t0 + k * 15 * 60000;
+      const tsEnd = tsStart + 15 * 60000;
+      const d = new Date(tsEnd);
+      const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+      const targetC = (mins >= 7 * 60 + 45 && mins < 23 * 60) ? 21.0 : 17.5;
+      steps.push({
+        ts: tsStart,
+        targetC,
+        outdoorC: 7.5 - 2.0 * Math.cos(((d.getUTCHours() - 4) / 24) * 2 * Math.PI),
+        windKmh: 12,
+        windDir: 250,
+        solarWm2: 0,
+        unitRatePence: 8.65,
+        gridGco2: 180,
+      });
+    }
+
+    const gasEnergy = deepMerge(DEFAULT_CONFIG.energy, { heatingSource: "gas_boiler", unitRatePence: 8.65, boilerOutputKw: 5.5 });
+    const bal = solveRecedingHorizonEmpc({ ekfState, horizonSteps: steps, preset: "balanced", energyCfg: gasEnergy });
+    const comf = solveRecedingHorizonEmpc({ ekfState, horizonSteps: steps, preset: "comfort", energyCfg: gasEnergy });
+    assert.equal(bal.ok, true);
+    assert.equal(comf.ok, true);
+    assert.ok(bal.solveMs < 50, `Expected < 50ms SPG solve, took ${bal.solveMs}ms`);
+
+    // Helper to look up trajectory point by UTC HH:MM (points are 30-min sampled at step-end ts)
+    const ptAt = (plan, hhmm) => plan.trajectory.find((p) => new Date(p.ts).toISOString().slice(11, 16) === hhmm);
+
+    // 1. Evening (21:45 / 22:15): must stay warm (>= 20.70°C in Balanced, >= 20.95°C in Comfort) — NEVER drop to ~19.95°C!
+    const eveBal = ptAt(bal, "22:15");
+    const eveComf = ptAt(comf, "22:15");
+    assert.ok(eveBal && eveBal.tAirC >= 20.70, `Balanced 22:15 must hold evening comfort (>=20.70°C), got ${eveBal?.tAirC}°C`);
+    assert.ok(eveComf && eveComf.tAirC >= 20.95, `Comfort 22:15 must hold evening target (>=20.95°C), got ${eveComf?.tAirC}°C`);
+
+    // 2. Night setback (23:15): duty must drop cleanly to ~0 (no wasted switchWeight burn into setback)
+    const nightBal = ptAt(bal, "23:15");
+    assert.ok(nightBal && nightBal.u <= 0.05, `Balanced duty at 23:15 setback should be ~0, got ${nightBal?.u}`);
+
+    // 3. Morning wake-up (07:45): must arrive on time (>= 20.65°C Balanced, >= 20.90°C Comfort) with tight overall RMSE
+    const mornBal = ptAt(bal, "07:45");
+    const mornComf = ptAt(comf, "07:45");
+    assert.ok(mornBal && mornBal.tAirC >= 20.65, `Balanced 07:45 wake-up must arrive on time (>=20.65°C), got ${mornBal?.tAirC}°C`);
+    assert.ok(mornComf && mornComf.tAirC >= 20.90, `Comfort 07:45 wake-up must arrive on time (>=20.90°C), got ${mornComf?.tAirC}°C`);
+    assert.ok(bal.comfortRmseC <= 0.20, `Balanced comfort RMSE should be <= 0.20°C, got ${bal.comfortRmseC}°C`);
+    assert.ok(comf.comfortRmseC <= 0.05, `Comfort First RMSE should be <= 0.05°C, got ${comf.comfortRmseC}°C`);
+
+    // 4. Morning post-ramp (08:45): no runaway overshoot above target + 0.35°C
+    const postBal = ptAt(bal, "08:45");
+    assert.ok(postBal && postBal.tAirC <= 21.25, `Balanced 08:45 must not overshoot (>21.25°C), got ${postBal?.tAirC}°C`);
+
+    // 5. Constant Away (16°C) still caps upper temperature and burns minimal fuel
+    const awayEkf = createEkfState({ tAirC: 16.0, outdoorC: 5.0, ts: t0 });
+    const awaySteps = steps.map((s) => ({ ...s, targetC: 16.0, isAway: true }));
+    const awayPlan = solveRecedingHorizonEmpc({ ekfState: awayEkf, horizonSteps: awaySteps, preset: "balanced", energyCfg: gasEnergy });
+    assert.equal(awayPlan.ok, true);
+    assert.ok(awayPlan.trajectory.every((p) => p.tAirC <= 17.1), "Constant Away must never overheat above 16°C + upperTolC");
+  });
+
   it("triggers automatic fail-safe fallback on EKF residual spikes and batches sub-minChKw multi-zone TRV calls", () => {
     const badEkf = createEkfState({ tAirC: 20.0, outdoorC: 5.0 });
     badEkf.lastInnovationZ = 4.6;
