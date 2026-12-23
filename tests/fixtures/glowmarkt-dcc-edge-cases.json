@@ -1,0 +1,15 @@
+{
+  "description": "Realistic UK SMETS2 Bright / Glowmarkt edge-case dataset (offsets in 30-min slots relative to baseDayStart)",
+  "staleFirstTimeOffsetDays": -4,
+  "preEnrolmentZeroSlots": 48,
+  "preInstallRealSlots": 24,
+  "gapStartSlotIndex": 26,
+  "gapLengthSlots": 17,
+  "holidayZeroSlotIndices": [24, 25],
+  "totalRealSlotsAfterEnrolment": 96,
+  "baseGasKwhPerActiveSlot": 1.15,
+  "baseElecKwhPerSlot": 0.34,
+  "showerBurstSlotIndex": 52,
+  "showerBurstGasKwh": 1.9,
+  "showerBurstElecKwh": 0.38
+}

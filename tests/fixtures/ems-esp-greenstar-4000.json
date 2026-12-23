@@ -1,0 +1,56 @@
+{
+  "description": "Sanitized real-world EMS-ESP v3.7 /api/boiler telemetry fixtures for Worcester Bosch Greenstar 4000 25 kW",
+  "chModulating": {
+    "curflowtemp": 44.2,
+    "rettemp": 35.8,
+    "selflowtemp": 45,
+    "burngas": "on",
+    "burngas2": 0,
+    "curburnpow": 28,
+    "selburnpow": 100,
+    "heatingactive": "on",
+    "tapwateractive": "off",
+    "wwactive": "off",
+    "syspress": 1.5,
+    "servicecode": "0H",
+    "wwcomfort": "Eco"
+  },
+  "dhwShower": {
+    "curflowtemp": 59.0,
+    "rettemp": 44.5,
+    "selflowtemp": 55,
+    "burngas": "on",
+    "burngas2": 0,
+    "curburnpow": 68,
+    "heatingactive": "off",
+    "tapwateractive": "on",
+    "wwactive": "on",
+    "syspress": 1.6,
+    "servicecode": "0H",
+    "wwcomfort": "Hot"
+  },
+  "dhwComfortTrickle": {
+    "curflowtemp": 52.0,
+    "rettemp": 46.2,
+    "burngas": "on",
+    "burngas2": 0,
+    "curburnpow": 18,
+    "heatingactive": "off",
+    "tapwateractive": "off",
+    "wwactive": "on",
+    "syspress": 1.5,
+    "servicecode": "0H"
+  },
+  "boilerFault": {
+    "curflowtemp": 24.5,
+    "rettemp": 23.8,
+    "burngas": "off",
+    "burngas2": 0,
+    "curburnpow": 0,
+    "heatingactive": "off",
+    "tapwateractive": "off",
+    "wwactive": "off",
+    "syspress": 0.4,
+    "servicecode": "EA"
+  }
+}

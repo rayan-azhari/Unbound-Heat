@@ -90,6 +90,69 @@ if (fs.existsSync(entrypointSh)) {
   }
 }
 
+const preCommitHook = path.join(ROOT, ".githooks", "pre-commit");
+if (fs.existsSync(preCommitHook)) {
+  try {
+    execFileSync("bash", ["-n", preCommitHook], { stdio: "pipe" });
+  } catch (err) {
+    errors.push(`[shell] .githooks/pre-commit: ${err.stderr?.toString().trim() || err.message}`);
+  }
+}
+
+// 2b. Architectural Guardrails (prevent cross-module regressions statically)
+// Rule A: Zero external npm dependencies
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  for (const depField of ["dependencies", "devDependencies", "optionalDependencies"]) {
+    const depObj = pkg[depField];
+    if (depObj && typeof depObj === "object" && Object.keys(depObj).length > 0) {
+      errors.push(`[arch] package.json: ${depField} must remain empty (zero external npm dependencies)`);
+    }
+  }
+} catch {}
+
+// Rule B: Single-source-of-truth meter reads + unsafe nullable .get?.() + EN442 radiator rating + non-volatile fingerprints
+for (const file of files) {
+  const rel = path.relative(ROOT, file);
+  if (!rel.startsWith("src/") && !rel.startsWith("public/js/")) continue;
+  if (!rel.endsWith(".mjs")) continue;
+  const src = fs.readFileSync(file, "utf8");
+  const lines = src.split("\n");
+
+  lines.forEach((line, idx) => {
+    const ln = idx + 1;
+    // Unsafe nullable `.get?.(` (crashes with TypeError when object is null/undefined; must use `?.get?.(`)
+    if (/[A-Za-z0-9_]\.get\?\.\(/.test(line)) {
+      errors.push(`[arch] ${rel}:${ln}: Unsafe nullable .get?.() — use ?.get?.() instead`);
+    }
+    // Single-source-of-truth meter reads outside db.mjs & smart-meter.mjs must route through filterPublishedMeterRows()
+    if (
+      rel.startsWith("src/") &&
+      rel !== "src/db.mjs" &&
+      rel !== "src/smart-meter.mjs" &&
+      /\bgetMeterReadingsSince(?:\?\.)?\s*\(/.test(line)
+    ) {
+      const ctx = lines.slice(Math.max(0, idx - 2), Math.min(lines.length, idx + 3)).join("\n");
+      if (!/filterPublishedMeterRows\s*\(/.test(ctx) && !/lint-allow-raw-meter:/.test(ctx)) {
+        errors.push(`[arch] ${rel}:${ln}: Raw getMeterReadingsSince() outside smart-meter.mjs must wrap in filterPublishedMeterRows()`);
+      }
+    }
+    // Non-volatile Advisor fingerprints in src/insights.mjs (must stay config/strategy-keyed so 14d snoozes persist)
+    if (rel === "src/insights.mjs" && /\bfingerprint\s*:/.test(line)) {
+      if (/\$\{[^}]*(?:Sav|Gbp|Rmse|Date\.now|Math\.round|dailySav|monthlySav)[^}]*\}/.test(line)) {
+        errors.push(`[arch] ${rel}:${ln}: Volatile metric interpolated into Advisor snooze fingerprint`);
+      }
+    }
+    // Explicit EN 442 radiatorRatedKwAtDt50 on every computeOptimalFlowTempC() call in src/automation.mjs
+    if (rel === "src/automation.mjs" && /computeOptimalFlowTempC\s*\(\s*\{/.test(line)) {
+      const callBlock = lines.slice(idx, Math.min(lines.length, idx + 16)).join("\n");
+      if (!/\bradiatorRatedKwAtDt50\b/.test(callBlock)) {
+        errors.push(`[arch] ${rel}:${ln}: computeOptimalFlowTempC() must pass derived radiatorRatedKwAtDt50 (do not fall back to hardcoded 6.5 kW)`);
+      }
+    }
+  });
+}
+
 // 3. Service worker precache ASSETS two-way parity check
 const swPath = path.join(ROOT, "public", "sw.js");
 if (fs.existsSync(swPath)) {

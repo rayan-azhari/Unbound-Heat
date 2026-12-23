@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unbound Heat fast pre-commit guardrail (< 1s):
+# Runs syntax, JSON, secret-hygiene, SW precache, help-topic parity, and architectural lint checks.
+npm run lint

@@ -707,6 +707,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (deltaKwh === 0 && prev.slot === slot) return;
 
     try {
+      // lint-allow-raw-meter: live Glow CAD slot-delta upsert lookup (write-path)
       const existing = this.db.getMeterReadingsSince?.(fuel, slot) || [];
       const curRow = existing.find((r) => Number(r.ts) === slot);
       const nextKwh = Number(((curRow ? Number(curRow.kwh || 0) : 0) + deltaKwh).toFixed(4));

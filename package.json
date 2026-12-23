@@ -17,6 +17,7 @@
     "test": "node --no-warnings=ExperimentalWarning --test tests/*.test.mjs",
     "test:coverage": "node --no-warnings=ExperimentalWarning --test --experimental-test-coverage --test-coverage-include=src/*.mjs --test-coverage-include=public/js/*.mjs --test-coverage-lines=80 --test-coverage-branches=70 tests/*.test.mjs",
     "check": "npm run lint && npm test",
+    "audit:live": "node scripts/audit-live.mjs",
     "cli": "node matter_cli.mjs"
   }
 }

@@ -428,10 +428,10 @@ function simulateReactiveBaseline(model, x0, { presetCfg, carbonWeight, pMaxNetK
 }
 
 /**
- * Solve the 12–24h Receding-Horizon eMPC via Barzilai-Borwein Spectral Projected Gradient (SPG)
- * with exact O(H) analytical adjoint backpropagation and non-monotone Armijo line search.
+ * Resolve effective boiler capacity, modulation mode, and precomputed linear 2R2C horizon model.
+ * Shared by both solveRecedingHorizonEmpc and evaluateEmpcObjectiveAndGradient.
  */
-export function solveRecedingHorizonEmpc({
+function prepareEmpcProblem({
   ekfState,
   horizonSteps = [],
   preset = "balanced",
@@ -440,22 +440,7 @@ export function solveRecedingHorizonEmpc({
   energyCfg = {},
   boilerBusCfg = null,
   boilerBusHealthy = false,
-  prevU0 = 0,
-  frostMinC = 8.0,
-  iterations = 120,
-} = {}) {
-  const tStart = performance.now();
-  const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
-  const guard = shouldFallbackToPriorityRules({ ekfState, now: refNow });
-  if (guard.fallback || !Array.isArray(horizonSteps) || horizonSteps.length < 4) {
-    return {
-      ok: false,
-      fallback: true,
-      reason: guard.reason || "Insufficient horizon steps",
-      solveMs: Number((performance.now() - tStart).toFixed(2)),
-    };
-  }
-
+}) {
   const params = sanitizeEkfParams(ekfState.params || {});
   const specs = resolveBoilerSpecs(energyCfg);
   const flowC = Number(flatProfile?.boilerFlowTempC ?? 58);
@@ -489,24 +474,131 @@ export function solveRecedingHorizonEmpc({
     minFlowC,
     maxFlowC,
   });
-  const H = model.length;
   const x0 = [Number(ekfState.tAir), Number(ekfState.tEnv)];
   attachComfortBounds(model, x0, presetCfg);
 
+  return { presetKey, presetCfg, cWeight, effControlType, pMaxNetKw, model, x0 };
+}
+
+/**
+ * Pure read-only evaluator of the live eMPC objective and exact O(H) analytical adjoint gradient
+ * for any candidate control sequence u[0..H-1]. Used for finite-difference verification and auditing.
+ */
+export function evaluateEmpcObjectiveAndGradient({
+  ekfState,
+  horizonSteps = [],
+  u = [],
+  preset = "balanced",
+  carbonWeight = 0.15,
+  flatProfile = {},
+  energyCfg = {},
+  boilerBusCfg = null,
+  boilerBusHealthy = false,
+  prevU0 = 0,
+} = {}) {
+  const { presetCfg, cWeight, effControlType, pMaxNetKw, model, x0 } = prepareEmpcProblem({
+    ekfState,
+    horizonSteps,
+    preset,
+    carbonWeight,
+    flatProfile,
+    energyCfg,
+    boilerBusCfg,
+    boilerBusHealthy,
+  });
+  const H = model.length;
+  const uVec = new Float64Array(H);
+  for (let k = 0; k < H; k++) {
+    uVec[k] = clamp(Number(u[k] ?? 0), 0, 1);
+  }
+  const simOpts = { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 };
+  const sim = simulateControlSequence(model, x0, uVec, simOpts);
+  const grad = new Float64Array(H);
+  const maxFreeGrad = computeAdjointGradient(model, sim, uVec, grad, simOpts);
+  return {
+    ...sim,
+    grad,
+    maxFreeGrad,
+    effControlType,
+    pMaxNetKw,
+  };
+}
+
+/**
+ * Solve the 12–24h Receding-Horizon eMPC via Barzilai-Borwein Spectral Projected Gradient (SPG)
+ * with exact O(H) analytical adjoint backpropagation and non-monotone Armijo line search.
+ */
+export function solveRecedingHorizonEmpc({
+  ekfState,
+  horizonSteps = [],
+  preset = "balanced",
+  carbonWeight = 0.15,
+  flatProfile = {},
+  energyCfg = {},
+  boilerBusCfg = null,
+  boilerBusHealthy = false,
+  prevU0 = 0,
+  frostMinC = 8.0,
+  iterations = 120,
+} = {}) {
+  const tStart = performance.now();
+  const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
+  const guard = shouldFallbackToPriorityRules({ ekfState, now: refNow });
+  if (guard.fallback || !Array.isArray(horizonSteps) || horizonSteps.length < 4) {
+    return {
+      ok: false,
+      fallback: true,
+      reason: guard.reason || "Insufficient horizon steps",
+      solveMs: Number((performance.now() - tStart).toFixed(2)),
+    };
+  }
+
+  const { presetKey, presetCfg, cWeight, effControlType, pMaxNetKw, model, x0 } = prepareEmpcProblem({
+    ekfState,
+    horizonSteps,
+    preset,
+    carbonWeight,
+    flatProfile,
+    energyCfg,
+    boilerBusCfg,
+    boilerBusHealthy,
+  });
+  const H = model.length;
+
   const simOpts = { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 };
 
-  // Warm-start from reactive baseline so bestSim.totalObj <= baseline.totalObj is strictly guaranteed
+  // Warm-start from reactive baseline (or 2-pass smoothed copy to damp 15-min high-kW chattering)
+  // while keeping unsmoothed reactive baseline for honest counterfactual savings & strict bestSim <= baseline
   const baseline = simulateReactiveBaseline(model, x0, simOpts);
-  const u = Float64Array.from(baseline.u);
+  let u = Float64Array.from(baseline.u);
+  let curSim = baseline;
+  if (H >= 3) {
+    let sPrev = Float64Array.from(baseline.u);
+    let sNext = new Float64Array(H);
+    for (let pass = 0; pass < 2; pass++) {
+      sNext[0] = 0.75 * sPrev[0] + 0.25 * sPrev[1];
+      for (let k = 1; k < H - 1; k++) {
+        sNext[k] = 0.25 * sPrev[k - 1] + 0.5 * sPrev[k] + 0.25 * sPrev[k + 1];
+      }
+      sNext[H - 1] = 0.25 * sPrev[H - 2] + 0.75 * sPrev[H - 1];
+      const tmp = sPrev;
+      sPrev = sNext;
+      sNext = tmp;
+    }
+    const smoothSim = simulateControlSequence(model, x0, sPrev, simOpts);
+    if (Number.isFinite(smoothSim.totalObj) && smoothSim.totalObj < baseline.totalObj) {
+      u = sPrev;
+      curSim = smoothSim;
+    }
+  }
   const prevU = new Float64Array(H);
   const uTrial = new Float64Array(H);
   const projDir = new Float64Array(H);
   const grad = new Float64Array(H);
   const prevGrad = new Float64Array(H);
 
-  let curSim = baseline;
   let bestU = Float64Array.from(u);
-  let bestSim = baseline;
+  let bestSim = curSim;
   const nIter = Math.max(15, Math.min(200, Math.round(Number(iterations) || 120)));
 
   let maxFreeGrad = computeAdjointGradient(model, curSim, u, grad, simOpts);

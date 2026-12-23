@@ -32,7 +32,7 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 - **Probabilistic Occupancy Learner (`src/occupancy-learner.mjs`):** Passively builds exponentially weighted 96-slot weekday/weekend occupancy histograms with opt-in predictive arrival pre-heating (`>= 75%` confidence after `>= 14` days, 30m auto-cancel).
 - **Flagship Everyday vs. Thermal Lab & Wall-Tablet Kiosk UX:** Calm **Everyday Mode** default across Home, Insights & Settings with a 1-tap header toggle to **Thermal Lab**, **Hybrid Physics-Adaptive Quick Boost** (timed bursts with predicted °C gain + target warm-ups with realistic ETA), **Optimal Settings Advisor** (ranked zero-comfort-loss cost plan with 1-tap apply & 14-day SQLite snooze), continuous **Past 12h → Now → Next 24h Predictive Timeline**, **Whole-Home Room Grid**, interactive **30-Day What-If Savings Coach**, **Wall-Tablet Kiosk Mode** (`?kiosk=1`, 2-column landscape `>= 900px` + overnight auto-dim), native `BarcodeDetector` **Matter QR Scanner**, contextual `i` help guides, and offline-ready PWA (`sw.js`).
 - **Zero-Dependency Local Hardware & Ecosystem Bridges:** Opt-in pure-JS **MQTT 3.1.1** client (`src/mqtt-client.mjs`), **EMS-ESP / OpenTherm** direct boiler flow modulation with inverse-EN442 condensing control & fail-safe reversion (`src/boiler-bus.mjs`), **Glow CAD 10s Local MQTT**, **Octopus Account GraphQL** tariff sync, **Solar PV** thermal-mass dumping (`src/local-meter.mjs`), and **Home Assistant Bridge** (`src/ha-bridge.mjs`) for 0-second binary window contact shutoff — all local-LAN guarded and secret-redacted.
-- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), immediate startup SQLite `PRAGMA quick_check` (`GET /healthz`), Prometheus `GET /metrics`, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`145` native `node:test` tests).
+- **Battle-Tested Safety, Security & Observability:** Priority 0 `frost_guard` floor, Follow-Me stall shedder, dwell-time anti-short-cycling guard, cookie-only `HttpOnly` HMAC auth, HA Add-on non-Ingress LAN lock-down, 128-bit IPv6/RFC 6890 DNS-pinned SSRF protection, streaming AES-256-GCM NDJSON backups (`UHBK3` with GCM header AAD), immediate startup SQLite `PRAGMA quick_check` (`GET /healthz`), Prometheus `GET /metrics`, read-only 12-check live host audit (`npm run audit:live`), architectural lint & pre-commit guardrails, non-root multi-arch Docker (`amd64` / `arm64`), Home Assistant Add-on, and `>= 80%` line / `>= 70%` branch coverage CI gate (`157` native `node:test` tests).
 
 ---
 
@@ -154,9 +154,11 @@ Unbound-Heat/
 │   ├── sw.js                 # Service worker precaching all static assets & ES modules
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
 ├── scripts/
-│   └── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, and SW asset linter
+│   ├── lint.mjs              # Zero-dependency syntax, JSON, secret-hygiene, help-parity, SW asset & architectural linter
+│   └── audit-live.mjs        # Read-only 12-check live runtime, physics, eMPC, FDD & smart-meter health auditor
 ├── tests/
-│   └── *.test.mjs            # Native node:test unit, physics, eMPC, FDD, bridges, UX & security suite (145 tests)
+│   ├── fixtures/             # Sanitized real-world EMS-ESP Greenstar 4000 & Glowmarkt DCC edge-case fixtures
+│   └── *.test.mjs            # Native node:test unit, physics, adjoint, eMPC, FDD, bridges, UX & security suite (157 tests)
 ├── docs/
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
@@ -180,9 +182,10 @@ Unbound-Heat/
 
 Run all checks locally:
 ```bash
-npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, and secret-hygiene/content checks
-npm test              # Unit and integration tests (node:test, 145 tests)
+npm run lint          # Syntax checks, JSON/SW/help parity, bash -n, secret-hygiene & 5 architectural lint rules
+npm test              # Unit, physics-invariant, adjoint & integration tests (node:test, 157 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
+npm run audit:live    # Read-only 12-check live host runtime & physics audit against http://127.0.0.1:8080
 npm run check         # Both lint and test
 ```
 
@@ -192,7 +195,7 @@ Every push and tag runs `.github/workflows/ci.yml` (with SHA-pinned GitHub Actio
 3. **`docker-publish`** building and publishing multi-architecture (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rayan-azhari/unbound-heat`
 
 ### Development, Verification & Transparency
-Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **145 automated unit, physics, security, and integration tests** (`~89.5%` line / `~71.6%` branch coverage) and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
+Unbound Heat is built and maintained as an open-source MIT project with AI-assisted engineering, human architecture design, adversarial code review, and continuous live hardware validation (running 24/7 on a physical tado° X Matter-over-Thread thermostat, condensing gas boiler, and UK SMETS2 Bright/DCC smart meters). Every release is gated by **157 automated unit, physics-invariant, adjoint-gradient, security, and integration tests** (`~89.8%` line / `~72.3%` branch coverage), 5 static architectural lint rules, a 12-check read-only live host auditor (`npm run audit:live`), and real container smoke tests. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project standards.
 
 ---
 

@@ -1,0 +1,879 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { EventEmitter } from "node:events";
+
+import { ThermostatDB } from "../src/db.mjs";
+import { HeatingAutomationEngine } from "../src/automation.mjs";
+import {
+  EMPC_PRESETS,
+  evaluateEmpcObjectiveAndGradient,
+  solveRecedingHorizonEmpc,
+} from "../src/empc.mjs";
+import {
+  computeBoilerCondensingEfficiency,
+  deriveRadiatorRatedKwAtDt50,
+  resolveBoilerSpecs,
+} from "../src/energy.mjs";
+import { estimateNetHeatingPowerKw } from "../src/ekf-2r2c.mjs";
+import {
+  BoilerBusService,
+  computeOptimalFlowTempC,
+} from "../src/boiler-bus.mjs";
+import {
+  SmartMeterService,
+  computeRoutineLookbackDays,
+  filterPublishedMeterRows,
+  resolveFuelWatermarkBounds,
+} from "../src/smart-meter.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_DIR = path.join(__dirname, "fixtures");
+const EMS_FIXTURES = JSON.parse(
+  fs.readFileSync(path.join(FIXTURES_DIR, "ems-esp-greenstar-4000.json"), "utf8")
+);
+const DCC_FIXTURE = JSON.parse(
+  fs.readFileSync(path.join(FIXTURES_DIR, "glowmarkt-dcc-edge-cases.json"), "utf8")
+);
+
+function makeTempDb(prefix = "uh-inv-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const db = new ThermostatDB(path.join(dir, "thermostat.db"));
+  return {
+    db,
+    cleanup: () => {
+      try { db.close(); } catch {}
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+class MockMatter extends EventEmitter {
+  constructor(nodes) {
+    super();
+    this.connected = true;
+    this.nodes = new Map(nodes.map((n) => [n.nodeId, { connected: true, available: true, ...n }]));
+    this.writes = [];
+  }
+  getState(id = 1) { return this.nodes.get(Number(id)) || null; }
+  getAllNodes() { return [...this.nodes.values()]; }
+  getAllSensors() { return []; }
+  getNodeIds() { return [...this.nodes.keys()]; }
+  async setSystemMode(mode, { nodeId = 1 } = {}) {
+    const n = this.nodes.get(Number(nodeId));
+    if (n) n.mode = mode;
+    this.writes.push({ nodeId: Number(nodeId), kind: "mode", value: mode });
+    return { ok: true };
+  }
+  async setTargetTemperature(targetC, { nodeId = 1 } = {}) {
+    const n = this.nodes.get(Number(nodeId));
+    if (n) n.targetC = targetC;
+    this.writes.push({ nodeId: Number(nodeId), kind: "target", value: targetC });
+    return { ok: true };
+  }
+  start() {}
+  stop() {}
+}
+
+function build24hHorizon({
+  startTs = Date.UTC(2026, 0, 15, 14, 0, 0),
+  outdoorC = 4.0,
+  windKmh = 12,
+  daySolarWm2 = 120,
+  agileTariff = false,
+} = {}) {
+  const steps = [];
+  for (let k = 0; k < 96; k++) {
+    const ts = startTs + k * 15 * 60 * 1000;
+    const endDate = new Date(ts + 15 * 60 * 1000);
+    const hr = endDate.getUTCHours();
+    const targetC = (hr >= 8 && hr < 23) ? 21.0 : 17.5;
+    const solarWm2 = (hr >= 10 && hr <= 15) ? daySolarWm2 : 0;
+    let unitRatePence = 6.24;
+    let gridGco2 = 160;
+    if (agileTariff) {
+      if (hr >= 0 && hr < 6) { unitRatePence = 12.0; gridGco2 = 75; }
+      else if (hr >= 16 && hr < 19) { unitRatePence = 34.0; gridGco2 = 270; }
+      else { unitRatePence = 22.0; gridGco2 = 155; }
+    }
+    steps.push({
+      ts,
+      targetC,
+      outdoorC: outdoorC - (hr >= 0 && hr < 7 ? 1.0 : 0),
+      windKmh,
+      solarWm2,
+      unitRatePence,
+      gridGco2,
+    });
+  }
+  return steps;
+}
+
+// ============================================================================
+// Suite A: End-to-End 2R2C Finite-Difference Adjoint Gradient Verifier
+// ============================================================================
+describe("Layer 2A: End-to-End 2R2C Adjoint Gradient Finite-Difference Verification", () => {
+  const baseTs = Date.UTC(2026, 0, 15, 18, 0, 0);
+  const horizon24 = Array.from({ length: 24 }, (_, k) => ({
+    ts: baseTs + k * 15 * 60 * 1000,
+    targetC: k < 8 ? 20.5 : (k < 16 ? 19.0 : 21.5),
+    outdoorC: 3.5 + Math.sin(k / 5) * 1.5,
+    windKmh: 10 + (k % 6) * 2,
+    solarWm2: k >= 10 && k <= 14 ? 180 : 0,
+    unitRatePence: k < 8 ? 24.0 : (k < 16 ? 11.5 : 28.0),
+    gridGco2: k < 8 ? 240 : (k < 16 ? 85 : 210),
+  }));
+
+  // Control sequence strictly interior in (0.05, 0.95) that exercises active tMin, active tMax, and switching terms
+  const uProbe = Float64Array.from([
+    0.12, 0.08, 0.10, 0.15, 0.25, 0.55, 0.85, 0.92,
+    0.88, 0.86, 0.82, 0.78, 0.40, 0.20, 0.12, 0.18,
+    0.30, 0.50, 0.72, 0.84, 0.75, 0.60, 0.45, 0.35,
+  ]);
+
+  const ekfState = {
+    tAir: 19.6,
+    tEnv: 18.4,
+    ts: baseTs,
+    params: { rIe: 2.2, rEa: 6.8, cI: 0.55, cE: 2.4, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 },
+  };
+
+  const regimes = [
+    {
+      name: "gas_boiler relay_tpi",
+      expectedEffCtrl: "relay_tpi",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+      boilerBusCfg: null,
+      boilerBusHealthy: false,
+      carbonWeight: 0.25,
+    },
+    {
+      name: "gas_boiler modulating (EMS-ESP active)",
+      expectedEffCtrl: "modulating",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+      boilerBusCfg: { enabled: true, autoModulateFlow: true, minFlowC: 38, maxFlowC: 65 },
+      boilerBusHealthy: true,
+      carbonWeight: 0.25,
+    },
+    {
+      name: "heat_pump with carbonWeight=0.25",
+      expectedEffCtrl: "modulating",
+      flatProfile: { boilerFlowTempC: 45 },
+      energyCfg: { heatingSource: "heat_pump", boiler: { controlType: "modulating", maxChKw: 8, warmupGasKw: 5.5 } },
+      boilerBusCfg: null,
+      boilerBusHealthy: false,
+      carbonWeight: 0.25,
+    },
+    {
+      name: "electric_direct with carbonWeight=0.25",
+      expectedEffCtrl: "relay_tpi",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "electric_direct", boiler: { controlType: "relay_tpi", maxChKw: 6, warmupGasKw: 4.5 } },
+      boilerBusCfg: null,
+      boilerBusHealthy: false,
+      carbonWeight: 0.25,
+    },
+  ];
+
+  for (const reg of regimes) {
+    it(`matches central finite-difference gradient (< 1e-3) across full 24-step 2R2C horizon for ${reg.name}`, () => {
+      const common = {
+        ekfState,
+        horizonSteps: horizon24,
+        preset: "comfort",
+        carbonWeight: reg.carbonWeight,
+        flatProfile: reg.flatProfile,
+        energyCfg: reg.energyCfg,
+        boilerBusCfg: reg.boilerBusCfg,
+        boilerBusHealthy: reg.boilerBusHealthy,
+        prevU0: 0.35,
+      };
+      const base = evaluateEmpcObjectiveAndGradient({ ...common, u: uProbe });
+      assert.equal(base.effControlType, reg.expectedEffCtrl);
+      assert.ok(base.comfortPenalty > 0, `${reg.name}: probe must exercise active comfort penalties`);
+      assert.ok(base.switchPenalty > 0, `${reg.name}: probe must exercise switching penalty`);
+
+      const eps = 1e-6;
+      let maxErr = 0;
+      for (let k = 0; k < uProbe.length; k++) {
+        const uPlus = Float64Array.from(uProbe);
+        const uMinus = Float64Array.from(uProbe);
+        uPlus[k] += eps;
+        uMinus[k] -= eps;
+        const jPlus = evaluateEmpcObjectiveAndGradient({ ...common, u: uPlus }).totalObj;
+        const jMinus = evaluateEmpcObjectiveAndGradient({ ...common, u: uMinus }).totalObj;
+        const numGrad = (jPlus - jMinus) / (2 * eps);
+        const err = Math.abs(base.grad[k] - numGrad);
+        if (err > maxErr) maxErr = err;
+      }
+      assert.ok(
+        maxErr < 1e-3,
+        `${reg.name}: analytical adjoint diverged from finite difference (maxErr=${maxErr.toExponential(3)})`
+      );
+    });
+  }
+});
+
+// ============================================================================
+// Suite B: Adversarial Multi-Home × Multi-Weather 24h eMPC Invariants & EN 442
+// ============================================================================
+describe("Layer 2B: Adversarial Multi-Home × Multi-Weather 24h eMPC Invariants & EN 442 Round-Trip", () => {
+  const homes = [
+    {
+      name: "slowConcrete (tau~31h)",
+      params: { rIe: 2.2, rEa: 7.05, cI: 0.55, cE: 2.8, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 },
+    },
+    {
+      name: "fastCavity (tau~10h)",
+      params: { rIe: 2.0, rEa: 4.9, cI: 0.42, cE: 1.4, aSol: 1.0, kWind: 0.16, qIntKw: 0.20 },
+    },
+  ];
+  const weathers = [
+    { name: "mild (10C)", outdoorC: 10.0, windKmh: 8, daySolarWm2: 160 },
+    { name: "freezing (-2C)", outdoorC: -2.0, windKmh: 24, daySolarWm2: 40 },
+  ];
+  const systems = [
+    {
+      name: "gas_relay",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+      boilerBusCfg: null,
+      boilerBusHealthy: false,
+      agileTariff: false,
+      carbonWeight: 0.15,
+    },
+    {
+      name: "gas_ems_modulating",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+      boilerBusCfg: { enabled: true, autoModulateFlow: true, minFlowC: 38, maxFlowC: 65 },
+      boilerBusHealthy: true,
+      agileTariff: false,
+      carbonWeight: 0.15,
+    },
+    {
+      name: "heat_pump_agile",
+      flatProfile: { boilerFlowTempC: 45 },
+      energyCfg: { heatingSource: "heat_pump", boiler: { controlType: "modulating", maxChKw: 8, warmupGasKw: 5.5 } },
+      boilerBusCfg: null,
+      boilerBusHealthy: false,
+      agileTariff: true,
+      carbonWeight: 0.20,
+    },
+  ];
+
+  const startTs = Date.UTC(2026, 0, 15, 14, 0, 0);
+
+  it("holds evening comfort, shuts off cleanly at bedtime, arrives on time, and bounds overshoot across 12 scenarios", () => {
+    for (const home of homes) {
+      for (const weather of weathers) {
+        for (const sys of systems) {
+          const label = `${home.name} / ${weather.name} / ${sys.name}`;
+          const steps = build24hHorizon({
+            startTs,
+            outdoorC: weather.outdoorC,
+            windKmh: weather.windKmh,
+            daySolarWm2: weather.daySolarWm2,
+            agileTariff: sys.agileTariff,
+          });
+          const ekfState = {
+            tAir: 21.0,
+            tEnv: 19.6,
+            ts: startTs,
+            P: [[0.08, 0.02], [0.02, 0.75]],
+            lastInnovationZ: 0.15,
+            params: home.params,
+          };
+          const plan = solveRecedingHorizonEmpc({
+            ekfState,
+            horizonSteps: steps,
+            preset: "balanced",
+            carbonWeight: sys.carbonWeight,
+            flatProfile: sys.flatProfile,
+            energyCfg: sys.energyCfg,
+            boilerBusCfg: sys.boilerBusCfg,
+            boilerBusHealthy: sys.boilerBusHealthy,
+          });
+          assert.equal(plan.ok, true, `${label}: eMPC must succeed`);
+          assert.ok(plan.solveMs < 150, `${label}: solveMs=${plan.solveMs}ms exceeded guard`);
+
+          const atUtc = (hh, mm) => plan.trajectory.find((pt) => {
+            const d = new Date(pt.ts);
+            return d.getUTCHours() === hh && d.getUTCMinutes() === mm;
+          });
+
+          // 1. Evening hold at 22:15 (45m before 23:00 setback): never premature freeze-out!
+          const pt2215 = atUtc(22, 15);
+          assert.ok(pt2215, `${label}: missing 22:15 trajectory point`);
+          assert.ok(
+            pt2215.tAirC >= 20.45,
+            `${label}: evening sagged prematurely at 22:15 (${pt2215.tAirC}C < 20.45C)`
+          );
+
+          // 2. Clean bedtime shutoff at 23:15 (unless fast-cooling home already hits the 17.5C floor by 23:45)
+          const pt2315 = atUtc(23, 15);
+          const pt2345 = atUtc(23, 45);
+          assert.ok(pt2315 && pt2345, `${label}: missing 23:15/23:45 trajectory point`);
+          const hittingNightFloor = pt2345.tAirC <= 17.8;
+          assert.ok(
+            pt2315.u <= 0.05 || hittingNightFloor,
+            `${label}: failed to shut off at 23:15 bedtime while warm (u=${pt2315.u}, t2345=${pt2345.tAirC}C)`
+          );
+
+          // 3. Morning arrival on time at 08:15 (first comfort step)
+          const pt0815 = atUtc(8, 15);
+          assert.ok(pt0815, `${label}: missing 08:15 trajectory point`);
+          assert.ok(
+            pt0815.tAirC >= 20.45,
+            `${label}: missed morning 08:15 arrival (${pt0815.tAirC}C < 20.45C)`
+          );
+
+          // 4. No runaway overshoot (fixed-rate gas <= 21.35C; Agile HP may pre-charge within upperTolC <= 22.15C)
+          const maxAirC = Math.max(...plan.trajectory.map((pt) => pt.tAirC));
+          const maxAllowed = sys.agileTariff ? 22.15 : 21.35;
+          assert.ok(
+            maxAirC <= maxAllowed,
+            `${label}: runaway overshoot maxAirC=${maxAirC}C > ${maxAllowed}C`
+          );
+
+          // 5. Comfort RMSE remains tight vs reactive baseline
+          assert.ok(
+            plan.comfortRmseC <= Math.max(0.30, plan.baselineComfortRmseC + 0.12),
+            `${label}: comfortRmseC=${plan.comfortRmseC} worse than baseline=${plan.baselineComfortRmseC}`
+          );
+        }
+      }
+    }
+  });
+
+  it("enforces strict Eco <= Balanced <= Comfort cost monotonicity and reverse RMSE monotonicity", () => {
+    const steps = build24hHorizon({ startTs, outdoorC: 1.0, windKmh: 16, daySolarWm2: 50 });
+    const ekfState = {
+      tAir: 20.8,
+      tEnv: 19.2,
+      ts: startTs,
+      P: [[0.08, 0.02], [0.02, 0.75]],
+      lastInnovationZ: 0.1,
+      params: homes[0].params,
+    };
+    const common = {
+      ekfState,
+      horizonSteps: steps,
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+    };
+    const eco = solveRecedingHorizonEmpc({ ...common, preset: "eco" });
+    const bal = solveRecedingHorizonEmpc({ ...common, preset: "balanced" });
+    const com = solveRecedingHorizonEmpc({ ...common, preset: "comfort" });
+
+    assert.ok(eco.ok && bal.ok && com.ok);
+    assert.ok(eco.projectedCostPence <= bal.projectedCostPence + 0.5, `eco=${eco.projectedCostPence} > bal=${bal.projectedCostPence}`);
+    assert.ok(bal.projectedCostPence <= com.projectedCostPence + 0.5, `bal=${bal.projectedCostPence} > com=${com.projectedCostPence}`);
+    assert.ok(com.comfortRmseC <= bal.comfortRmseC + 0.02, `comRmse=${com.comfortRmseC} > balRmse=${bal.comfortRmseC}`);
+    assert.ok(bal.comfortRmseC <= eco.comfortRmseC + 0.02, `balRmse=${bal.comfortRmseC} > ecoRmse=${eco.comfortRmseC}`);
+  });
+
+  it("satisfies BS EN 442 round-trip identity (deriveRadiatorRatedKwAtDt50 <-> computeOptimalFlowTempC) within +/-2C at 45/55/65C", () => {
+    const energyCfg = {
+      heatingSource: "gas_boiler",
+      boiler: { model: "worcester_greenstar_4000_25", controlType: "relay_tpi" },
+    };
+    const specs = resolveBoilerSpecs(energyCfg);
+    for (const flowC of [45, 55, 65]) {
+      const flatProfile = { boilerFlowTempC: flowC, radDeltaTC: 11 };
+      const qRad50 = deriveRadiatorRatedKwAtDt50({ flatProfile, energyCfg, roomTempC: 20, designDeltaTC: 11 });
+      const refEff = computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100;
+      const refNetKw = Math.min(specs.maxChKw, Math.max(1.5, specs.warmupGasKw * refEff));
+      const inv = computeOptimalFlowTempC({
+        roomTempC: 20,
+        outdoorTempC: 5,
+        requiredKw: refNetKw,
+        radiatorRatedKwAtDt50: qRad50,
+        minFlowC: 35,
+        maxFlowC: 75,
+        radDeltaTC: 11,
+      });
+      assert.ok(
+        Math.abs(inv.flowTempC - flowC) <= 2,
+        `EN 442 round-trip drifted at ${flowC}C: qRad50=${qRad50}kW, refNetKw=${refNetKw.toFixed(2)}kW -> inv=${inv.flowTempC}C`
+      );
+    }
+  });
+});
+
+// ============================================================================
+// Suite C: Exhaustive Priority × Strategy × BoilerBus Matrix
+// ============================================================================
+describe("Layer 2C: Exhaustive Priority x Strategy x BoilerBus Auto-Modulation Matrix", () => {
+  const strategies = ["priority_rules", "empc_shadow", "empc_active"];
+  const fixedNow = Date.UTC(2026, 0, 15, 19, 0, 0); // 19:00 UTC (evening comfort 21C block)
+
+  function createEngineForMatrix({ strategy, roomTempC = 19.5, isHome = true, heatingSource = "gas_boiler" }) {
+    const { db, cleanup } = makeTempDb("uh-mat-");
+    const matter = new MockMatter([
+      { nodeId: 1, temperatureC: roomTempC, targetC: 20.0, humidityPct: 52, mode: "heat" },
+    ]);
+    const weather = Object.assign(new EventEmitter(), {
+      getData: () => ({ current: { tempC: 4.0, windKmh: 10 }, upcoming: [] }),
+      refresh() {},
+    });
+    const presence = Object.assign(new EventEmitter(), {
+      getState: () => ({ isHome, forced: null }),
+      poll() {},
+    });
+    const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+    const boilerWrites = [];
+    engine.updateConfig({
+      location: { timezone: "UTC" },
+      control: { strategy, empcPreset: "balanced", minOnMinutes: 0, minOffMinutes: 0 },
+      temperatures: { frostMinC: 8.0, holidayC: 14.0, awayC: 16.0, ecoC: 18.5, dayC: 21.0, nightC: 17.5 },
+      schedules: {
+        weekday: [
+          { start: "00:00", targetC: 17.5, label: "Night" },
+          { start: "08:00", targetC: 21.0, label: "Day" },
+          { start: "23:00", targetC: 17.5, label: "Night" },
+        ],
+        weekend: [
+          { start: "00:00", targetC: 17.5, label: "Night" },
+          { start: "08:00", targetC: 21.0, label: "Day" },
+          { start: "23:00", targetC: 17.5, label: "Night" },
+        ],
+      },
+      flatProfile: { boilerFlowTempC: 55, weatherCompEnabled: true, antiOvershootEnabled: false },
+      energy: { heatingSource, boiler: { model: "worcester_greenstar_4000_25" } },
+      presence: { enabled: true },
+      bridges: {
+        boilerBus: {
+          enabled: true,
+          autoModulateFlow: true,
+          transport: "http",
+          baseUrl: "http://192.168.1.40",
+          minFlowC: 38,
+          maxFlowC: 65,
+        },
+      },
+    });
+    engine.boilerBus.fetchImpl = async (_url, opts) => {
+      if (opts?.method === "POST") {
+        boilerWrites.push(JSON.parse(opts.body).value);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, status: 200, json: async () => EMS_FIXTURES.chModulating };
+    };
+    engine.boilerBus._ingest(EMS_FIXTURES.chModulating, Date.now());
+    // Ensure EKF is fresh and healthy for eMPC
+    const ekfSt = engine.ensureEkfState(1);
+    ekfSt.ts = Date.now();
+    ekfSt.tAir = roomTempC;
+    ekfSt.tEnv = roomTempC - 1.0;
+    ekfSt.lastInnovationZ = 0.1;
+
+    return { engine, db, matter, boilerWrites, cleanup };
+  }
+
+  for (const strategy of strategies) {
+    it(`enforces all 12 priority & boilerBus invariants under strategy="${strategy}"`, async () => {
+      const scenarios = [
+        {
+          name: "frost_guard",
+          roomTempC: 6.5,
+          setup: (e) => { e.updateConfig({ mode: { activeMode: "off" } }); },
+          expectedReason: "frost_guard",
+          expectedMode: "heat",
+          minTarget: 8.5,
+          expectFlowInRange: true, // At 6.5C indoor / 4C outdoor, 38C minFlow already has 31.5K delta-T (~3 kW!)
+        },
+        {
+          name: "system_off",
+          roomTempC: 20.0,
+          setup: (e) => { e.updateConfig({ mode: { activeMode: "off" } }); },
+          expectedReason: "system_off",
+          expectedMode: "off",
+          minTarget: 8.0,
+          expectMinFlow: true,
+        },
+        {
+          name: "open_window",
+          roomTempC: 19.0,
+          setup: (e) => { e.openWindow = { startedAt: Date.now() - 60000, expiresAt: Date.now() + 900000, dropC: 1.5 }; },
+          expectedReason: "open_window",
+          expectedMode: "off",
+          minTarget: 8.0,
+          expectMinFlow: true,
+        },
+        {
+          name: "boost",
+          roomTempC: 19.5,
+          setup: (e) => { e.boost = { startedAt: Date.now(), expiresAt: Date.now() + 1800000, targetC: 22.5 }; },
+          expectedReason: "boost",
+          expectedMode: "heat",
+          exactTarget: 22.5,
+          expectFlowAboveMin: true,
+        },
+        {
+          name: "manual_hold",
+          roomTempC: 19.5,
+          setup: (e) => { e.manualHold = { startedAt: Date.now(), expiresAt: Date.now() + 1800000, mode: "heat", targetC: 22.0, source: "app" }; },
+          expectedReason: "manual_hold",
+          expectedMode: "heat",
+          exactTarget: 22.0,
+          expectFlowAboveMin: true,
+        },
+        {
+          name: "holiday",
+          roomTempC: 19.5,
+          setup: (e) => { e.updateConfig({ mode: { activeMode: "holiday" } }); },
+          expectedReason: "holiday",
+          expectedMode: "heat",
+          exactTarget: 14.0,
+          expectMinFlow: true,
+        },
+        {
+          name: "away",
+          roomTempC: 19.5,
+          isHome: false,
+          setup: () => {},
+          expectedReason: "away",
+          expectedMode: "heat",
+          exactTarget: 16.0,
+          expectMinFlow: true,
+        },
+        {
+          name: "eco",
+          roomTempC: 19.5,
+          setup: (e) => { e.updateConfig({ mode: { activeMode: "eco" } }); },
+          expectedReason: "eco",
+          expectedMode: "heat",
+          exactTarget: 18.5,
+          expectMinFlow: true,
+        },
+        {
+          name: "pre_arrival",
+          roomTempC: 18.5,
+          isHome: false,
+          setup: (e) => {
+            e.preArrival = { startedAt: Date.now(), expiresAt: Date.now() + 2700000, minutesAway: 15, person: "Rayan" };
+            e.updateConfig({ schedules: { weekday: [{ start: "00:00", targetC: 21.0, label: "AllDay" }], weekend: [{ start: "00:00", targetC: 21.0, label: "AllDay" }] } });
+          },
+          expectedReason: "pre_arrival",
+          expectedMode: "heat",
+          exactTarget: 21.0,
+          expectFlowAboveMin: true,
+        },
+        {
+          name: "solar_pv_dump",
+          roomTempC: 20.5,
+          heatingSource: "heat_pump",
+          setup: (e) => {
+            e.updateConfig({
+              schedules: { weekday: [{ start: "00:00", targetC: 21.0, label: "AllDay" }], weekend: [{ start: "00:00", targetC: 21.0, label: "AllDay" }] },
+              bridges: { solarPv: { enabled: true, exportThresholdWatts: 1200, boostC: 1.5, maxIndoorC: 23.0 } },
+            });
+            e.localMeter.latestExportWatts = 2400;
+          },
+          expectedReason: "solar_pv_dump",
+          expectedMode: "heat",
+          minTarget: 22.0,
+          expectFlowAboveMin: true,
+        },
+      ];
+
+      for (const sc of scenarios) {
+        const { engine, boilerWrites, cleanup } = createEngineForMatrix({
+          strategy,
+          roomTempC: sc.roomTempC,
+          isHome: sc.isHome ?? true,
+          heatingSource: sc.heatingSource || "gas_boiler",
+        });
+        try {
+          sc.setup(engine);
+          const dec = await engine.evaluateAndApply(`matrix_${sc.name}`);
+          assert.equal(dec.reasonCode, sc.expectedReason, `${strategy}/${sc.name}: wrong reasonCode`);
+          assert.equal(dec.desiredMode, sc.expectedMode, `${strategy}/${sc.name}: wrong desiredMode`);
+          assert.ok(dec.desiredTargetC >= 8.0, `${strategy}/${sc.name}: violated frostMinC`);
+          if (sc.exactTarget != null) {
+            assert.equal(dec.desiredTargetC, sc.exactTarget, `${strategy}/${sc.name}: wrong target`);
+          }
+          if (sc.minTarget != null) {
+            assert.ok(dec.desiredTargetC >= sc.minTarget, `${strategy}/${sc.name}: target ${dec.desiredTargetC} < ${sc.minTarget}`);
+          }
+          assert.ok(boilerWrites.length >= 1, `${strategy}/${sc.name}: expected boilerBus write`);
+          const lastFlow = boilerWrites.at(-1);
+          if (sc.expectMinFlow) {
+            assert.equal(lastFlow, 38, `${strategy}/${sc.name}: expected minFlowC=38, got ${lastFlow}`);
+          }
+          if (sc.expectFlowAboveMin) {
+            assert.ok(lastFlow > 38 && lastFlow <= 65, `${strategy}/${sc.name}: expected active flow in (38, 65], got ${lastFlow}`);
+          }
+          if (sc.expectFlowInRange) {
+            assert.ok(lastFlow >= 38 && lastFlow <= 65, `${strategy}/${sc.name}: expected safe flow in [38, 65], got ${lastFlow}`);
+          }
+        } finally {
+          cleanup();
+        }
+      }
+
+      // Scenario 11: operative_boost preserved across ALL strategies including empc_active
+      {
+        const { engine, cleanup } = createEngineForMatrix({ strategy, roomTempC: 20.5 });
+        try {
+          engine.updateConfig({
+            comfort: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+            schedules: { weekday: [{ start: "00:00", targetC: 21.0, label: "AllDay" }], weekend: [{ start: "00:00", targetC: 21.0, label: "AllDay" }] },
+          });
+          const ekfSt = engine.ensureEkfState(1);
+          ekfSt.tAir = 20.5;
+          ekfSt.tEnv = 14.5; // Cold exterior walls => full +0.5C operative boost
+          const dec = engine.computeDecision(1, fixedNow, { dryRun: true });
+          assert.match(dec.reasonText, /Operative cold-wall boost/, `${strategy}/operative_boost missing boost tag`);
+          if (strategy !== "empc_active") {
+            assert.equal(dec.desiredTargetC, 21.5);
+          } else {
+            assert.equal(dec.reasonCode, "empc_active");
+            assert.ok(dec.desiredTargetC >= 21.0, `empc_active operative boost target too low: ${dec.desiredTargetC}`);
+          }
+        } finally {
+          cleanup();
+        }
+      }
+
+      // Scenario 12: steady_hold + 60s EMS-ESP keep-alive re-send (gap=+0.25C holds active steady-state CH)
+      {
+        const { engine, boilerWrites, cleanup } = createEngineForMatrix({ strategy, roomTempC: 20.75 });
+        try {
+          engine.updateConfig({
+            schedules: { weekday: [{ start: "00:00", targetC: 21.0, label: "AllDay" }], weekend: [{ start: "00:00", targetC: 21.0, label: "AllDay" }] },
+          });
+          await engine.evaluateAndApply("steady_1");
+          const countAfterFirst = boilerWrites.length;
+          assert.ok(countAfterFirst >= 1, `${strategy}/steady_hold: initial flow write missing`);
+          assert.ok(boilerWrites.at(-1) >= 38 && boilerWrites.at(-1) <= 65);
+
+          // Simulate 65 seconds elapsed with identical setpoint -> keep-alive MUST re-send selflowtemp
+          engine._lastAutoFlowCommandAt = Date.now() - 65 * 1000;
+          await engine.evaluateAndApply("steady_keepalive");
+          assert.equal(
+            boilerWrites.length,
+            countAfterFirst + 1,
+            `${strategy}/steady_hold: 60s EMS-ESP keep-alive did not fire`
+          );
+        } finally {
+          cleanup();
+        }
+      }
+    });
+  }
+});
+
+// ============================================================================
+// Suite D: Real Vendor Fixture Contract Tests (EMS-ESP + Glowmarkt DCC)
+// ============================================================================
+describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
+  it("parses Worcester Bosch Greenstar 4000 EMS-ESP v3.7 payloads accurately into DB & EKF net heating power", () => {
+    const { db, cleanup } = makeTempDb("uh-ems-");
+    try {
+      const cfg = {
+        bridges: { boilerBus: { enabled: true, protocol: "ems_esp" } },
+        flatProfile: { boilerFlowTempC: 55 },
+        energy: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25" } },
+      };
+      const svc = new BoilerBusService({ getConfig: () => cfg, db });
+      const t0 = Date.UTC(2026, 0, 15, 18, 0, 0);
+
+      // 1. Active modulating CH: curburnpow=28 MUST win over burngas2=0
+      const ch = svc._ingest(EMS_FIXTURES.chModulating, t0);
+      assert.equal(ch.modulationPct, 28);
+      assert.equal(ch.burnerOn, true);
+      assert.equal(ch.heatingActive, true);
+      assert.equal(ch.dhwActive, false);
+      assert.equal(ch.faultCode, null);
+
+      const chNetKw = estimateNetHeatingPowerKw(
+        { mode: "heat", indoor_c: 19.5, target_c: 21.0, heating_inferred: 1 },
+        { flatProfile: cfg.flatProfile, energyCfg: cfg.energy, boilerTelemetry: ch }
+      );
+      assert.ok(chNetKw > 2.5 && chNetKw < 9.0, `Expected modulating CH net power in (2.5, 9.0) kW, got ${chNetKw}`);
+
+      // 2. DHW shower burst: heatingActive=false, dhwActive=true -> EKF space heat power MUST be exact 0
+      const dhw = svc._ingest(EMS_FIXTURES.dhwShower, t0 + 10000);
+      assert.equal(dhw.heatingActive, false);
+      assert.equal(dhw.dhwActive, true);
+      assert.equal(dhw.modulationPct, 68);
+      const dhwNetKw = estimateNetHeatingPowerKw(
+        { mode: "heat", indoor_c: 20.0, target_c: 21.0, heating_inferred: 1 },
+        { flatProfile: cfg.flatProfile, energyCfg: cfg.energy, boilerTelemetry: dhw }
+      );
+      assert.equal(dhwNetKw, 0, "DHW shower MUST inject 0 kW into 2R2C space-heating EKF");
+
+      // 3. DHW comfort pre-heat trickle: heatingActive=false, wwactive=on -> exact 0 kW space heat
+      const trickle = svc._ingest(EMS_FIXTURES.dhwComfortTrickle, t0 + 20000);
+      assert.equal(trickle.heatingActive, false);
+      assert.equal(trickle.dhwActive, true);
+      assert.equal(
+        estimateNetHeatingPowerKw(
+          { mode: "heat", indoor_c: 20.0, target_c: 21.0, heating_inferred: 1 },
+          { flatProfile: cfg.flatProfile, energyCfg: cfg.energy, boilerTelemetry: trickle }
+        ),
+        0
+      );
+
+      // 4. Ignition fault EA: persists immediately despite <30s throttle because stateKey transitions
+      const fault = svc._ingest(EMS_FIXTURES.boilerFault, t0 + 25000);
+      assert.equal(fault.faultCode, "EA");
+      assert.equal(fault.burnerOn, false);
+      assert.equal(fault.pressureBar, 0.4);
+
+      const rows = db.getBoilerTelemetrySince(t0 - 1000);
+      assert.equal(rows.length, 3, "Expected 3 persisted state transitions (CH, DHW, Fault)");
+      assert.equal(rows[0].heating_active, 1);
+      assert.equal(rows[0].dhw_active, 0);
+      assert.equal(rows[1].heating_active, 0);
+      assert.equal(rows[1].dhw_active, 1);
+      assert.equal(rows[2].fault_code, "EA");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("handles Bright/Glowmarkt stale /first-time, pre-enrolment zeros, holiday zeros, 17-slot DCC hole & FDD parity", () => {
+    const { db, cleanup } = makeTempDb("uh-dcc-");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const now = Date.now();
+      const alignedNow = Math.floor(now / SLOT_MS) * SLOT_MS;
+      // Anchor end of fixture 2 hours ago so everything sits inside the rolling 7-day window
+      const totalReal = DCC_FIXTURE.totalRealSlotsAfterEnrolment;
+      const firstRealTs = alignedNow - (totalReal + 4) * SLOT_MS;
+      const staleFirstPubTs = firstRealTs + DCC_FIXTURE.staleFirstTimeOffsetDays * 86400 * 1000;
+      const lastRealTs = firstRealTs + (totalReal - 1) * SLOT_MS;
+
+      // 1. Insert 48 pre-enrolment zero slots before firstRealTs
+      const gasItems = [];
+      const elecItems = [];
+      for (let i = DCC_FIXTURE.preEnrolmentZeroSlots; i >= 1; i--) {
+        const ts = firstRealTs - i * SLOT_MS;
+        gasItems.push({ ts, kwh: 0 });
+        elecItems.push({ ts, kwh: 0 });
+      }
+
+      // 2. Insert post-enrolment slots with holiday zeros, 17-slot DCC hole, and shower burst
+      const holidaySet = new Set(DCC_FIXTURE.holidayZeroSlotIndices);
+      for (let i = 0; i < totalReal; i++) {
+        const ts = firstRealTs + i * SLOT_MS;
+        if (i >= DCC_FIXTURE.gapStartSlotIndex && i < DCC_FIXTURE.gapStartSlotIndex + DCC_FIXTURE.gapLengthSlots) {
+          continue; // Missing 17-slot DCC hole
+        }
+        let gasKwh = DCC_FIXTURE.baseGasKwhPerActiveSlot;
+        let elecKwh = DCC_FIXTURE.baseElecKwhPerSlot;
+        if (holidaySet.has(i)) {
+          gasKwh = 0;
+        } else if (i === DCC_FIXTURE.showerBurstSlotIndex) {
+          gasKwh = DCC_FIXTURE.showerBurstGasKwh;
+          elecKwh = DCC_FIXTURE.showerBurstElecKwh;
+        }
+        gasItems.push({ ts, kwh: gasKwh });
+        elecItems.push({ ts, kwh: elecKwh });
+      }
+      db.upsertMeterReadings("gas", gasItems, "glowmarkt");
+      db.upsertMeterReadings("electricity", elecItems, "glowmarkt");
+
+      // 3. Insert thermostat readings starting AFTER preInstallRealSlots (simulating app installed mid-week)
+      const thStartSlot = DCC_FIXTURE.preInstallRealSlots;
+      for (let i = thStartSlot; i < totalReal; i++) {
+        const slotTs = firstRealTs + i * SLOT_MS;
+        const isIdle = holidaySet.has(i) || i === DCC_FIXTURE.showerBurstSlotIndex;
+        for (let m = 0; m < 30; m += 5) {
+          db.insertReading({
+            ts: slotTs + m * 60 * 1000,
+            node_id: 1,
+            indoor_c: isIdle ? 21.0 : 19.6,
+            target_c: isIdle ? 17.5 : 21.0,
+            humidity_pct: 52,
+            mode: "heat",
+            heating_inferred: isIdle ? 0 : 1,
+            outdoor_c: 5.0,
+            wind_kmh: 10,
+            presence_home: 1,
+            reason: "schedule",
+          });
+        }
+      }
+
+      const smCfg = {
+        enabled: true,
+        gasResourceId: "res-gas",
+        elecResourceId: "res-elec",
+        gasFirstPublishedTs: staleFirstPubTs,
+        gasLastPublishedTs: lastRealTs,
+        elecFirstPublishedTs: staleFirstPubTs,
+        elecLastPublishedTs: lastRealTs,
+      };
+
+      // Check A: resolveFuelWatermarkBounds + filterPublishedMeterRows strips ALL 48 pre-enrolment zeros
+      // while PRESERVING genuine post-enrolment holiday 0.0 kWh slots
+      const gasBounds = resolveFuelWatermarkBounds(db, smCfg, "gas");
+      assert.equal(gasBounds.firstPub, firstRealTs, "firstPub must clamp stale /first-time to first non-zero DB slot");
+      const rawGas = db.getMeterReadingsSince("gas", staleFirstPubTs);
+      const filteredGas = filterPublishedMeterRows(rawGas, gasBounds);
+      assert.equal(filteredGas.length, totalReal - DCC_FIXTURE.gapLengthSlots);
+      for (const hIdx of DCC_FIXTURE.holidayZeroSlotIndices) {
+        const hRow = filteredGas.find((r) => r.ts === firstRealTs + hIdx * SLOT_MS);
+        assert.ok(hRow && hRow.kwh === 0, `Genuine post-enrolment holiday zero at slot ${hIdx} must be preserved`);
+      }
+
+      // Check B: computeRoutineLookbackDays detects the 17-slot internal DCC hole and widens lookback
+      const lookbackDays = computeRoutineLookbackDays({
+        db,
+        sm: smCfg,
+        gasId: "res-gas",
+        elecId: "res-elec",
+        alignedEndMs: alignedNow,
+      });
+      assert.ok(lookbackDays >= 3 && lookbackDays <= 7, `Unexpected lookbackDays=${lookbackDays}`);
+
+      // Check C: SmartMeterService reconciliation detects exact missingMeterSlots=17 and excludes pre-install slots
+      const matter = new MockMatter([{ nodeId: 1, temperatureC: 20.5, targetC: 21.0, humidityPct: 50, mode: "heat" }]);
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 5.0, windKmh: 10 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.updateConfig({
+        smartMeter: smCfg,
+        flatProfile: { boilerFlowTempC: 55, hasGasHobOrOven: false },
+        energy: { heatingSource: "gas_boiler", boiler: { model: "worcester_greenstar_4000_25" } },
+      });
+
+      const smSvc = new SmartMeterService({
+        getConfig: () => engine.getConfig(),
+        saveConfig: (p) => engine.updateConfig(p),
+        db,
+        energyService: engine.energy,
+      });
+      const sm7d = smSvc.getMeteredSummary({ sinceMs: now - 7 * 86400 * 1000, hours: 168, nodeId: 1 });
+      assert.ok(sm7d.reconciliation, "Expected reconciliation object");
+      assert.equal(
+        sm7d.reconciliation.missingMeterSlots,
+        DCC_FIXTURE.gapLengthSlots,
+        `Expected exact ${DCC_FIXTURE.gapLengthSlots} missing DCC slots`
+      );
+
+      // Check D: FDD 7-day disaggregation aligns to thermostat start -> exact gas parity with smartMeter7d!
+      const fdd = engine.evaluateFddDiagnostics(now, { force: true, notifyAcute: false });
+      assert.ok(fdd.disaggregation, "Expected FDD disaggregation");
+      assert.ok(
+        Math.abs(fdd.disaggregation.totalGasKwh - sm7d.reconciliation.meteredGasKwh) < 0.05,
+        `FDD totalGasKwh (${fdd.disaggregation.totalGasKwh}) diverged from smartMeter7d (${sm7d.reconciliation.meteredGasKwh})`
+      );
+      assert.ok(
+        fdd.disaggregation.dhwKwh >= DCC_FIXTURE.showerBurstGasKwh - 0.1,
+        `Idle shower burst (${DCC_FIXTURE.showerBurstGasKwh} kWh) should be attributed to DHW (got ${fdd.disaggregation.dhwKwh} kWh)`
+      );
+    } finally {
+      cleanup();
+    }
+  });
+});
