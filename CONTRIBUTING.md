@@ -19,8 +19,8 @@ All contributions should preserve the project's core architecture:
 git clone https://github.com/rayan-azhari/Unbound-Heat.git
 cd Unbound-Heat
 npm run lint           # Syntax, JSON, SW precache, help-topic parity & secret-hygiene checks
-npm test               # Fast native node:test suite (111+ tests)
-npm run test:coverage  # Full suite enforcing >= 80% line coverage across src/*.mjs
+npm test               # Fast native node:test suite (143 tests)
+npm run test:coverage  # Full suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 ```
 
 ## Submitting a Pull Request
@@ -28,7 +28,7 @@ npm run test:coverage  # Full suite enforcing >= 80% line coverage across src/*.
 1. Fork the repository and create a focused branch from `main` (e.g. `feat/my-improvement` or `fix/edge-case`).
 2. Keep changes scoped and well-tested. If you add new `public/js/*.mjs` modules, register them in `public/sw.js` and bump `CACHE_NAME`. If you add `data-help` icons in `public/index.html`, add matching `HELP_TOPICS` entries in `public/app.js` (enforced by `npm run lint`).
 3. Never commit personal data (`data/`, `matter-data/`), API keys, tokens, or real IP/MAC addresses.
-4. Run `npm run lint && npm run test:coverage` and verify all tests pass with `>= 80%` line coverage.
+4. Run `npm run lint && npm run test:coverage` and verify all tests pass with `>= 80%` line and `>= 70%` branch coverage.
 5. Open a Pull Request describing **what** changed, **why**, and how you tested it (including any real-world thermostat/boiler hardware tested, if applicable).
 
 ## Reporting Bugs & Hardware Compatibility

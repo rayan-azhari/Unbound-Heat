@@ -84,17 +84,18 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 - **`config`**: Key-value JSON persistence:
   - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff & `energy.boiler` specs, `energy.learned` adaptive physics parameters & convergence diagnostics (`rampMultiplier`, `tpiBandwidthC`, `windSensitivity`, `nonHeating*KwhPerDay`, `residualGain`, `accuracyPct`, `maeKwhPerSlot`, `biasPct`, `confidence`), and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
-  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`) and `lastDigestWeek` restored automatically across restarts or reboots.
+  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`), `snoozedAdvice` (14-day Optimal Settings Advisor snoozes with config-keyed fingerprints), and `lastDigestWeek` restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
 - **`thermal_samples`**: Measured clean heating/cooling/overshoot episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`), queried in chronological order via `getThermalSamplesSince()` for 2-node cooldown episode grouping.
 - **`heating_totals`**: Running `O(1)` per-node heating runtime totals maintained on insert and rebuilt during migrations/restores.
-- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC or Glow CAD local MQTT (bounded by `getFirstNonZeroMeterTs()` and `getLatestNonZeroMeterTs()` so both pre-enrolment and unpublished trailing zero slots are excluded) and preserved in streaming NDJSON backups (`UHBK3`).
+- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (with auto-healing 3–7 day gap/lag routine lookback) or Glow CAD local MQTT, bounded per-fuel by `resolveFuelWatermarkBounds()` (`Math.max(firstPublishedTs, getFirstNonZeroMeterTs())` .. `lastPublishedTs`) so pre-enrolment and trailing unpublished zero slots are excluded while genuine post-enrolment idle/holiday zeros are preserved, and included in streaming NDJSON backups (`UHBK3`).
 - **`ekf_state`** *(v3.0.0, `user_version = 3`)*: Persisted per-node 2R2C EKF-MLE state (`t_air`, `t_env`, covariance `p_json`, parameters `params_json`, Fisher information matrix `info_matrix_json`, `vtt_mould_index`, `vtt_updated_ts`).
 - **`mpc_shadow_runs`** *(v3.0.0)*: Counterfactual eMPC vs. Priority Rules audit trail (`ts`, `horizon_json`, `shadow_cost_p`, `actual_cost_p`, `shadow_comfort_err`, `actual_comfort_err`).
 - **`boiler_telemetry`** *(v3.0.0)*: Real-time EMS-ESP / OpenTherm boiler telemetry (`ts`, `flow_c`, `return_c`, `mod_pct`, `pressure_bar`, `dhw_active`, `heating_active`, `fault_code`).
 - **`fdd_incidents`** *(v3.0.0)*: CUSUM fault diagnostic incident log (`id`, `kind`, `node_id`, `severity`, `score`, `first_seen_ts`, `last_seen_ts`, `resolved_ts`, `detail`).
 - **`occupancy_histograms`** *(v3.0.0)*: Exponentially weighted 96-slot weekday/weekend occupancy histograms (`key`, `json`, `updated_at`).
+- **`tariff_rates`** *(v3.1.0)*: Cached half-hourly dynamic tariff slots (`product`, `fuel`, `valid_from`, `valid_to`, `rate_pence`) synced from Octopus Account GraphQL / Agile / Cosy APIs and preserved in `UHBK3` backups.
 
 > **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
@@ -111,21 +112,21 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/healthz` | None | Unauthenticated liveness probe (`ok`, `uptimeSec`, `matterConnected`, `dbIntegrity`) |
+| `GET` | `/healthz` | None | Unauthenticated liveness probe (`ok`, `uptimeSec`, `matterConnected`, `dbIntegrity` verified via `PRAGMA quick_check` 3s after boot + weekly; returns HTTP `503` on DB failure) |
 | `GET` | `/metrics` | None | Prometheus text exposition metrics (auth-gated when `api_token` set) |
 | `GET` | `/api/diagnostics` | None | Redacted support bundle (versions, DB stats, integrity, recent events) |
 | `GET` | `/api/auth/status` | None | Returns `{ authRequired, authenticated }` session status |
 | `POST` | `/api/auth/login` | `{ token }` | Exchanges access token for an `HttpOnly` session cookie (rate-limited) |
 | `POST` | `/api/auth/logout` | None | Clears the session cookie |
 | `POST` | `/api/tomorrow` | `{ schedule }` | Sets or clears Tomorrow Override (`weekday`, `weekend`, `wfh`, or `null`) |
-| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `thermal` including 2-node `initialCoolRateCPerHr` / `tauEnvelopeHours` / `adaptiveModel`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`rooms`, `thermal` including 2-node `initialCoolRateCPerHr` / `tauEnvelopeHours` / `adaptiveModel`, `optimalAdvisor`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d` with slot-aligned `reconciliation` + `missingMeterSlots`, `electricityBand`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
 | `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
 | `GET` | `/api/history` | `?date=YYYY-MM-DD\|range=today\|hours=6\|24\|168&nodeId=1` | Per-room telemetry points (specific calendar day, today since midnight, or rolling hours), summary, period `energy`, and aligned `smartMeter` breakdown |
-| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (7-day chunks), trim unpublished zeros, and run closed-loop recursive physics calibration |
+| `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (auto-healing 3–7d routine lookback or explicit `days` in 7-day chunks), trim unpublished zeros, and run closed-loop recursive physics calibration |
 | `POST` | `/api/physics/calibrate` | `{}` | Trigger on-demand 2-node Bayesian MAP & 7-stage recursive physics calibration from stored SQLite telemetry and smart-meter history |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Stream complete telemetry history as RFC 4180 CSV (formula-injection neutralised) |
@@ -146,11 +147,11 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `GET` / `POST` | `/api/simulate/what-if` | `{ deltaTargetC, flowTempC?, awaySetbackC? }` | 30-day historical What-If Replay Coach returning projected monthly £/kWh delta |
 | `GET` | `/api/advisor` | None | Unified Optimal Settings Advisor (0°C design-day flow sweep, eMPC readiness, VTT moisture floor, features & tariff checks) |
 | `POST` | `/api/advisor/apply` | `{ id }` | Apply an allowlisted Optimal Settings Advisor software change or boiler-dial sync |
-| `POST` | `/api/advisor/snooze` | `{ id, days? }` | Persist a 14-day (auto-invalidating on setting change) snooze for an advisor item |
+| `POST` | `/api/advisor/snooze` | `{ id, days? }` | Persist a 14-day (auto-invalidating on config/strategy change) snooze for an advisor item |
 | `POST` | `/api/advisor/reset-snooze` | `{}` | Clear all snoozed Optimal Settings Advisor items |
 | `GET` | `/api/empc/plan` | `?hours=12\|24` | Computes 12–24h 2R2C Receding-Horizon eMPC plan, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
-| `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
+| `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + thermostat-aligned 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
 | `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec), Glow CAD, Solar PV, and HA Bridge |
 | `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over EMS-ESP / OpenTherm (30–80 °C) |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
