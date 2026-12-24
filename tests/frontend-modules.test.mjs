@@ -30,6 +30,7 @@ import {
 import { buildBackupExportRequest, classifyBackupUpload } from "../public/js/backup-io.mjs";
 import {
   extractEverydaySummary,
+  extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
@@ -555,7 +556,7 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     // status-adapter.mjs high-risk & throwing storage branches
     const highSum = extractEverydaySummary({
       hygrothermal: { mouldRiskLevel: "high" },
-      energy24h: { estCost: 1.5, condensingEfficiencyPct: 89 },
+      energy24h: { estCost: 1.5, regimes: { effectiveEfficiencyPct: 89 } },
       decision: { reasonText: "Manual" },
     });
     assert.equal(highSum.mouldBadgeText, "Mould Risk");
@@ -678,5 +679,81 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     const fallback = buildAdaptiveBoostPresets(null);
     assert.equal(fallback.presets.length, 4);
     assert.ok(fallback.presets.every((p) => p.minutes >= 25));
+
+    // Warm loop detected via real thermostat.piHeatingDemand >= 15 even when heatingInferred is false
+    const piWarm = buildAdaptiveBoostPresets(
+      { thermal: { heatUpRateCPerHour: 1.24 } },
+      { thermostat: { temperatureC: 19.5, targetC: 20.5, heatingInferred: false, piHeatingDemand: 30 } }
+    );
+    assert.equal(piWarm.loopWarm, true);
+  });
+
+  it("extracts Lab/Bridges/Maintenance view-model cleanly in extractLabPanelsViewModel()", () => {
+    // Null/empty status returns safe defaults
+    const empty = extractLabPanelsViewModel(null);
+    assert.equal(empty.hasEkf, false);
+    assert.equal(empty.ekfHtcValText, "-- W/K");
+    assert.equal(empty.ekfHtcCiText, "Calibrating…");
+    assert.equal(empty.operativeTempText, "Operative --°C");
+    assert.equal(empty.maintAlerts, false);
+    assert.equal(empty.bridgesStatusText, "No optional bridges enabled.");
+    assert.equal(empty.bridgesSummaryBadgeText, "Optional");
+
+    // Full converged status with all bridges + Legionella slot + maintenance alert
+    const slotMs = Date.UTC(2026, 6, 15, 2, 30, 0); // 03:30 BST in Europe/London
+    const vm = extractLabPanelsViewModel({
+      ekf: { tAirC: 20.05, tEnvC: 18.59, htcWPerK: 143.7, htcCi95: 4.4 },
+      hygrothermal: { vttMouldIndex: 1.4, mouldRiskLevel: "watch", tSurfC: 15.2, rhSurfPct: 79, tOperativeC: 19.72 },
+      occupancy: { ready: true, minHistoryDays: 14, histogramSummary: { distinctDays: 18 } },
+      maintenance: { serviceDue: false, serviceOverdue: false, bleedCheckDue: true, valveExerciseDue: false },
+      config: { bridges: { mqtt: { enabled: true } } },
+      bridges: {
+        mqtt: { connected: true },
+        boilerBus: { enabled: true, healthy: true, latest: { flowTempC: 48 } },
+        localMeter: {
+          glowCadEnabled: true,
+          solarPvEnabled: true,
+          latestExportWatts: 1800,
+          legionellaAdvisory: { due: true, recommendedSlot: { fromMs: slotMs } },
+        },
+        ha: { enabled: true, connected: true },
+      },
+    }, "Europe/London");
+
+    assert.equal(vm.ekfTwinTempsText, "20.1° / 18.6°");
+    assert.equal(vm.ekfHtcValText, "143.7 W/K");
+    assert.equal(vm.ekfHtcCiText, "95% CI ±4.4 W/K · calm");
+    assert.equal(vm.vttRiskBadgeClass, "pill pill-warn");
+    assert.equal(vm.operativeTempText, "Operative 19.7°C");
+    assert.equal(vm.occToggleText, "Predictive Occupancy Pre-Heat (18d learned)");
+    assert.equal(vm.maintAlerts, true);
+    assert.equal(vm.bridgesSummaryBadgeText, "6 active");
+    assert.ok(vm.bridgesStatusText.includes("MQTT connected"));
+    assert.ok(vm.bridgesStatusText.includes("Boiler Bus (48°C)"));
+    assert.ok(vm.bridgesStatusText.includes("Glow CAD"));
+    assert.ok(vm.bridgesStatusText.includes("Solar PV (1800W)"));
+    assert.ok(vm.bridgesStatusText.includes("Home Assistant live"));
+    assert.ok(vm.bridgesStatusText.includes("HP Legionella window: 03:30"));
+
+    // Secondary branch coverage: connecting MQTT/HA, fail-safe boiler bus, high mould risk, pending Legionella, learning occ
+    const degraded = extractLabPanelsViewModel({
+      ekf: { tAirC: 19.0, tEnvC: 17.5, htcWPerK: 130, htcCi95: null },
+      hygrothermal: { vttMouldIndex: 3.2, mouldRiskLevel: "high", tSurfC: 12.1, rhSurfPct: 91, tOperativeC: null },
+      occupancy: { ready: false, distinctDays: 5, minHistoryDays: 14 },
+      config: { bridges: { mqtt: { enabled: true } } },
+      bridges: {
+        mqtt: { connected: false },
+        boilerBus: { enabled: true, healthy: false },
+        localMeter: { legionellaAdvisory: { due: true, recommendedSlot: null } },
+        ha: { enabled: true, connected: false },
+      },
+    });
+    assert.equal(degraded.ekfHtcCiText, "Calibrating…");
+    assert.equal(degraded.vttRiskBadgeClass, "pill pill-danger");
+    assert.equal(degraded.occToggleText, "Predictive Occupancy Pre-Heat (5/14d learning)");
+    assert.ok(degraded.bridgesStatusText.includes("MQTT connecting"));
+    assert.ok(degraded.bridgesStatusText.includes("Boiler Bus fail-safe"));
+    assert.ok(degraded.bridgesStatusText.includes("HA connecting"));
+    assert.ok(degraded.bridgesStatusText.includes("HP Legionella window: pending"));
   });
 });

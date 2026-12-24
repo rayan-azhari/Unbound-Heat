@@ -49,6 +49,7 @@ import {
 } from "./js/backup-io.mjs";
 import {
   extractEverydaySummary,
+  extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
@@ -806,10 +807,13 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
 
   if ($("kpiSmHtc")) {
     $("kpiSmHtc").textContent = sm.htc?.htcWPerK != null ? `${sm.htc.htcWPerK} W/K` : "-- W/K";
+    $("kpiSmHtc").title = sm.htc?.calmHtcWPerK != null
+      ? `All-weather metered HTC (wind-adjusted calm ~${sm.htc.calmHtcWPerK} W/K)`
+      : "Empirical all-weather metered heat loss per °C indoor-outdoor delta";
   }
   if ($("kpiSmCalKw")) {
     $("kpiSmCalKw").textContent = sm.calibration?.calibratedKw != null
-      ? `Boiler ~${sm.calibration.calibratedKw} kW (${sm.calibration.sampleIntervals} runs)`
+      ? `All-weather · Boiler ~${sm.calibration.calibratedKw} kW (${sm.calibration.sampleIntervals} runs)`
       : `Need 3+ heating slots (${sm.calibration?.sampleIntervals || 0}/3)`;
   }
 
@@ -3095,7 +3099,7 @@ const HELP_TOPICS = {
   },
   smartMeter: {
     title: "UK Smart Meter Telemetry (DCC / Bright)",
-    body: "Pulls real half-hourly metered gas and electricity kWh from the UK DCC network via Hildebrand Bright, pricing electricity by Agile / Cosy / 3-Band ToU and feeding the adaptive physics engine.",
+    body: "Pulls real half-hourly metered gas and electricity kWh from the UK DCC network via Hildebrand Bright, pricing electricity by Agile / Cosy / 3-Band ToU and feeding the adaptive physics engine. Metered Heat Loss (W/K) is the raw all-weather ratio of delivered space-heating energy to degree-hours (so it naturally reads slightly higher than the wind-stripped calm HTC shown in Adaptive Physics).",
     tip: "DCC readings typically publish with a 30 to 60 minute lag and are stored permanently in local SQLite.",
   },
   smartMeterSettings: {
@@ -3125,7 +3129,7 @@ const HELP_TOPICS = {
   },
   ekfLab: {
     title: "2R2C Thermal Twin & VTT Hygrothermal Lab",
-    body: "Tracks both fast room air temperature (T_air) and the slower thermal mass of your walls/fabric (T_env), estimating whole-home heat loss (HTC in W/K) with a 95% credible interval. The VTT Mould Index (0–6) models real moisture accumulation on your coldest external wall corner so brief shower spikes never cause false alarms.",
+    body: "Tracks both fast room air temperature (T_air) and the slower thermal mass of your walls/fabric (T_env), estimating calm whole-home heat loss (2R2C Twin HTC in W/K) with a 95% credible interval directly from 2-minute temperature trajectories. This can sit slightly apart from the smart-meter calm HTC (7-stage gas calibration) and all-weather Metered Heat Loss because each uses a different estimator; live EMS-ESP burner modulation brings them closer together. The VTT Mould Index (0–6) models real moisture accumulation on your coldest external wall corner so brief shower spikes never cause false alarms.",
     tip: "Operative Cold-Wall Boost gently raises the air setpoint (capped at +0.5°C) when walls are chilly after a cold snap so the room feels equally warm. Predictive Occupancy learns your weekday/weekend home habits passively and only offers pre-heating after 14+ days at ≥75% confidence.",
   },
   fddCard: {
@@ -3325,11 +3329,8 @@ function renderV3Panels(s) {
   if (!s) return;
   const activeRoom = getActiveRoom(s);
   const summary = extractEverydaySummary(s, activeRoom);
-  const hygro = s.hygrothermal;
-  const ekf = s.ekf;
   const empc = s.empc;
   const fdd = s.fdd;
-  const occ = s.occupancy;
 
   // 1. Everyday Summary Card (adapter reads real energy24h.regimes & room decision paths)
   if ($("evOutTemp")) $("evOutTemp").textContent = summary.outdoorTempText;
@@ -3364,9 +3365,11 @@ function renderV3Panels(s) {
   }
 
   // Hide irrelevant UK electricity grid intensity on gas boilers in Everyday Mode
+  const tz = s.config?.location?.timezone || "Europe/London";
+  const labVm = extractLabPanelsViewModel(s, tz);
   const isGasBoiler = (s.config?.energy?.heatingSource || "gas_boiler") === "gas_boiler";
   const hasTouElec = Boolean(s.config?.energy?.tou?.enabled);
-  const maintAlerts = Boolean(s.maintenance?.serviceDueSoon || s.maintenance?.bleedDue);
+  const maintAlerts = labVm.maintAlerts;
   const hideGridMetric = isGasBoiler && !hasTouElec && uiExperience.mode !== "lab";
   if ($("gridIntensityMetric")) {
     $("gridIntensityMetric").classList.toggle("hidden", hideGridMetric);
@@ -3461,25 +3464,22 @@ function renderV3Panels(s) {
   }
 
   // 4. 2R2C EKF Twin, VTT Mould Index & Occupancy Lab Card
-  if (ekf && $("ekfTwinTemps")) {
-    const airStr = ekf.tAirC != null ? ekf.tAirC.toFixed(1) : "--";
-    const envStr = ekf.tEnvC != null ? ekf.tEnvC.toFixed(1) : "--";
-    $("ekfTwinTemps").textContent = `${airStr}° / ${envStr}°`;
-    if ($("ekfHtcVal")) $("ekfHtcVal").textContent = ekf.htcWPerK != null ? `${ekf.htcWPerK} W/K` : "-- W/K";
-    if ($("ekfHtcCi")) $("ekfHtcCi").textContent = ekf.htcCi95WPerK != null ? `95% CI ±${ekf.htcCi95WPerK} W/K` : "Calibrating…";
+  if (labVm.hasEkf && $("ekfTwinTemps")) {
+    $("ekfTwinTemps").textContent = labVm.ekfTwinTempsText;
+    if ($("ekfHtcVal")) $("ekfHtcVal").textContent = labVm.ekfHtcValText;
+    if ($("ekfHtcCi")) $("ekfHtcCi").textContent = labVm.ekfHtcCiText;
   }
-  if (hygro && $("vttIndexVal")) {
-    const idx = Number(hygro.vttMouldIndex || 0);
-    $("vttIndexVal").textContent = idx.toFixed(2);
+  if (labVm.hasHygro && $("vttIndexVal")) {
+    $("vttIndexVal").textContent = labVm.vttIndexText;
     if ($("vttRiskBadge")) {
-      $("vttRiskBadge").textContent = `VTT ${idx.toFixed(2)} (${hygro.mouldRiskLevel || "safe"})`;
-      $("vttRiskBadge").className = `pill ${hygro.mouldRiskLevel === "safe" ? "pill-home" : (hygro.mouldRiskLevel === "high" ? "pill-danger" : "pill-warn")}`;
+      $("vttRiskBadge").textContent = labVm.vttRiskBadgeText;
+      $("vttRiskBadge").className = labVm.vttRiskBadgeClass;
     }
     if ($("vttWallSub")) {
-      $("vttWallSub").textContent = `Wall ${hygro.tSurfC ?? "--"}°C · ${hygro.rhSurfPct ?? "--"}% RH`;
+      $("vttWallSub").textContent = labVm.vttWallSubText;
     }
-    if ($("ekfOpTempSub") && hygro.operative?.tOpC != null) {
-      $("ekfOpTempSub").textContent = `Operative ${hygro.operative.tOpC}°C`;
+    if ($("ekfOpTempSub")) {
+      $("ekfOpTempSub").textContent = labVm.operativeTempText;
     }
   }
   if ($("cfgOperativeBoost") && document.activeElement !== $("cfgOperativeBoost")) {
@@ -3488,11 +3488,8 @@ function renderV3Panels(s) {
   if ($("cfgPredictiveOcc") && document.activeElement !== $("cfgPredictiveOcc")) {
     $("cfgPredictiveOcc").checked = Boolean(s.config?.occupancy?.predictivePreheatEnabled);
   }
-  if ($("occToggleLabel") && occ) {
-    const days = occ.histogramSummary?.distinctDays ?? 0;
-    $("occToggleLabel").textContent = occ.ready
-      ? `Predictive Occupancy Pre-Heat (${days}d learned)`
-      : `Predictive Occupancy Pre-Heat (${days}/14d learning)`;
+  if ($("occToggleLabel") && labVm.occToggleText) {
+    $("occToggleLabel").textContent = labVm.occToggleText;
   }
 
   // 5. FDD & Multi-Fuel Disaggregation Card
@@ -3525,21 +3522,9 @@ function renderV3Panels(s) {
   }
 
   // 6. Local Bridges live status strip in Settings
-  if (s.bridges && $("bridgesSettingsStatus")) {
-    const active = [];
-    if (s.bridges.mqtt?.connected) active.push("MQTT connected");
-    else if (s.config?.bridges?.mqtt?.enabled) active.push("MQTT connecting");
-    if (s.bridges.boilerBus?.enabled) {
-      active.push(s.bridges.boilerBus.healthy ? `Boiler Bus (${s.bridges.boilerBus.latest?.flowTempC ?? "--"}°C)` : "Boiler Bus fail-safe");
-    }
-    if (s.bridges.localMeter?.glowCadEnabled) active.push("Glow CAD");
-    if (s.bridges.localMeter?.solarPvEnabled) active.push(`Solar PV (${s.bridges.localMeter.latestExportWatts || 0}W)`);
-    if (s.bridges.ha?.enabled) active.push(s.bridges.ha.connected ? "Home Assistant live" : "HA connecting");
-    if (s.bridges.legionellaAdvisory?.due) {
-      active.push(`HP Legionella window: ${s.bridges.legionellaAdvisory.bestWindowStart || "pending"}`);
-    }
-    $("bridgesSettingsStatus").textContent = active.length > 0 ? active.join(" · ") : "No optional bridges enabled.";
-    if ($("bridgesSummaryBadge")) $("bridgesSummaryBadge").textContent = active.length > 0 ? `${active.length} active` : "Optional";
+  if (labVm.hasBridges && $("bridgesSettingsStatus")) {
+    $("bridgesSettingsStatus").textContent = labVm.bridgesStatusText;
+    if ($("bridgesSummaryBadge")) $("bridgesSummaryBadge").textContent = labVm.bridgesSummaryBadgeText;
   }
 
   // Redraw predictive canvas if Insights tab is visible

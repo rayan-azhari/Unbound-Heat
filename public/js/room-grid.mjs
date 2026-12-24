@@ -29,8 +29,8 @@ export function buildRoomCardsModel(status) {
       ? d.desiredTargetC
       : (Number.isFinite(t.targetC) ? t.targetC : null);
     const gap = temp != null && target != null ? target - temp : 0;
-    const demandPct = Number.isFinite(t.piHeatingDemandPct)
-      ? Math.round(t.piHeatingDemandPct)
+    const demandPct = Number.isFinite(t.piHeatingDemand)
+      ? Math.round(t.piHeatingDemand)
       : (t.mode === "heat" && gap > 0.2 ? Math.min(100, Math.round(gap * 45)) : 0);
 
     let stateLabel = "Idle";

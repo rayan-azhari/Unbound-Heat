@@ -2,8 +2,8 @@
 /**
  * Unbound Heat — Read-Only Live Host Runtime Audit (Layer 3 Guardrail)
  *
- * Verifies 12 cross-module runtime, physics, eMPC, smart-meter, FDD, Advisor, and
- * Boiler Bus invariants against a running Unbound Heat instance using strictly
+ * Verifies 13 cross-module runtime, physics, eMPC, smart-meter, FDD, Advisor,
+ * Boiler Bus, and API-to-UI contract invariants against a running Unbound Heat instance using strictly
  * read-only HTTP GET requests. Never mutates state and never prints secrets.
  *
  * Usage:
@@ -317,6 +317,38 @@ async function main() {
     warn("12. FDD fault diagnostics", `${incidents.length} slow-drift notice(s): ${incidents.map((i) => i.id).join(", ")}`);
   } else {
     pass("12. FDD fault diagnostics", "0 active incidents (all 5 CUSUM detectors healthy)");
+  }
+
+  // 13. API <-> UI contract parity (critical UI fields exist & populated)
+  const contractMissing = [];
+  if (ekf && ekf.healthy === true && ekf.lastIdentifiedAt != null && !Number.isFinite(Number(ekf.htcCi95))) {
+    contractMissing.push("ekf.htcCi95");
+  }
+  if (st.hygrothermal?.available) {
+    for (const k of ["tOperativeC", "tSurfC", "rhSurfPct", "vttMouldIndex"]) {
+      if (!Number.isFinite(Number(st.hygrothermal[k]))) contractMissing.push(`hygrothermal.${k}`);
+    }
+  }
+  if (!st.thermostat || !Object.prototype.hasOwnProperty.call(st.thermostat, "piHeatingDemand")) {
+    contractMissing.push("thermostat.piHeatingDemand");
+  }
+  for (const k of ["serviceDue", "serviceOverdue", "bleedCheckDue", "valveExerciseDue"]) {
+    if (typeof st.maintenance?.[k] !== "boolean") contractMissing.push(`maintenance.${k}`);
+  }
+  const legAdv = st.bridges?.localMeter?.legionellaAdvisory;
+  if (!legAdv || typeof legAdv.due !== "boolean" || !Object.prototype.hasOwnProperty.call(legAdv, "recommendedSlot")) {
+    contractMissing.push("bridges.localMeter.legionellaAdvisory");
+  }
+  if (sm7?.enabled && sm7?.htc?.htcWPerK != null && !Number.isFinite(Number(sm7.htc.calmHtcWPerK))) {
+    contractMissing.push("smartMeter7d.htc.calmHtcWPerK");
+  }
+  if (contractMissing.length > 0) {
+    fail("13. API <-> UI contract parity", `missing/invalid: ${contractMissing.join(", ")}`);
+  } else {
+    pass(
+      "13. API <-> UI contract parity",
+      `ekf.htcCi95=${ekf?.htcCi95 ?? "n/a"}, hygro.tOperativeC=${st.hygrothermal?.tOperativeC ?? "n/a"}, piHeatingDemand & maintenance/bridges keys valid`
+    );
   }
 
   const failed = printSummary();

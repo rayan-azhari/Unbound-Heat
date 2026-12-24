@@ -204,6 +204,68 @@ if (fs.existsSync(indexHtmlPath) && fs.existsSync(appJsPath)) {
       }
     }
   }
+
+  // 3c. Frontend DOM ID parity, API route parity & ghost-key regression guard
+  const publicJsDir = path.join(ROOT, "public", "js");
+  const frontendFiles = [
+    { rel: "public/app.js", src: appSrc },
+    ...(fs.existsSync(publicJsDir)
+      ? fs.readdirSync(publicJsDir)
+          .filter((f) => f.endsWith(".mjs"))
+          .map((f) => ({ rel: `public/js/${f}`, src: fs.readFileSync(path.join(publicJsDir, f), "utf8") }))
+      : []),
+  ];
+
+  const declaredDomIds = new Set([...htmlSrc.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  for (const ff of frontendFiles) {
+    for (const m of ff.src.matchAll(/\bid="([^"$]+)"/g)) declaredDomIds.add(m[1]);
+  }
+  for (const ff of frontendFiles) {
+    const lines = ff.src.split("\n");
+    lines.forEach((line, idx) => {
+      for (const m of line.matchAll(/(?:\$|getElementById)\(\s*"([^"]+)"\s*\)/g)) {
+        if (!declaredDomIds.has(m[1])) {
+          errors.push(`[dom] ${ff.rel}:${idx + 1}: Referenced DOM id="${m[1]}" not found in public/index.html or dynamic markup`);
+        }
+      }
+    });
+  }
+
+  const serverPath = path.join(ROOT, "src", "server.mjs");
+  if (fs.existsSync(serverPath)) {
+    const serverSrc = fs.readFileSync(serverPath, "utf8");
+    const serverApiPaths = new Set([...serverSrc.matchAll(/"(\/api\/[a-z0-9/_-]+)"/gi)].map((m) => m[1]));
+    const appLines = appSrc.split("\n");
+    appLines.forEach((line, idx) => {
+      // Match static API endpoints passed to api(), fetch(apiUrl()), EventSource(apiUrl()), downloadFileFromApi()
+      for (const m of line.matchAll(/(?:api\([^)]*,|apiUrl\(|downloadFileFromApi\()\s*["`](\/api\/[a-z0-9/_-]+)(?:\?[^"`]*)?["`]/gi)) {
+        const route = m[1];
+        if (!serverApiPaths.has(route)) {
+          errors.push(`[api] public/app.js:${idx + 1}: Frontend calls "${route}" which is not registered in src/server.mjs`);
+        }
+      }
+    });
+  }
+
+  const GHOST_KEY_RULES = [
+    { re: /\bhtcCi95WPerK\b/, fix: "htcCi95" },
+    { re: /\bpiHeatingDemandPct\b/, fix: "piHeatingDemand" },
+    { re: /\bhygro\.operative\b/, fix: "hygro.tOperativeC" },
+    { re: /\bserviceDueSoon\b/, fix: "serviceDue / serviceOverdue" },
+    { re: /\.bleedDue\b/, fix: "bleedCheckDue" },
+    { re: /\bbridges\.legionellaAdvisory\b/, fix: "bridges.localMeter.legionellaAdvisory" },
+    { re: /\.bestWindowStart\b/, fix: "recommendedSlot.fromMs" },
+  ];
+  for (const ff of frontendFiles) {
+    const lines = ff.src.split("\n");
+    lines.forEach((line, idx) => {
+      for (const rule of GHOST_KEY_RULES) {
+        if (rule.re.test(line)) {
+          errors.push(`[contract] ${ff.rel}:${idx + 1}: Stale/wrong API field alias matched ${rule.re} — use ${rule.fix}`);
+        }
+      }
+    });
+  }
 }
 
 // 4. Version parity check (package.json vs Home Assistant add-on config.yaml)

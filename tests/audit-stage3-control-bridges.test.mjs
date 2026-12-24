@@ -487,6 +487,11 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
       const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
       engine.updateConfig({
         flatProfile: { boilerFlowTempC: 55 },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 21.0, label: "All Day" }],
+          weekend: [{ start: "00:00", targetC: 21.0, label: "All Day" }],
+          wfh: [{ start: "00:00", targetC: 21.0, label: "All Day" }],
+        },
         energy: energyCfg,
         bridges: {
           boilerBus: {

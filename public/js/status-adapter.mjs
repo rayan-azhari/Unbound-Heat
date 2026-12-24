@@ -1,6 +1,8 @@
 /**
- * Unbound Heat v3.1.0: Pure view-model adapters for Everyday "Home At a Glance" & offline snapshots.
+ * Unbound Heat v3.2.0: Pure view-model adapters for Everyday "Home At a Glance",
+ * Lab/Bridges panels, Hybrid Quick Boost, and offline snapshots.
  */
+import { formatHomeTime } from "./time.mjs";
 
 const OFFLINE_SNAPSHOT_KEY = "uh_last_status_snapshot_v1";
 
@@ -61,7 +63,7 @@ export function buildAdaptiveBoostPresets(status, activeRoom = null) {
   const relWind = clampNum(Math.sqrt(Math.max(0.5, windMult) / Math.max(0.5, refWind)), 0.85, 1.35);
 
   const effectiveRateCPerHr = Number(clampNum(baseRate / (coldPenalty * relWind), 0.35, 4.5).toFixed(2));
-  const loopWarm = Boolean(th.heatingInferred || (Number(th.piHeatingDemandPct) >= 15));
+  const loopWarm = Boolean(th.heatingInferred || (Number(th.piHeatingDemand) >= 15));
   const rampMin = loopWarm ? 2 : 7;
 
   const roundTo5 = (mins) => Math.round(mins / 5) * 5;
@@ -174,7 +176,7 @@ export function extractEverydaySummary(status, activeRoom = null) {
     };
   }
 
-  const cur = status.config?.energy?.currencySymbol || status.config?.energy?.currency || "£";
+  const cur = status.config?.energy?.currencySymbol || "£";
   const wCur = status.weather?.current;
   const hygro = status.hygrothermal;
   const fdd = status.fdd;
@@ -182,15 +184,12 @@ export function extractEverydaySummary(status, activeRoom = null) {
 
   const effPct =
     status.energy24h?.regimes?.effectiveEfficiencyPct ??
-    status.energy24h?.effectiveEfficiencyPct ??
-    status.energy24h?.condensingEfficiencyPct ??
     status.thermal?.estimatedEfficiencyPct ??
     null;
 
   const nextBlk =
     room?.decision?.details?.sched?.nextBlock ??
     status.decision?.details?.sched?.nextBlock ??
-    status.schedule?.nextBlock ??
     null;
 
   const lvl = hygro?.mouldRiskLevel || "safe";
@@ -274,4 +273,94 @@ export function loadCachedStatusSnapshot(storage, now = Date.now(), maxAgeMs = 2
   } catch {
     return null;
   }
+}
+
+/**
+ * Pure view-model adapter for Lab panels (2R2C EKF Twin, VTT/Operative Temp,
+ * Predictive Occupancy, Maintenance alert visibility, and Local Bridges strip).
+ * Centralises /api/status -> UI field mapping so contract tests verify every key.
+ */
+export function extractLabPanelsViewModel(status, tz = "Europe/London") {
+  const s = status && typeof status === "object" ? status : {};
+  const ekf = s.ekf || null;
+  const hygro = s.hygrothermal || null;
+  const occ = s.occupancy || null;
+  const maint = s.maintenance || null;
+  const bridges = s.bridges || null;
+
+  const airStr = ekf?.tAirC != null && Number.isFinite(Number(ekf.tAirC)) ? Number(ekf.tAirC).toFixed(1) : "--";
+  const envStr = ekf?.tEnvC != null && Number.isFinite(Number(ekf.tEnvC)) ? Number(ekf.tEnvC).toFixed(1) : "--";
+  const ekfHtcValText = ekf?.htcWPerK != null && Number.isFinite(Number(ekf.htcWPerK))
+    ? `${ekf.htcWPerK} W/K`
+    : "-- W/K";
+  const ekfHtcCiText = ekf?.htcCi95 != null && Number.isFinite(Number(ekf.htcCi95))
+    ? `95% CI ±${ekf.htcCi95} W/K · calm`
+    : "Calibrating…";
+
+  const vttIdx = Number(hygro?.vttMouldIndex || 0);
+  const mouldLvl = hygro?.mouldRiskLevel || "safe";
+  const vttRiskBadgeClass = `pill ${mouldLvl === "safe" ? "pill-home" : (mouldLvl === "high" ? "pill-danger" : "pill-warn")}`;
+  const operativeTempText = hygro?.tOperativeC != null && Number.isFinite(Number(hygro.tOperativeC))
+    ? `Operative ${Number(hygro.tOperativeC).toFixed(1)}°C`
+    : "Operative --°C";
+
+  const occDays = occ?.histogramSummary?.distinctDays ?? occ?.distinctDays ?? 0;
+  const occMinDays = occ?.minHistoryDays ?? 14;
+  const occToggleText = occ
+    ? (occ.ready
+      ? `Predictive Occupancy Pre-Heat (${occDays}d learned)`
+      : `Predictive Occupancy Pre-Heat (${occDays}/${occMinDays}d learning)`)
+    : null;
+
+  const maintAlerts = Boolean(
+    maint?.serviceDue ||
+    maint?.serviceOverdue ||
+    maint?.bleedCheckDue ||
+    maint?.valveExerciseDue
+  );
+
+  const bridgesActiveParts = [];
+  if (bridges) {
+    if (bridges.mqtt?.connected) bridgesActiveParts.push("MQTT connected");
+    else if (s.config?.bridges?.mqtt?.enabled) bridgesActiveParts.push("MQTT connecting");
+    if (bridges.boilerBus?.enabled) {
+      bridgesActiveParts.push(
+        bridges.boilerBus.healthy
+          ? `Boiler Bus (${bridges.boilerBus.latest?.flowTempC ?? "--"}°C)`
+          : "Boiler Bus fail-safe"
+      );
+    }
+    if (bridges.localMeter?.glowCadEnabled) bridgesActiveParts.push("Glow CAD");
+    if (bridges.localMeter?.solarPvEnabled) {
+      bridgesActiveParts.push(`Solar PV (${bridges.localMeter.latestExportWatts || 0}W)`);
+    }
+    if (bridges.ha?.enabled) {
+      bridgesActiveParts.push(bridges.ha.connected ? "Home Assistant live" : "HA connecting");
+    }
+    const leg = bridges.localMeter?.legionellaAdvisory;
+    if (leg?.due) {
+      const slotMs = leg.recommendedSlot?.fromMs;
+      const winLabel = Number.isFinite(Number(slotMs)) ? formatHomeTime(Number(slotMs), tz) : "pending";
+      bridgesActiveParts.push(`HP Legionella window: ${winLabel}`);
+    }
+  }
+
+  return {
+    hasEkf: Boolean(ekf),
+    ekfTwinTempsText: `${airStr}° / ${envStr}°`,
+    ekfHtcValText,
+    ekfHtcCiText,
+    hasHygro: Boolean(hygro),
+    vttIndexText: vttIdx.toFixed(2),
+    vttRiskBadgeText: `VTT ${vttIdx.toFixed(2)} (${mouldLvl})`,
+    vttRiskBadgeClass,
+    vttWallSubText: `Wall ${hygro?.tSurfC ?? "--"}°C · ${hygro?.rhSurfPct ?? "--"}% RH`,
+    operativeTempText,
+    occToggleText,
+    maintAlerts,
+    hasBridges: Boolean(bridges),
+    bridgesActiveParts,
+    bridgesStatusText: bridgesActiveParts.length > 0 ? bridgesActiveParts.join(" · ") : "No optional bridges enabled.",
+    bridgesSummaryBadgeText: bridgesActiveParts.length > 0 ? `${bridgesActiveParts.length} active` : "Optional",
+  };
 }
