@@ -1143,7 +1143,16 @@ export function createAppServer({
       if (req.method === "GET" && pathname === "/api/empc/plan") {
         const rawHours = Number(url.searchParams.get("hours") || 24);
         const horizonHours = Number.isFinite(rawHours) ? Math.min(24, Math.max(4, rawHours)) : 24;
-        const plan = engine.computeEmpcPlan(engine.getPrimaryNodeId(), { horizonHours, persistShadow: false, mutateCache: false });
+        const rawNodeId = url.searchParams.get("nodeId");
+        const nodeId = rawNodeId != null && rawNodeId !== "" ? finiteNumberOrNull(rawNodeId) : null;
+        if (Number.isNaN(nodeId) || (nodeId != null && (!Number.isInteger(nodeId) || nodeId <= 0))) {
+          return sendJson(res, 400, { error: "Invalid nodeId" });
+        }
+        const plan = engine.computeEmpcPlan(nodeId ?? engine.getPrimaryNodeId(), {
+          horizonHours,
+          persistShadow: false,
+          mutateCache: false,
+        });
         return sendJson(res, 200, plan);
       }
 
@@ -1453,7 +1462,16 @@ export function createAppServer({
 
       if (req.method === "POST" && pathname === "/api/mode") {
         const body = await readJsonBody(req);
-        await engine.setActiveMode(body.mode);
+        const durationMinutes = body.durationMinutes != null && body.durationMinutes !== ""
+          ? finiteNumberOrNull(body.durationMinutes)
+          : null;
+        if (Number.isNaN(durationMinutes)) {
+          return sendJson(res, 400, { error: "Invalid mode durationMinutes" });
+        }
+        await engine.setActiveMode(body.mode, {
+          durationMinutes,
+          until: body.until ?? null,
+        });
         return sendJson(res, 200, engine.getFullStatus());
       }
 

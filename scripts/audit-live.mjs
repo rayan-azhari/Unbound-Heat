@@ -124,7 +124,7 @@ async function main() {
     if (rmseOk && speedOk && pMaxOk) {
       pass(
         "5. Live 24h eMPC plan",
-        `ok=true, preset=${presetKey}, solveMs=${plan.solveMs}ms, pMaxNetKw=${plan.pMaxNetKw}kW, rmse=${plan.comfortRmseC}C (base ${plan.baselineComfortRmseC}C)`
+        `ok=true, mode=${plan.forecastMode || "auto"}, preset=${presetKey}, solveMs=${plan.solveMs}ms, pMaxNetKw=${plan.pMaxNetKw}kW, rmse=${plan.comfortRmseC}C (base ${plan.baselineComfortRmseC}C)`
       );
     } else {
       fail(
@@ -159,10 +159,11 @@ async function main() {
       if (isComfort) {
         comfortRunLen++;
         if (pt.tAirC >= pt.targetC - lowerTolC - 0.25) reachedComfort = true;
-        // Exclude final 45m (2 half-hour slots) before setback and active initial cold warm-up
+        // Exclude final 45m (2 half-hour slots) before setback, initial cold warm-up, and full-power recovery right after a timed Off pause
         const nearSetback = (i + 1 < traj.length && traj[i + 1].targetC < pt.targetC - 0.5) ||
           (i + 2 < traj.length && traj[i + 2].targetC < pt.targetC - 0.5);
-        if (!nearSetback && (reachedComfort || comfortRunLen >= 5)) {
+        const recoveringAfterPause = plan?.forecastMode === "off" && Boolean(plan?.forecastModeUntil) && !reachedComfort && Number(pt.u) >= 0.95;
+        if (!nearSetback && !recoveringAfterPause && (reachedComfort || comfortRunLen >= 5)) {
           const sag = pt.targetC - pt.tAirC;
           if (sag > worstPlateauSag) {
             worstPlateauSag = sag;

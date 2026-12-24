@@ -33,7 +33,7 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 
 ## 2. Multi-Room Automation Priority Stack
 
-`HeatingAutomationEngine.computeDecision(nodeId)` evaluates a strict, deterministic precedence order independently for **each room** every 30 seconds and on every state-change event. Per-room temperature offsets (`offsetC`, `-5 °C` to `+5 °C`) apply to Auto Schedule and Eco targets while Home/Away, Holiday, and System Off keep the whole home synchronised:
+`HeatingAutomationEngine.computeDecision(nodeId)` evaluates a strict, deterministic precedence order independently for **each room** every 30 seconds and on every state-change event. Non-Auto operating modes (`eco`, `off`, `holiday`) support optional persisted expiry timers (`config.mode.modeUntil`) that automatically revert `activeMode` back to `"auto"` once elapsed. Per-room temperature offsets (`offsetC`, `-5 °C` to `+5 °C`) apply to Auto Schedule and Eco targets while Home/Away, Holiday, and System Off keep the whole home synchronised:
 
 ```mermaid
 flowchart TD
@@ -83,7 +83,7 @@ flowchart LR
 Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`) with **unlimited data retention** (daily passive WAL checkpoints with no automatic deletion of readings, events, or thermal samples):
 
 - **`config`**: Key-value JSON persistence:
-  - `key = 'main'`: Full user configuration including `rooms` names/offsets, `watchdog`, `energy` tariff & `energy.boiler` specs, `energy.learned` adaptive physics parameters & convergence diagnostics (`rampMultiplier`, `tpiBandwidthC`, `windSensitivity`, `nonHeating*KwhPerDay`, `residualGain`, `accuracyPct`, `maeKwhPerSlot`, `biasPct`, `confidence`), and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
+  - `key = 'main'`: Full user configuration including `mode` (`activeMode`, `modeUntil`, `holidayReturnAt`, `wfhToday`/`wfhDate`, `tomorrowSchedule`/`tomorrowDate`, `manualHoldMinutes`), `rooms` names/offsets, `watchdog`, `energy` tariff & `energy.boiler` specs, `energy.learned` adaptive physics parameters & convergence diagnostics (`rampMultiplier`, `tpiBandwidthC`, `windSensitivity`, `nonHeating*KwhPerDay`, `residualGain`, `accuracyPct`, `maeKwhPerSlot`, `biasPct`, `confidence`), and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
   - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`), `snoozedAdvice` (14-day Optimal Settings Advisor snoozes with config-keyed fingerprints), and `lastDigestWeek` restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
 - **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
@@ -136,7 +136,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |
 | `POST` | `/api/resume` | `{ nodeId? }` | Clear Boost, Manual Hold, and Open Window pause |
-| `POST` | `/api/mode` | `{ mode }` | Switch operating mode (`auto`, `eco`, `holiday`, `off`) |
+| `POST` | `/api/mode` | `{ mode, durationMinutes?, until? }` | Switch operating mode (`auto`, `eco`, `holiday`, `off`) with optional timed auto-resume back to `auto` (`durationMinutes` `5`–`10080`, `until: "next_block"`, or ISO / home-TZ `YYYY-MM-DDTHH:MM` datetime) |
 | `POST` | `/api/wfh` | `{ enabled }` | Toggle Work-From-Home schedule |
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |
 | `POST` | `/api/presence/poll` | None | Trigger immediate Wi-Fi presence poll |
@@ -149,7 +149,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/advisor/apply` | `{ id }` | Apply an allowlisted Optimal Settings Advisor software change or boiler-dial sync |
 | `POST` | `/api/advisor/snooze` | `{ id, days? }` | Persist a 14-day (auto-invalidating on config/strategy change) snooze for an advisor item |
 | `POST` | `/api/advisor/reset-snooze` | `{}` | Clear all snoozed Optimal Settings Advisor items |
-| `GET` | `/api/empc/plan` | `?hours=12\|24` | Computes 12–24h 2R2C Receding-Horizon eMPC plan, trajectory, and counterfactual savings |
+| `GET` | `/api/empc/plan` | `?hours=4..24&nodeId=1` | Computes mode- and override-aware 4–24h (default `24h`) 2R2C Receding-Horizon eMPC plan, `forecastMode`/`forecastModeUntil`, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
 | `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + thermostat-aligned 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
 | `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec), Glow CAD, Solar PV, and HA Bridge |

@@ -756,4 +756,112 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     assert.ok(degraded.bridgesStatusText.includes("HA connecting"));
     assert.ok(degraded.bridgesStatusText.includes("HP Legionella window: pending"));
   });
+
+  it("formats mode-aware Predictive Timeline headlines and Everyday timed-mode auto-resume summaries", () => {
+    const now = Date.UTC(2026, 0, 15, 7, 30, 0);
+    const untilIso = new Date(now + 3 * 3600000).toISOString(); // 10:30 UTC/London
+    const baseTraj = [
+      { ts: now + 30 * 60000, tAirC: 18.5, targetC: 18.5, unitPence: 6.24, u: 0.1 },
+      { ts: now + 4 * 3600000, tAirC: 20.8, targetC: 21.0, unitPence: 6.24, u: 0.6 },
+    ];
+
+    const ecoTimed = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "eco",
+      forecastModeUntil: untilIso,
+      forecastTargetC: 18.5,
+      projectedCostPence: 145,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(ecoTimed.headline, /^Eco until 10:30 · Next 24h:/);
+    assert.match(ecoTimed.savingsText, /Holding Eco until 10:30, then resuming Auto/);
+
+    const ecoFlat = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "eco",
+      forecastModeUntil: null,
+      forecastTargetC: 18.5,
+      projectedCostPence: 90,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(ecoFlat.headline, /^Eco mode · Next 24h:/);
+    assert.match(ecoFlat.savingsText, /18\.5°C/);
+
+    const offTimed = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "off",
+      forecastModeUntil: untilIso,
+      projectedCostPence: 80,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(offTimed.headline, /^Off until 10:30 · Next 24h:/);
+    assert.match(offTimed.savingsText, /Heating paused until 10:30/);
+
+    const offForever = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "off",
+      forecastModeUntil: null,
+      projectedCostPence: 0,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(offForever.headline, /^Heating Off · Next 24h:/);
+    assert.match(offForever.savingsText, /Frost Guard armed/);
+
+    const holTimed = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "holiday",
+      forecastModeUntil: untilIso,
+      projectedCostPence: 50,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(holTimed.headline, /^Holiday until 10:30 · Next 24h:/);
+
+    const awayForced = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "away_forced",
+      projectedCostPence: 60,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(awayForced.headline, /^Forced Away · Next 24h:/);
+
+    const boostSum = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "boost",
+      forecastModeUntil: untilIso,
+      projectedCostPence: 190,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(boostSum.headline, /^Boost until 10:30 · Next 24h:/);
+
+    const holdSum = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "manual_hold",
+      forecastModeUntil: untilIso,
+      projectedCostPence: 170,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(holdSum.headline, /^Manual hold until 10:30 · Next 24h:/);
+
+    const owSum = summarizePredictiveTimeline({
+      ok: true,
+      forecastMode: "open_window",
+      forecastModeUntil: untilIso,
+      projectedCostPence: 120,
+      trajectory: baseTraj,
+    }, "£", "Europe/London");
+    assert.match(owSum.headline, /^Window pause until 10:30 · Next 24h:/);
+
+    // Everyday summary shows "Auto" / "at 10:30" when a timed Eco/Off mode is active
+    const ev = extractEverydaySummary({
+      now,
+      config: {
+        location: { timezone: "Europe/London" },
+        energy: { currencySymbol: "£" },
+        mode: { activeMode: "eco", modeUntil: untilIso },
+      },
+      rooms: [{ decision: { reasonText: "Eco mode active (18.5°C) · resumes Auto in 3h (10:30)", details: { sched: { nextBlock: { start: "22:30", targetC: 17.5 } } } } }],
+    });
+    assert.equal(ev.nextTargetText, "Auto");
+    assert.equal(ev.nextTimeText, "at 10:30");
+  });
 });

@@ -259,6 +259,25 @@
             <button type="button" role="radio" aria-checked="false" data-mode="holiday">Holiday</button>
             <button type="button" role="radio" aria-checked="false" data-mode="off">Off</button>
           </div>
+          <div id="modeTimerBox" class="mode-timer-box hidden">
+            <div class="mode-timer-head">
+              <span class="muted" id="modeTimerLabel">Keep Eco active for:</span>
+              <span class="mode-timer-status" id="modeTimerStatus">Until changed</span>
+            </div>
+            <div class="mode-duration-row" id="modeDurationRow" role="group" aria-label="Mode duration">
+              <button type="button" class="mode-dur-btn active" data-mode-dur="0">Forever</button>
+              <button type="button" class="mode-dur-btn" data-mode-dur="60">1h</button>
+              <button type="button" class="mode-dur-btn" data-mode-dur="120">2h</button>
+              <button type="button" class="mode-dur-btn" data-mode-dur="180">3h</button>
+              <button type="button" class="mode-dur-btn" data-mode-dur="360">6h</button>
+              <button type="button" class="mode-dur-btn" id="modeDurNextBtn" data-mode-dur="next">Next block</button>
+            </div>
+            <div class="lookup-row mode-timer-custom">
+              <input type="datetime-local" id="modeUntilInput" aria-label="Resume automatic schedule at date and time" />
+              <button type="button" class="btn-secondary" id="btnSetModeUntil">Set</button>
+              <button type="button" class="btn-icon hidden" id="btnClearModeUntil" title="Keep mode indefinitely" aria-label="Keep mode indefinitely">×</button>
+            </div>
+          </div>
           <div class="tomorrow-row">
             <span class="head-with-help">Tomorrow Override <button type="button" class="help-btn sm" data-help="tomorrowOverride" aria-label="About Tomorrow Override">i</button></span>
             <select id="tomorrowSelect" aria-label="Override schedule for tomorrow">

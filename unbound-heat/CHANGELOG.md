@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+- **Timed Operating Modes (`mode.modeUntil`):**
+  - Added optional timed auto-resume for non-Auto operating modes via `POST /api/mode` (`durationMinutes` `5`–`10080`, DST-exact `until: "next_block"`, or home-timezone `YYYY-MM-DDTHH:MM` / ISO datetime), persisted in SQLite `config.mode.modeUntil` and automatically reverting to `auto` on expiry.
+  - Added inline duration controls (`Forever`, `1h`, `2h`, `3h`, `6h`, `Until <next block>`, plus custom date/time picker) under the Operating Mode bar for **Eco** and **Off**, live countdown badges, Everyday Next-tile auto-resume display, and 1-tap **Resume Auto** support (`public/sw.js` `v41`).
+- **Mode- & Override-Aware eMPC 24h Forecasting & `dryRun: true` Fix:**
+  - Fixed `buildEmpcHorizonSteps()` to call `getScheduleEvaluation(..., { dryRun: true })` so cross-midnight 24h forecasting never prematurely clears `wfhToday` or `tomorrowSchedule`.
+  - Updated `buildEmpcHorizonSteps()`, `computeEmpcPlan()`, `GET /api/empc/plan?hours=...&nodeId=...`, and `src/empc.mjs` with convex per-step `maxU` box constraints and strict-hold `noPreheat` bounds so the 24h Predictive Timeline and cost estimate accurately reflect `eco`, timed `eco`, `off`, timed `off`, `holiday` (`holidayReturnAt` vs timed `modeUntil`), explicit `forceState: "away"`, `boost`, `manualHold`, and `openWindow` with mode-aware timeline headlines.
+- **API ↔ UI Contract Guardrail:**
+  - Resolved 6 API-to-UI field mismatches across `public/app.js`, `public/js/room-grid.mjs`, and `public/js/status-adapter.mjs`, clarified `W/K` heat-loss metrics, and added a 3-layer contract guardrail (static DOM ID / API route / ghost-key lint checks in `scripts/lint.mjs`, `tests/api-ui-contract.test.mjs`, and Check 13 in `scripts/audit-live.mjs`; `165` native `node:test` tests, `90.0%` lines / `73.4%` branches).
+
 ## 3.2.0
 - **Unified Optimal Settings Advisor & Hybrid Adaptive Quick Boost:**
   - Added unified **Optimal Settings Advisor** (`computeOptimalSettingsAdvisor`, `GET /api/advisor`, `POST /api/advisor/apply|snooze|reset-snooze`): sweeps boiler flow temp against a cold `0 °C` design morning (auto-deferring to dynamic EMS-ESP `autoModulateFlow` when active), gates Active eMPC promotion on healthy EKF + `>= 3d` data + positive shadow savings + preset-aware comfort RMSE, checks zero-comfort-loss features, enforces a VTT cold-wall moisture floor on setbacks, flags above-cap tariffs, persists stable config-keyed 14-day snoozes in SQLite runtime state, and shows `-0.5 °C` daytime trim as an optional sensitivity footnote.

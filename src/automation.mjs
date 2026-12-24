@@ -70,6 +70,19 @@ function roundHalf(c) {
   return Math.round(c * 2) / 2;
 }
 
+function formatCompactDuration(minutes) {
+  const m = Math.max(1, Math.round(Number(minutes) || 0));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
+}
+
+function formatLocalHHMM(epochMs, tz = "Europe/London") {
+  const loc = getLocalNow(tz, new Date(epochMs));
+  return `${String(loc.hour).padStart(2, "0")}:${String(loc.minute).padStart(2, "0")}`;
+}
+
 /**
  * Exact closed-form first-order RC exponential approach lead time:
  *   t = -tau * ln((T_eq - T_target) / (T_eq - T_in))
@@ -1198,10 +1211,76 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   // --- v3.0.0 Pillar 2 (Receding-Horizon eMPC), Pillar 5 (CUSUM FDD), Pillar 7 (Occupancy Learning) ---
 
-  buildEmpcHorizonSteps(nodeId = null, { now = Date.now(), horizonHours = 24 } = {}) {
+  resolveEmpcForecastContext(nodeId = null, now = Date.now()) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
+    const ov = this.getRoomOverrides(id);
+    const rawMode = this.config.mode?.activeMode || "auto";
+    const modeUntilRaw = this.config.mode?.modeUntil || null;
+    const modeUntilMs = modeUntilRaw ? Date.parse(String(modeUntilRaw)) : NaN;
+    const holidayReturnRaw = this.config.mode?.holidayReturnAt || null;
+    const holidayReturnMs = holidayReturnRaw ? Date.parse(String(holidayReturnRaw)) : NaN;
+
+    const modeExpired = rawMode !== "auto" && (
+      (Number.isFinite(modeUntilMs) && now >= modeUntilMs) ||
+      (rawMode === "holiday" && Number.isFinite(holidayReturnMs) && now >= holidayReturnMs)
+    );
+    const effectiveMode = modeExpired ? "auto" : rawMode;
+    const activeOpenWindow = ov.openWindow && now < ov.openWindow.expiresAt ? ov.openWindow : null;
+    const activeBoost = ov.boost && now < ov.boost.expiresAt ? ov.boost : null;
+    const activeHold = ov.manualHold && now < ov.manualHold.expiresAt ? ov.manualHold : null;
+    const forceAway = Boolean(this.config.presence?.enabled !== false && this.config.presence?.forceState === "away");
+
+    let forecastMode = "auto";
+    let forecastModeUntil = null;
+    if (effectiveMode === "off") {
+      forecastMode = "off";
+      forecastModeUntil = Number.isFinite(modeUntilMs) ? new Date(modeUntilMs).toISOString() : null;
+    } else if (activeOpenWindow) {
+      forecastMode = "open_window";
+      forecastModeUntil = new Date(activeOpenWindow.expiresAt).toISOString();
+    } else if (activeBoost) {
+      forecastMode = "boost";
+      forecastModeUntil = new Date(activeBoost.expiresAt).toISOString();
+    } else if (activeHold) {
+      forecastMode = "manual_hold";
+      forecastModeUntil = new Date(activeHold.expiresAt).toISOString();
+    } else if (effectiveMode === "holiday") {
+      forecastMode = "holiday";
+      if (Number.isFinite(holidayReturnMs)) forecastModeUntil = new Date(holidayReturnMs).toISOString();
+      else if (Number.isFinite(modeUntilMs)) forecastModeUntil = new Date(modeUntilMs).toISOString();
+    } else if (forceAway) {
+      forecastMode = "away_forced";
+    } else if (effectiveMode === "eco") {
+      forecastMode = "eco";
+      forecastModeUntil = Number.isFinite(modeUntilMs) ? new Date(modeUntilMs).toISOString() : null;
+    }
+
+    return {
+      id,
+      rawMode,
+      modeUntilMs,
+      holidayReturnMs,
+      activeOpenWindow,
+      activeBoost,
+      activeHold,
+      forceAway,
+      forecastMode,
+      forecastModeUntil,
+    };
+  }
+
+  buildEmpcHorizonSteps(nodeId = null, { now = Date.now(), horizonHours = 24 } = {}) {
+    const ctx = this.resolveEmpcForecastContext(nodeId, now);
+    const { id, rawMode, modeUntilMs, holidayReturnMs, activeOpenWindow, activeBoost, activeHold, forceAway } = ctx;
     const room = this.getRoomConfig(id);
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
+    const ecoC = Number(this.config.temperatures?.ecoC ?? 18.5);
+    const holidayC = Number(this.config.temperatures?.holidayC ?? 14.0);
+    const awayC = Number(this.config.temperatures?.awayC ?? 16.0);
+    const dayC = Number(this.config.temperatures?.dayC ?? 21.0);
+    const curAirC = Number(this.ekfStates.get(id)?.tAir ?? this.getRoomState(id)?.temperatureC ?? 20.0);
+    const safeToBlockHeat = !Number.isFinite(curAirC) || curAirC > frostC + 1.5;
+
     const wData = this.weather?.getData?.();
     // Read WeatherService's actual `upcoming` array (snake_case) with fallback to camelCase `hourly`
     const hourly = Array.isArray(wData?.upcoming) && wData.upcoming.length > 0
@@ -1219,9 +1298,48 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (let k = 0; k < stepCount; k++) {
       const ts = now + k * 15 * 60 * 1000;
       const dObj = new Date(ts);
-      // Step k drives xAir[k + 1] at interval end (ts + 15m), so evaluate schedule target at ts + 15m
-      const sched = this.getScheduleEvaluation(new Date(ts + 15 * 60 * 1000));
-      const targetC = Math.max(frostC, Math.min(26, roundHalf((sched.currentBlock?.targetC ?? 20) + room.offsetC)));
+      // Step k drives xAir[k + 1] at interval end (ts + 15m), so evaluate schedule target at ts + 15m (strictly dryRun!)
+      const sched = this.getScheduleEvaluation(new Date(ts + 15 * 60 * 1000), { dryRun: true });
+      const schedTargetC = Math.max(frostC, Math.min(26, roundHalf((sched.currentBlock?.targetC ?? 20) + room.offsetC)));
+
+      let stepMode = rawMode;
+      if (rawMode !== "auto") {
+        if (Number.isFinite(modeUntilMs) && ts >= modeUntilMs) {
+          stepMode = "auto";
+        } else if (rawMode === "holiday" && Number.isFinite(holidayReturnMs) && ts >= holidayReturnMs) {
+          stepMode = "auto";
+        }
+      }
+
+      // Mirror computeDecision() Priorities 1..8 so 24h forecast & cost match real control behavior
+      let targetC = schedTargetC;
+      let maxU = 1.0;
+      let noPreheat = false;
+      if (stepMode === "off") {
+        targetC = frostC;
+        if (Number.isFinite(modeUntilMs) && safeToBlockHeat) maxU = 0;
+      } else if (activeOpenWindow && ts < activeOpenWindow.expiresAt) {
+        targetC = frostC;
+        if (safeToBlockHeat) maxU = 0;
+      } else if (activeBoost && ts < activeBoost.expiresAt) {
+        targetC = Math.max(frostC, Math.min(26, roundHalf(Number(activeBoost.targetC))));
+      } else if (activeHold && ts < activeHold.expiresAt) {
+        if (activeHold.mode === "off") {
+          targetC = frostC;
+          if (safeToBlockHeat) maxU = 0;
+        } else {
+          targetC = Math.max(frostC, Math.min(26, roundHalf(Number(activeHold.targetC ?? dayC))));
+        }
+      } else if (stepMode === "holiday") {
+        targetC = Math.max(frostC, Math.min(26, roundHalf(holidayC)));
+        // Timed holiday (modeUntil) holds strictly; holidayReturnAt intentionally allows early return pre-heating
+        if (Number.isFinite(modeUntilMs) && !Number.isFinite(holidayReturnMs)) noPreheat = true;
+      } else if (forceAway) {
+        targetC = Math.max(frostC, Math.min(26, roundHalf(awayC)));
+      } else if (stepMode === "eco") {
+        targetC = Math.max(frostC, Math.min(26, roundHalf(ecoC + room.offsetC)));
+        if (Number.isFinite(modeUntilMs)) noPreheat = true;
+      }
 
       // Match nearest hourly weather slot by timestamp
       let outC = fallbackOut;
@@ -1263,7 +1381,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
 
-      steps.push({ ts, targetC, outdoorC: outC, windKmh, windDir, solarWm2, unitRatePence, gridGco2 });
+      steps.push({ ts, targetC, maxU, noPreheat, outdoorC: outC, windKmh, windDir, solarWm2, unitRatePence, gridGco2 });
     }
     return steps;
   }
@@ -1272,6 +1390,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const ekfState = this.ensureEkfState(id);
     const frostMinC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
+    const forecastCtx = this.resolveEmpcForecastContext(id, now);
     const steps = this.buildEmpcHorizonSteps(id, { now, horizonHours });
     const prevU0 = this.lastEmpcPlan?.u0 ?? 0;
 
@@ -1290,8 +1409,15 @@ export class HeatingAutomationEngine extends EventEmitter {
       frostMinC,
     });
 
+    const enrichedPlan = {
+      ...plan,
+      forecastMode: forecastCtx.forecastMode,
+      forecastModeUntil: forecastCtx.forecastModeUntil,
+      forecastTargetC: steps[0]?.targetC ?? null,
+    };
+
     if (mutateCache) {
-      this.lastEmpcPlan = { ...plan, computedAt: now, nodeId: id };
+      this.lastEmpcPlan = { ...enrichedPlan, computedAt: now, nodeId: id };
     }
 
     if (persistShadow && plan.ok && (now - this.lastEmpcShadowLoggedAt >= 15 * 60 * 1000)) {
@@ -1309,7 +1435,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     return {
-      ...plan,
+      ...enrichedPlan,
       strategy: this.config.control?.strategy || "priority_rules",
       shadowSummary: this.getEmpcShadowSummary(),
     };
@@ -1892,7 +2018,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.openWindowClearedAt.set(id, Date.now());
     }
     if (this.config.mode.activeMode === "off") {
-      this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto" } }));
+      this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto", modeUntil: null } }));
       this.configRevision++;
     }
     ov.manualHold = {
@@ -1903,6 +2029,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       source: "Dashboard",
     };
     this.persistRuntime();
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("manual", `${room.name}: Target set to ${clamped.toFixed(1)}°C`, `Holding for ${mins} min`);
     await this.evaluateAndApply("dashboard_manual");
@@ -1929,7 +2056,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     ov.manualHold = null;
     if (this.config.mode.activeMode === "off") {
-      this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto" } }));
+      this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto", modeUntil: null } }));
       this.configRevision++;
     }
     ov.boost = {
@@ -1939,6 +2066,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       label: `${clamped.toFixed(1)}°C for ${minutes}m`,
     };
     this.persistRuntime();
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("boost", `${room.name}: Boost ${clamped.toFixed(1)}°C`, `Duration: ${minutes} minutes`);
     await this.evaluateAndApply("boost_start");
@@ -1955,20 +2083,61 @@ export class HeatingAutomationEngine extends EventEmitter {
       ov.openWindow = null;
     }
     this.persistRuntime();
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("auto", "Resumed automatic schedule", "Cleared manual hold / boost / window pause");
     await this.evaluateAndApply("cancel_overrides");
   }
 
-  async setActiveMode(modeName) {
+  async setActiveMode(modeName, { durationMinutes = null, until = null } = {}) {
     const allowed = ["auto", "eco", "holiday", "off"];
     if (!allowed.includes(modeName)) throw new Error(`Invalid mode: ${modeName}`);
-    const modePatch = { activeMode: modeName };
-    if (modeName !== "holiday" && this.config.mode?.holidayReturnAt) {
+    const tz = this.config.location?.timezone || "Europe/London";
+    const now = Date.now();
+    const modePatch = { activeMode: modeName, modeUntil: null };
+    let untilMs = null;
+
+    if (modeName !== "auto") {
+      if (durationMinutes != null) {
+        const mins = Number(durationMinutes);
+        if (!Number.isFinite(mins) || mins < 5 || mins > 10080) {
+          throw new Error("Invalid mode duration: must be between 5 and 10080 minutes");
+        }
+        untilMs = now + Math.round(mins) * 60 * 1000;
+      } else if (until != null && until !== "") {
+        if (until === "next_block") {
+          const sched = this.getScheduleEvaluation(new Date(now), { dryRun: true });
+          const nextMs = sched?.nextDateStr && sched?.nextBlock?.start
+            ? resolveLocalDateTimeToEpochMs(sched.nextDateStr, sched.nextBlock.start, tz)
+            : NaN;
+          untilMs = Number.isFinite(nextMs) && nextMs > now + 30 * 1000
+            ? nextMs
+            : now + Math.max(1, Number(sched?.minutesUntilNext || 60)) * 60 * 1000;
+        } else if (typeof until === "number") {
+          untilMs = until;
+        } else {
+          const raw = String(until).trim();
+          const naive = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::\d{2})?$/);
+          untilMs = naive ? resolveLocalDateTimeToEpochMs(naive[1], naive[2], tz) : Date.parse(raw);
+        }
+        if (!Number.isFinite(untilMs) || untilMs <= now + 30 * 1000) {
+          throw new Error("Invalid mode expiry: time must be in the future");
+        }
+        if (untilMs > now + 30 * 86400 * 1000) {
+          throw new Error("Invalid mode expiry: maximum duration is 30 days");
+        }
+      }
+      if (untilMs != null) {
+        modePatch.modeUntil = new Date(untilMs).toISOString();
+      }
+    }
+
+    if ((modeName !== "holiday" || modePatch.modeUntil != null) && this.config.mode?.holidayReturnAt) {
       modePatch.holidayReturnAt = null;
     }
     this.config = this.db.saveConfig(deepMerge(this.config, { mode: modePatch }));
     this.configRevision++;
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     if (modeName !== "auto") {
       for (const ov of Object.values(this.roomOverrides)) {
@@ -1977,7 +2146,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
       this.persistRuntime();
     }
-    this.db.logEvent("mode", `Mode switched to ${modeName.toUpperCase()}`, "");
+    const timerDetail = untilMs != null
+      ? `Resumes Auto in ${formatCompactDuration((untilMs - now) / 60000)} (${formatLocalHHMM(untilMs, tz)})`
+      : "";
+    this.db.logEvent("mode", `Mode switched to ${modeName.toUpperCase()}`, timerDetail);
     await this.evaluateAndApply("mode_change");
   }
 
@@ -1993,6 +2165,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       })
     );
     this.configRevision++;
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("schedule", enabled ? "WFH schedule enabled (today)" : "WFH schedule disabled", "");
     await this.evaluateAndApply("wfh_toggle");
@@ -2016,6 +2189,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       })
     );
     this.configRevision++;
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent(
       "schedule",
@@ -2030,6 +2204,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const val = forceState === "home" || forceState === "away" ? forceState : null;
     this.config = this.db.saveConfig(deepMerge(this.config, { presence: { forceState: val } }));
     this.configRevision++;
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     await this.presence.poll();
     this.db.logEvent("presence", val ? `Presence forced: ${val.toUpperCase()}` : "Presence returned to Auto Wi-Fi", "");
@@ -2056,10 +2231,11 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (!Number.isFinite(ms)) throw new Error("Invalid holiday return date/time");
       iso = new Date(ms).toISOString();
     }
-    const patch = { mode: { holidayReturnAt: iso } };
+    const patch = { mode: { holidayReturnAt: iso, modeUntil: null } };
     if (iso) patch.mode.activeMode = "holiday";
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
     this.configRevision++;
+    this.lastEmpcPlan = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent(
       "mode",
@@ -2945,13 +3121,21 @@ export class HeatingAutomationEngine extends EventEmitter {
         : `Safety floor armed at ${frostC.toFixed(1)}°C (overrides Off mode; never caps higher targets).`,
     });
 
+    const tz = this.config.location?.timezone || "Europe/London";
+    const modeUntilRaw = this.config.mode?.modeUntil || null;
+    const modeUntilMs = modeUntilRaw ? Date.parse(String(modeUntilRaw)) : NaN;
+    const hasModeTimer = activeMode !== "auto" && Number.isFinite(modeUntilMs) && modeUntilMs > Date.now();
+    const modeUntilText = hasModeTimer
+      ? ` until ${formatLocalHHMM(modeUntilMs, tz)} (${formatCompactDuration((modeUntilMs - Date.now()) / 60000)} left), then resumes Auto`
+      : "";
+
     steps.push({
       step: "Operating Mode",
       active: activeMode !== "auto",
-      impact: activeMode.toUpperCase(),
+      impact: hasModeTimer ? `${activeMode.toUpperCase()} (${formatCompactDuration((modeUntilMs - Date.now()) / 60000)})` : activeMode.toUpperCase(),
       detail: activeMode === "auto"
         ? "Following automatic schedule and smart optimisations."
-        : `Manual system mode set to ${activeMode.toUpperCase()}.`,
+        : `Manual system mode set to ${activeMode.toUpperCase()}${modeUntilText}.`,
     });
 
     steps.push({
@@ -3100,6 +3284,37 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (runtimeChanged) this.persistRuntime();
     }
 
+    // Evaluate timed Operating Mode expiry (auto-revert Eco / Off / Holiday back to Auto)
+    const tzMode = this.config.location?.timezone || "Europe/London";
+    const rawMode = this.config.mode?.activeMode || "auto";
+    const modeUntilRaw = this.config.mode?.modeUntil || null;
+    const modeUntilMs = modeUntilRaw ? Date.parse(String(modeUntilRaw)) : NaN;
+    let effectiveMode = rawMode;
+    let activeModeUntilMs = null;
+    if (rawMode !== "auto" && Number.isFinite(modeUntilMs)) {
+      if (now >= modeUntilMs) {
+        effectiveMode = "auto";
+        if (!dryRun) {
+          this.config = this.db.saveConfig(
+            deepMerge(this.config, { mode: { activeMode: "auto", modeUntil: null } })
+          );
+          this.configRevision++;
+          this.lastEmpcPlan = null;
+          this._invalidateAnalyticsCache();
+          this.db.logEvent("mode", `Timed ${rawMode.toUpperCase()} ended: resumed Auto schedule`, "Returning to automatic schedule");
+        }
+      } else {
+        activeModeUntilMs = modeUntilMs;
+      }
+    }
+    const modeRemainingMin = activeModeUntilMs != null ? Math.max(1, Math.ceil((activeModeUntilMs - now) / 60000)) : null;
+    const modeTimerTag = activeModeUntilMs != null
+      ? ` · resumes Auto in ${formatCompactDuration(modeRemainingMin)} (${formatLocalHHMM(activeModeUntilMs, tzMode)})`
+      : "";
+    const modeTimerDetails = activeModeUntilMs != null
+      ? { modeUntil: new Date(activeModeUntilMs).toISOString(), modeRemainingMin }
+      : {};
+
     // Evaluate Frost Guard latch state first (enforced as a MINIMUM FLOOR on the final decision — never caps higher targets!)
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
     const frostTargetC = roundHalf(frostC + 0.5);
@@ -3157,15 +3372,15 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
 
     // 1. System Off
-    if (this.config.mode?.activeMode === "off") {
+    if (effectiveMode === "off") {
       clearAutoLatches();
       return finalizeWithFrostFloor({
         nodeId: id,
         desiredMode: "off",
         desiredTargetC: frostC,
         reasonCode: "system_off",
-        reasonText: "Heating turned Off",
-        details: { sched, thermal, followMe },
+        reasonText: `Heating turned Off${modeTimerTag}`,
+        details: { sched, thermal, followMe, ...modeTimerDetails },
         evaluatedAt: now,
       });
     }
@@ -3257,7 +3472,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     } else if (
       !dryRun &&
       mState.available !== false &&
-      this.config.mode?.activeMode !== "holiday" &&
+      effectiveMode !== "holiday" &&
       localNow.hour >= 10 && localNow.hour < 16 &&
       outdoorC < 24 &&
       this.config.maintenance?.enabled !== false &&
@@ -3294,7 +3509,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     // 5. Holiday (with automatic dated return pre-heating)
-    if (this.config.mode?.activeMode === "holiday") {
+    if (effectiveMode === "holiday") {
       const retRaw = this.config.mode?.holidayReturnAt;
       const retMs = retRaw ? Date.parse(String(retRaw)) : NaN;
       if (Number.isFinite(retMs)) {
@@ -3359,8 +3574,8 @@ export class HeatingAutomationEngine extends EventEmitter {
           desiredMode: "heat",
           desiredTargetC: Math.max(frostC, this.config.temperatures.holidayC),
           reasonCode: "holiday",
-          reasonText: `Holiday frost-guard mode (${Math.max(frostC, this.config.temperatures.holidayC)}°C)`,
-          details: { sched, thermal, followMe },
+          reasonText: `Holiday frost-guard mode (${Math.max(frostC, this.config.temperatures.holidayC)}°C)${modeTimerTag}`,
+          details: { sched, thermal, followMe, ...modeTimerDetails },
           evaluatedAt: now,
         });
       }
@@ -3411,11 +3626,11 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     // 7. Eco Mode (with room offset and bounded Follow-Me compensation)
-    if (this.config.mode?.activeMode === "eco") {
+    if (effectiveMode === "eco") {
       clearAutoLatches();
       const ecoBase = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
       const fmApplied = this._applyFollowMeBounded(ecoBase, followMe, mState, frostC);
-      let ecoText = `Eco mode active (${ecoBase.toFixed(1)}°C)`;
+      let ecoText = `Eco mode active (${ecoBase.toFixed(1)}°C)${modeTimerTag}`;
       if (fmApplied.appliedC !== 0) {
         const names = followMe.activeSensors.map((s) => s.name).join(" + ");
         ecoText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
@@ -3426,7 +3641,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: fmApplied.targetC,
         reasonCode: "eco",
         reasonText: ecoText,
-        details: { sched, thermal, followMe },
+        details: { sched, thermal, followMe, ...modeTimerDetails },
         evaluatedAt: now,
       });
     }
@@ -4923,6 +5138,9 @@ export class HeatingAutomationEngine extends EventEmitter {
             counterfactualSavingsPence: this.lastEmpcPlan.counterfactualSavingsPence,
             counterfactualSavingsPct: this.lastEmpcPlan.counterfactualSavingsPct,
             comfortRmseC: this.lastEmpcPlan.comfortRmseC,
+            forecastMode: this.lastEmpcPlan.forecastMode || "auto",
+            forecastModeUntil: this.lastEmpcPlan.forecastModeUntil || null,
+            forecastTargetC: this.lastEmpcPlan.forecastTargetC ?? null,
             trajectory: this.lastEmpcPlan.trajectory || [],
             computedAt: this.lastEmpcPlan.computedAt,
           }

@@ -192,6 +192,13 @@ export function extractEverydaySummary(status, activeRoom = null) {
     status.decision?.details?.sched?.nextBlock ??
     null;
 
+  const tz = status.config?.location?.timezone || "Europe/London";
+  const nowMs = Number.isFinite(Number(status.now)) ? Number(status.now) : Date.now();
+  const activeMode = status.config?.mode?.activeMode || "auto";
+  const modeUntilRaw = status.config?.mode?.modeUntil || null;
+  const modeUntilMs = modeUntilRaw ? Date.parse(String(modeUntilRaw)) : NaN;
+  const timedModeActive = activeMode !== "auto" && Number.isFinite(modeUntilMs) && modeUntilMs > nowMs;
+
   const lvl = hygro?.mouldRiskLevel || "safe";
   const mouldBadgeText = lvl === "safe" ? "Air Safe" : (lvl === "high" ? "Mould Risk" : "Watch Moisture");
   const mouldBadgeClass = `pill ${lvl === "safe" ? "pill-home" : (lvl === "high" ? "pill-danger" : "pill-warn")}`;
@@ -204,8 +211,12 @@ export function extractEverydaySummary(status, activeRoom = null) {
     outdoorCondText: wCur?.condition || "-",
     cost24hText: `${cur}${Number(status.energy24h?.estCost || 0).toFixed(2)}`,
     effSubText: effPct != null ? `${Math.round(Number(effPct))}% eff` : "--% eff",
-    nextTargetText: nextBlk?.targetC != null ? `${Number(nextBlk.targetC).toFixed(1)}°` : "--°",
-    nextTimeText: nextBlk?.start ? `at ${nextBlk.start}` : "Schedule",
+    nextTargetText: timedModeActive
+      ? "Auto"
+      : (nextBlk?.targetC != null ? `${Number(nextBlk.targetC).toFixed(1)}°` : "--°"),
+    nextTimeText: timedModeActive
+      ? `at ${formatHomeTime(modeUntilMs, tz)}`
+      : (nextBlk?.start ? `at ${nextBlk.start}` : "Schedule"),
     mouldRiskLevel: lvl,
     mouldBadgeText,
     mouldBadgeClass,

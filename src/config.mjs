@@ -202,6 +202,7 @@ export const DEFAULT_CONFIG = {
     tomorrowDate: null,           // YYYY-MM-DD local date when tomorrowSchedule applies
     manualHoldMinutes: 120,       // Hold duration when user changes temp on wall sensor or vendor app
     holidayReturnAt: null,        // Optional ISO datetime for automatic Holiday return pre-heating
+    modeUntil: null,              // Optional ISO datetime when non-auto activeMode auto-reverts to "auto"
   },
   schedules: {
     // 24h HH:MM blocks sorted ascending. Active block is the latest start <= current time.
@@ -703,6 +704,36 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       } else {
         m.holidayReturnAt = null;
       }
+    }
+    if ("modeUntil" in m) {
+      if (m.modeUntil !== null && m.modeUntil !== "") {
+        const s = String(m.modeUntil).trim();
+        if (!Number.isFinite(Date.parse(s))) {
+          throw new Error("Invalid config: mode.modeUntil must be null or a valid ISO datetime");
+        }
+        m.modeUntil = s;
+      } else {
+        m.modeUntil = null;
+      }
+    }
+    if (m.modeUntil && m.holidayReturnAt) {
+      throw new Error("Invalid config: mode.modeUntil and mode.holidayReturnAt cannot both be set");
+    }
+    const nextActiveMode = "activeMode" in m ? m.activeMode : currentConfig?.mode?.activeMode;
+    if (nextActiveMode === "auto") {
+      if (m.modeUntil || currentConfig?.mode?.modeUntil) m.modeUntil = null;
+      if (m.holidayReturnAt || currentConfig?.mode?.holidayReturnAt) m.holidayReturnAt = null;
+    } else if ("activeMode" in m && m.activeMode !== currentConfig?.mode?.activeMode) {
+      if (!("modeUntil" in m) && currentConfig?.mode?.modeUntil) m.modeUntil = null;
+      if (m.activeMode !== "holiday" && !("holidayReturnAt" in m) && currentConfig?.mode?.holidayReturnAt) {
+        m.holidayReturnAt = null;
+      }
+    }
+    if (m.holidayReturnAt && !("modeUntil" in m) && currentConfig?.mode?.modeUntil) {
+      m.modeUntil = null;
+    }
+    if (m.modeUntil && !("holidayReturnAt" in m) && currentConfig?.mode?.holidayReturnAt) {
+      m.holidayReturnAt = null;
     }
   }
 

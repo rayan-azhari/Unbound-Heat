@@ -1232,13 +1232,24 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   else if (th.heatingInferred || activeRoom.boost) dialCard.classList.add("state-heating");
   else dialCard.classList.add("state-idle");
 
+  const activeModeNow = s.config?.mode?.activeMode || "auto";
+  const modeUntilRaw = s.config?.mode?.modeUntil || null;
+  const modeUntilMs = modeUntilRaw ? Date.parse(String(modeUntilRaw)) : NaN;
+  const modeTimerActive = activeModeNow !== "auto" && Number.isFinite(modeUntilMs) && modeUntilMs > (s.now || Date.now());
+  const modeRemMin = modeTimerActive ? Math.max(1, Math.ceil((modeUntilMs - (s.now || Date.now())) / 60000)) : null;
+  const modeRemShort = modeRemMin != null
+    ? (modeRemMin < 60 ? `${modeRemMin}m` : `${Math.floor(modeRemMin / 60)}h${modeRemMin % 60 ? ` ${modeRemMin % 60}m` : ""}`)
+    : "";
+
   $("modeBadge").textContent = activeRoom.boost
     ? "BOOST"
     : activeRoom.openWindow
       ? "WINDOW PAUSE"
       : activeRoom.manualHold
         ? "MANUAL HOLD"
-        : (s.config?.mode?.activeMode || "auto").toUpperCase();
+        : modeTimerActive
+          ? `${activeModeNow.toUpperCase()} · ${modeRemShort}`
+          : activeModeNow.toUpperCase();
   $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${Number(th.humidityPct).toFixed(0)}%` : "Humidity --%";
 
   $("dialState").textContent = isOff
@@ -1273,7 +1284,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   }
 
   $("reasonText").textContent = dec.reasonText || "Active";
-  const hasOverride = Boolean(activeRoom.boost || activeRoom.manualHold || activeRoom.openWindow);
+  const hasOverride = Boolean(activeRoom.boost || activeRoom.manualHold || activeRoom.openWindow || modeTimerActive);
   $("btnResume").classList.toggle("hidden", !hasOverride);
 
   if (s.thermal) {
@@ -1394,6 +1405,32 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-checked", String(active));
   });
+  const timerBox = $("modeTimerBox");
+  if (timerBox) {
+    const showTimer = activeMode === "eco" || activeMode === "off";
+    timerBox.classList.toggle("hidden", !showTimer);
+    if (showTimer) {
+      const modeTitle = activeMode === "eco" ? "Eco" : "Off";
+      if ($("modeTimerLabel")) $("modeTimerLabel").textContent = `Keep ${modeTitle} active for:`;
+      if ($("modeTimerStatus")) {
+        $("modeTimerStatus").textContent = modeTimerActive
+          ? `Resumes Auto at ${formatHomeTime(modeUntilMs, tz)} · ${modeRemShort} left`
+          : "Until changed";
+      }
+      const nextBlkStart = dec.details?.sched?.nextBlock?.start;
+      if ($("modeDurNextBtn")) {
+        $("modeDurNextBtn").textContent = nextBlkStart ? `Until ${nextBlkStart}` : "Next block";
+      }
+      document.querySelectorAll("#modeDurationRow .mode-dur-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.modeDur === "0" && !modeTimerActive);
+      });
+      const untilInp = $("modeUntilInput");
+      if (untilInp && document.activeElement !== untilInp) {
+        untilInp.value = modeTimerActive ? toHomeDateTimeInputValue(modeUntilRaw, tz) : "";
+      }
+      $("btnClearModeUntil")?.classList.toggle("hidden", !modeTimerActive);
+    }
+  }
   $("wfhToggle").checked = Boolean(s.config?.mode?.wfhToday);
   const tomSel = $("tomorrowSelect");
   if (tomSel && document.activeElement !== tomSel) {
@@ -1563,6 +1600,7 @@ function commitTargetDebounced(val) {
       if (!dialReqGuard.isLatest(reqToken)) return;
       pendingTarget = null;
       renderStatus(updated);
+      invalidateEmpcForecastCache();
       showToast(`Target set to ${Number(sendVal).toFixed(1)}°C`);
     } catch (err) {
       if (!dialReqGuard.isLatest(reqToken)) return;
@@ -1657,11 +1695,31 @@ if (dialEl) {
   });
 }
 
+function invalidateEmpcForecastCache() {
+  lastEmpcPlanData = null;
+  if ($("tab-history")?.classList.contains("active")) {
+    fetchEmpcPlanIfNeeded(true);
+  }
+}
+
 $("btnMinus")?.addEventListener("click", () => adjustTarget(-0.5));
 $("btnPlus")?.addEventListener("click", () => adjustTarget(+0.5));
 $("btnResume")?.addEventListener("click", async () => {
   try {
-    renderStatus(await api("POST", "/api/resume", { nodeId: selectedNodeId }));
+    const curRoom = state ? getActiveRoom(state) : null;
+    const hasRoomOv = Boolean(curRoom?.boost || curRoom?.manualHold || curRoom?.openWindow);
+    const activeMode = state?.config?.mode?.activeMode || "auto";
+    const modeUntil = state?.config?.mode?.modeUntil || null;
+    const hasTimedMode = activeMode !== "auto" && modeUntil && Date.parse(modeUntil) > Date.now();
+    let latest = null;
+    if (hasRoomOv) {
+      latest = await api("POST", "/api/resume", { nodeId: selectedNodeId });
+    }
+    if (hasTimedMode || !hasRoomOv) {
+      latest = await api("POST", "/api/mode", { mode: "auto" });
+    }
+    if (latest) renderStatus(latest);
+    invalidateEmpcForecastCache();
     showToast("Resumed automatic schedule");
   } catch (e) { showToast(e.message); }
 });
@@ -1674,6 +1732,7 @@ $("boostChipRow")?.addEventListener("click", async (e) => {
   else if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
   try {
     renderStatus(await api("POST", "/api/boost", payload));
+    invalidateEmpcForecastCache();
     showToast(btn.dataset.boostToast || `Boost active for ${payload.minutes}m`);
   } catch (err) { showToast(err.message); }
 });
@@ -1682,14 +1741,61 @@ document.querySelectorAll("#modeSegmented button").forEach((btn) => {
   btn.addEventListener("click", async () => {
     try {
       renderStatus(await api("POST", "/api/mode", { mode: btn.dataset.mode }));
+      invalidateEmpcForecastCache();
       showToast(`Mode: ${btn.dataset.mode.toUpperCase()}`);
     } catch (e) { showToast(e.message); }
   });
 });
 
+$("modeDurationRow")?.addEventListener("click", async (e) => {
+  const btn = e.target.closest?.(".mode-dur-btn[data-mode-dur]");
+  if (!btn) return;
+  const mode = state?.config?.mode?.activeMode || "auto";
+  if (mode !== "eco" && mode !== "off") return;
+  const dur = btn.dataset.modeDur;
+  const payload = { mode };
+  let toast = `${mode.toUpperCase()} set indefinitely`;
+  if (dur === "next") {
+    payload.until = "next_block";
+    toast = `${mode.toUpperCase()} until next schedule block`;
+  } else if (Number(dur) > 0) {
+    payload.durationMinutes = Number(dur);
+    const hrs = Number(dur) / 60;
+    toast = `${mode.toUpperCase()} for ${hrs >= 1 ? `${hrs}h` : `${dur}m`}, then Auto`;
+  }
+  try {
+    renderStatus(await api("POST", "/api/mode", payload));
+    invalidateEmpcForecastCache();
+    showToast(toast);
+  } catch (err) { showToast(err.message); }
+});
+
+$("btnSetModeUntil")?.addEventListener("click", async () => {
+  const mode = state?.config?.mode?.activeMode || "auto";
+  const val = $("modeUntilInput")?.value;
+  if (mode !== "eco" && mode !== "off") return;
+  if (!val) return showToast("Pick a resume date and time first");
+  try {
+    renderStatus(await api("POST", "/api/mode", { mode, until: val }));
+    invalidateEmpcForecastCache();
+    showToast(`${mode.toUpperCase()} timed until ${val.replace("T", " ")}`);
+  } catch (err) { showToast(err.message); }
+});
+
+$("btnClearModeUntil")?.addEventListener("click", async () => {
+  const mode = state?.config?.mode?.activeMode || "auto";
+  if (mode !== "eco" && mode !== "off") return;
+  try {
+    renderStatus(await api("POST", "/api/mode", { mode }));
+    invalidateEmpcForecastCache();
+    showToast(`${mode.toUpperCase()} timer cleared (indefinite)`);
+  } catch (err) { showToast(err.message); }
+});
+
 $("wfhToggle")?.addEventListener("change", async (e) => {
   try {
     renderStatus(await api("POST", "/api/wfh", { enabled: e.target.checked }));
+    invalidateEmpcForecastCache();
     showToast(e.target.checked ? "WFH schedule active" : "Normal schedule active");
   } catch (err) { showToast(err.message); }
 });
@@ -1698,6 +1804,7 @@ $("tomorrowSelect")?.addEventListener("change", async (e) => {
   const val = e.target.value || null;
   try {
     renderStatus(await api("POST", "/api/tomorrow", { schedule: val }));
+    invalidateEmpcForecastCache();
     showToast(val ? `Tomorrow set to ${val.toUpperCase()} schedule` : "Tomorrow override cleared");
   } catch (err) { showToast(err.message); }
 });
@@ -1712,6 +1819,7 @@ document.querySelectorAll("#presenceSegmented button").forEach((btn) => {
     const val = btn.dataset.presence === "auto" ? null : btn.dataset.presence;
     try {
       renderStatus(await api("POST", "/api/presence/override", { forceState: val }));
+      invalidateEmpcForecastCache();
       showToast(val ? `Presence forced: ${val}` : "Presence: Auto Wi-Fi");
     } catch (e) { showToast(e.message); }
   });
@@ -1738,6 +1846,7 @@ $("btnSetHolidayReturn")?.addEventListener("click", async () => {
   try {
     // Send home-TZ wall clock YYYY-MM-DDTHH:MM directly; backend interprets in configured home timezone!
     renderStatus(await api("POST", "/api/holiday", { returnAt: val }));
+    invalidateEmpcForecastCache();
     showToast("Holiday return pre-heating scheduled");
   } catch (e) { showToast(e.message); }
 });
@@ -1745,6 +1854,7 @@ $("btnSetHolidayReturn")?.addEventListener("click", async () => {
 $("btnClearHolidayReturn")?.addEventListener("click", async () => {
   try {
     renderStatus(await api("POST", "/api/holiday", { returnAt: null }));
+    invalidateEmpcForecastCache();
     showToast("Holiday return date cleared");
   } catch (e) { showToast(e.message); }
 });
@@ -2999,7 +3109,7 @@ const HELP_TOPICS = {
   },
   operatingMode: {
     title: "Operating Modes & WFH Schedule",
-    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time. Off pauses heating completely (while keeping Frost Guard active as a safety floor).",
+    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature, and Off pauses heating completely (while keeping Frost Guard armed as a safety floor). Both Eco and Off can optionally be timed (e.g. 1h, 2h, 3h, 6h, until the next schedule block, or a custom time) to automatically resume Auto. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time.",
     tip: "Toggling WFH Schedule switches to your Work-From-Home timetable for today only and automatically resets at midnight.",
   },
   weatherModel: {
@@ -3317,7 +3427,7 @@ function drawPredictiveTimeline() {
     tz: getHomeTz(),
   });
   const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
-  const sum = summarizePredictiveTimeline(plan, cur);
+  const sum = summarizePredictiveTimeline(plan, cur, getHomeTz());
   if ($("predSummaryStrip")) {
     $("predSummaryStrip").textContent = sum.ready
       ? `${sum.headline} · ${sum.savingsText}`

@@ -28,7 +28,7 @@ function fmtHour(ts, tz = "Europe/London") {
 /**
  * Summarize next-24h predictive trajectory for plain-English card subtitle.
  */
-export function summarizePredictiveTimeline(plan, currency = "£") {
+export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/London") {
   if (!plan || !plan.ok || !Array.isArray(plan.trajectory) || plan.trajectory.length === 0) {
     return {
       ready: false,
@@ -57,19 +57,52 @@ export function summarizePredictiveTimeline(plan, currency = "£") {
   const costGbp = (Number(plan.projectedCostPence || 0) / 100).toFixed(2);
   const savP = Number(plan.counterfactualSavingsPence || 0);
   const savPct = Number(plan.counterfactualSavingsPct || 0);
+  const fMode = plan.forecastMode || "auto";
+  const untilMs = plan.forecastModeUntil ? Date.parse(String(plan.forecastModeUntil)) : NaN;
+  const untilLabel = Number.isFinite(untilMs) ? fmtHour(untilMs, tz) : null;
+
+  let modePrefix = "";
   let savingsText = "Tracking schedule with smooth burner modulation";
-  if (savP >= 2) {
+  if (fMode === "eco") {
+    modePrefix = untilLabel ? `Eco until ${untilLabel} · ` : "Eco mode · ";
+    savingsText = untilLabel
+      ? `Holding Eco until ${untilLabel}, then resuming Auto schedule`
+      : `Holding Eco setpoint${Number.isFinite(Number(plan.forecastTargetC)) ? ` (${Number(plan.forecastTargetC).toFixed(1)}°C)` : ""}`;
+  } else if (fMode === "off") {
+    modePrefix = untilLabel ? `Off until ${untilLabel} · ` : "Heating Off · ";
+    savingsText = untilLabel
+      ? `Heating paused until ${untilLabel}, then resuming Auto schedule`
+      : "Heating paused (Frost Guard armed)";
+  } else if (fMode === "holiday") {
+    modePrefix = untilLabel ? `Holiday until ${untilLabel} · ` : "Holiday mode · ";
+    savingsText = untilLabel
+      ? `Holiday frost-guard until ${untilLabel}, then resuming Auto`
+      : "Holding Holiday frost-guard setpoint";
+  } else if (fMode === "away_forced") {
+    modePrefix = "Forced Away · ";
+    savingsText = "Holding Away setback until presence is returned to Auto";
+  } else if (fMode === "open_window") {
+    modePrefix = untilLabel ? `Window pause until ${untilLabel} · ` : "Window pause · ";
+    savingsText = "Heating paused for open window, then resuming automatically";
+  } else if (fMode === "boost") {
+    modePrefix = untilLabel ? `Boost until ${untilLabel} · ` : "Boost active · ";
+    savingsText = untilLabel ? `Warming until ${untilLabel}, then resuming schedule` : "Quick boost active";
+  } else if (fMode === "manual_hold") {
+    modePrefix = untilLabel ? `Manual hold until ${untilLabel} · ` : "Manual hold · ";
+    savingsText = untilLabel ? `Holding manual target until ${untilLabel}` : "Manual hold active";
+  } else if (savP >= 2) {
     savingsText = `Est. ${savP.toFixed(0)}p (${savPct.toFixed(0)}%) cheaper than reactive rules`;
   } else if (savP <= -2) {
     savingsText = `Est. +${Math.abs(savP).toFixed(0)}p (+${Math.abs(savPct).toFixed(0)}%) for tighter comfort`;
   }
+
   const touNote = (maxPrice - minPrice) >= 4
     ? ` · Shifting away from ${maxPrice.toFixed(0)}p peak`
     : "";
 
   return {
     ready: true,
-    headline: `Next 24h: ${minAir.toFixed(1)}–${maxAir.toFixed(1)}°C · Est. ${currency}${costGbp}${touNote}`,
+    headline: `${modePrefix}Next 24h: ${minAir.toFixed(1)}–${maxAir.toFixed(1)}°C · Est. ${currency}${costGbp}${touNote}`,
     minAirC: Number(minAir.toFixed(1)),
     maxAirC: Number(maxAir.toFixed(1)),
     projectedCostText: `${currency}${costGbp}`,

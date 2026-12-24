@@ -243,10 +243,14 @@ function buildLinearHorizonModel(params, steps, {
     const gco2 = Number.isFinite(Number(s.gridGco2)) ? Math.max(0, Number(s.gridGco2)) : 0;
     const rawTarget = Number(s.targetC);
     const safeTargetC = Number.isFinite(rawTarget) ? clamp(rawTarget, 5, 28) : 20.0;
+    const rawMaxU = s.maxU == null ? 1.0 : Number(s.maxU);
+    const maxU = Number.isFinite(rawMaxU) ? clamp(rawMaxU, 0, 1) : 1.0;
 
     return {
       ts: s.ts,
       targetC: safeTargetC,
+      maxU,
+      noPreheat: Boolean(s.noPreheat),
       outdoorC: outC,
       solarWm2,
       windMult,
@@ -271,11 +275,33 @@ function buildLinearHorizonModel(params, steps, {
  * never a cooling target to starve the preceding evening or penalize morning pre-heat:
  * tMax allows passive cooldown from earlier higher blocks (up to 12h back), active
  * pre-heat ramps into upcoming higher blocks (up to 3h ahead), and warm initial air x0[0].
+ * For strict-hold override steps (`noPreheat: true`, e.g. timed Eco), passive cooldown
+ * along the zero-heat trajectory xFreeAir remains penalty-free while active pre-heating
+ * above targetC prior to mode expiry is strictly penalized.
  * Independent of u -> preserves strict convexity and exact analytical adjoint gradients.
  */
 function attachComfortBounds(model, x0, presetCfg) {
   const H = model.length;
+  let xFreeAir = null;
+  if (model.some((m) => m.noPreheat)) {
+    xFreeAir = new Float64Array(H + 1);
+    xFreeAir[0] = x0[0];
+    let fEnv = x0[1];
+    for (let k = 0; k < H; k++) {
+      const m = model[k];
+      const nextAir = m.phi[0][0] * xFreeAir[k] + m.phi[0][1] * fEnv + m.g0[0];
+      fEnv = m.phi[1][0] * xFreeAir[k] + m.phi[1][1] * fEnv + m.g0[1];
+      xFreeAir[k + 1] = nextAir;
+    }
+  }
+  const strictHighWeight = Math.max(400, presetCfg.comfortLowWeight * 5);
   for (let k = 0; k < H; k++) {
+    model[k].tMin = model[k].targetC - presetCfg.lowerTolC;
+    if (model[k].noPreheat) {
+      model[k].tMax = Math.max(model[k].targetC + 0.15, xFreeAir[k + 1]);
+      model[k].highWeight = strictHighWeight;
+      continue;
+    }
     let upperTarget = model[k].targetC;
     const backStart = Math.max(0, k - 48);
     const fwdEnd = Math.min(H - 1, k + 12);
@@ -285,8 +311,8 @@ function attachComfortBounds(model, x0, presetCfg) {
     if (k < 48 && Number.isFinite(x0[0]) && x0[0] > upperTarget) {
       upperTarget = x0[0];
     }
-    model[k].tMin = model[k].targetC - presetCfg.lowerTolC;
     model[k].tMax = upperTarget + presetCfg.upperTolC;
+    model[k].highWeight = presetCfg.comfortHighWeight;
   }
 }
 
@@ -325,7 +351,8 @@ function simulateControlSequenceInto(model, x0, u, xAir, xEnv, { presetCfg, carb
       comfortPenalty += presetCfg.comfortLowWeight * def * def;
     } else if (nextAir > tMax) {
       const exc = nextAir - tMax;
-      comfortPenalty += presetCfg.comfortHighWeight * exc * exc;
+      const highW = m.highWeight ?? presetCfg.comfortHighWeight;
+      comfortPenalty += highW * exc * exc;
     }
     if (nextAir < m.targetC) {
       const rawDef = m.targetC - nextAir;
@@ -380,35 +407,43 @@ function buildDeadbeatWarmStart(model, x0) {
     const m = model[k];
     const freeAir = m.phi[0][0] * xAir[k] + m.phi[0][1] * xEnv[k] + m.g0[0];
     const b0 = m.bU[0];
+    const maxU = m.maxU ?? 1.0;
     if (!locked[k]) {
-      if (b0 <= 1e-4) {
+      if (b0 <= 1e-4 || maxU <= 1e-4) {
         u[k] = 0;
       } else {
         const neededU = (m.tMin - freeAir) / b0;
-        if (neededU > 1.0 + 1e-3 && rewinds < maxRewinds) {
+        if (neededU > maxU + 1e-3 && rewinds < maxRewinds) {
           let j = k - 1;
           let decay = 1.0;
           const minJ = Math.max(0, k - 24);
-          while (j >= minJ && u[j] >= 1.0 - 1e-4) {
+          while (j >= minJ) {
+            const mjMaxU = model[j].maxU ?? 1.0;
+            if (model[j].noPreheat || mjMaxU <= 1e-4) {
+              j = -1;
+              break;
+            }
+            if (u[j] < mjMaxU - 1e-4) break;
             decay *= Math.max(0.5, model[j + 1].phi[0][0]);
             j--;
           }
           if (j >= minJ) {
+            const mjMaxU = model[j].maxU ?? 1.0;
             decay *= Math.max(0.5, model[j + 1].phi[0][0]);
-            const defC = (neededU - 1.0) * b0;
+            const defC = (neededU - maxU) * b0;
             const bJ = Math.max(1e-4, model[j].bU[0]);
-            const addU = Math.min(1.0 - u[j], defC / (bJ * decay));
+            const addU = Math.min(mjMaxU - u[j], defC / (bJ * decay));
             if (addU > 1e-4) {
-              u[j] = clamp(u[j] + addU, 0, 1);
+              u[j] = clamp(u[j] + addU, 0, mjMaxU);
               locked[j] = 1;
               rewinds++;
               k = j;
               continue;
             }
           }
-          u[k] = 1.0;
+          u[k] = maxU;
         } else {
-          u[k] = clamp(neededU, 0, 1);
+          u[k] = clamp(neededU, 0, maxU);
         }
       }
     }
@@ -437,7 +472,8 @@ function computeAdjointGradient(model, simRes, u, grad, { presetCfg, carbonWeigh
     if (tAirNext < tMin) {
       dComfortDAir = -2 * presetCfg.comfortLowWeight * (tMin - tAirNext);
     } else if (tAirNext > tMax) {
-      dComfortDAir = 2 * presetCfg.comfortHighWeight * (tAirNext - tMax);
+      const highW = m.highWeight ?? presetCfg.comfortHighWeight;
+      dComfortDAir = 2 * highW * (tAirNext - tMax);
     }
 
     const adj0 = lam0 + dComfortDAir;
@@ -452,8 +488,9 @@ function computeAdjointGradient(model, simRes, u, grad, { presetCfg, carbonWeigh
 
     const gk = dCostDU + dSwDU + adj0 * m.bU[0] + adj1 * m.bU[1];
     grad[k] = Number.isFinite(gk) ? gk : 0;
+    const maxU = m.maxU ?? 1.0;
     const blockedLow = u[k] <= 1e-6 && grad[k] > 0;
-    const blockedHigh = u[k] >= 1 - 1e-6 && grad[k] < 0;
+    const blockedHigh = u[k] >= maxU - 1e-6 && grad[k] < 0;
     if (!blockedLow && !blockedHigh) {
       const ag = Math.abs(grad[k]);
       if (ag > maxFreeGrad) maxFreeGrad = ag;
@@ -477,14 +514,15 @@ function simulateReactiveBaseline(model, x0, { presetCfg, carbonWeight, pMaxNetK
 
   for (let k = 0; k < H; k++) {
     const m = model[k];
+    const maxU = m.maxU ?? 1.0;
     const gap = m.targetC - tAir;
     // Proportional TPI-like reactive rule + 45-min naive lookahead pre-heat on upward jumps
     let lookaheadBoost = 0;
-    if (k + 3 < H && model[k + 3].targetC > m.targetC + 0.8 && tAir < model[k + 3].targetC - 0.5) {
+    if (!m.noPreheat && maxU > 0 && k + 3 < H && model[k + 3].targetC > m.targetC + 0.8 && tAir < model[k + 3].targetC - 0.5) {
       lookaheadBoost = 0.7;
     }
-    const uk = clamp(gap > -0.15 ? (gap + 0.25) / 1.15 : 0, 0, 1);
-    const uEff = Math.max(uk, lookaheadBoost);
+    const uk = clamp(gap > -0.15 ? (gap + 0.25) / 1.15 : 0, 0, maxU);
+    const uEff = clamp(Math.max(uk, lookaheadBoost), 0, maxU);
     uBase[k] = uEff;
     const nextAir = m.phi[0][0] * tAir + m.phi[0][1] * tEnv + m.g0[0] + m.bU[0] * uEff;
     const nextEnv = m.phi[1][0] * tAir + m.phi[1][1] * tEnv + m.g0[1] + m.bU[1] * uEff;
@@ -578,7 +616,7 @@ export function evaluateEmpcObjectiveAndGradient({
   const H = model.length;
   const uVec = new Float64Array(H);
   for (let k = 0; k < H; k++) {
-    uVec[k] = clamp(Number(u[k] ?? 0), 0, 1);
+    uVec[k] = clamp(Number(u[k] ?? 0), 0, model[k].maxU ?? 1.0);
   }
   const simOpts = { presetCfg, carbonWeight: cWeight, pMaxNetKw, prevU0 };
   const sim = simulateControlSequence(model, x0, uVec, simOpts);
@@ -654,11 +692,11 @@ export function solveRecedingHorizonEmpc({
     let sPrev = Float64Array.from(baseline.u);
     let sNext = new Float64Array(H);
     for (let pass = 0; pass < 2; pass++) {
-      sNext[0] = 0.75 * sPrev[0] + 0.25 * sPrev[1];
+      sNext[0] = clamp(0.75 * sPrev[0] + 0.25 * sPrev[1], 0, model[0].maxU ?? 1.0);
       for (let k = 1; k < H - 1; k++) {
-        sNext[k] = 0.25 * sPrev[k - 1] + 0.5 * sPrev[k] + 0.25 * sPrev[k + 1];
+        sNext[k] = clamp(0.25 * sPrev[k - 1] + 0.5 * sPrev[k] + 0.25 * sPrev[k + 1], 0, model[k].maxU ?? 1.0);
       }
-      sNext[H - 1] = 0.25 * sPrev[H - 2] + 0.75 * sPrev[H - 1];
+      sNext[H - 1] = clamp(0.25 * sPrev[H - 2] + 0.75 * sPrev[H - 1], 0, model[H - 1].maxU ?? 1.0);
       const tmp = sPrev;
       sPrev = sNext;
       sNext = tmp;
@@ -701,7 +739,8 @@ export function solveRecedingHorizonEmpc({
 
     let dirDeriv = 0;
     for (let k = 0; k < H; k++) {
-      const pk = clamp(u[k] - stepLen * grad[k], 0, 1);
+      const maxU = model[k].maxU ?? 1.0;
+      const pk = clamp(u[k] - stepLen * grad[k], 0, maxU);
       projDir[k] = pk - u[k];
       uTrial[k] = pk;
       dirDeriv += grad[k] * projDir[k];
@@ -719,7 +758,7 @@ export function solveRecedingHorizonEmpc({
     for (let ls = 0; ls < 7 && !accepted; ls++) {
       lsAlpha *= 0.4;
       for (let k = 0; k < H; k++) {
-        uTrial[k] = clamp(u[k] + lsAlpha * projDir[k], 0, 1);
+        uTrial[k] = clamp(u[k] + lsAlpha * projDir[k], 0, model[k].maxU ?? 1.0);
       }
       nextSim = simulateControlSequenceInto(model, x0, uTrial, trialXAir, trialXEnv, simOpts);
       if (Number.isFinite(nextSim.totalObj) && nextSim.totalObj <= refObj + 1e-4 * lsAlpha * dirDeriv) {
@@ -781,7 +820,10 @@ export function solveRecedingHorizonEmpc({
   let desiredMode = "heat";
   let desiredTargetC;
 
-  if (u0 <= 0.04) {
+  if ((model[0].maxU ?? 1.0) <= 1e-4) {
+    desiredMode = "off";
+    desiredTargetC = frostMinC;
+  } else if (u0 <= 0.04) {
     // Optimal stop / coast: lower setpoint gracefully below current air to avoid firing without shutting Matter off
     desiredTargetC = Math.max(frostMinC, Math.min(curTarget, roundHalf(Math.min(curAir - 0.5, curTarget - presetCfg.lowerTolC))));
   } else if (u0 >= 0.65) {

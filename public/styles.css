@@ -865,6 +865,56 @@ input[type="text"], input[type="email"], input[type="number"], input[type="time"
   border-top: 1px solid var(--border);
 }
 
+.mode-timer-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.mode-timer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.mode-timer-status {
+  color: var(--accent);
+  font-weight: 600;
+  text-align: right;
+}
+.mode-duration-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+.mode-dur-btn {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 10px;
+  padding: 7px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.mode-dur-btn.active {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--accent);
+}
+.mode-dur-btn:active { transform: scale(0.96); }
+.mode-timer-custom {
+  margin-top: 8px;
+}
+@media (max-width: 480px) {
+  .mode-duration-row { grid-template-columns: repeat(3, 1fr); }
+}
+
 .suggestion-item {
   background: var(--surface-2);
   border-left: 3px solid var(--accent);

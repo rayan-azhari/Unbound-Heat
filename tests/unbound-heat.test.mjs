@@ -1090,6 +1090,65 @@ describe("HTTP API Integration & Security", () => {
     assert.equal(holJson.config.mode.activeMode, "holiday");
     assert.ok(holJson.config.mode.holidayReturnAt);
 
+    // Timed Operating Modes via POST /api/mode (durationMinutes, next_block, validation, auto-expiry, GET /api/empc/plan?nodeId=)
+    const timedEco = await fetch(`${baseUrl}/api/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ mode: "eco", durationMinutes: 180 }),
+    });
+    assert.equal(timedEco.status, 200);
+    const timedEcoJson = await timedEco.json();
+    assert.equal(timedEcoJson.config.mode.activeMode, "eco");
+    assert.equal(timedEcoJson.config.mode.holidayReturnAt, null);
+    assert.ok(timedEcoJson.config.mode.modeUntil);
+    assert.match(timedEcoJson.decision.reasonText, /resumes Auto in/i);
+
+    const planWithNode = await fetch(`${baseUrl}/api/empc/plan?hours=12&nodeId=1`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(planWithNode.status, 200);
+    const planJson = await planWithNode.json();
+    assert.equal(planJson.forecastMode, "eco");
+    assert.equal(planJson.forecastModeUntil, timedEcoJson.config.mode.modeUntil);
+
+    const badNodePlan = await fetch(`${baseUrl}/api/empc/plan?hours=12&nodeId=abc`, {
+      headers: { Authorization: "Bearer secret-test-token" },
+    });
+    assert.equal(badNodePlan.status, 400);
+
+    const nextBlkOff = await fetch(`${baseUrl}/api/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ mode: "off", until: "next_block" }),
+    });
+    assert.equal(nextBlkOff.status, 200);
+    const nextBlkJson = await nextBlkOff.json();
+    assert.equal(nextBlkJson.config.mode.activeMode, "off");
+    assert.ok(Date.parse(nextBlkJson.config.mode.modeUntil) > Date.now());
+    assert.match(nextBlkJson.decision.reasonText, /Heating turned Off · resumes Auto in/i);
+
+    // Invalid duration & past expiry must be rejected with HTTP 400
+    const badDur = await fetch(`${baseUrl}/api/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ mode: "eco", durationMinutes: 2 }),
+    });
+    assert.equal(badDur.status, 400);
+
+    const pastUntil = await fetch(`${baseUrl}/api/mode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },
+      body: JSON.stringify({ mode: "eco", until: new Date(Date.now() - 60000).toISOString() }),
+    });
+    assert.equal(pastUntil.status, 400);
+
+    // Auto-expiry in computeDecision reverts timed mode back to "auto" when now >= modeUntil
+    const expireTs = Date.parse(nextBlkJson.config.mode.modeUntil) + 5000;
+    const expiredDec = engine.computeDecision(1, expireTs, { dryRun: false });
+    assert.notEqual(expiredDec.reasonCode, "system_off");
+    assert.equal(engine.getConfig().mode.activeMode, "auto");
+    assert.equal(engine.getConfig().mode.modeUntil, null);
+
     const ack = await fetch(`${baseUrl}/api/maintenance/ack-bleed`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer secret-test-token" },

@@ -558,4 +558,104 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
       cleanup();
     }
   });
+
+  it("buildEmpcHorizonSteps uses dryRun:true (never clears wfhToday/tomorrowSchedule) and respects modes & overrides", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const now = Date.UTC(2026, 0, 15, 10, 0, 0); // Thursday 10:00 UTC
+      const matter = new MultiRoomMatter([{ nodeId: 1, temperatureC: 19.5, targetC: 20.0, humidityPct: 50, mode: "heat" }]);
+      const weather = Object.assign(new EventEmitter(), {
+        getData: () => ({ current: { tempC: 6.0, windKmh: 10 }, upcoming: [] }),
+        refresh() {},
+      });
+      const presence = Object.assign(new EventEmitter(), {
+        getState: () => ({ isHome: false }), // transient Wi-Fi away (must NOT project awayC for 24h)
+        poll() {},
+      });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.updateConfig({
+        location: { timezone: "UTC" },
+        temperatures: { dayC: 21.0, nightC: 17.5, ecoC: 18.5, holidayC: 14.0, awayC: 16.0, frostMinC: 8.0 },
+        mode: {
+          activeMode: "auto",
+          wfhToday: true,
+          wfhDate: "2026-01-15",
+          tomorrowSchedule: "weekend",
+          tomorrowDate: "2026-01-16",
+        },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "06:45", targetC: 21.0, label: "Day" }, { start: "22:30", targetC: 17.5, label: "Night" }],
+          weekend: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "08:00", targetC: 20.5, label: "Weekend" }, { start: "23:00", targetC: 17.5, label: "Night" }],
+          wfh: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "07:00", targetC: 21.5, label: "WFH" }, { start: "22:30", targetC: 17.5, label: "Night" }],
+        },
+      });
+
+      // 1. Regression: 24h horizon crosses midnight into 2026-01-16 WITHOUT mutating wfhToday or tomorrowSchedule!
+      const autoSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.equal(engine.getConfig().mode.wfhToday, true, "24h horizon forecast must NOT auto-clear wfhToday");
+      assert.equal(engine.getConfig().mode.wfhDate, "2026-01-15");
+      assert.equal(engine.getConfig().mode.tomorrowSchedule, "weekend", "24h horizon forecast must NOT auto-clear tomorrowSchedule");
+      assert.equal(autoSteps[0].targetC, 21.5, "Today steps must follow WFH schedule (and ignore transient Wi-Fi away)");
+      assert.equal(autoSteps[92].targetC, 20.5, "Tomorrow morning step must follow tomorrowSchedule=weekend");
+
+      // 2. Indefinite Eco mode forecasts flat ecoC across 24h
+      engine.updateConfig({ mode: { activeMode: "eco", modeUntil: null } });
+      const ecoSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(ecoSteps.every((s) => s.targetC === 18.5 && s.noPreheat === false && s.maxU === 1));
+      const ecoPlan = engine.computeEmpcPlan(1, { now, horizonHours: 24, mutateCache: false });
+      assert.equal(ecoPlan.forecastMode, "eco");
+      assert.equal(ecoPlan.forecastModeUntil, null);
+
+      // 3. Timed Eco (3h -> Auto): first 12 steps (0..11) strictly hold ecoC with noPreheat=true; step 12+ resumes Auto
+      const ecoUntilIso = new Date(now + 3 * 3600000).toISOString();
+      engine.updateConfig({ mode: { activeMode: "eco", modeUntil: ecoUntilIso } });
+      const timedEcoSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(timedEcoSteps.slice(0, 12).every((s) => s.targetC === 18.5 && s.noPreheat === true));
+      assert.equal(timedEcoSteps[12].targetC, 21.5, "Step at modeUntil must transition back to Auto schedule");
+      assert.equal(timedEcoSteps[12].noPreheat, false);
+      const timedEcoPlan = engine.computeEmpcPlan(1, { now, horizonHours: 24, mutateCache: false });
+      assert.equal(timedEcoPlan.forecastMode, "eco");
+      assert.equal(timedEcoPlan.forecastModeUntil, ecoUntilIso);
+
+      // 4. Timed Off (3h -> Auto): first 12 steps set targetC=frostC & maxU=0; step 12+ resumes Auto
+      const offUntilIso = new Date(now + 3 * 3600000).toISOString();
+      engine.updateConfig({ mode: { activeMode: "off", modeUntil: offUntilIso } });
+      const timedOffSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(timedOffSteps.slice(0, 12).every((s) => s.targetC === 8.0 && s.maxU === 0));
+      assert.equal(timedOffSteps[12].targetC, 21.5);
+      assert.equal(timedOffSteps[12].maxU, 1);
+
+      // 5. Indefinite Off: targetC=frostC with maxU=1 (so Frost Guard can still fire if room would freeze)
+      engine.updateConfig({ mode: { activeMode: "off", modeUntil: null } });
+      const offSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(offSteps.every((s) => s.targetC === 8.0 && s.maxU === 1));
+
+      // 6. Holiday with holidayReturnAt: holidayC before return (noPreheat=false to allow return preheat), Auto after
+      const holRetIso = new Date(now + 6 * 3600000).toISOString();
+      engine.updateConfig({ mode: { activeMode: "holiday", holidayReturnAt: holRetIso } });
+      const holSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(holSteps.slice(0, 24).every((s) => s.targetC === 14.0 && s.noPreheat === false));
+      assert.equal(holSteps[24].targetC, 21.5);
+
+      // 7. Manual Force Away forecasts awayC across 24h; timed Boost overrides Auto until expiresAt
+      engine.updateConfig({ mode: { activeMode: "auto" }, presence: { enabled: true, forceState: "away" } });
+      const awaySteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(awaySteps.every((s) => s.targetC === 16.0));
+      assert.equal(engine.computeEmpcPlan(1, { now, horizonHours: 24, mutateCache: false }).forecastMode, "away_forced");
+
+      engine.updateConfig({ presence: { forceState: null } });
+      engine.getRoomOverrides(1).boost = { targetC: 23.0, startedAt: now, expiresAt: now + 60 * 60000 };
+      const boostSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(boostSteps.slice(0, 4).every((s) => s.targetC === 23.0));
+      assert.equal(boostSteps[4].targetC, 21.5);
+      engine.getRoomOverrides(1).boost = null;
+
+      engine.getRoomOverrides(1).openWindow = { startedAt: now, expiresAt: now + 30 * 60000, dropC: 0.8 };
+      const owSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
+      assert.ok(owSteps.slice(0, 2).every((s) => s.targetC === 8.0 && s.maxU === 0));
+      assert.equal(owSteps[2].targetC, 21.5);
+    } finally {
+      cleanup();
+    }
+  });
 });

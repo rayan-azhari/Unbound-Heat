@@ -943,4 +943,82 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
       cleanup();
     }
   });
+
+  it("eMPC box-constrained maxU=0 and noPreheat strict-hold preserve exact finite-difference gradients and obey timed Off/Eco physics", () => {
+    const now = Date.UTC(2026, 0, 15, 9, 0, 0);
+    const ekfState = {
+      tAir: 19.5,
+      tEnv: 18.2,
+      ts: now,
+      P: [[0.08, 0.02], [0.02, 0.6]],
+      lastInnovationZ: 0.1,
+      params: { rIe: 1.5, rEa: 6.2, cI: 2.3, cE: 3.1, aSol: 1.2, kWind: 0.025, qIntKw: 0.22 },
+    };
+
+    // 1. Timed Off for 3h (12 steps with targetC=8, maxU=0) -> resume Auto 21C for remaining 9h
+    const timedOffSteps = Array.from({ length: 48 }, (_, k) => ({
+      ts: now + k * 15 * 60000,
+      targetC: k < 12 ? 8.0 : 21.0,
+      maxU: k < 12 ? 0 : 1,
+      noPreheat: false,
+      outdoorC: 4.0,
+      windKmh: 12,
+      solarWm2: 0,
+      unitRatePence: 6.24,
+      gridGco2: 0,
+    }));
+    const offPlan = solveRecedingHorizonEmpc({ ekfState, horizonSteps: timedOffSteps, preset: "balanced", frostMinC: 8.0 });
+    assert.equal(offPlan.ok, true);
+    assert.equal(offPlan.desiredMode, "off");
+    assert.equal(offPlan.u0, 0);
+    // First 6 sampled 30-min points (k=0,2,4,6,8,10 -> 0..3h) must have strictly zero burner duty u === 0
+    for (let i = 0; i < 6; i++) {
+      assert.equal(offPlan.trajectory[i].u, 0, `Timed Off slot ${i} must have u===0 (got ${offPlan.trajectory[i].u})`);
+    }
+    // Recovery heating must kick in once timed Off ends (slot 6+ corresponds to k>=12)
+    assert.ok(offPlan.trajectory[6].u > 0.3, `Expected active recovery heating right after Off expiry, got u=${offPlan.trajectory[6].u}`);
+
+    // 2. Timed Eco (18.5C) for 3h (12 steps with noPreheat=true) -> resume Auto 21C:
+    //    must NOT pre-heat above 18.5C during the Eco window, and must preserve exact finite-difference adjoint gradient!
+    const timedEcoSteps = Array.from({ length: 48 }, (_, k) => ({
+      ts: now + k * 15 * 60000,
+      targetC: k < 12 ? 18.5 : 21.0,
+      maxU: 1,
+      noPreheat: k < 12,
+      outdoorC: 4.0,
+      windKmh: 10,
+      solarWm2: 0,
+      unitRatePence: 6.24,
+      gridGco2: 0,
+    }));
+    const ecoEkf = { ...ekfState, tAir: 18.5, tEnv: 17.8 };
+    const ecoPlan = solveRecedingHorizonEmpc({ ekfState: ecoEkf, horizonSteps: timedEcoSteps, preset: "balanced", frostMinC: 8.0 });
+    assert.equal(ecoPlan.ok, true);
+    // During Eco (slots 0..5, i.e. 0..3h), air temp must remain anchored near 18.5C (never pre-heating to 20-21C)
+    for (let i = 0; i < 6; i++) {
+      assert.ok(
+        ecoPlan.trajectory[i].tAirC <= 19.0,
+        `Timed Eco slot ${i} illegally pre-heated to ${ecoPlan.trajectory[i].tAirC}°C before expiry`
+      );
+    }
+    // After expiry (by hour 5, slot 10), room must recover cleanly toward 21C
+    assert.ok(ecoPlan.trajectory[10].tAirC >= 20.5, `Expected recovery toward 21C after Eco expiry, got ${ecoPlan.trajectory[10].tAirC}°C`);
+
+    // 3. Exact finite-difference adjoint gradient verification with noPreheat=true & interior u
+    const testU = Array.from({ length: 48 }, (_, k) => (k < 12 ? 0.35 : 0.6));
+    const evalBase = evaluateEmpcObjectiveAndGradient({ ekfState: ecoEkf, horizonSteps: timedEcoSteps, u: testU, preset: "balanced" });
+    const eps = 1e-6;
+    let maxGradErr = 0;
+    for (const idx of [0, 5, 11, 12, 20]) {
+      const uPlus = [...testU];
+      const uMinus = [...testU];
+      uPlus[idx] += eps;
+      uMinus[idx] -= eps;
+      const fPlus = evaluateEmpcObjectiveAndGradient({ ekfState: ecoEkf, horizonSteps: timedEcoSteps, u: uPlus, preset: "balanced" }).totalObj;
+      const fMinus = evaluateEmpcObjectiveAndGradient({ ekfState: ecoEkf, horizonSteps: timedEcoSteps, u: uMinus, preset: "balanced" }).totalObj;
+      const fd = (fPlus - fMinus) / (2 * eps);
+      maxGradErr = Math.max(maxGradErr, Math.abs(fd - evalBase.grad[idx]));
+    }
+    assert.ok(maxGradErr < 1e-4, `Adjoint gradient mismatch under noPreheat=true: maxErr=${maxGradErr}`);
+  });
 });
