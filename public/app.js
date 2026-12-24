@@ -55,6 +55,17 @@ import {
   loadCachedStatusSnapshot,
 } from "./js/status-adapter.mjs";
 import { bindRovingKeyNavigation } from "./js/roving-a11y.mjs";
+import {
+  GUIDE_CATEGORIES,
+  GUIDE_CHAPTERS,
+  PRIORITY_LADDER,
+  QUICK_SCENARIOS,
+  PLAIN_GLOSSARY,
+  getGuideArticleById,
+  getGuideArticleForHelpTopic,
+  getAdjacentGuideArticles,
+  searchGuideArticles,
+} from "./js/user-guide.mjs";
 
 let state = null;
 let lastServerConfig = null;
@@ -3083,199 +3094,591 @@ setInterval(() => {
 
 const HELP_TOPICS = {
   dial: {
-    title: "Interactive Thermostat Dial",
-    body: "Drag or tap around the arc, or tap − / +, to set a temporary target temperature over local Matter-over-Thread. The small dot on the ring shows your current room temperature, while the glowing handle marks the active setpoint.",
-    tip: "Manual changes (whether on this dial, the physical wall sensor, or the vendor app) hold for your configured Manual Hold duration instead of fighting your schedule. Tap Resume Auto anytime to return early.",
+    title: "Thermostat Dial",
+    body: "Drag or tap around the ring, or press − / +, to set a temporary room temperature. The small dot shows how warm the room is right now, and the glowing handle shows your target.",
+    tip: "Any manual change stays in place for your Manual Hold time so your schedule won't overwrite it right away. Tap 'Resume Auto' anytime to return to your normal timetable early.",
+    labTitle: "Interactive Thermostat Dial (Matter-over-Thread)",
+    labBody: "Sets a 0.5°C-quantized temporary setpoint over local Matter-over-Thread (0x0201 OccupiedHeatingSetpoint) with write-echo filtering so physical wall-dial turns cleanly trigger Manual Hold.",
+    labTip: "Persisted across restarts for manualHoldMinutes; guarded by createDialRequestGuard() against out-of-order drags.",
   },
   boilerEfficiency: {
-    title: "Boiler Condensing Efficiency (Gross HHV)",
-    body: "Modern condensing gas boilers recover latent heat from flue water vapour once return water drops below roughly 54°C. Lowering your boiler central-heating flow dial from 70°C (non-condensing, ~84% gross efficiency) to 58°C (return ~44°C, ~91% gross efficiency) cuts space-heating gas use by roughly 6% to 9%.",
-    tip: "Based on Nesta / University of Salford Energy House (2022) lab results and UK Gross Calorific Value (HHV) billing, matching your actual gas bill.",
+    title: "Boiler Efficiency",
+    body: "Modern gas boilers capture extra heat from exhaust steam—cutting gas bills by roughly 6% to 9%—when the radiator water temperature dial on your boiler is turned down slightly (usually around 50°C to 58°C instead of 70°C).",
+    tip: "Check 'Optimal Settings Advisor' on the Insights tab before turning your boiler dial down to see the safest money-saving setting for your flat.",
+    labTitle: "Boiler Condensing Efficiency (Gross HHV)",
+    labBody: "Models latent flue-vapour recovery once radiator return water drops below ~54°C. Lowering flow from 70°C (~84% gross HHV) to 58°C (return ~44°C, ~91% HHV) saves ~6–9% space-heating gas.",
+    labTip: "Calibrated to Nesta / University of Salford Energy House (2022) lab curves using UK Gross Calorific Value (HHV).",
   },
   comfortScore: {
     title: "24-Hour Comfort Score",
-    body: "Scores how tightly your indoor temperature tracked your target (0 to 100) during occupied heating hours over the last 24 hours, with a gentle penalty only if average humidity drifts outside the healthy 35% to 65% band.",
-    tip: "Energy-saving periods (Away, Holiday, Off, and deliberate evening setback cooldowns) are excluded so saving gas never penalises your score.",
+    body: "Rates from 0 to 100 how steadily your home stayed at your chosen target temperature while you were home over the last 24 hours, with a small note if indoor air was unusually dry or humid.",
+    tip: "Saving energy never lowers your score: Away periods, Holiday mode, Off mode, and night-time cooldowns are automatically excluded.",
+    labTitle: "24-Hour Comfort Stability Score",
+    labBody: "Scores |T_air − T_target| tracking (0–100) strictly across occupied heating intervals over the last 24h, applying a gentle penalty only outside the 35%–65% RH comfort band.",
+    labTip: "Away, Holiday, Off, and deliberate downward setback cooldowns are excluded from the denominator.",
   },
   heating24h: {
-    title: "24h Boiler Runtime & Estimated Cost",
-    body: "Models 3-regime boiler modulation (cold-start loop ramp, active warm-up, and steady-state TPI maintenance) from live Matter telemetry, outdoor weather, and your configured fuel tariff.",
-    tip: "Connect UK Smart Meters (Bright / DCC) to auto-calibrate your calm HTC and boiler warm-up output directly from half-hourly gas readings.",
+    title: "24-Hour Heating & Cost",
+    body: "Shows how long your heating ran over the last 24 hours and estimates what that cost based on your boiler and energy prices.",
+    tip: "Connect your UK Smart Meter in Settings to make these cost estimates even sharper using real half-hourly gas readings.",
+    labTitle: "24h Boiler Runtime & 3-Regime Cost Estimate",
+    labBody: "Integrates 3-regime boiler modulation (cold-start loop ramp, active warm-up, steady-state TPI maintenance) from Matter telemetry, outdoor weather, and your configured fuel tariff.",
+    labTip: "UK Bright / DCC smart-meter sync auto-calibrates calm HTC and warm-up boiler output (kW) from half-hourly gas intervals.",
   },
   quickBoost: {
-    title: "Hybrid Physics-Adaptive Quick Boost",
-    body: "Adapts automatically to your home's learned heat-up rate, current outdoor coldness, wind chill, and cold-loop warm-up lag. The left two chips run timed bursts (30 min / 1 hour) showing your realistic predicted temperature gain; the right two chips warm to a target (+1.0° or a cozy setpoint always above current room temp) with the realistic duration needed to get there and hold briefly.",
-    tip: "Boost timers are saved in SQLite across restarts and cancel automatically if everyone leaves home (Auto-Away).",
+    title: "Quick Boost (Timed Warm-Up)",
+    body: "One tap to warm up quickly. The left two buttons heat for a fixed time (30 min or 1 hour) and show roughly how many degrees warmer the room will get. The right two aim for a specific temperature and calculate how long your heating really needs.",
+    tip: "Quick Boost cancels automatically if everyone leaves home, or you can tap 'Resume Auto' below the dial to stop it early.",
+    labTitle: "Hybrid Physics-Adaptive Quick Boost",
+    labBody: "Uses learned heat-up rate, outdoor ΔT derating, wind chill, and cold-loop lag to predict realistic ΔT gain on fixed-time chips and realistic ETA + hold duration on target chips.",
+    labTip: "Persisted in SQLite across restarts and cleared automatically on Auto-Away.",
   },
   operatingMode: {
-    title: "Operating Modes & WFH Schedule",
-    body: "Auto follows your 24-hour timetable with weather-aware pre-heating. Eco holds your reduced Eco temperature, and Off pauses heating completely (while keeping Frost Guard armed as a safety floor). Both Eco and Off can optionally be timed (e.g. 1h, 2h, 3h, 6h, until the next schedule block, or a custom time) to automatically resume Auto. Holiday holds frost-guard protection and can automatically pre-heat ahead of a chosen return date and time.",
-    tip: "Toggling WFH Schedule switches to your Work-From-Home timetable for today only and automatically resets at midnight.",
+    title: "Operating Modes & WFH",
+    body: "Auto follows your daily schedule. Eco holds a gentler money-saving temperature, Off pauses heating (while keeping Frost Protection armed), and Holiday protects your home while you travel and can pre-warm before you get back. Both Eco and Off can be timed to switch back to Auto automatically.",
+    tip: "Flipping 'WFH Schedule' uses your Work-From-Home timetable for today only and resets automatically at midnight.",
+    labTitle: "Operating Modes, Timed Auto-Resume & WFH Profile",
+    labBody: "Auto executes active timetable; Eco/Off support timed modeUntil expiry (1h–6h, next block, or home-timezone datetime) and convex maxU/noPreheat forecast constraints; Holiday schedules weather-adapted return pre-heat ahead of holidayReturnAt.",
+    labTip: "Priority 0 frost_guard unconditionally wraps Off and Holiday; WFH resets at local midnight.",
   },
   weatherModel: {
-    title: "Local Weather & Thermal Exposure Model",
-    body: "Combines live Open-Meteo weather with your home's floor area, boiler flow temperature (BS EN 442 radiator physics), and hemisphere-agnostic multi-facade solar and wind exposure.",
-    tip: "Wind Loss accounts for windward infiltration on exposed upper floors; Facade Solar trims heating on bright clear afternoons to prevent overheating.",
+    title: "Local Weather & Home Warmth",
+    body: "Uses live local weather to see how chilly, windy, or sunny it is outside. On windy freezing mornings, heating starts slightly earlier; on bright sunny afternoons, heating gently backs off so free sunshine warms your home.",
+    tip: "Enter your postcode or city in Settings → Location so local forecasts stay accurate.",
+    labTitle: "Local Weather, Directional Wind & Tilted-Facade Solar Model",
+    labBody: "Combines Open-Meteo hourly weather with floor area, BS EN 442 radiator flow scaling, windward infiltration multiplier, and hemisphere-agnostic tilted-facade direct solar irradiance.",
+    labTip: "Feeds Adaptive Pre-Heat lead time, Facade Solar Anti-Overshoot trim, and 2R2C EKF wind-coupled G_ia(v_wind).",
   },
   airHealth: {
-    title: "Air Health, Dew Point & Condensation Risk",
-    body: "Calculates indoor dew point (Alduchov & Eskridge 1996) and estimates your coldest external wall corner using thermally lagged outdoor temperatures and BS EN ISO 13788 / BRE IP 1/06 fRsi factors adapted to your Wall Construction.",
-    tip: "Sustained relative humidity of 80% or more on a cold external wall encourages mould growth. Outdoor dew point determines whether opening windows actually removes absolute moisture.",
+    title: "Air Health & Damp Risk",
+    body: "Checks your indoor humidity alongside how cold your outside walls get, warning you if moisture is high enough to cause condensation or mould on cold corners.",
+    tip: "It also compares indoor vs. outdoor moisture so it only recommends opening windows when outside air is actually drier.",
+    labTitle: "Air Health, Dew Point & ISO 13788 Cold-Wall Condensation",
+    labBody: "Computes Alduchov-Eskridge (1996) dew point and cold-corner surface temperature via thermally lagged ISO 13788 / BRE IP 1/06 f_Rsi factors adapted to wallConstruction and top-floor exposure.",
+    labTip: "Sustained wall surface RH >= 80% promotes mould germination; outdoor dew point gates ventilation advice.",
   },
   presence: {
-    title: "Local Wi-Fi Presence, Sleep Lock & Geofencing",
-    body: "Detects household phones locally using pure-JS multicast mDNS, TCP/62078 wake probes, and kernel ARP/NDP tables with zero cloud location tracking. Overnight Sleep Lock protects against 3 AM Wi-Fi deep-sleep false Auto-Away while tolerating iOS 18 rotating Private Wi-Fi MACs.",
-    tip: "Use Heading Home or configure /api/presence/geofence (enter/exit) with X-Webhook-Secret for instant commute pre-warming or early-morning departure Away.",
+    title: "Home / Away Wi-Fi Detection",
+    body: "Automatically turns heating down when everyone's phone leaves your home Wi-Fi—with zero GPS tracking—and warms back up as soon as anyone returns. Tap 'Heading Home' while commuting to start warming early.",
+    tip: "Use 'Force Home' temporarily if guests or pets are home while your own phones are away.",
+    labTitle: "Local Wi-Fi Presence, Sleep Lock & Geofencing",
+    labBody: "Detects household phones locally via pure-JS multicast mDNS, TCP/62078 wake probes, ICMP ping, and kernel ARP/NDP tables (OR-fused with HA person.* when enabled), guarded by Overnight Sleep Lock.",
+    labTip: "POST /api/presence/arriving or /api/presence/geofence with X-Webhook-Secret triggers instant commute pre-warm or early departure Away.",
   },
   tempChart: {
     title: "Climate & Boiler Activity Chart",
-    body: "A dual-axis chart plotting Indoor temperature (amber), Target setpoint (dashed), Outdoor temperature (blue), relative Humidity (green, right axis %), and Boiler firing bands across Today, 6h, 24h, or 7 days.",
-    tip: "Tap any pill above the chart to show or hide that series. Telemetry outages render cleanly as breaks rather than misleading straight lines.",
+    body: "Shows your indoor temperature (amber), target (dashed line), outdoor temperature (blue), humidity (green), and shaded bars whenever heating was active across Today, 6h, 24h, or 7 days.",
+    tip: "Tap any coloured pill above the chart to show or hide that line, or tap anywhere on the graph to see exact values.",
+    labTitle: "Dual-Axis Telemetry & Boiler Activity Chart",
+    labBody: "Plots indoor/target/outdoor temperature (left axis), relative humidity (right axis %), and inferred/metered boiler firing bands with outage-gap splitting (splitContiguousSegments).",
+    labTip: "All readings persist locally in SQLite with unlimited retention and 1-tap CSV export.",
   },
   energyCost: {
     title: "Estimated Heating Cost & Savings",
-    body: "Calculates estimated energy used (kWh) and spend for the chosen window, alongside condensing boiler savings (vs 84% HHV 70°C baseline) and physics-grounded Away/Window avoided fuel.",
-    tip: "Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile, Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs.",
+    body: "Estimates how much energy and money your heating used for the selected time window, plus how much you saved from running your boiler efficiently and from Auto-Away / Open Window pauses.",
+    tip: "Works with fixed tariffs as well as UK Octopus Tracker, Agile, Cosy, and 3-band Time-of-Use tariffs.",
+    labTitle: "Estimated Heating Cost & Counterfactual Savings",
+    labBody: "Integrates 3-regime HHV fuel consumption and compares against an 84% HHV 70°C baseline (Condensing Saved) plus physics-grounded Away and Open-Window avoided fuel (Total Saved).",
+    labTip: "Supports Fixed p/kWh, Octopus Tracker, Agile, Cosy, and Static 3-Band ToU tariffs.",
   },
   learnedPhysics: {
-    title: "Adaptive 2-Node Thermal Physics Engine",
-    body: "Continuously learns your exact home and boiler physics from nighttime cooldowns (8-iteration MAD-Huber IRLS with actual wind direction and internal gains) and UK DCC half-hourly smart-meter feedback using an event-driven watermark gate (zero drift on static data) and honest prequential out-of-sample scoring.",
-    tip: "Tap Recalibrate anytime to run a fresh prior-anchored pass immediately.",
+    title: "Learned Home Heating Speed",
+    body: "Unbound Heat automatically measures how quickly your flat warms up and how slowly it cools down overnight, using your home's real behaviour to time pre-heating and Quick Boost accurately.",
+    tip: "You don't need to touch 'Recalibrate' day-to-day—it updates on its own, though tapping it runs a fresh calculation anytime.",
+    labTitle: "Adaptive 2-Node Thermal Physics Engine",
+    labBody: "Learns calm HTC and thermal mass from overnight cooldowns (8-iteration MAD-Huber IRLS MAP wind regression) and UK DCC half-hourly smart-meter feedback via a 7-stage watermark-gated calibrator with prequential scoring.",
+    labTip: "Tap Recalibrate anytime to trigger an immediate prior-anchored calibration pass.",
   },
   gridCare: {
-    title: "UK Grid Carbon Intensity & Boiler Care",
-    body: "Displays live NESO regional electricity grid carbon intensity (gCO₂/kWh) for GB postcodes, plus your annual boiler service countdown and cumulative heating hours toward your next pressure and radiator-bleed check.",
-    tip: "Grid carbon shifting automatically activates only for electric / heat-pump systems or dynamic electricity tariffs (never wasting gas on a flat-rate gas boiler).",
+    title: "UK Grid Carbon & Boiler Care",
+    body: "For UK postcodes, shows how green electricity is right now, counts down days until your annual boiler service, and tracks heating hours toward your next boiler-pressure and radiator-bleed check.",
+    tip: "Enter your last boiler service date in Settings so you get a helpful annual reminder.",
+    labTitle: "UK NESO Grid Carbon & Boiler Maintenance Tracker",
+    labBody: "Fetches regional GB NESO carbon intensity (gCO₂/kWh), tracks annual service countdown, and integrates heating_totals runtime toward bleedCheckHours.",
+    labTip: "Grid carbon shifting applies strictly to heat pumps / electric tariffs (never wasting gas on a flat-rate gas boiler).",
   },
   activityLog: {
     title: "Decision & Activity Log",
-    body: "A chronological local audit trail of every automatic schedule change, Matter write, presence transition, open-window pause, boost, watchdog alert, and push notification.",
-    tip: "Everything is stored locally in SQLite with unlimited retention.",
+    body: "A simple chronological diary showing every time heating switched schedule blocks, boosted, paused for an open window, went Away, or sent an alert.",
+    tip: "Everything stays private in your own local database.",
+    labTitle: "SQLite Decision & Event Audit Log",
+    labBody: "Chronological local audit trail of schedule transitions, Matter setpoint writes, presence state changes, open-window pauses, boosts, watchdogs, and push alerts.",
+    labTip: "Stored permanently in SQLite events table with unlimited retention.",
   },
   suggestions: {
     title: "Smart Schedule Suggestions",
-    body: "Analyses the last 21 days of your manual adjustments and boosts in SQLite. When you repeatedly nudge heating around the same weekday or weekend time across 3+ distinct days, Unbound Heat suggests updating that block.",
-    tip: "Nothing changes unless you tap Apply.",
+    body: "If you keep nudging the temperature up or down around the same time of day over several days, Unbound Heat notices and suggests updating your timetable for you.",
+    tip: "Nothing ever changes behind your back—your schedule only updates if you tap Apply.",
+    labTitle: "21-Day Manual Adjustment Pattern Miner",
+    labBody: "Clusters manual overrides and boosts over the past 21 days in SQLite; emits a schedule block suggestion once >= 3 distinct weekday or weekend days share a directional nudge.",
+    labTip: "Explicit opt-in: never mutates schedules without user confirmation.",
   },
   presets: {
     title: "Temperature Presets",
-    body: "Defines your core mode targets: Day / Return (fallback and Holiday return target), Away, Eco, and Holiday frost-guard.",
-    tip: "Tap Save Schedules below after editing any preset.",
+    body: "Your four go-to temperatures used automatically when returning from Holiday (Day / Return), when everyone leaves (Away), when you tap Eco, and while travelling (Holiday).",
+    tip: "Remember to tap 'Save Schedules' below after changing any preset.",
+    labTitle: "Core Mode Setpoint Presets",
+    labBody: "Defines config.temperatures: dayC (fallback & Holiday return), awayC, ecoC, and holidayC (subject to Priority 0 frost_guard floor).",
+    labTip: "Optimal Settings Advisor checks away/night setbacks against the VTT cold-wall moisture floor.",
   },
   schedule24h: {
-    title: "24-Hour Visual Schedule",
-    body: "Configure separate timetables for Weekdays, Weekends, and Work-From-Home days. The colour bar visualises all 24 hours including overnight midnight wrap-around.",
-    tip: "Cross-midnight transitions automatically look ahead to tomorrow's schedule and adjust accurately across DST clock changes.",
+    title: "24-Hour Schedule",
+    body: "Set different daily timetables for Weekdays, Weekends, and Work-From-Home days. Set each block to the time you want the room to BE warm—not when the boiler should turn on.",
+    tip: "Overnight temperatures carry smoothly past midnight and adjust automatically when the clocks change.",
+    labTitle: "24-Hour Multi-Profile Visual Schedule",
+    labBody: "Maintains separate weekday, weekend, and WFH block arrays with cross-midnight next-day lookahead and DST-safe home-timezone arithmetic.",
+    labTip: "Adaptive Pre-Heat and eMPC look across 00:00 using tomorrow's resolved profile (including Tomorrow Override).",
   },
   roomsMatter: {
-    title: "Rooms, Schedule Offset, Matter Pairing & Relay",
-    body: "Pair Matter-over-Thread thermostats, TRVs, or passive temperature sensors. Schedule Offset (°C) shifts an individual room's target warmer (+1 = +1°C warmer, e.g. bathroom) or cooler (-1 = -1°C cooler, e.g. bedroom) relative to your global schedule — it does NOT calibrate the sensor's measured reading (keep 0 for a single-room flat). For local-only Matter TRVs that don't natively call your boiler receiver, switch Master Boiler Relay Mode to Aggregated.",
-    tip: "Follow-Me Sensor Steering automatically excludes stale or open-window room sensors and protects the primary room from overheating.",
+    title: "Rooms, Extra Valves & Room Steering",
+    body: "Pair extra thermostats or smart radiator valves. 'Schedule Offset' makes one room aim slightly warmer (+1°C, like a bathroom) or cooler (−1°C, like a bedroom)—keep it at 0 for a single-room flat. 'Follow-Me' lets heating follow one room by day and another (like a bedroom) at night.",
+    tip: "Leave Master Boiler Relay on 'Independent' for standard tado° X setups; only use 'Aggregated' if third-party valves need help firing your main boiler.",
+    labTitle: "Rooms, scheduleOffsetC, Master Relay & Follow-Me Steering",
+    labBody: "Commissions Matter thermostats/TRVs/sensors. scheduleOffsetC offsets a room's target relative to global schedule (does not calibrate measured T). Aggregated relay fires primary on secondary TRV demand; Follow-Me steers primary within ±3.0°C.",
+    labTip: "Follow-Me excludes stale/open-window sensors and protects the primary room via overheat guard and stall shedder.",
   },
   presencePhones: {
-    title: "Wi-Fi Presence, Sleep Lock & Geofence Webhooks",
-    body: "Assign household phones via Scan Wi-Fi Devices. Overnight Sleep Lock prevents 3 AM false Auto-Away when phones enter deep Wi-Fi sleep; keeping Strict MAC Binding off tolerates iOS 18 rotating Private Wi-Fi MACs.",
-    tip: "Always pass your optional Webhook Secret via the X-Webhook-Secret HTTP header on POST /api/presence/arriving or POST /api/presence/geofence.",
+    title: "Phones for Auto-Away & Sleep Lock",
+    body: "Tap 'Scan Wi-Fi Devices' to pick household phones. Keep 'Overnight Sleep Lock' ON so sleeping phones at 3 AM never falsely turn heating down, and leave 'Strict MAC Binding' OFF for modern iPhones and Androids.",
+    tip: "You can optionally use the Webhook link with Apple Shortcuts to warm your home automatically while commuting.",
+    labTitle: "Wi-Fi Presence, Overnight Sleep Lock & Geofence Webhooks",
+    labBody: "Assigns LAN phones for local ARP/mDNS/TCP-62078 polling. Sleep Lock blocks overnight Wi-Fi deep-sleep false Auto-Away; non-strict MAC tolerates iOS 18 rotating Private MACs.",
+    labTip: "Pass optional arrivalSecret via X-Webhook-Secret header on POST /api/presence/arriving or /api/presence/geofence.",
   },
   location: {
-    title: "Location & Weather Station",
-    body: "Sets your postcode or global city for Open-Meteo local forecasts and (for GB postcodes) NESO regional grid carbon intensity.",
-    tip: "Enter any UK postcode or international city and tap Lookup.",
+    title: "Location & Weather",
+    body: "Type your UK postcode or city and tap Lookup so Unbound Heat gets accurate local weather forecasts and (in the UK) regional grid carbon data.",
+    tip: "Your location is only used to fetch local weather—never shared or tracked.",
+    labTitle: "Location Geocoding & Weather Station",
+    labBody: "Resolves coordinates for Open-Meteo hourly temperature/wind/solar forecasts and GB postcode mapping for NESO regional grid carbon intensity.",
+    labTip: "Supports UK postcodes and global city names.",
   },
   openWindow: {
-    title: "Open Window Detection & Manual Hold",
-    body: "Monitors per-room high-resolution temperature AND indoor dew-point drops (catching cold rainy draughts while ignoring hot shower steam) and auto-resumes early once temperature climbs back up.",
-    tip: "Manual Hold controls how long wall or dashboard adjustments stay active before returning to Auto.",
+    title: "Open Window Pause & Manual Hold",
+    body: "Automatically pauses heating for a short spell when a sudden cold draught shows a window is open—while ignoring hot shower steam—and resumes early once the room warms back up. Manual Hold sets how long dial changes last before returning to Auto.",
+    tip: "Most homes work well with default Open Window settings and a 60–180 minute Manual Hold.",
+    labTitle: "Open Window Detection (ΔT + Dew Point) & Manual Hold",
+    labBody: "Combines high-resolution per-room ΔT drop over lookback window with indoor dew-point drop verification (rejecting hot shower steam) and auto-releases early on sustained indoor temperature rise.",
+    labTip: "Connect Home Assistant binary_sensor contacts in Bridges for instant 0s shutoff.",
   },
   thermalBoiler: {
-    title: "Thermal Profile, Wall Construction & Optimisations",
-    body: "Configures your home type, floor area, storey, wall construction (feeding thermal capacitance, HTC priors, and cold-corner fRsi), boiler flow temp, Adaptive Pre-Heat, Optimal Stop, Facade Solar Trim, and Coast-In.",
-    tip: "Keep Boiler Flow Temp matched to your boiler's central-heating dial for accurate EN 442 radiator simulation.",
+    title: "Your Home Profile & Smart Savings",
+    body: "Enter basic details about your home (size, wall type, boiler radiator dial temp) and turn on automatic helpers: Adaptive Pre-Heat (warms earlier on frosty mornings), Solar Trim (backs off in bright sun), Coast-In (avoids overshooting), and Optimal Stop (coasts gently into bedtime).",
+    tip: "Keep 'Boiler Flow Temp' matched to the radiator temperature shown on your boiler's front display.",
+    labTitle: "Building Fabric Priors, EN 442 Flow & Control Modifiers",
+    labBody: "Configures homeType, areaM2, storey, wallConstruction (feeding HTC/C_th priors and ISO 13788 f_Rsi), boilerFlowC, Adaptive Pre-Heat, Optimal Stop, Facade Solar Trim, Coast-In (OLS slope + 12m latch / 15m cooldown), and Grid Shifting.",
+    labTip: "Keep boilerFlowC synced with your physical boiler dial for accurate EN 442 simulation and Advisor checks.",
   },
   tariffWatchdog: {
-    title: "Boiler Specs, Heating Source, Tariff & Watchdog",
-    body: "Select your heating source (Gas Condensing Boiler, Heat Pump, or Direct Electric), currency symbol, boiler preset, wiring type, and tariffs.",
-    tip: "The Boiler Fault Watchdog checks calling rooms and alerts if temperature fails to rise after the configured window.",
+    title: "Boiler Details, Energy Prices & Safety Alerts",
+    body: "Pick what heats your home, your boiler model, and your energy prices so every cost and savings number matches your real bills. Keep Boiler Fault Watchdog ON so you get warned if your boiler stops heating properly.",
+    tip: "Tick 'Gas Hob Shares Smart Meter' if you cook with gas, and turn on Summer Valve Exercise if you have smart radiator valves.",
+    labTitle: "Boiler Modulation Specs, Tariff Engine & Fault Watchdogs",
+    labBody: "Configures heatingSource, boiler preset (minChKw/maxChKw/warmUpKw), controlType (relay_tpi vs modulating), tariff engine (Fixed/Tracker/Agile/Cosy/3-Band ToU), fault/offline watchdogs, gas-hob flag, and 30d idle TRV exercise.",
+    labTip: "Fault Watchdog alerts if calling rooms fail to warm within faultWatchdogMin.",
   },
   notifications: {
-    title: "Zero-Dependency Push Notifications",
-    body: "Send instant alerts via ntfy.sh, Telegram Bot, or Discord / generic JSON webhooks with DNS-pinned SSRF protection, failure backoff, and cooldown deduplication.",
-    tip: "Tap Save & Test Alert to save your notification settings and verify delivery immediately.",
+    title: "Phone Push Alerts",
+    body: "Send instant alerts to your phone via ntfy.sh (easiest free app), Telegram, or Discord—and tick only the events you want to hear about (such as Boiler fault, Frost guard, and Weekly digest).",
+    tip: "Tap 'Save & Test Alert' to make sure alerts arrive on your phone right away.",
+    labTitle: "Zero-Dependency Push Dispatcher & SSRF Guard",
+    labBody: "Dispatches alerts via ntfy.sh, Telegram Bot, or Discord/JSON webhooks with 128-bit IPv6 / RFC 6890 DNS-pinned SSRF protection, failure backoff, and SQLite-persisted cooldown deduplication.",
+    labTip: "Save & Test Alert persists settings and verifies outbound delivery immediately.",
   },
   backupMigration: {
-    title: "Data Backup & Server Migration",
-    body: "Export a redacted JSON backup or a passphrase-encrypted AES-256-GCM archive (required whenever including secrets) containing all settings, schedules, learned thermal runs, smart-meter history, and unlimited telemetry.",
-    tip: "Supports legacy JSON, encrypted JSON, and streaming gzipped NDJSON archives seamlessly on restore.",
+    title: "Backups & Moving Devices",
+    body: "Save a full copy of your schedules, settings, and heating history. Choose 'Redacted Backup' to leave out passwords, or 'Encrypted (Secrets)' locked with your own passphrase when moving to a new Raspberry Pi or computer.",
+    tip: "Store your backup passphrase safely—Unbound Heat cannot unlock an encrypted backup without it.",
+    labTitle: "Streaming UHBK3 AES-256-GCM Backups & Diagnostics",
+    labBody: "Exports redacted JSON or passphrase-encrypted UHBK3 AES-256-GCM (header AAD) gzipped NDJSON archives covering all SQLite tables (readings, thermal_samples, meter_readings, ekf_state, mpc_shadow_runs, fdd_incidents, occupancy_histograms).",
+    labTip: "Import handles legacy JSON, encrypted JSON, and streaming UHBK3 NDJSON seamlessly.",
   },
   smartMeter: {
-    title: "UK Smart Meter Telemetry (DCC / Bright)",
-    body: "Pulls real half-hourly metered gas and electricity kWh from the UK DCC network via Hildebrand Bright, pricing electricity by Agile / Cosy / 3-Band ToU and feeding the adaptive physics engine. Metered Heat Loss (W/K) is the raw all-weather ratio of delivered space-heating energy to degree-hours (so it naturally reads slightly higher than the wind-stripped calm HTC shown in Adaptive Physics).",
-    tip: "DCC readings typically publish with a 30 to 60 minute lag and are stored permanently in local SQLite.",
+    title: "UK Smart Meter Readings",
+    body: "Displays your real half-hourly gas and electricity usage from your UK smart meter (via Hildebrand Bright), compares actual gas against the app's estimates, and breaks down electricity by Time-of-Use tariff bands.",
+    tip: "UK smart-meter readings normally arrive 30 to 60 minutes behind live time—this is normal across the UK meter network.",
+    labTitle: "UK Smart Meter Telemetry (Glowmarkt DCC / Bright)",
+    labBody: "Syncs half-hourly SMETS2/SMETS1 gas & electricity kWh via filterPublishedMeterRows(), prices Agile/Cosy/3-Band ToU, reconciles slot-aligned gas, and feeds 7-stage calibration. Metered Heat Loss (W/K) is raw all-weather energy/degree-hours (naturally slightly above wind-stripped calm HTC).",
+    labTip: "30–60 min DCC publish lag; auto-heals 3–7d gaps permanently in local SQLite.",
   },
   smartMeterSettings: {
-    title: "Connecting Hildebrand Bright (UK Smart Meters)",
-    body: "Works with any UK SMETS2 or SMETS1 supplier via the free Hildebrand Bright app. Credentials stay strictly in your local SQLite database.",
-    tip: "Tap Save Smart Meter & Sync Now to save credentials and sync without affecting unrelated settings.",
+    title: "Connecting Your UK Smart Meter",
+    body: "Works free with almost any UK energy supplier using the Hildebrand Bright phone app. Verify your meters in the Bright app first, then enter your Bright email and password here and leave the Resource ID boxes blank.",
+    tip: "Your login stays strictly on your own device and is hidden once saved.",
+    labTitle: "Connecting Hildebrand Bright (Glowmarkt DCC)",
+    labBody: "Authenticates locally to Glowmarkt DCC API with automatic gas/elec resource ID discovery; credentials stay in local SQLite and are redacted via redactConfigSecrets().",
+    labTip: "Save Smart Meter & Sync Now updates meter settings without touching unrelated config sections.",
   },
   flowSim: {
-    title: "Boiler Flow Temperature Simulator",
-    body: "Uses the backend BS EN 442 gross-output radiator physics and smooth condensing efficiency curve to preview return temp, efficiency, warm-up rate, projected monthly gas delta, and radiator underpowering risk.",
-    tip: "If your flow temp drops too low for freezing weather, an underpowered-radiator warning appears automatically.",
+    title: "Boiler Radiator Dial Simulator",
+    body: "Slide between 45°C and 75°C to preview how lowering your boiler's central-heating dial improves efficiency, cuts monthly gas bills, and affects warm-up speed—without changing your actual boiler.",
+    tip: "If you slide too low for freezing winter weather, a warning appears automatically.",
+    labTitle: "Boiler Flow Temp Simulator (BS EN 442 & Condensing Curve)",
+    labBody: "Runs backend simulateFlowTemperature() with BS EN 442 ΔT_w/LMTD radiator scaling and smooth HHV condensing efficiency curve to preview T_ret, η_HHV, warm-up rate, monthly gas delta, and underpowered-radiator risk.",
+    labTip: "Pure read-only simulation; uses derived radiatorRatedKwAtDt50 rather than a hardcoded constant.",
   },
   tomorrowOverride: {
     title: "Tomorrow Schedule Override",
-    body: "Queue a one-day schedule swap for tomorrow (WFH, Weekend, or Weekday). Applies automatically at midnight using DST-safe calendar arithmetic.",
-    tip: "Does not alter today's active schedule or permanent templates.",
+    body: "Working from home tomorrow, or having a day off? Pick a one-day schedule swap here for tomorrow only—it kicks in automatically at midnight without changing today or your permanent timetables.",
+    tip: "Resets back to normal automatically the day after tomorrow.",
+    labTitle: "Tomorrow One-Day Calendar Override",
+    labBody: "Queues a single-day profile override (wfh/weekend/weekday) applied at local midnight using DST-safe home-timezone calendar arithmetic and respected by cross-midnight pre-heat/eMPC lookahead.",
+    labTip: "Leaves today's active schedule and permanent templates untouched.",
   },
   empcPlan: {
-    title: "Past 12h → Next 24h Predictive Plan (eMPC)",
-    body: "Economic Model Predictive Control (eMPC) uses your learned 2R2C thermal twin (room air T_air + building wall fabric T_env) to plan the cheapest, smoothest 24-hour heating trajectory across your schedule, outdoor weather, and tariff bands. The shaded orange ribbon shows the 95% EKF forecast confidence band, and the bars along the bottom show planned burner modulation.",
-    tip: "Shadow Mode computes and logs what eMPC would do alongside your normal Priority Rules without touching your thermostat. Tap Promote Active eMPC when you want it driving the setpoint — deterministic Frost Guard, Open Window, and Dwell Guards always wrap it unconditionally, and any EKF sensor anomaly reverts automatically to Priority Rules.",
+    title: "24-Hour Smart Heating Plan",
+    body: "Shows your last 12 hours of room temperature alongside a 24-hour forecast of how your home will warm and cool. You can test the automatic Smart Planner risk-free in Shadow Mode before letting it smoothly manage heating for lower bills.",
+    tip: "Frost Protection, Open Window pauses, Auto-Away, and Manual dial turns always stay in charge even when Active Smart Planning is on.",
+    labTitle: "Past 12h → Next 24h Predictive Plan (Receding-Horizon eMPC)",
+    labBody: "Solves a 12–24h convex optimal control trajectory over the 2R2C twin [T_air, T_env] using exact analytical adjoint backprop + Barzilai-Borwein SPG, load-dependent condensing/TPI curves, and mode-aware maxU/noPreheat constraints. Shaded ribbon is the propagated 95% EKF confidence band.",
+    labTip: "Shadow Mode logs counterfactual savings without touching setpoints; Active eMPC automatically reverts to priority_rules if EKF innovation |z| >= 4.0 or solver fails.",
   },
   empcPresets: {
-    title: "eMPC Presets & Carbon Weight",
-    body: "Eco Saver allows indoor air to coast up to 0.6°C below target (coasting earlier before night setback and trimming peaks) for maximum bill savings. Balanced holds within 0.2°C of schedule while eliminating burner sawtoothing and overshoot. Comfort First enforces a strict 0.0°C dip floor — pre-heating earlier so rooms hit target right on time.",
-    tip: "Carbon Weight shifts heating into greener UK National Grid windows for heat pumps and electric tariffs. For gas boilers it is safely ignored so the controller never wastes gas chasing electricity grid carbon.",
+    title: "Smart Plan Presets & Carbon Weight",
+    body: "Pick how strictly the Smart Planner hugs your timetable: Eco Saver prioritises lower bills (allowing up to 0.6°C gentle coasting), Balanced stays within 0.2°C while smoothing heating, and Comfort First hits targets right on time (0.0°C dip).",
+    tip: "Carbon Weight shifts electric / heat-pump heating into greener electricity windows—it is safely ignored for gas boilers.",
+    labTitle: "eMPC Comfort Presets & Grid Carbon Weight",
+    labBody: "Sets asymmetric hinge dip tolerance: Eco Saver (0.6°C), Balanced (0.2°C), Comfort First (0.0°C) alongside smoothness regularization to eliminate burner sawtoothing.",
+    labTip: "Gas boilers enforce gco2 = 0 in the eMPC solver so carbonWeight never wastes gas chasing electricity grid intensity.",
   },
   ekfLab: {
-    title: "2R2C Thermal Twin & VTT Hygrothermal Lab",
-    body: "Tracks both fast room air temperature (T_air) and the slower thermal mass of your walls/fabric (T_env), estimating calm whole-home heat loss (2R2C Twin HTC in W/K) with a 95% credible interval directly from 2-minute temperature trajectories. This can sit slightly apart from the smart-meter calm HTC (7-stage gas calibration) and all-weather Metered Heat Loss because each uses a different estimator; live EMS-ESP burner modulation brings them closer together. The VTT Mould Index (0–6) models real moisture accumulation on your coldest external wall corner so brief shower spikes never cause false alarms.",
-    tip: "Operative Cold-Wall Boost gently raises the air setpoint (capped at +0.5°C) when walls are chilly after a cold snap so the room feels equally warm. Predictive Occupancy learns your weekday/weekend home habits passively and only offers pre-heating after 14+ days at ≥75% confidence.",
+    title: "Cold-Wall Comfort, Damp Risk & Occupancy",
+    body: "Estimates how warm your outside walls are (not just room air) and tracks real mould risk without false alarms from brief showers. Turn on 'Operative Cold-Wall Comfort Boost' to gently add +0.5°C while walls are chilly, or 'Predictive Occupancy' to pre-warm before you usually get home.",
+    tip: "Cold-Wall Comfort Boost turns off automatically once your walls warm up—and never adds more than +0.5°C.",
+    labTitle: "2R2C Thermal Twin (EKF-MLE), VTT Mould Index & Occupancy",
+    labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE tracking [T_air, T_env] with Kulhavý directional forgetting and Fisher 95% CI on calm HTC (W/K). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] (6h dry delay) and Operative T_op boost (+0.5°C cap when radiantChillC >= 0.45°C on schedule >= 18°C).",
+    labTip: "Predictive Occupancy builds 96-slot weekday/weekend histograms and only engages pre-heat after >= 14 days at >= 75% confidence (30m auto-cancel).",
   },
   fddCard: {
-    title: "Boiler Health & Multi-Fuel Breakdown",
-    body: "Continuously runs 5 CUSUM statistical fault detectors: boiler short-cycling, passing/stuck-open TRV valves, radiator sludge/airlocks, boiler efficiency scale drift, and envelope draught leaks. When connected to Bright smart meters, it also splits 7-day gas into Space Heating, Hot Water (DHW), Gas Hob/Oven (via electricity co-occurrence), and Boiler Standby Trickle.",
-    tip: "Only acute hardware faults (short-cycling or a stuck-open radiator valve) trigger immediate push alerts; gradual drift findings are summarized cleanly in your Weekly Digest.",
+    title: "Boiler Health & Weekly Gas Split",
+    body: "Watches quietly for signs of boiler or radiator trouble (like rapid stop-starting, stuck radiator valves, or trapped air) and—with a smart meter—splits your weekly gas into Heating, Hot Water, Cooking, and Standby.",
+    tip: "Only urgent issues send immediate phone alerts; slow gradual changes appear calmly in your Weekly Digest.",
+    labTitle: "Multi-Fuel Gas Disaggregation & 5 CUSUM Fault Detectors",
+    labBody: "Splits 7-day metered gas into Space Heating, DHW, Gas Hob/Oven (via electricity co-occurrence), and Standby Trickle (upgraded by live boilerBus flags when present), while running 5 CUSUM detectors (short-cycling, passing TRV, sludge/airlock, efficiency drift, draught leak).",
+    labTip: "Acute faults (short-cycling, passing valve) push immediately; gradual drift aggregates into the Weekly Digest.",
   },
   whatIfCoach: {
     title: "30-Day What-If Savings Coach",
-    body: "Replays up to 30 days of your actual indoor/outdoor temperature history and learned home heat loss (HTC) under different schedule offsets, boiler flow temperatures, and away setbacks — showing the realistic monthly £ impact before you touch a single setting.",
-    tip: "Try lowering Boiler Flow Temp to 50–55°C alongside a -0.5°C schedule trim to see the combined condensing + fabric-loss savings.",
+    body: "Test cheaper settings safely before changing anything real: slide schedule temperature, boiler dial temperature, and Away temperature to see what you would have saved over the last 30 days.",
+    tip: "Moving these sliders never alters your live heating or schedule.",
+    labTitle: "30-Day Counterfactual Telemetry Replay Coach",
+    labBody: "Replays up to 30 days of actual SQLite indoor/outdoor telemetry through learned HTC and condensing efficiency curves to quantify realistic monthly £ deltas before modifying config.",
+    labTip: "Combine 50–55°C Flow Temp with a −0.5°C schedule trim to inspect stacked condensing + fabric-loss savings.",
   },
   optimalAdvisor: {
     title: "Optimal Settings Advisor",
-    body: "Unifies your learned 2R2C flat physics, boiler condensing model (checked against a cold 0°C design morning), eMPC shadow savings, VTT cold-wall moisture safety floor, and Tariff Replay to rank the least-costly settings that still satisfy your exact scheduled temperatures.",
-    tip: "Software settings apply in 1 tap; physical boiler dial recommendations guide you to turn the dial first and then sync Unbound Heat. Snoozed suggestions stay hidden for 14 days (or reappear automatically if your settings change).",
+    body: "Looks at your home's real data and lists the easiest, highest-impact tweaks to lower your bills without making your rooms feel colder. Software tweaks apply in one tap; boiler dial tips walk you through adjusting your boiler safely.",
+    tip: "Every boiler dial suggestion is checked against a freezing 0°C winter morning first, and you can snooze any tip for 14 days.",
+    labTitle: "Unified Optimal Settings Advisor",
+    labBody: "Unifies 2R2C flat physics, BS EN 442 0°C design-morning radiator adequacy, eMPC shadow savings, VTT cold-wall moisture floor (>= 17.5°C setback), and Tariff Replay into ranked zero-comfort-loss recommendations.",
+    labTip: "Snooze fingerprints are config/strategy-keyed in SQLite for 14 days (auto-invalidating if underlying settings change).",
   },
   localBridges: {
-    title: "Local Hardware & Ecosystem Bridges",
-    body: "Optional zero-dependency bridges for local MQTT 3.1.1 brokers, EMS-ESP (Worcester Bosch) or OpenTherm direct boiler flow modulation, Hildebrand Glow CAD 10-second live smart-meter MQTT, Octopus Account GraphQL tariff sync, Solar PV excess export thermal-mass dumping, and Home Assistant 0-second binary window contact sensors.",
-    tip: "All bridge hosts are restricted to RFC 1918 private LAN / loopback addresses by default, secrets are redacted from the UI after saving, and boiler bus modulation automatically reverts to local relay / built-in curve if telemetry disconnects.",
+    title: "Optional Hardware & Smart Home Bridges",
+    body: "Completely optional add-ons for smart-home enthusiasts (such as direct Worcester Bosch EMS-ESP / OpenTherm boiler control, Glow live meter displays, Solar PV surplus heating, or Home Assistant window sensors). Skip this entire section if you don't own that extra hardware.",
+    tip: "All bridges stay strictly on your local home network, and boiler modulation falls back safely to your normal thermostat if a bridge disconnects.",
+    labTitle: "Local Hardware & Ecosystem Bridges (Zero-Dependency)",
+    labBody: "Opt-in pure-JS MQTT 3.1.1, EMS-ESP/OpenTherm Inverse-EN442 flow modulation (60s keep-alive, 30s DB throttle, active stale fail-safe reset), Glow CAD 10s MQTT, Octopus GraphQL sync, Solar PV mass-dump, and Home Assistant 0s WebSocket window/person bridge.",
+    labTip: "Enforces RFC 1918 / loopback / .local / supervisor allowlist (allowRemote: false) with DNS-pinned HTTP and secret redaction.",
   },
 };
+
+let activeHelpTopicKey = null;
+const guideState = {
+  level: "everyday",
+  category: "all",
+  query: "",
+  articleId: null,
+};
+
+function badgeClassForGuide(badge) {
+  const b = String(badge || "").toLowerCase();
+  if (b.includes("safety")) return "safety";
+  if (b.includes("lab")) return "lab";
+  if (b.includes("hardware")) return "hardware";
+  if (b.includes("optional")) return "optional";
+  return "everyday";
+}
+
+function renderGuideCategoryPills() {
+  const host = $("guideCategoryPills");
+  if (!host) return;
+  host.innerHTML = GUIDE_CATEGORIES.map((cat) => `
+    <button type="button" role="tab" aria-selected="${guideState.category === cat.id ? "true" : "false"}"
+      class="guide-pill ${guideState.category === cat.id ? "active" : ""}"
+      data-guide-cat="${escapeHtml(cat.id)}">${escapeHtml(cat.label)}</button>
+  `).join("");
+}
+
+function syncGuideLevelUi() {
+  const seg = $("guideLevelSeg");
+  if (!seg) return;
+  seg.querySelectorAll("[data-guide-level]").forEach((btn) => {
+    const active = btn.dataset.guideLevel === guideState.level;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", active ? "true" : "false");
+  });
+}
+
+function renderGuideArticleView(article) {
+  const isLab = guideState.level === "lab";
+  const title = isLab && article.labTitle ? article.labTitle : article.title;
+  const summary = isLab && article.lab?.summary ? article.lab.summary : article.summary;
+  const { prev, next } = getAdjacentGuideArticles(article.id);
+
+  let extraHtml = "";
+  if (article.id === "priority-order") {
+    extraHtml = `
+      <div class="guide-section">
+        <h4>${isLab ? "Deterministic Priority Stack (Highest → Lowest)" : "Priority Order (Highest → Lowest)"}</h4>
+        <div class="guide-ladder">
+          ${PRIORITY_LADDER.map((row) => `
+            <div class="guide-ladder-item">
+              <div class="guide-ladder-num">${row.rank}</div>
+              <div class="guide-ladder-body">
+                <strong>${escapeHtml(isLab ? row.labName : row.name)}</strong>
+                <span>${escapeHtml(isLab ? row.lab : row.everyday)}</span>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>`;
+  } else if (article.id === "common-scenarios") {
+    extraHtml = `
+      <div class="guide-section">
+        <h4>Quick Tap Recipes</h4>
+        <div class="guide-card-list">
+          ${QUICK_SCENARIOS.map((sc) => `
+            <button type="button" class="guide-article-card" data-guide-open="${escapeHtml(sc.articleId)}">
+              <div class="guide-card-title">${escapeHtml(sc.situation)}</div>
+              <div class="guide-card-summary">${escapeHtml(sc.action)}</div>
+            </button>
+          `).join("")}
+        </div>
+      </div>`;
+  } else if (article.id === "plain-english-glossary") {
+    extraHtml = `
+      <div class="guide-section">
+        <h4>${isLab ? "Terms, Equations & Standards" : "Plain-English Translations"}</h4>
+        <div class="guide-glossary-list">
+          ${PLAIN_GLOSSARY.map((g) => `
+            <div class="guide-glossary-item">
+              <strong>${escapeHtml(g.term)}</strong>
+              <div>${escapeHtml(isLab ? g.lab : g.plain)}</div>
+              ${isLab ? `<div class="guide-glossary-lab">Everyday: ${escapeHtml(g.plain)}</div>` : ""}
+            </div>
+          `).join("")}
+        </div>
+      </div>`;
+  }
+
+  let labHtml = "";
+  if (isLab && article.lab) {
+    const mech = article.lab.mechanism?.length
+      ? `<div class="guide-section"><h4>Model, Control &amp; Architecture</h4><ul>${article.lab.mechanism.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></div>`
+      : "";
+    const eqs = article.lab.equations?.length
+      ? `<div class="guide-section"><h4>Key Equations</h4><pre class="guide-eq-block">${escapeHtml(article.lab.equations.join("\n"))}</pre></div>`
+      : "";
+    const thresh = article.lab.thresholds?.length
+      ? `<div class="guide-section"><h4>Exact Thresholds &amp; Guardrails</h4><ul>${article.lab.thresholds.map((t) => `<li>${escapeHtml(t)}</li>`).join("")}</ul></div>`
+      : "";
+    const srcs = article.lab.sourceFiles?.length
+      ? `<div class="guide-src-row">${article.lab.sourceFiles.map((s) => `<span class="guide-src-pill">${escapeHtml(s)}</span>`).join("")}</div>`
+      : "";
+    labHtml = `
+      <div class="guide-lab-box">
+        <div class="guide-lab-head"><span>Thermal Lab Technical Deep-Dive</span><span>v3.2.0</span></div>
+        ${mech}${eqs}${thresh}${srcs}
+      </div>`;
+  }
+
+  const plainBodyHtml = `
+    ${article.whatItDoes?.length ? `<div class="guide-section"><h4>What it does</h4>${article.whatItDoes.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}</div>` : ""}
+    ${article.whenToUse?.length ? `<div class="guide-section"><h4>When to use it</h4><ul>${article.whenToUse.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>` : ""}
+    ${article.howItBehaves?.length ? `<div class="guide-section"><h4>How it works day-to-day</h4><ul>${article.howItBehaves.map((h) => `<li>${escapeHtml(h)}</li>`).join("")}</ul></div>` : ""}
+    ${article.tip ? `<div class="guide-tip-box"><strong>Good to know:</strong> ${escapeHtml(article.tip)}</div>` : ""}
+  `;
+
+  const relatedArticles = (article.related || []).map((id) => getGuideArticleById(id)).filter(Boolean);
+  const relatedHtml = relatedArticles.length
+    ? `
+      <div class="guide-section">
+        <h4>Related Guides</h4>
+        <div class="guide-related-row">
+          ${relatedArticles.map((r) => `
+            <button type="button" class="guide-quick-chip" data-guide-open="${escapeHtml(r.id)}">${escapeHtml(isLab && r.labTitle ? r.labTitle : r.title)}</button>
+          `).join("")}
+        </div>
+      </div>`
+    : "";
+
+  const navHtml = `
+    <div class="guide-nav-row">
+      ${prev ? `<button type="button" class="btn-secondary" data-guide-open="${escapeHtml(prev.id)}">← ${escapeHtml(prev.title)}</button>` : "<span></span>"}
+      ${next ? `<button type="button" class="btn-secondary" data-guide-open="${escapeHtml(next.id)}">${escapeHtml(next.title)} →</button>` : "<span></span>"}
+    </div>`;
+
+  return `
+    <article class="guide-reader">
+      <div class="guide-reader-meta">
+        <span class="guide-badge ${badgeClassForGuide(article.badge)}">${escapeHtml(article.badge)}</span>
+        <span>${escapeHtml(article.chapterTitle)}</span>
+      </div>
+      <h3 class="guide-reader-title">${escapeHtml(title)}</h3>
+      <p class="guide-reader-summary">${escapeHtml(summary)}</p>
+      ${isLab ? labHtml + extraHtml + plainBodyHtml : plainBodyHtml + extraHtml}
+      ${relatedHtml}
+      ${navHtml}
+    </article>`;
+}
+
+function renderGuideIndexView() {
+  const isLab = guideState.level === "lab";
+  const matches = searchGuideArticles(guideState.query, {
+    category: guideState.category,
+    level: guideState.level,
+  });
+  const hasQuery = guideState.query.trim().length > 0;
+  const metaEl = $("guideSearchMeta");
+  if (metaEl) {
+    if (hasQuery) {
+      metaEl.textContent = `${matches.length} matching topic${matches.length === 1 ? "" : "s"} for "${guideState.query.trim()}"`;
+      metaEl.classList.remove("hidden");
+    } else {
+      metaEl.classList.add("hidden");
+    }
+  }
+
+  if (matches.length === 0) {
+    return `<div class="guide-empty">No topics matched "${escapeHtml(guideState.query.trim())}". Try everyday words like <strong>cold walls</strong>, <strong>holiday</strong>, <strong>mould</strong>, <strong>away</strong>, or <strong>boiler dial</strong>.</div>`;
+  }
+
+  let introHtml = "";
+  if (!hasQuery && guideState.category === "all") {
+    introHtml = isLab
+      ? `<div class="guide-intro-banner lab">
+          <strong>Thermal Lab Edition:</strong> Every topic below includes the underlying thermal model, control equations, exact thresholds, and backend module references. Flip to <strong>Plain English</strong> anytime for the jargon-free homeowner version.
+          <div class="guide-intro-actions">
+            <button type="button" class="guide-quick-chip" data-guide-open="priority-order">Priority Stack (P0–P9)</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="predictive-plan-empc">eMPC Solver</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="thermal-twin-and-cold-wall">2R2C EKF &amp; VTT</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="plain-english-glossary">Technical Glossary</button>
+          </div>
+        </div>`
+      : `<div class="guide-intro-banner">
+          <strong>Everyday User Manual:</strong> Plain-English explanations of every feature—what it does, when to use it, and how it behaves—with zero coding or physics jargon. Curious about the science? Tap <strong>Thermal Lab</strong> above anytime.
+          <div class="guide-intro-actions">
+            <button type="button" class="guide-quick-chip" data-guide-open="common-scenarios">What Should I Tap?</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="priority-order">Which Rule Wins?</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="troubleshooting">Troubleshooting FAQ</button>
+            <button type="button" class="guide-quick-chip" data-guide-open="plain-english-glossary">Plain-English Glossary</button>
+          </div>
+        </div>`;
+  }
+
+  if (hasQuery) {
+    return `
+      <div class="guide-card-list">
+        ${matches.map((art) => `
+          <button type="button" class="guide-article-card" data-guide-open="${escapeHtml(art.id)}">
+            <div class="guide-card-top">
+              <span class="guide-card-title">${escapeHtml(isLab && art.labTitle ? art.labTitle : art.title)}</span>
+              <span class="guide-badge ${badgeClassForGuide(art.badge)}">${escapeHtml(art.badge)}</span>
+            </div>
+            <div class="guide-card-summary">${escapeHtml(isLab && art.lab?.summary ? art.lab.summary : art.summary)}</div>
+          </button>
+        `).join("")}
+      </div>`;
+  }
+
+  const matchedIds = new Set(matches.map((a) => a.id));
+  const chaptersHtml = GUIDE_CHAPTERS.map((ch) => {
+    const arts = ch.articles.filter((a) => matchedIds.has(a.id));
+    if (arts.length === 0) return "";
+    return `
+      <section class="guide-chapter">
+        <h3 class="guide-chapter-title">${escapeHtml(ch.title)}</h3>
+        <p class="guide-chapter-sub">${escapeHtml(ch.subtitle)}</p>
+        <div class="guide-card-list">
+          ${arts.map((art) => `
+            <button type="button" class="guide-article-card" data-guide-open="${escapeHtml(art.id)}">
+              <div class="guide-card-top">
+                <span class="guide-card-title">${escapeHtml(isLab && art.labTitle ? art.labTitle : art.title)}</span>
+                <span class="guide-badge ${badgeClassForGuide(art.badge)}">${escapeHtml(art.badge)}</span>
+              </div>
+              <div class="guide-card-summary">${escapeHtml(isLab && art.lab?.summary ? art.lab.summary : art.summary)}</div>
+            </button>
+          `).join("")}
+        </div>
+      </section>`;
+  }).join("");
+
+  return introHtml + chaptersHtml;
+}
+
+function renderUserGuide() {
+  const body = $("guideBody");
+  const toolbar = $("guideToolbar");
+  const backBtn = $("btnGuideBack");
+  const titleEl = $("guideModalTitle");
+  const clearBtn = $("btnGuideSearchClear");
+  if (!body) return;
+
+  syncGuideLevelUi();
+  renderGuideCategoryPills();
+  if (clearBtn) clearBtn.classList.toggle("hidden", !guideState.query.trim());
+
+  const article = guideState.articleId ? getGuideArticleById(guideState.articleId) : null;
+  if (article) {
+    toolbar?.classList.add("hidden");
+    backBtn?.classList.remove("hidden");
+    if (titleEl) titleEl.textContent = guideState.level === "lab" ? "Thermal Lab Guide" : "User Guide";
+    body.innerHTML = renderGuideArticleView(article);
+  } else {
+    toolbar?.classList.remove("hidden");
+    backBtn?.classList.add("hidden");
+    if (titleEl) titleEl.textContent = guideState.level === "lab" ? "Thermal Lab Guide" : "User Guide";
+    body.innerHTML = renderGuideIndexView();
+  }
+  body.scrollTop = 0;
+}
+
+function openUserGuide({ articleId = null, category = "all", query = "", level = null } = {}) {
+  const modal = $("guideModal");
+  if (!modal) return;
+  guideState.level = level === "lab" || level === "everyday"
+    ? level
+    : (uiExperience?.mode === "lab" ? "lab" : "everyday");
+  guideState.category = category || "all";
+  guideState.query = query || "";
+  guideState.articleId = articleId || null;
+  const searchInput = $("guideSearchInput");
+  if (searchInput) searchInput.value = guideState.query;
+  renderUserGuide();
+  openModalElement(modal, articleId ? $("btnGuideBack") : ($("guideSearchInput") || $("btnCloseGuide")));
+}
 
 function openHelpModal(topicKey) {
   const info = HELP_TOPICS[topicKey];
   const modal = $("helpModal");
   if (!info || !modal) return;
-  $("helpModalTitle").textContent = info.title;
-  $("helpModalBody").textContent = info.body;
+  activeHelpTopicKey = topicKey;
+  const isLab = uiExperience?.mode === "lab";
+  $("helpModalTitle").textContent = (isLab && info.labTitle) ? info.labTitle : info.title;
+  $("helpModalBody").textContent = (isLab && info.labBody) ? info.labBody : info.body;
+  const tipText = (isLab && info.labTip) ? info.labTip : info.tip;
   const tipEl = $("helpModalTip");
-  if (info.tip) {
-    tipEl.textContent = info.tip;
+  if (tipText) {
+    tipEl.textContent = tipText;
     tipEl.classList.remove("hidden");
   } else {
     tipEl.classList.add("hidden");
+  }
+  const readBtn = $("btnHelpReadGuide");
+  if (readBtn) {
+    const linked = getGuideArticleForHelpTopic(topicKey);
+    readBtn.classList.toggle("hidden", !linked);
   }
   openModalElement(modal, $("btnCloseHelp"));
 }
@@ -3302,6 +3705,54 @@ function openWhyModal() {
   openModalElement(modal, $("btnCloseWhy"));
 }
 
+function initUserGuide() {
+  $("btnUserGuide")?.addEventListener("click", () => openUserGuide());
+  $("btnOpenGuidePlain")?.addEventListener("click", () => openUserGuide({ level: "everyday" }));
+  $("btnOpenGuideLab")?.addEventListener("click", () => openUserGuide({ level: "lab" }));
+  $("btnHelpReadGuide")?.addEventListener("click", () => {
+    const article = getGuideArticleForHelpTopic(activeHelpTopicKey);
+    closeModalElement($("helpModal"));
+    openUserGuide({ articleId: article?.id || null });
+  });
+  $("guideBackdrop")?.addEventListener("click", () => closeModalElement($("guideModal")));
+  $("btnCloseGuide")?.addEventListener("click", () => closeModalElement($("guideModal")));
+  $("btnGuideBack")?.addEventListener("click", () => {
+    guideState.articleId = null;
+    renderUserGuide();
+    $("guideSearchInput")?.focus();
+  });
+  $("guideLevelSeg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("[data-guide-level]");
+    if (!btn) return;
+    guideState.level = btn.dataset.guideLevel === "lab" ? "lab" : "everyday";
+    renderUserGuide();
+  });
+  $("guideCategoryPills")?.addEventListener("click", (e) => {
+    const pill = e.target.closest?.("[data-guide-cat]");
+    if (!pill) return;
+    guideState.category = pill.dataset.guideCat || "all";
+    renderUserGuide();
+  });
+  $("guideSearchInput")?.addEventListener("input", (e) => {
+    guideState.query = e.target.value || "";
+    renderUserGuide();
+  });
+  $("btnGuideSearchClear")?.addEventListener("click", () => {
+    guideState.query = "";
+    if ($("guideSearchInput")) $("guideSearchInput").value = "";
+    renderUserGuide();
+    $("guideSearchInput")?.focus();
+  });
+  $("guideBody")?.addEventListener("click", (e) => {
+    const target = e.target.closest?.("[data-guide-open]");
+    if (!target) return;
+    const id = target.dataset.guideOpen;
+    if (!getGuideArticleById(id)) return;
+    guideState.articleId = id;
+    renderUserGuide();
+  });
+}
+
 function initHelpSystem() {
   document.addEventListener("click", (e) => {
     const btn = e.target.closest?.(".help-btn[data-help]");
@@ -3317,11 +3768,12 @@ function initHelpSystem() {
   $("whyBackdrop")?.addEventListener("click", () => closeModalElement($("whyModal")));
   $("btnCloseWhy")?.addEventListener("click", () => closeModalElement($("whyModal")));
   $("btnGotItWhy")?.addEventListener("click", () => closeModalElement($("whyModal")));
+  initUserGuide();
   document.addEventListener("keydown", (e) => {
     const top = getTopModal();
     if (!top) return;
     if (e.key === "Escape") {
-      if (top.id === "helpModal" || top.id === "whyModal") {
+      if (top.id === "helpModal" || top.id === "whyModal" || top.id === "guideModal") {
         closeModalElement(top);
       } else if (top.id === "qrScanModal") {
         closeQrScanModal();

@@ -149,7 +149,7 @@ Unbound-Heat/
 │   ├── index.html            # Everyday / Thermal Lab PWA shell (pairing wizard, predictive plan, What-If, bridges)
 │   ├── styles.css            # Dynamic System/Light/Dark WCAG AA UI + Wall-Tablet Kiosk 2-column layout
 │   ├── app.js                # Accessible rotary SVG dial, resilient SSE, Thermal Lab controls & PWA installer
-│   ├── js/*.mjs              # Zero-build ES modules (chart, dial, modal, predictive-timeline, room-grid, status-adapter, backup-io, roving-a11y, kiosk, qr-scanner)
+│   ├── js/*.mjs              # Zero-build ES modules (chart, dial, modal, predictive-timeline, room-grid, status-adapter, backup-io, roving-a11y, kiosk, qr-scanner, user-guide)
 │   ├── manifest.json         # Standalone WebAPK manifest (orientation: any for wall tablets) and Boost shortcut
 │   ├── sw.js                 # Service worker precaching all static assets & ES modules
 │   └── icon*.{svg,png}       # Vector and PNG app icons (192, 512, maskable, apple-touch-icon)
@@ -160,6 +160,8 @@ Unbound-Heat/
 │   ├── fixtures/             # Sanitized real-world EMS-ESP Greenstar 4000 & Glowmarkt DCC edge-case fixtures
 │   └── *.test.mjs            # Native node:test unit, physics, adjoint, eMPC, FDD, bridges, API-UI contract, UX & security suite (165 tests)
 ├── docs/
+│   ├── USER_GUIDE.md         # Plain-English everyday homeowner manual (synced with in-app Guide)
+│   ├── THERMAL_LAB_GUIDE.md  # Thermal Lab feature-by-feature physics, equations & thresholds guide
 │   ├── ARCHITECTURE.md       # System design, multi-room Matter clusters, priority stack, API spec
 │   ├── THERMAL_MODEL.md      # Physics equations, boiler condensing maths, dew-point & cost estimator
 │   ├── DEPLOYMENT.md         # In-app pairing, HA add-on, Docker Compose, systemd, Raspberry Pi migration
@@ -201,6 +203,8 @@ Unbound Heat is built and maintained as an open-source MIT project with AI-assis
 
 ## Detailed Documentation
 
+- **[Everyday User Manual (Plain-English Guide)](docs/USER_GUIDE.md):** Friendly, zero-jargon homeowner guide explaining every tab, mode, boost, schedule, smart-meter insight, and setting—what it does, when to use it, and how it behaves day-to-day (also built directly into the app via the `?` header button and every `i` popup).
+- **[Thermal Lab Technical Guide (Physics & Control Deep-Dive)](docs/THERMAL_LAB_GUIDE.md):** Feature-by-feature engineering edition covering underlying thermal models, equations, exact trigger thresholds, fail-safes, and source-module references (also selectable via the **Thermal Lab** toggle inside the in-app User Guide).
 - **[Architecture & API Reference](docs/ARCHITECTURE.md):** Component interactions, closed-loop learning dataflow, Matter attribute map, override echo filtering, priority stack, SQLite `user_version = 3` schema, and REST/SSE API.
 - **[Thermal Physics & Learning Methodology](docs/THERMAL_MODEL.md):** EN 442 radiator scaling, condensing efficiency curve, 3-regime boiler modulation, 2R2C `TiTeRia` Grey-Box EKF-MLE with Kulhavý directional forgetting, Ojanen VTT Mould Index & Operative Comfort, Receding-Horizon eMPC, CUSUM FDD, and Inverse-EN442 flow control.
 - **[Deployment & Operations Guide](docs/DEPLOYMENT.md):** In-app Matter pairing, Home Assistant Add-on setup, Docker Compose, systemd user service, Tailscale HTTPS standalone PWA install, Everyday/Thermal Lab & Kiosk Mode (`?kiosk=1`), UK Bright smart-meter sync, Local Hardware & Ecosystem Bridges, and zero-re-pairing migration to a Raspberry Pi.

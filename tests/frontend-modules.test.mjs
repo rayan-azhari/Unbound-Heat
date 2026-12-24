@@ -36,6 +36,20 @@ import {
   loadCachedStatusSnapshot,
 } from "../public/js/status-adapter.mjs";
 import { computeRovingNextIndex, bindRovingKeyNavigation } from "../public/js/roving-a11y.mjs";
+import {
+  GUIDE_CATEGORIES,
+  GUIDE_CHAPTERS,
+  PRIORITY_LADDER,
+  QUICK_SCENARIOS,
+  PLAIN_GLOSSARY,
+  HELP_TOPIC_TO_GUIDE_ID,
+  getAllGuideArticles,
+  getGuideArticleById,
+  getGuideArticleForHelpTopic,
+  getAdjacentGuideArticles,
+  searchGuideArticles,
+  renderUserGuideMarkdown,
+} from "../public/js/user-guide.mjs";
 import { createAppServer } from "../src/server.mjs";
 
 describe("v2.6.0 Frontend ES Modules (public/js/*.mjs)", () => {
@@ -863,5 +877,96 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     });
     assert.equal(ev.nextTargetText, "Auto");
     assert.equal(ev.nextTimeText, "at 10:30");
+  });
+
+  it("validates dual-edition User Guide structure, 100% data-help deep-link parity, search, and synced docs", () => {
+    const validCategories = new Set(GUIDE_CATEGORIES.map((c) => c.id));
+    assert.ok(GUIDE_CHAPTERS.length >= 8);
+    assert.ok(PRIORITY_LADDER.length >= 7);
+    assert.ok(QUICK_SCENARIOS.length >= 5);
+    assert.ok(PLAIN_GLOSSARY.length >= 8);
+
+    const allArticles = getAllGuideArticles();
+    assert.ok(allArticles.length >= 25);
+
+    const seenIds = new Set();
+    for (const art of allArticles) {
+      assert.ok(art.id && !seenIds.has(art.id), `Duplicate or missing guide article id: ${art.id}`);
+      seenIds.add(art.id);
+      assert.ok(validCategories.has(art.category), `Unknown category ${art.category} on ${art.id}`);
+      assert.ok(art.title.length > 5 && art.summary.length > 15);
+      assert.ok(Array.isArray(art.whatItDoes) && art.whatItDoes.length > 0);
+      assert.ok(Array.isArray(art.whenToUse) && art.whenToUse.length > 0);
+      assert.ok(Array.isArray(art.howItBehaves) && art.howItBehaves.length > 0);
+      assert.ok(art.lab && Array.isArray(art.lab.mechanism) && art.lab.mechanism.length > 0);
+      for (const relId of art.related || []) {
+        assert.ok(getGuideArticleById(relId), `Dangling related guide link ${relId} in ${art.id}`);
+      }
+    }
+
+    // Lookup and adjacent navigation edge cases
+    assert.equal(getGuideArticleById(null), null);
+    assert.equal(getGuideArticleById("does-not-exist"), null);
+    assert.equal(getGuideArticleForHelpTopic(""), null);
+    assert.equal(getGuideArticleForHelpTopic("nonexistent_topic"), null);
+    const firstAdj = getAdjacentGuideArticles(allArticles[0].id);
+    assert.equal(firstAdj.prev, null);
+    assert.equal(firstAdj.next.id, allArticles[1].id);
+    const lastAdj = getAdjacentGuideArticles(allArticles[allArticles.length - 1].id);
+    assert.equal(lastAdj.next, null);
+    assert.equal(lastAdj.prev.id, allArticles[allArticles.length - 2].id);
+    assert.deepEqual(getAdjacentGuideArticles("missing-id"), { prev: null, next: null });
+
+    // 100% parity between every data-help="..." in public/index.html and HELP_TOPIC_TO_GUIDE_ID
+    const htmlSrc = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+    const htmlTopics = new Set([...htmlSrc.matchAll(/data-help="([^"]+)"/g)].map((m) => m[1]));
+    assert.ok(htmlTopics.size >= 36);
+    for (const topic of htmlTopics) {
+      const linked = getGuideArticleForHelpTopic(topic);
+      assert.ok(linked, `data-help="${topic}" missing valid User Guide article mapping`);
+    }
+    for (const mappedKey of Object.keys(HELP_TOPIC_TO_GUIDE_ID)) {
+      assert.ok(htmlTopics.has(mappedKey), `Orphan HELP_TOPIC_TO_GUIDE_ID key: ${mappedKey}`);
+    }
+
+    // Search & category filtering across everyday and Thermal Lab queries
+    assert.equal(searchGuideArticles("").length, allArticles.length);
+    const controlOnly = searchGuideArticles("", { category: "control" });
+    assert.ok(controlOnly.length > 0 && controlOnly.every((a) => a.category === "control"));
+
+    const coldWallHits = searchGuideArticles("cold wall");
+    assert.equal(coldWallHits[0]?.id, "thermal-twin-and-cold-wall");
+
+    const ekfHits = searchGuideArticles("EKF", { level: "lab" });
+    assert.ok(ekfHits.some((a) => a.id === "thermal-twin-and-cold-wall"));
+
+    const cusumHits = searchGuideArticles("CUSUM", { level: "lab" });
+    assert.equal(cusumHits[0]?.id, "boiler-health-and-fuel");
+
+    const noHits = searchGuideArticles("zzzxxyy_nomatch_term");
+    assert.equal(noHits.length, 0);
+
+    // Quick scenarios all point to valid articles
+    for (const sc of QUICK_SCENARIOS) {
+      assert.ok(getGuideArticleById(sc.articleId), `Scenario points to missing article: ${sc.articleId}`);
+    }
+
+    // Docs sync: docs/USER_GUIDE.md and docs/THERMAL_LAB_GUIDE.md match single-source renderer exactly
+    const everydayMd = renderUserGuideMarkdown({ level: "everyday" });
+    const labMd = renderUserGuideMarkdown({ level: "lab" });
+    assert.match(everydayMd, /# Unbound Heat — Everyday User Manual/);
+    assert.match(everydayMd, /## Quick Everyday Cheat Sheet/);
+    assert.match(labMd, /# Unbound Heat — Thermal Lab Technical Guide/);
+    assert.match(labMd, /#### Key Equations/);
+    assert.equal(
+      fs.readFileSync(new URL("../docs/USER_GUIDE.md", import.meta.url), "utf8"),
+      everydayMd,
+      "docs/USER_GUIDE.md is out of sync with renderUserGuideMarkdown({ level: 'everyday' })"
+    );
+    assert.equal(
+      fs.readFileSync(new URL("../docs/THERMAL_LAB_GUIDE.md", import.meta.url), "utf8"),
+      labMd,
+      "docs/THERMAL_LAB_GUIDE.md is out of sync with renderUserGuideMarkdown({ level: 'lab' })"
+    );
   });
 });

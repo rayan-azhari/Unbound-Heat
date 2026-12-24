@@ -32,6 +32,9 @@
         <button id="btnUiMode" class="mode-pill-btn" title="Switch between calm Everyday Mode and Thermal Lab" aria-label="Toggle Everyday or Thermal Lab mode">
           <span id="uiModeLabel">Everyday</span>
         </button>
+        <button id="btnUserGuide" class="icon-pill-btn" title="Open User Guide & Manual" aria-label="Open User Guide and Manual">
+          <span aria-hidden="true">?</span>
+        </button>
         <button id="btnKioskToggle" class="icon-pill-btn" title="Toggle Wall-Tablet Kiosk Mode" aria-label="Toggle Wall-Tablet Kiosk Mode">
           <span aria-hidden="true">⊞</span>
         </button>
@@ -1289,6 +1292,22 @@
 
         <details class="card settings-section">
           <summary class="card-head">
+            <span>User Guide &amp; Help Manual</span>
+            <span class="muted">Everyday &amp; Thermal Lab</span>
+          </summary>
+          <div class="settings-body">
+          <p class="tip-text" style="margin-bottom: 10px;">
+            Read plain-English explanations of every feature (what it does, when to use it, and how it behaves) or switch to the Thermal Lab edition for physics, equations, and exact thresholds.
+          </p>
+          <div class="btn-row">
+            <button type="button" class="btn-primary" id="btnOpenGuidePlain">Open Everyday Guide</button>
+            <button type="button" class="btn-secondary" id="btnOpenGuideLab">Thermal Lab Guide</button>
+          </div>
+          </div>
+        </details>
+
+        <details class="card settings-section">
+          <summary class="card-head">
             <span>Appearance</span>
             <span class="muted" id="themeStatusLabel">Follows device</span>
           </summary>
@@ -1362,7 +1381,38 @@
       </div>
       <p class="help-body" id="helpModalBody"></p>
       <div class="help-tip hidden" id="helpModalTip"></div>
-      <button type="button" class="btn-primary full" id="btnGotItHelp">Got it</button>
+      <div class="btn-row" style="margin-top: 14px;">
+        <button type="button" class="btn-secondary" id="btnHelpReadGuide">Read full guide →</button>
+        <button type="button" class="btn-primary" id="btnGotItHelp">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="guideModal" class="help-modal guide-modal hidden" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
+    <div class="help-backdrop" id="guideBackdrop"></div>
+    <div class="guide-sheet">
+      <div class="guide-head">
+        <div class="guide-head-left">
+          <button type="button" class="guide-back-btn hidden" id="btnGuideBack" aria-label="Back to all topics">← Topics</button>
+          <strong id="guideModalTitle">User Guide</strong>
+        </div>
+        <div class="guide-head-right">
+          <div class="segmented small guide-level-seg" id="guideLevelSeg" role="radiogroup" aria-label="Guide reading level">
+            <button type="button" role="radio" aria-checked="true" data-guide-level="everyday" class="active">Plain English</button>
+            <button type="button" role="radio" aria-checked="false" data-guide-level="lab">Thermal Lab</button>
+          </div>
+          <button type="button" class="help-close" id="btnCloseGuide" aria-label="Close user guide">×</button>
+        </div>
+      </div>
+      <div class="guide-toolbar" id="guideToolbar">
+        <div class="guide-search-row">
+          <input type="search" id="guideSearchInput" placeholder="Search features, e.g. cold walls, holiday, mould, boiler dial…" aria-label="Search user guide" autocomplete="off" />
+          <button type="button" class="btn-icon hidden" id="btnGuideSearchClear" title="Clear search" aria-label="Clear search">×</button>
+        </div>
+        <div class="guide-pills" id="guideCategoryPills" role="tablist" aria-label="Guide categories"></div>
+        <div class="guide-search-meta muted hidden" id="guideSearchMeta"></div>
+      </div>
+      <div class="guide-body" id="guideBody"></div>
     </div>
   </div>
 
