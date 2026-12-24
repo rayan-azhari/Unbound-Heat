@@ -1,14 +1,21 @@
 # Changelog
 
-## Unreleased
+## 3.3.0
+- **2R2C EKF Thermal-Mass Separation, Fisher Calibration & Recalibration Fix:**
+  - Enforced physical wall-class envelope-to-air capacitance separation (`cE >= k·cI` via `resolveMinEnvelopeMassRatio()`: `2.2` uninsulated concrete, `2.0` solid brick, `1.8` insulated; expanded `cE` upper bound to `18.0 kWh/K`) so heavy walls exhibit true thermal-mass lag overnight and 30–60 min trough delay during morning pre-heat instead of inverting below indoor air capacitance.
+  - Replaced the clamped energy-storage approximation in `evaluateSequenceNll()` with exact 2-node energy conservation (`Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt`) and span-based autocorrelation scaling (`nEffScale`) so 2-minute Matter polling never overwhelms half-hourly smart-meter data or explodes Fisher information.
+  - Added boundary-safe Laplace Fisher 95% credible intervals at the converged MAP optimum capped at `MAX_FISHER_INFO = 250`, gentle structural ratio anchors on `ln(rIe/rEa)`, `ln(cE/cI)`, and `ln(kWind)` (leaving `HTC` unanchored), joint `(rIe, rEa)` scaling passes, null-safe `finiteOr()` guards, automatic self-healing of legacy Fisher-locked/inverted states, and `force` passthrough in `POST /api/physics/calibrate` with immediate eMPC plan cache invalidation (`src/ekf-2r2c.mjs`, `src/automation.mjs`).
+- **Dual-Edition User Manual & In-App Searchable Help System:**
+  - Added a single-source dual-edition guide engine (`public/js/user-guide.mjs`) with 8 chapters, 26 feature articles, the 7-level Priority Ladder, Quick Cheat Sheet, Glossary, and 100% `data-help` deep-link parity in both **Plain-English Everyday** and **Thermal Lab Deep-Dive** editions, accessible via the top-bar `?` button, Settings guide card, and every `i` popup (`public/sw.js` `v43`).
+  - Published synchronized repository manuals ([docs/USER_GUIDE.md](https://github.com/rayan-azhari/Unbound-Heat/blob/main/docs/USER_GUIDE.md) and [docs/THERMAL_LAB_GUIDE.md](https://github.com/rayan-azhari/Unbound-Heat/blob/main/docs/THERMAL_LAB_GUIDE.md)) verified byte-for-byte in CI.
 - **Timed Operating Modes (`mode.modeUntil`):**
   - Added optional timed auto-resume for non-Auto operating modes via `POST /api/mode` (`durationMinutes` `5`–`10080`, DST-exact `until: "next_block"`, or home-timezone `YYYY-MM-DDTHH:MM` / ISO datetime), persisted in SQLite `config.mode.modeUntil` and automatically reverting to `auto` on expiry.
-  - Added inline duration controls (`Forever`, `1h`, `2h`, `3h`, `6h`, `Until <next block>`, plus custom date/time picker) under the Operating Mode bar for **Eco** and **Off**, live countdown badges, Everyday Next-tile auto-resume display, and 1-tap **Resume Auto** support (`public/sw.js` `v41`).
+  - Added inline duration controls (`Forever`, `1h`, `2h`, `3h`, `6h`, `Until <next block>`, plus custom date/time picker) under the Operating Mode bar for **Eco** and **Off**, live countdown badges, Everyday Next-tile auto-resume display, and 1-tap **Resume Auto** support.
 - **Mode- & Override-Aware eMPC 24h Forecasting & `dryRun: true` Fix:**
   - Fixed `buildEmpcHorizonSteps()` to call `getScheduleEvaluation(..., { dryRun: true })` so cross-midnight 24h forecasting never prematurely clears `wfhToday` or `tomorrowSchedule`.
   - Updated `buildEmpcHorizonSteps()`, `computeEmpcPlan()`, `GET /api/empc/plan?hours=...&nodeId=...`, and `src/empc.mjs` with convex per-step `maxU` box constraints and strict-hold `noPreheat` bounds so the 24h Predictive Timeline and cost estimate accurately reflect `eco`, timed `eco`, `off`, timed `off`, `holiday` (`holidayReturnAt` vs timed `modeUntil`), explicit `forceState: "away"`, `boost`, `manualHold`, and `openWindow` with mode-aware timeline headlines.
 - **API ↔ UI Contract Guardrail:**
-  - Resolved 6 API-to-UI field mismatches across `public/app.js`, `public/js/room-grid.mjs`, and `public/js/status-adapter.mjs`, clarified `W/K` heat-loss metrics, and added a 3-layer contract guardrail (static DOM ID / API route / ghost-key lint checks in `scripts/lint.mjs`, `tests/api-ui-contract.test.mjs`, and Check 13 in `scripts/audit-live.mjs`; `165` native `node:test` tests, `90.0%` lines / `73.4%` branches).
+  - Resolved 6 API-to-UI field mismatches across `public/app.js`, `public/js/room-grid.mjs`, and `public/js/status-adapter.mjs`, clarified `W/K` heat-loss metrics, and added a 3-layer contract guardrail (static DOM ID / API route / ghost-key lint checks in `scripts/lint.mjs`, `tests/api-ui-contract.test.mjs`, and Check 13 in `scripts/audit-live.mjs`; `167` native `node:test` tests, `90.6%` lines / `73.8%` branches).
 
 ## 3.2.0
 - **Unified Optimal Settings Advisor & Hybrid Adaptive Quick Boost:**

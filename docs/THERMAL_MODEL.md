@@ -280,18 +280,20 @@ Before applying parameter updates, `runRecursiveCalibration()` scores the **prev
 
 ---
 
-## 11. v3.1.0 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
+## 11. v3.1–v3.3 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
 
 ### 11.1 Continuous-Discrete 2R2C `TiTeRia` Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
 
-Instead of independent scalar heating/cooling rates, Unbound Heat `v3.1.0` maintains a coupled **Bacher & Madsen `TiTeRia`** continuous-time 2R2C state-space model of room air ($T_i$) and latent building fabric/walls ($T_e$), routing wind-driven air infiltration directly through the indoor air conductance $G_{ia}(v_{\text{wind}})$:
+Instead of independent scalar heating/cooling rates, Unbound Heat maintains a coupled **Bacher & Madsen `TiTeRia`** continuous-time 2R2C state-space model of room air ($T_i$) and latent building fabric/walls ($T_e$), routing wind-driven air infiltration directly through the indoor air conductance $G_{ia}(v_{\text{wind}})$:
 
 $$C_i \frac{dT_i}{dt} = \frac{T_e - T_i}{R_{ie}} + G_{ia}(v_{\text{wind}})(T_{\text{out}} - T_i) + Q_{\text{heat}} + Q_{\text{int}} + g_s A_{\text{sol}} I_{\text{sol}}$$
 
 $$C_e \frac{dT_e}{dt} = \frac{T_i - T_e}{R_{ie}} + \frac{T_{\text{out}} - T_e}{R_{ea}} + (1 - g_s) A_{\text{sol}} I_{\text{sol}}$$
 
 - **Exact Closed-Form Discretization & Slow Eigenvalue:** Transitions over arbitrary irregular time intervals $\Delta t$ use the exact $2 \times 2$ matrix exponential $\Phi(\Delta t) = e^{A\Delta t}$, affine input integral $\Gamma(\Delta t) = (\Phi - I)A^{-1}b$, exponentially bounded process noise $Q_d(\Delta t)$, and exact open-loop slow eigenvalue time constant $\tau_{\text{env}} = -1/\lambda_{\text{slow}}$.
-- **Joseph-Form EKF, Coupled Energy NLL & Non-Overlapping Fisher CIs:** Updates $x = [T_i, T_e]^T$ and covariance $P$ with Joseph-form numerical stability gated on fresh Matter temperature reports (`lastTempReportAt`), subtracts learned weekday/weekend DHW/hob/standby baselines in Huber-weighted smart-meter energy NLL, applies **Kulhavý directional forgetting** (freezing resistances & wind during summer batches with `< 4` active space-heating slots), and inverts the full non-overlapping $2\times 2$ $(R_{ie}, R_{ea})$ Hessian for honest **95% credible intervals** (`HTC ± CI95 W/K`).
+- **Wall-Class Envelope Mass-Ratio Invariant (`v3.3.0`):** `sanitizeEkfParams()` and MAP projections enforce $C_e \ge k \cdot C_i$ (`resolveMinEnvelopeMassRatio()`: `2.2` for `uninsulated_concrete`, `2.0` for `solid_brick`, `1.8` for `insulated`; $C_e \in [0.6, 18.0]\text{ kWh/K}$), ensuring building fabric mass cannot invert below indoor air/radiator capacitance and preserving realistic overnight thermal-mass retention and 30–60 minute morning wall trough lag.
+- **Exact 2-Node Energy Balance & Autocorrelation Scaling (`v3.3.0`):** `evaluateSequenceNll()` combines exact instantaneous 2-node heat loss $G_{ia}(v_{\text{wind}})(T_i - T_{\text{out}}) + (T_e - T_{\text{out}})/R_{ea}$ with exact 2-node storage $(C_i \Delta T_i + C_e \Delta T_e)/\Delta t$ against weekday/weekend DHW/hob/standby-subtracted smart-meter gas slots, while scaling correlated high-frequency Matter readings by span density `nEffScale` so 2-minute telemetry never overwhelms half-hourly gas slots or explodes Fisher curvature.
+- **Joseph-Form EKF, Calibrated Laplace Fisher CIs & Self-Healing (`v3.3.0`):** Updates $x = [T_i, T_e]^T$ and covariance $P$ with Joseph-form numerical stability gated on fresh Matter temperature reports (`lastTempReportAt`), applies **Kulhavý directional forgetting** (freezing resistances & wind during summer batches with `< 4` active space-heating slots), adds gentle structural ratio anchors on $\ln(R_{ie}/R_{ea})$, $\ln(C_e/C_i)$, and $\ln(k_{\text{wind}})$ while leaving total `HTC` unanchored (with joint $(R_{ie}, R_{ea})$ scaling passes), and evaluates boundary-safe Laplace Fisher 95% credible intervals at the converged MAP optimum capped at `MAX_FISHER_INFO = 250` — automatically self-healing legacy locked/inverted states and respecting `force: true` via `POST /api/physics/calibrate` (invalidating cached eMPC plans immediately).
 
 ### 11.2 Ojanen (2010) VTT Mould Growth Index & Party-Wall Operative Comfort (`src/hygrothermal.mjs`)
 

@@ -3187,7 +3187,7 @@ const HELP_TOPICS = {
     tip: "You don't need to touch 'Recalibrate' day-to-day—it updates on its own, though tapping it runs a fresh calculation anytime.",
     labTitle: "Adaptive 2-Node Thermal Physics Engine",
     labBody: "Learns calm HTC and thermal mass from overnight cooldowns (8-iteration MAD-Huber IRLS MAP wind regression) and UK DCC half-hourly smart-meter feedback via a 7-stage watermark-gated calibrator with prequential scoring.",
-    labTip: "Tap Recalibrate anytime to trigger an immediate prior-anchored calibration pass.",
+    labTip: "Tap Recalibrate anytime to trigger a force-refreshed 7-stage + 2R2C EKF calibration pass and regenerate the 24h eMPC plan.",
   },
   gridCare: {
     title: "UK Grid Carbon & Boiler Care",
@@ -3346,7 +3346,7 @@ const HELP_TOPICS = {
     body: "Estimates how warm your outside walls are (not just room air) and tracks real mould risk without false alarms from brief showers. Turn on 'Operative Cold-Wall Comfort Boost' to gently add +0.5°C while walls are chilly, or 'Predictive Occupancy' to pre-warm before you usually get home.",
     tip: "Cold-Wall Comfort Boost turns off automatically once your walls warm up—and never adds more than +0.5°C.",
     labTitle: "2R2C Thermal Twin (EKF-MLE), VTT Mould Index & Occupancy",
-    labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE tracking [T_air, T_env] with Kulhavý directional forgetting and Fisher 95% CI on calm HTC (W/K). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] (6h dry delay) and Operative T_op boost (+0.5°C cap when radiantChillC >= 0.45°C on schedule >= 18°C).",
+    labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE tracking [T_air, T_env] with wall-class mass separation (cE >= k·cI), exact 2-node storage balance, Kulhavý directional forgetting, and autocorrelation-scaled Laplace Fisher 95% CI (capped <= 250). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] (6h dry delay) and Operative T_op boost (+0.5°C cap when radiantChillC >= 0.45°C on schedule >= 18°C).",
     labTip: "Predictive Occupancy builds 96-slot weekday/weekend histograms and only engages pre-heat after >= 14 days at >= 75% confidence (30m auto-cancel).",
   },
   fddCard: {
@@ -3488,7 +3488,7 @@ function renderGuideArticleView(article) {
       : "";
     labHtml = `
       <div class="guide-lab-box">
-        <div class="guide-lab-head"><span>Thermal Lab Technical Deep-Dive</span><span>v3.2.0</span></div>
+        <div class="guide-lab-head"><span>Thermal Lab Technical Deep-Dive</span><span>v3.3.0</span></div>
         ${mech}${eqs}${thresh}${srcs}
       </div>`;
   }

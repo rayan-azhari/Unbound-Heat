@@ -385,6 +385,7 @@ Unbound Heat tracks both your room air temperature and the hidden warmth stored 
 - Check the Mould Index periodically in winter: 0.00–0.19 is Safe, 0.20–0.79 is Watch, 0.80+ means it is time to air out the flat or keep night setback slightly warmer.
 
 #### How it works day-to-day
+- On the 24-hour Predictive Plan chart, you will notice the blue dashed Wall Fabric line cools much more gently overnight than orange Forecast Air, and typically bottoms out 30–60 minutes after morning pre-heating starts before slowly recharging through the day—that delay is your walls' thermal mass at work.
 - There is no fixed timer for Cold-Wall Comfort Boost—it is completely automatic. It only engages during normal heated schedule periods (when your target is 18°C or higher) and only when exterior walls are roughly 2.6°C or more colder than the room air.
 - As the walls warm up over the next one to a few hours, the +0.5°C boost automatically switches back off. It also turns off immediately at bedtime/away setbacks (< 18°C), Open Window, or Away mode. During a prolonged freezing spell, it may stay on across daytime heated hours while outside walls stay cold.
 - The Mould Index rises slowly only during sustained dampness and falls back down once walls stay dry for more than 6 hours.

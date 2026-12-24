@@ -127,7 +127,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
 | `GET` | `/api/history` | `?date=YYYY-MM-DD\|range=today\|hours=6\|24\|168&nodeId=1` | Per-room telemetry points (specific calendar day, today since midnight, or rolling hours), summary, period `energy`, and aligned `smartMeter` breakdown |
 | `POST` | `/api/smart-meter/sync` | `{ days? }` | Authenticate with Hildebrand Bright / Glowmarkt DCC, discover resources, sync half-hourly readings (auto-healing 3–7d routine lookback or explicit `days` in 7-day chunks), trim unpublished zeros, and run closed-loop recursive physics calibration |
-| `POST` | `/api/physics/calibrate` | `{}` | Trigger on-demand 2-node Bayesian MAP & 7-stage recursive physics calibration from stored SQLite telemetry and smart-meter history |
+| `POST` | `/api/physics/calibrate` | `{ force? }` | Trigger on-demand 2-node Bayesian MAP, 7-stage recursive physics calibration, and 2R2C EKF-MLE identification from stored SQLite telemetry and smart-meter history (`force: true` resets legacy Fisher lock-in and invalidates cached eMPC plans) |
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Stream complete telemetry history as RFC 4180 CSV (formula-injection neutralised) |
 | `GET` / `POST` | `/api/backup` | `{ passphrase? }` (POST) | Download full JSON backup (optionally AES-256-GCM encrypted with `scryptSync` when passphrase supplied via POST) |

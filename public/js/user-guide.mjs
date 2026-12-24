@@ -1,5 +1,5 @@
 /**
- * Unbound Heat v3.2.0 — Dual-Edition User Manual & Help Engine
+ * Unbound Heat v3.3.0 — Dual-Edition User Manual & Help Engine
  *
  * Single source of truth for:
  *  1. Plain-English Everyday Homeowner Manual (zero unexplained jargon or equations)
@@ -722,15 +722,17 @@ export const GUIDE_CHAPTERS = [
           "Check the Mould Index periodically in winter: 0.00–0.19 is Safe, 0.20–0.79 is Watch, 0.80+ means it is time to air out the flat or keep night setback slightly warmer."
         ],
         howItBehaves: [
+          "On the 24-hour Predictive Plan chart, you will notice the blue dashed Wall Fabric line cools much more gently overnight than orange Forecast Air, and typically bottoms out 30–60 minutes after morning pre-heating starts before slowly recharging through the day—that delay is your walls' thermal mass at work.",
           "There is no fixed timer for Cold-Wall Comfort Boost—it is completely automatic. It only engages during normal heated schedule periods (when your target is 18°C or higher) and only when exterior walls are roughly 2.6°C or more colder than the room air.",
           "As the walls warm up over the next one to a few hours, the +0.5°C boost automatically switches back off. It also turns off immediately at bedtime/away setbacks (< 18°C), Open Window, or Away mode. During a prolonged freezing spell, it may stay on across daytime heated hours while outside walls stay cold.",
           "The Mould Index rises slowly only during sustained dampness and falls back down once walls stay dry for more than 6 hours."
         ],
         tip: "Cold-Wall Comfort Boost is strictly capped at +0.5°C—it will never overheat your room or run up a surprise bill.",
         lab: {
-          summary: "Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, Kulhavý directional forgetting, Fisher 95% CI on calm HTC) driving dynamic cold-wall Ojanen (2010) VTT Mould Index and Operative Temperature T_op compensation.",
+          summary: "Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio, exact 2-node storage balance, autocorrelation-scaled Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-wall Ojanen (2010) VTT Mould Index and Operative Temperature T_op compensation.",
           mechanism: [
-            "EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), Joseph-form covariance updates, and non-overlapping 2×2 Hessian Fisher 95% credible intervals on HTC (W/K). Note: EKF calm HTC can differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.",
+            "EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), exact 2-node energy conservation Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt, Joseph-form covariance updates, and span-scaled effective-sample-size weighting (nEffScale) so high-frequency 2-minute Matter ticks never overwhelm half-hourly smart-meter likelihood or saturate Fisher information.",
+            "Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; cE ∈ [0.6, 18.0] kWh/K) plus gentle structural ratio anchors on ln(rIe/rEa), ln(cE/cI), and ln(kWind) while leaving total HTC completely unanchored. Evaluates boundary-safe Laplace Fisher 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250) and auto-heals legacy locked/inverted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.",
             "Operative Temperature blends room air with room MRT assuming 65% adiabatic interior surfaces at T_air and 35% exposed exterior fabric at T_env.",
             "VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision with a 6.0-hour dry-period delay before decay."
           ],
@@ -740,6 +742,7 @@ export const GUIDE_CHAPTERS = [
             "T_surf = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,steady), min, max)"
           ],
           thresholds: [
+            "Physical envelope mass ratio: cE >= 2.2·cI (uninsulated_concrete), 2.0·cI (solid_brick), 1.8·cI (insulated); MAX_FISHER_INFO = 250; summer directional forgetting freezes resistances & wind when active heating slots < 4.",
             "Operative boost triggers at radiantChillC >= 0.45°C (T_air − T_env >= 2.57°C), quantized via roundHalf() and capped at operativeBoostMaxC (default +0.5°C); active only on reasonCode === 'schedule' (and carried onto empc_active) with targetC >= 18.0°C.",
             "VTT risk levels: safe (< 0.20), watch (>= 0.20), elevated (>= 0.80), high (>= 2.00 or dewMargin <= 0.3°C with M >= 0.50); dry delay = 6.0 hours."
           ],
@@ -995,7 +998,8 @@ export const GUIDE_CHAPTERS = [
             "Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at 58°C flow)"
           ],
           thresholds: [
-            "Simulator range: 45°C–75°C; hydraulic balance advisor also monitors radiator return performance."
+            "Simulator range: 45°C–75°C; hydraulic balance advisor also monitors radiator return performance.",
+            "POST /api/physics/calibrate with { force: true } refreshes both the 7-stage recursive calibrator and the 2R2C EKF-MLE twin (resetting legacy Fisher lock-in) and immediately invalidates the cached 24h eMPC plan."
           ],
           sourceFiles: ["src/physics-learner.mjs", "src/energy.mjs", "src/insights.mjs"]
         },

@@ -313,10 +313,11 @@ Preset comfort dip tolerances: Eco Saver = 0.6°C · Balanced = 0.2°C · Comfor
 
 ### 2R2C Thermal Twin (EKF-MLE), Operative T_op Comfort Boost & VTT Mould Index
 
-**Level:** `Thermal Lab` — Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, Kulhavý directional forgetting, Fisher 95% CI on calm HTC) driving dynamic cold-wall Ojanen (2010) VTT Mould Index and Operative Temperature T_op compensation.
+**Level:** `Thermal Lab` — Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio, exact 2-node storage balance, autocorrelation-scaled Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-wall Ojanen (2010) VTT Mould Index and Operative Temperature T_op compensation.
 
 #### Model, Control & Architecture
-- EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), Joseph-form covariance updates, and non-overlapping 2×2 Hessian Fisher 95% credible intervals on HTC (W/K). Note: EKF calm HTC can differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.
+- EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), exact 2-node energy conservation Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt, Joseph-form covariance updates, and span-scaled effective-sample-size weighting (nEffScale) so high-frequency 2-minute Matter ticks never overwhelm half-hourly smart-meter likelihood or saturate Fisher information.
+- Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; cE ∈ [0.6, 18.0] kWh/K) plus gentle structural ratio anchors on ln(rIe/rEa), ln(cE/cI), and ln(kWind) while leaving total HTC completely unanchored. Evaluates boundary-safe Laplace Fisher 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250) and auto-heals legacy locked/inverted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.
 - Operative Temperature blends room air with room MRT assuming 65% adiabatic interior surfaces at T_air and 35% exposed exterior fabric at T_env.
 - VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision with a 6.0-hour dry-period delay before decay.
 
@@ -328,6 +329,7 @@ T_surf = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,steady)
 ```
 
 #### Exact Thresholds & Guardrails
+- Physical envelope mass ratio: cE >= 2.2·cI (uninsulated_concrete), 2.0·cI (solid_brick), 1.8·cI (insulated); MAX_FISHER_INFO = 250; summer directional forgetting freezes resistances & wind when active heating slots < 4.
 - Operative boost triggers at radiantChillC >= 0.45°C (T_air − T_env >= 2.57°C), quantized via roundHalf() and capped at operativeBoostMaxC (default +0.5°C); active only on reasonCode === 'schedule' (and carried onto empc_active) with targetC >= 18.0°C.
 - VTT risk levels: safe (< 0.20), watch (>= 0.20), elevated (>= 0.80), high (>= 2.00 or dewMargin <= 0.3°C with M >= 0.50); dry delay = 6.0 hours.
 
@@ -461,6 +463,7 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 #### Exact Thresholds & Guardrails
 - Simulator range: 45°C–75°C; hydraulic balance advisor also monitors radiator return performance.
+- POST /api/physics/calibrate with { force: true } refreshes both the 7-stage recursive calibrator and the 2R2C EKF-MLE twin (resetting legacy Fisher lock-in) and immediately invalidates the cached 24h eMPC plan.
 
 #### Operational Guidance
 - You do not need to touch 'Recalibrate' normally—Unbound Heat updates automatically whenever new cooldowns or smart-meter readings arrive. Tap Recalibrate if you just connected a smart meter or changed your boiler dial and want a fresh pass immediately.
