@@ -1120,7 +1120,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     return nextState;
   }
 
-  runEkfIdentification({ now = Date.now(), nodeId = null } = {}) {
+  runEkfIdentification({ now = Date.now(), nodeId = null, force = false } = {}) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const since14d = now - 14 * 86400 * 1000;
     const readings = this.db.getReadingsSince?.(since14d, 12000, id) || [];
@@ -1138,10 +1138,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermal,
       priorEkfState: prior,
       now,
+      force,
     });
     if (!res.ok) return res;
 
     this.ekfStates.set(id, res.endState);
+    this.lastEmpcPlan = null;
     try { this.db.saveEkfState?.(id, res.endState); } catch {}
     this.ekfLastSavedAt.set(id, now);
 

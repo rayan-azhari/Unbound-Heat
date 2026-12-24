@@ -17,6 +17,8 @@ import { ThermostatDB, createEncryptedNdjsonStream, decryptNdjsonStreamBuffer } 
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import {
   warmStartEkfParams,
+  sanitizeEkfParams,
+  resolveMinEnvelopeMassRatio,
   ekfParamsToPhysicalMetrics,
   discretize2R2CExact,
   createEkfState,
@@ -267,6 +269,134 @@ describe("v3.0.0 Pillar 1: Continuous-Discrete 2R2C Grey-Box EKF-MLE", () => {
     assert.equal(traj.length, 3);
     assert.ok(traj[1].tAirC > 18.0, "Heating trajectory should warm indoor air");
     assert.ok(traj[2].tAirLow95C < traj[2].tAirC && traj[2].tAirC < traj[2].tAirHigh95C);
+  });
+
+  it("enforces physical cE/cI mass ratio, heals legacy Fisher-locked inverted states, and preserves wall thermal-mass lag", () => {
+    assert.equal(resolveMinEnvelopeMassRatio("uninsulated_concrete"), 2.2);
+    assert.equal(resolveMinEnvelopeMassRatio("solid_brick"), 2.0);
+    assert.equal(resolveMinEnvelopeMassRatio("insulated"), 1.8);
+
+    // Universal sanitize floor prevents cE < 1.5 * cI even without flatProfile
+    const healed = sanitizeEkfParams({ rIe: 1.58, rEa: 5.38, cI: 2.5, cE: 2.4, aSol: 1.5, kWind: 0.025, qIntKw: 0.21 });
+    assert.ok(healed.cE >= healed.cI * 1.5 - 1e-6, `Expected cE >= 1.5*cI, got cI=${healed.cI}, cE=${healed.cE}`);
+    // Extreme ceiling case clamps cI down if cE reaches 18.0 max
+    const maxHealed = sanitizeEkfParams({ cI: 2.5, cE: 1.0 }, { minMassRatio: 4.0 });
+    assert.ok(maxHealed.cE >= maxHealed.cI * 4.0 - 1e-6);
+
+    // Legacy inverted + Fisher-saturated state (cI=2.5, cE=2.4, kWind=0.025, info=[2500,...]) must self-heal
+    // Generate synthetic concrete-flat trajectory using true TiTeRia direct wind infiltration G_ia(wind)
+    const concreteFlat = {
+      floorAreaM2: 60,
+      floor: 12,
+      isTopFloor: true,
+      exposedWalls: ["West (long)", "North (narrow)"],
+      wallConstruction: "uninsulated_concrete",
+      boilerFlowTempC: 55,
+    };
+    const trueConcrete = { rIe: 1.6, rEa: 5.4, cI: 1.2, cE: 4.8, aSol: 1.3, kWind: 0.14, qIntKw: 0.21 };
+    const startMs = Date.UTC(2026, 0, 12, 0, 0, 0);
+    const concreteReadings = [];
+    const concreteGasBySlot = new Map();
+    let tI = 19.0;
+    let tE = 16.0;
+    let burnerOn = false;
+    for (let m = 0; m < 5 * 1440; m += 15) {
+      const ts = startMs + m * 60000;
+      const minOfDay = m % 1440;
+      const dayIdx = Math.floor(m / 1440);
+      const outC = 4.0 + 2.0 * Math.sin(((minOfDay - 360) / 1440) * 2 * Math.PI);
+      const windKmh = 8 + 20 * Math.abs(Math.sin(dayIdx * 1.3 + minOfDay / 500));
+      const windDir = 270;
+      const solarWm2 = (minOfDay >= 660 && minOfDay <= 960)
+        ? Math.round(140 * Math.sin(((minOfDay - 660) / 300) * Math.PI))
+        : 0;
+      const targetC = (minOfDay >= 420 && minOfDay < 1350) ? 21.0 : 17.5;
+      if (tI <= targetC - 0.2) burnerOn = true;
+      else if (tI >= targetC + 0.15) burnerOn = false;
+      const pHeatNetKw = burnerOn ? 5.0 : 0;
+      const wMult = computeWindHeatLossMultiplier(windKmh, windDir, { ...concreteFlat, windLossSensitivity: trueConcrete.kWind }).windHeatLossMultiplier;
+      const { phi, g } = discretize2R2CExact(trueConcrete, { dtHours: 15 / 60, outdoorC: outC, pHeatNetKw, solarWm2, windMult: wMult });
+      const nextI = phi[0][0] * tI + phi[0][1] * tE + g[0];
+      const nextE = phi[1][0] * tI + phi[1][1] * tE + g[1];
+      tI = nextI;
+      tE = nextE;
+      const slot = Math.floor(ts / 1800000) * 1800000;
+      if (burnerOn) concreteGasBySlot.set(slot, (concreteGasBySlot.get(slot) || 0) + (pHeatNetKw / 0.91) * (15 / 60));
+      concreteReadings.push({
+        ts,
+        indoor_c: Math.round((tI + Math.sin(m * 1.7) * 0.02) * 20) / 20,
+        target_c: targetC,
+        outdoor_c: Number(outC.toFixed(2)),
+        wind_kmh: Number(windKmh.toFixed(1)),
+        wind_dir: windDir,
+        solar_wm2: solarWm2,
+        mode: "heat",
+        reason: "schedule",
+        pi_heating_demand: burnerOn ? 100 : 0,
+        heating_inferred: burnerOn ? 1 : 0,
+      });
+    }
+    const concreteGas = [...concreteGasBySlot.entries()].sort((a, b) => a[0] - b[0]).map(([ts, kwh]) => ({ ts, kwh }));
+
+    const legacyState = createEkfState({
+      tAirC: 19.0,
+      outdoorC: 5.0,
+      params: { rIe: 1.58, rEa: 5.38, cI: 2.5, cE: 2.4, aSol: 1.5, kWind: 0.025, qIntKw: 0.21 },
+      infoMatrix: [2500, 2500, 2500, 2500, 56, 2500],
+    });
+    // Force raw inverted cI/cE to mimic pre-fix SQLite state
+    legacyState.params.cI = 2.5;
+    legacyState.params.cE = 2.4;
+
+    const idRes = identifyEkf2R2C({
+      readings: concreteReadings,
+      gasMeterReadings: concreteGas,
+      flatProfile: concreteFlat,
+      energyCfg: deepMerge(DEFAULT_CONFIG.energy, { boilerOutputKw: 5.5 }),
+      priorEkfState: legacyState,
+    });
+    assert.equal(idRes.ok, true);
+    assert.ok(
+      idRes.params.cE >= idRes.params.cI * 2.2 - 1e-6,
+      `Concrete mass ratio must be >= 2.2 (got cI=${idRes.params.cI}, cE=${idRes.params.cE})`
+    );
+    assert.ok(
+      idRes.uncertainty.infoMatrix.every((v) => v <= 250),
+      `Autocorrelation-scaled Fisher info must never saturate to 2500 (got ${idRes.uncertainty.infoMatrix})`
+    );
+    assert.ok(idRes.uncertainty.htcCi95 > 0 && idRes.uncertainty.htcCi95 < 50, `Expected honest finite htcCi95, got ${idRes.uncertainty.htcCi95}`);
+    assert.ok(idRes.params.kWind > 0.04, `Legacy crushed kWind=0.025 should recover (got ${idRes.params.kWind})`);
+
+    // Verify wall thermal-mass lag over overnight setback + morning warm-up trajectory
+    const t0 = Date.UTC(2026, 0, 20, 22, 0, 0);
+    const steps = [];
+    for (let k = 1; k <= 40; k++) { // 10 hours in 15-min steps (7h off, 3h full heat)
+      steps.push({
+        ts: t0 + k * 15 * 60000,
+        outdoorC: 4.0,
+        pHeatNetKw: k <= 28 ? 0 : 4.8,
+        solarWm2: 0,
+      });
+    }
+    const traj = predictTrajectory2R2C({
+      startState: createEkfState({ tAirC: 21.0, outdoorC: 4.0, ts: t0, params: idRes.params }),
+      forecastSteps: steps,
+      flatProfile: concreteFlat,
+    });
+    const airStart = 21.0;
+    const envStart = createEkfState({ tAirC: 21.0, outdoorC: 4.0, ts: t0, params: idRes.params }).tEnv;
+    const coolEnd = traj[27]; // end of 7h setback
+    const airDrop = airStart - coolEnd.tAirC;
+    const envDrop = envStart - coolEnd.tEnvC;
+    assert.ok(envDrop < airDrop * 0.75, `Wall should cool strictly slower than air overnight (envDrop=${envDrop.toFixed(2)}, airDrop=${airDrop.toFixed(2)})`);
+
+    let minAirIdx = 0;
+    let minEnvIdx = 0;
+    for (let i = 1; i < traj.length; i++) {
+      if (traj[i].tAirC < traj[minAirIdx].tAirC) minAirIdx = i;
+      if (traj[i].tEnvC < traj[minEnvIdx].tEnvC) minEnvIdx = i;
+    }
+    assert.ok(minEnvIdx > minAirIdx, `Wall trough (step ${minEnvIdx}) must lag air trough (step ${minAirIdx}) during morning warm-up`);
   });
 });
 

@@ -31,21 +31,30 @@ import {
 } from "./energy.mjs";
 
 const SOLAR_ENV_FRACTION = 0.45;
+const MAX_FISHER_INFO = 250; // Realistic log-precision cap (min ~6.3% log-std) so fresh winter/gas/EMS data is never frozen out
 const PARAM_BOUNDS = {
   rIe: [0.4, 16.0],       // K/kW air-to-envelope thermal resistance
   rEa: [1.0, 28.0],       // K/kW envelope-to-ambient thermal resistance
-  cI: [0.15, 2.5],        // kWh/K indoor air + light furnishings capacitance
-  cE: [0.6, 14.0],        // kWh/K fabric/wall thermal mass capacitance
+  cI: [0.15, 2.5],        // kWh/K indoor air + light furnishings + inner surface skin capacitance
+  cE: [0.6, 18.0],        // kWh/K heavy fabric/wall thermal mass capacitance
   aSol: [0.05, 8.0],      // m² effective glazing solar aperture
   kWind: [0.02, 0.35],    // directional wind sensitivity per 10 km/h
   qIntKw: [0.05, 0.9],    // kW internal heat gains (occupants + appliances)
 };
+
+export function resolveMinEnvelopeMassRatio(wallConstruction = "insulated") {
+  const wall = resolveWallConstruction(wallConstruction);
+  if (wall.key === "uninsulated_concrete") return 2.2;
+  if (wall.key === "solid_brick") return 2.0;
+  return 1.8;
+}
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
 function finiteOr(v, fallback) {
+  if (v === null || v === undefined || v === "") return fallback;
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 }
@@ -55,12 +64,21 @@ function roundTo(v, d = 3) {
   return Math.round(v * f) / f;
 }
 
-export function sanitizeEkfParams(raw = {}) {
+export function sanitizeEkfParams(raw = {}, { minMassRatio = 1.5 } = {}) {
+  const ratio = clamp(finiteOr(minMassRatio, 1.5), 1.0, 4.0);
+  let cI = clamp(finiteOr(raw.cI, 0.55), PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]);
+  let cE = clamp(finiteOr(raw.cE, 2.4), PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]);
+  if (cE < cI * ratio) {
+    cE = clamp(cI * ratio, PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]);
+    if (cE < cI * ratio) {
+      cI = clamp(cE / ratio, PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]);
+    }
+  }
   return {
     rIe: clamp(finiteOr(raw.rIe, 2.2), PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]),
     rEa: clamp(finiteOr(raw.rEa, 6.8), PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]),
-    cI: clamp(finiteOr(raw.cI, 0.55), PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]),
-    cE: clamp(finiteOr(raw.cE, 2.4), PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]),
+    cI,
+    cE,
     aSol: clamp(finiteOr(raw.aSol, 1.2), PARAM_BOUNDS.aSol[0], PARAM_BOUNDS.aSol[1]),
     kWind: clamp(finiteOr(raw.kWind, 0.14), PARAM_BOUNDS.kWind[0], PARAM_BOUNDS.kWind[1]),
     qIntKw: clamp(finiteOr(raw.qIntKw, 0.21), PARAM_BOUNDS.qIntKw[0], PARAM_BOUNDS.qIntKw[1]),
@@ -119,10 +137,11 @@ export function warmStartEkfParams({ flatProfile = {}, energyCfg = {}, thermal =
   const rIe = clamp(rTotal * rIeFrac, PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]);
   const rEa = clamp(rTotal - rIe, PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]);
 
-  const cTotal = clamp(finiteOr(rc.thermalCapKwhPerK, areaM2 * 0.045), 0.9, 15.0);
+  const cTotal = clamp(finiteOr(rc.thermalCapKwhPerK, areaM2 * 0.045), 0.9, 18.0);
   const cIFrac = wall.key === "uninsulated_concrete" ? 0.16 : wall.key === "solid_brick" ? 0.18 : 0.22;
   const cI = clamp(cTotal * cIFrac, PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]);
-  const cE = clamp(cTotal - cI, PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]);
+  const minMassRatio = resolveMinEnvelopeMassRatio(wall.key);
+  const cE = clamp(Math.max(cTotal - cI, cI * minMassRatio), PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]);
 
   const aSol = clamp((areaM2 / 60) * 1.2, PARAM_BOUNDS.aSol[0], PARAM_BOUNDS.aSol[1]);
   const kWind = clamp(
@@ -132,7 +151,7 @@ export function warmStartEkfParams({ flatProfile = {}, energyCfg = {}, thermal =
   );
   const qIntKw = clamp((INTERNAL_GAIN_W_PER_M2 * areaM2) / 1000, PARAM_BOUNDS.qIntKw[0], PARAM_BOUNDS.qIntKw[1]);
 
-  return sanitizeEkfParams({ rIe, rEa, cI, cE, aSol, kWind, qIntKw });
+  return sanitizeEkfParams({ rIe, rEa, cI, cE, aSol, kWind, qIntKw }, { minMassRatio });
 }
 
 /**
@@ -143,8 +162,8 @@ export function warmStartEkfParams({ flatProfile = {}, energyCfg = {}, thermal =
  * on the indoor air node via G_ia(wind) = max(0, wMult - 1) / (rIe + rEa) while preserving
  * exact steady-state conductance wMult / (rIe + rEa).
  */
-export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0, solarWm2 = 0, windMult = 1.0 }) {
-  const p = sanitizeEkfParams(params);
+export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0, solarWm2 = 0, windMult = 1.0, _sanitized = false }) {
+  const p = _sanitized ? params : sanitizeEkfParams(params);
   const dt = Math.max(0, Number(dtHours) || 0);
   const wMult = Math.max(0.7, Math.min(2.6, finiteOr(windMult, 1.0)));
   const rTotalCalm = p.rIe + p.rEa;
@@ -251,8 +270,9 @@ export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), 
 /**
  * Single continuous-discrete Kalman Predict + Joseph-Form Measurement Update step.
  */
-export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile = {}, sensorQuantC = 0.05 } = {}) {
-  const p = sanitizeEkfParams(paramsOverride || prevState?.params || {});
+export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile = {}, sensorQuantC = 0.05, _sanitized = false } = {}) {
+  const rawP = paramsOverride || prevState?.params || {};
+  const p = _sanitized ? rawP : sanitizeEkfParams(rawP);
   const obsTs = Math.round(Number(obs?.ts ?? Date.now()));
   const outdoorC = finiteOr(obs?.outdoorC, 7.0);
   const solarWm2 = Math.max(0, finiteOr(obs?.solarWm2, 0));
@@ -270,7 +290,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
     : createEkfState({ tAirC: finiteOr(obs?.tAirObs, 19.5), outdoorC, ts: obsTs, params: p });
 
   const dtHours = Math.max(0, Math.min(24, (obsTs - (baseState.ts || obsTs)) / 3600000));
-  const { phi, g } = discretize2R2CExact(p, { dtHours, outdoorC, pHeatNetKw, solarWm2, windMult });
+  const { phi, g } = discretize2R2CExact(p, { dtHours, outdoorC, pHeatNetKw, solarWm2, windMult, _sanitized: true });
 
   // 1. State Predict: x^- = Phi * x + g
   const x0Pred = phi[0][0] * baseState.tAir + phi[0][1] * baseState.tEnv + g[0];
@@ -363,16 +383,16 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
  * When Matter PIHeatingDemand is absent (e.g. tado° X), blends weather-dependent steady-state maintenance load
  * at target setpoint so mild and freezing winter days are not given identical constant TPI power.
  */
-export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null, boilerTelemetry = null } = {}) {
+export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null, boilerTelemetry = null, _cached = null } = {}) {
   if (!reading || reading.mode === "off" || reading.reason === "open_window" || reading.reason === "system_off") {
     return 0;
   }
-  const specs = resolveBoilerSpecs(energyCfg);
-  const flowC = finiteOr(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC, 58);
-  const nomEff = specs.heatingSource === "gas_boiler"
+  const specs = _cached?.specs || resolveBoilerSpecs(energyCfg);
+  const flowC = _cached ? _cached.flowC : finiteOr(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC, 58);
+  const nomEff = _cached ? _cached.nomEff : (specs.heatingSource === "gas_boiler"
     ? computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100
-    : 1.0;
-  const maxWarmupNetKw = Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
+    : 1.0);
+  const maxWarmupNetKw = _cached ? _cached.maxWarmupNetKw : Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
 
   // Prefer live ground-truth EMS-ESP / OpenTherm boiler telemetry when healthy
   if (boilerTelemetry && typeof boilerTelemetry === "object") {
@@ -422,11 +442,13 @@ export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg
       const rTotal = p ? (p.rIe + p.rEa) : (1000 / Math.max(30, finiteOr(energyCfg?.boiler?.calibratedHtcWPerK, 115)));
       const qInt = p ? p.qIntKw : 0.21;
       const solarKw = p ? (Math.max(0, finiteOr(reading.solar_wm2, 0)) * p.aSol) / 1000 : 0;
-      const wMult = computeWindHeatLossMultiplier(
-        finiteOr(reading.wind_kmh, 0),
-        reading.wind_dir != null && Number.isFinite(Number(reading.wind_dir)) ? Number(reading.wind_dir) : null,
-        { ...flatProfile, windLossSensitivity: p?.kWind ?? flatProfile?.windLossSensitivity ?? 0.14 }
-      ).windHeatLossMultiplier;
+      const wMult = _cached?.windMult != null
+        ? _cached.windMult
+        : computeWindHeatLossMultiplier(
+            finiteOr(reading.wind_kmh, 0),
+            reading.wind_dir != null && Number.isFinite(Number(reading.wind_dir)) ? Number(reading.wind_dir) : null,
+            { ...flatProfile, windLossSensitivity: p?.kWind ?? flatProfile?.windLossSensitivity ?? 0.14 }
+          ).windHeatLossMultiplier;
       const steadyNetKw = clamp((indoorC - outdoorC) * (wMult / rTotal) - qInt - solarKw, 0, maxWarmupNetKw);
       if (reading.heating_inferred) {
         return Math.min(maxWarmupNetKw, Math.max(steadyNetKw, maxWarmupNetKw * frac * 0.45));
@@ -459,6 +481,9 @@ function evaluateSequenceNll(params, {
   const isHeatPump = specs.heatingSource === "heat_pump";
   const isElec = specs.heatingSource === "electric_direct";
   const nomEff = isElec ? 1.0 : (isHeatPump ? 1.0 : computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType }) / 100);
+  const maxWarmupNetKw = Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
+  const fpWind = { ...flatProfile, windLossSensitivity: params.kWind };
+  const powerCache = { specs, flowC, nomEff, maxWarmupNetKw, windMult: 1.0 };
   const SLOT_MS = 30 * 60 * 1000;
 
   let curState = createEkfState({
@@ -476,6 +501,8 @@ function evaluateSequenceNll(params, {
   const predSlotKwh = new Map();
   const activeSlotMs = new Map();
   const totalSlotMs = new Map();
+  let firstEvalTs = null;
+  let lastEvalTs = null;
 
   for (let i = 1; i < readings.length; i++) {
     const prev = readings[i - 1];
@@ -490,30 +517,17 @@ function evaluateSequenceNll(params, {
     const outC = finiteOr(r.outdoor_c, 7.0);
     const wKmh = finiteOr(r.wind_kmh, 0);
     const wDir = r.wind_dir != null && Number.isFinite(Number(r.wind_dir)) ? Number(r.wind_dir) : null;
-    const windMult = computeWindHeatLossMultiplier(wKmh, wDir, { ...flatProfile, windLossSensitivity: params.kWind }).windHeatLossMultiplier;
+    const windMult = computeWindHeatLossMultiplier(wKmh, wDir, fpWind).windHeatLossMultiplier;
     const solarWm2 = Math.max(0, finiteOr(r.solar_wm2, 0));
 
-    let pHeatNetKw = estimateNetHeatingPowerKw(r, { flatProfile, energyCfg, thermal, params });
+    powerCache.windMult = windMult;
+    let pHeatNetKw = estimateNetHeatingPowerKw(r, { flatProfile: fpWind, energyCfg, thermal, params, _cached: powerCache });
     const slot = Math.floor(r.ts / SLOT_MS) * SLOT_MS;
     const dtHr = dtMs / 3600000;
+    if (firstEvalTs === null) firstEvalTs = prev.ts;
+    lastEvalTs = r.ts;
 
-    // If metered fuel exists for this slot and heating is active, also check energy consistency
-    if (meterBySlot && meterBySlot.has(slot)) {
-      totalSlotMs.set(slot, (totalSlotMs.get(slot) || 0) + dtMs);
-      if (pHeatNetKw > 0.05) {
-        activeSlotMs.set(slot, (activeSlotMs.get(slot) || 0) + dtMs);
-      }
-      // Compute steady-plus-storage thermal requirement predicted by candidate params (TiTeRia steady equivalence)
-      const gTotalEff = windMult / (params.rIe + params.rEa);
-      const lossKw = Math.max(0, (r.indoor_c - outC) * gTotalEff - (solarWm2 * params.aSol) / 1000 - params.qIntKw);
-      const dT = r.indoor_c - finiteOr(prev.indoor_c, r.indoor_c);
-      const storageKw = (params.cI + 0.35 * params.cE) * clamp(dT / Math.max(1 / 60, dtHr), -0.8, 0.8);
-      const reqNetKw = pHeatNetKw > 0.05 ? Math.max(0, lossKw + storageKw) : 0;
-      const eff = isHeatPump ? computeHeatPumpCop(outC, flowC) : nomEff;
-      const fuelKwh = (reqNetKw / Math.max(0.5, eff)) * dtHr;
-      predSlotKwh.set(slot, (predSlotKwh.get(slot) || 0) + fuelKwh);
-    }
-
+    const prevTEnv = curState.tEnv;
     const step = stepEkf2R2C(curState, {
       ts: r.ts,
       tAirObs: r.indoor_c,
@@ -521,9 +535,33 @@ function evaluateSequenceNll(params, {
       solarWm2,
       windMult,
       pHeatNetKw,
-    }, params, { flatProfile });
+    }, params, { flatProfile: fpWind, _sanitized: true });
 
     curState = step.state;
+
+    // Exact 2-node energy conservation (summing Ti + Te ODEs cancels internal R_ie with zero double-counting)
+    if (meterBySlot && meterBySlot.has(slot)) {
+      totalSlotMs.set(slot, (totalSlotMs.get(slot) || 0) + dtMs);
+      if (pHeatNetKw > 0.05) {
+        activeSlotMs.set(slot, (activeSlotMs.get(slot) || 0) + dtMs);
+      }
+      const rTot = params.rIe + params.rEa;
+      const gIaWind = windMult > 1.0 ? (windMult - 1.0) / rTot : 0;
+      const rEaEff = windMult < 1.0 ? Math.max(0.4, params.rEa / windMult) : params.rEa;
+      const tAirMid = 0.5 * (finiteOr(prev.indoor_c, r.indoor_c) + r.indoor_c);
+      const tEnvMid = 0.5 * (prevTEnv + curState.tEnv);
+      const outLossKw = gIaWind * (tAirMid - outC) + (tEnvMid - outC) / rEaEff;
+      const dAir = clamp(r.indoor_c - finiteOr(prev.indoor_c, r.indoor_c), -2.5 * dtHr, 2.5 * dtHr);
+      const dEnv = clamp(curState.tEnv - prevTEnv, -1.5 * dtHr, 1.5 * dtHr);
+      const storageKw = (params.cI * dAir + params.cE * dEnv) / Math.max(1 / 60, dtHr);
+      const reqNetKw = pHeatNetKw > 0.05
+        ? Math.max(0, outLossKw + storageKw - (solarWm2 * params.aSol) / 1000 - params.qIntKw)
+        : 0;
+      const eff = isHeatPump ? computeHeatPumpCop(outC, flowC) : nomEff;
+      const fuelKwh = (reqNetKw / Math.max(0.5, eff)) * dtHr;
+      predSlotKwh.set(slot, (predSlotKwh.get(slot) || 0) + fuelKwh);
+    }
+
     // Exclude open-window anomalies from temperature likelihood
     if (r.reason !== "open_window") {
       tempNll += Math.min(25, step.nll);
@@ -577,10 +615,18 @@ function evaluateSequenceNll(params, {
 
   const rmseC = evalPoints > 0 ? Math.sqrt(sqErrSum / evalPoints) : null;
   const energyAccPct = sumAct > 1.0 ? clamp(100 * (1 - sumAbsErr / sumAct), 0, 100) : null;
+  // Scale high-frequency correlated temperature ticks (~2m) to effective 30-min thermal degrees of freedom (~2/hr)
+  const spanHr = (firstEvalTs !== null && lastEvalTs !== null && lastEvalTs > firstEvalTs)
+    ? (lastEvalTs - firstEvalTs) / 3600000
+    : evalPoints * 0.25;
+  const nEffScale = clamp((spanHr * 2.0) / Math.max(1, evalPoints), 0.06, 1.0);
+  const effTempNll = tempNll * nEffScale;
 
   return {
-    totalNll: tempNll + energyNll,
-    tempNll,
+    totalNll: effTempNll + energyNll,
+    tempNll: effTempNll,
+    rawTempNll: tempNll,
+    nEffScale,
     energyNll,
     rmseC: rmseC != null ? Number(rmseC.toFixed(3)) : null,
     energyAccPct: energyAccPct != null ? Number(energyAccPct.toFixed(1)) : null,
@@ -632,9 +678,30 @@ export function identifyEkf2R2C({
   thermal = null,
   priorEkfState = null,
   now = Date.now(),
+  force = false,
 } = {}) {
+  const minMassRatio = resolveMinEnvelopeMassRatio(flatProfile?.wallConstruction);
   const warmPrior = warmStartEkfParams({ flatProfile, energyCfg, thermal });
-  const startParams = sanitizeEkfParams(priorEkfState?.params || energyCfg?.learned?.ekfParams || warmPrior);
+  const rawPriorParams = priorEkfState?.params || energyCfg?.learned?.ekfParams || null;
+
+  const legacyLocked = Array.isArray(priorEkfState?.infoMatrix)
+    && priorEkfState.infoMatrix.some((v) => finiteOr(v, 0) > MAX_FISHER_INFO * 1.25);
+  const legacyInverted = Boolean(
+    rawPriorParams
+    && Number.isFinite(Number(rawPriorParams.cI))
+    && Number.isFinite(Number(rawPriorParams.cE))
+    && Number(rawPriorParams.cE) < Number(rawPriorParams.cI) * minMassRatio * 0.95
+  );
+  const resetPriorLock = Boolean(force || legacyLocked || legacyInverted);
+
+  const startParams = sanitizeEkfParams(rawPriorParams || warmPrior, { minMassRatio });
+  if (legacyLocked && startParams.kWind < warmPrior.kWind * 0.5) {
+    startParams.kWind = clamp(
+      Math.sqrt(startParams.kWind * warmPrior.kWind),
+      PARAM_BOUNDS.kWind[0],
+      PARAM_BOUNDS.kWind[1]
+    );
+  }
 
   const sorted = (Array.isArray(readings) ? readings : [])
     .filter((r) => r && Number.isFinite(r.ts) && Number.isFinite(r.indoor_c))
@@ -680,16 +747,17 @@ export function identifyEkf2R2C({
       const k = KEYS[i];
       out[k] = clamp(Math.exp(vec[i]), PARAM_BOUNDS[k][0], PARAM_BOUNDS[k][1]);
     }
-    return sanitizeEkfParams(out);
+    return sanitizeEkfParams(out, { minMassRatio });
   };
 
   // Base Gaussian prior precision in log-space (e.g. sigma_ln = 0.35 -> info = 8.16)
   const basePriorInfo = [6.0, 4.0, 8.0, 6.0, 5.0, 8.0];
-  const prevInfo = Array.isArray(priorEkfState?.infoMatrix) && priorEkfState.infoMatrix.length === KEYS.length
-    ? priorEkfState.infoMatrix.map((v, i) => Math.max(basePriorInfo[i], finiteOr(v, basePriorInfo[i])))
+  const prevInfo = !resetPriorLock && Array.isArray(priorEkfState?.infoMatrix) && priorEkfState.infoMatrix.length === KEYS.length
+    ? priorEkfState.infoMatrix.map((v, i) => clamp(finiteOr(v, basePriorInfo[i]), basePriorInfo[i], MAX_FISHER_INFO))
     : [...basePriorInfo];
 
   const phiPrior = toLogVec(startParams);
+  const phiWarm = toLogVec(warmPrior);
 
   // Measure batch Fisher information diagonal around phiPrior BEFORE optimization
   // so Kulhavy directional forgetting knows which parameter directions are actually excited!
@@ -701,24 +769,7 @@ export function identifyEkf2R2C({
     thermal,
   }).totalNll;
 
-  const baseDataNll = preEval.totalNll;
-  const hStep = 0.04;
-  const batchFisherDiag = new Array(KEYS.length).fill(0);
-  const gradDiag = new Array(KEYS.length).fill(0);
-
-  for (let i = 0; i < KEYS.length; i++) {
-    const vp = [...phiPrior];
-    const vm = [...phiPrior];
-    vp[i] += hStep;
-    vm[i] -= hStep;
-    const fp = evalDataNll(vp);
-    const fm = evalDataNll(vm);
-    const curvv = (fp - 2 * baseDataNll + fm) / (hStep * hStep);
-    batchFisherDiag[i] = Math.max(0, Number.isFinite(curvv) ? curvv : 0);
-    gradDiag[i] = (fp - fm) / (2 * hStep);
-  }
-
-  // Detect non-heating summer regime (little/no active heating and small indoor-outdoor ΔT):
+  // Detect non-heating summer regime BEFORE Fisher evaluation so frozen directions skip redundant NLL passes:
   // freeze thermal resistances (rIe, rEa) & wind sensitivity so unmodelled summer open windows never erode winter HTC!
   let activeHeatCount = 0;
   let absDtSum = 0;
@@ -735,6 +786,35 @@ export function identifyEkf2R2C({
   // Check ACTIVE space-heating meter slots (not raw meterBySlot.size, which contains 672 zero/cooking slots on smart-meter homes!)
   const isSummerNonHeating = heatingFrac < 0.03 && avgAbsDt < 6.5 && (preEval.activeHeatingMeterSlots || 0) < 4;
 
+  const baseDataNll = preEval.totalNll;
+  const hStep = 0.04;
+  const batchFisherDiag = new Array(KEYS.length).fill(0);
+  const gradDiag = new Array(KEYS.length).fill(0);
+
+  for (let i = 0; i < KEYS.length; i++) {
+    if (isSummerNonHeating && (i === 0 || i === 1 || i === 5)) continue;
+    const k = KEYS[i];
+    const vp = [...phiPrior];
+    const vm = [...phiPrior];
+    vp[i] += hStep;
+    vm[i] -= hStep;
+    const pp = fromLogVec(vp);
+    const pm = fromLogVec(vm);
+    const dp = Math.log(pp[k]) - phiPrior[i];
+    const dm = phiPrior[i] - Math.log(pm[k]);
+    const fp = evalDataNll(vp);
+    const fm = evalDataNll(vm);
+    // Avoid artificial 1/h^2 boundary-kink curvature explosion when a parameter sits on a constraint wall
+    if (dp >= hStep * 0.5 && dm >= hStep * 0.5) {
+      const curvv = (fp - 2 * baseDataNll + fm) / (hStep * hStep);
+      batchFisherDiag[i] = Math.max(0, Number.isFinite(curvv) ? curvv : 0);
+    } else {
+      batchFisherDiag[i] = 0;
+    }
+    const denom = Math.max(1e-4, dp + dm);
+    gradDiag[i] = (fp - fm) / denom;
+  }
+
   // Measure fractional window overlap with prior identification so repeated 14-day sliding windows
   // never double-count Fisher information across overlapping days!
   const winStartTs = sorted[0].ts;
@@ -742,7 +822,7 @@ export function identifyEkf2R2C({
   const winSpanMs = Math.max(1, winEndTs - winStartTs);
   const priorEndTs = finiteOr(priorEkfState?.identifiedWindowEndTs, null);
   let freshFraction = 1.0;
-  if (priorEndTs != null && priorEndTs > winStartTs) {
+  if (!resetPriorLock && priorEndTs != null && priorEndTs > winStartTs) {
     const overlapMs = Math.max(0, Math.min(winEndTs, priorEndTs) - winStartTs);
     freshFraction = clamp(1 - overlapMs / winSpanMs, 0, 1);
   }
@@ -758,23 +838,61 @@ export function identifyEkf2R2C({
     return Math.max(basePriorInfo[i], retained);
   });
 
-  // Penalized MAP objective: data NLL + 0.5 * sum(retainedPriorInfo[i] * (phi[i] - phiPrior[i])^2)
+  // Penalized MAP objective: data NLL + prior precision + gentle structural ratio anchors
+  // (rIe/rEa resistance split, cE/cI mass ratio, and kWind; total HTC = 1000/(rIe+rEa) stays 100% unanchored!)
+  const warmRFracLog = phiWarm[0] - phiWarm[1];
+  const warmRatioLog = phiWarm[3] - phiWarm[2];
   const objective = (vec) => {
     let pen = 0;
     for (let i = 0; i < KEYS.length; i++) {
       const d = vec[i] - phiPrior[i];
       pen += 0.5 * retainedPriorInfo[i] * d * d;
     }
+    const dRFracAnchor = (vec[0] - vec[1]) - warmRFracLog;
+    const dRatioAnchor = (vec[3] - vec[2]) - warmRatioLog;
+    const dWindAnchor = vec[5] - phiWarm[5];
+    pen += 0.5 * (4.0 * dRFracAnchor * dRFracAnchor + 1.5 * dRatioAnchor * dRatioAnchor + 3.0 * dWindAnchor * dWindAnchor);
     return evalDataNll(vec) + pen;
   };
 
-  // Bounded damped coordinate Gauss-Newton + pattern refinement (fast, deterministic, <= 45 evals)
+  // Bounded damped coordinate Gauss-Newton + pattern refinement (fast, deterministic)
   let bestVec = [...phiPrior];
   let bestObj = objective(bestVec);
 
   for (let pass = 0; pass < 3; pass++) {
     const stepSize = pass === 0 ? 0.14 : pass === 1 ? 0.06 : 0.025;
     let improved = false;
+
+    // Joint (rIe, rEa) scale step on coarse/medium passes moves HTC directly along constant rIe/rEa ridge
+    if (!isSummerNonHeating && pass < 2) {
+      const vp = [...bestVec];
+      const vm = [...bestVec];
+      vp[0] += stepSize; vp[1] += stepSize;
+      vm[0] -= stepSize; vm[1] -= stepSize;
+      const op = objective(vp);
+      const om = objective(vm);
+      const denom = op - 2 * bestObj + om;
+      if (denom > 1e-4) {
+        const delta = clamp(-0.5 * stepSize * (op - om) / denom, -stepSize * 1.5, stepSize * 1.5);
+        const vq = [...bestVec];
+        vq[0] += delta; vq[1] += delta;
+        const oq = objective(vq);
+        if (oq < bestObj && oq <= op && oq <= om) {
+          bestVec = vq;
+          bestObj = oq;
+          improved = true;
+        } else if (op < bestObj && op <= om) {
+          bestVec = vp; bestObj = op; improved = true;
+        } else if (om < bestObj) {
+          bestVec = vm; bestObj = om; improved = true;
+        }
+      } else if (op < bestObj && op <= om) {
+        bestVec = vp; bestObj = op; improved = true;
+      } else if (om < bestObj) {
+        bestVec = vm; bestObj = om; improved = true;
+      }
+    }
+
     for (let i = 0; i < KEYS.length; i++) {
       // Freeze winter resistance/wind parameters during zero-heating summer batches
       if (isSummerNonHeating && (i === 0 || i === 1 || i === 5)) continue;
@@ -824,12 +942,49 @@ export function identifyEkf2R2C({
     thermal,
   });
 
-  // Update posterior information matrix using fresh (non-overlapping) Fisher information,
-  // bounded below by basePriorInfo + batchFisherDiag so single-window CIs remain calibrated
+  // Update posterior information matrix using Laplace Fisher curvature evaluated at the converged MAP optimum `bestVec`
+  // (reuses batchFisherDiag when parameters barely moved to avoid redundant passes on converged/summer windows).
+  const postDataNll = postEval.totalNll;
+  const maxMove = Math.max(...KEYS.map((k, i) => Math.abs(Math.log(nextParams[k]) - phiPrior[i])));
+  const postFisherDiag = new Array(KEYS.length).fill(0);
+  if (maxMove < 0.03) {
+    for (let i = 0; i < KEYS.length; i++) postFisherDiag[i] = batchFisherDiag[i];
+  } else {
+    for (let i = 0; i < KEYS.length; i++) {
+      if (isSummerNonHeating && (i === 0 || i === 1 || i === 5)) continue;
+      const k = KEYS[i];
+      const baseLog = Math.log(nextParams[k]);
+      const vp = [...bestVec];
+      const vm = [...bestVec];
+      vp[i] = baseLog + hStep;
+      vm[i] = baseLog - hStep;
+      const pp = fromLogVec(vp);
+      const pm = fromLogVec(vm);
+      const dp = Math.log(pp[k]) - baseLog;
+      const dm = baseLog - Math.log(pm[k]);
+      let curvv = 0;
+      if (dp >= hStep * 0.5 && dm >= hStep * 0.5) {
+        curvv = (evalDataNll(vp) - 2 * postDataNll + evalDataNll(vm)) / (hStep * hStep);
+      } else if (dp >= hStep * 0.5) {
+        const vp2 = [...bestVec];
+        vp2[i] = baseLog + 2 * hStep;
+        curvv = (evalDataNll(vp2) - 2 * evalDataNll(vp) + postDataNll) / (hStep * hStep);
+      } else if (dm >= hStep * 0.5) {
+        const vm2 = [...bestVec];
+        vm2[i] = baseLog - 2 * hStep;
+        curvv = (evalDataNll(vm2) - 2 * evalDataNll(vm) + postDataNll) / (hStep * hStep);
+      }
+      postFisherDiag[i] = Math.max(0, Number.isFinite(curvv) ? curvv : 0);
+    }
+  }
+  const postFreshFisherDiag = postFisherDiag.map((f) => f * freshFraction);
   const nextInfo = retainedPriorInfo.map((info, i) => {
-    const accum = info + freshFisherDiag[i];
-    const singleWinFloor = basePriorInfo[i] + batchFisherDiag[i];
-    return Math.min(2500, Number(Math.max(accum, singleWinFloor).toFixed(2)));
+    if (isSummerNonHeating && (i === 0 || i === 1 || i === 5)) {
+      return Math.min(MAX_FISHER_INFO, Number(info.toFixed(2)));
+    }
+    const accum = info + postFreshFisherDiag[i];
+    const singleWinFloor = basePriorInfo[i] + postFisherDiag[i];
+    return Math.min(MAX_FISHER_INFO, Number(Math.max(accum, singleWinFloor).toFixed(2)));
   });
   const stdLog = nextInfo.map((info) => 1 / Math.sqrt(Math.max(1e-3, info)));
 
