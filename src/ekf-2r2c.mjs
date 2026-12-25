@@ -64,7 +64,19 @@ function roundTo(v, d = 3) {
   return Math.round(v * f) / f;
 }
 
-export function sanitizeEkfParams(raw = {}, { minMassRatio = 1.5 } = {}) {
+/**
+ * Physical bounds on the indoor-to-fabric resistance split rIe / (rIe + rEa) by wall class.
+ * Preserves total thermal resistance rTotal (HTC = 1000 / rTotal stays unconstrained) while
+ * preventing weakly identifiable 2-minute air residuals from collapsing T_env below reality.
+ */
+export function resolveResistanceSplitBounds(wallConstruction = "insulated") {
+  const wall = resolveWallConstruction(wallConstruction);
+  if (wall.key === "uninsulated_concrete") return { minRFrac: 0.16, maxRFrac: 0.33 };
+  if (wall.key === "solid_brick") return { minRFrac: 0.16, maxRFrac: 0.36 };
+  return { minRFrac: 0.15, maxRFrac: 0.40 };
+}
+
+export function sanitizeEkfParams(raw = {}, { minMassRatio = 1.5, minRFrac = null, maxRFrac = null } = {}) {
   const ratio = clamp(finiteOr(minMassRatio, 1.5), 1.0, 4.0);
   let cI = clamp(finiteOr(raw.cI, 0.55), PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]);
   let cE = clamp(finiteOr(raw.cE, 2.4), PARAM_BOUNDS.cE[0], PARAM_BOUNDS.cE[1]);
@@ -74,9 +86,17 @@ export function sanitizeEkfParams(raw = {}, { minMassRatio = 1.5 } = {}) {
       cI = clamp(cE / ratio, PARAM_BOUNDS.cI[0], PARAM_BOUNDS.cI[1]);
     }
   }
+  let rIe = clamp(finiteOr(raw.rIe, 2.2), PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]);
+  let rEa = clamp(finiteOr(raw.rEa, 6.8), PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]);
+  if (minRFrac != null && maxRFrac != null && Number.isFinite(minRFrac) && Number.isFinite(maxRFrac)) {
+    const rTotal = rIe + rEa;
+    const rFrac = clamp(rIe / Math.max(1e-6, rTotal), minRFrac, maxRFrac);
+    rIe = clamp(rTotal * rFrac, PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]);
+    rEa = clamp(rTotal - rIe, PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]);
+  }
   return {
-    rIe: clamp(finiteOr(raw.rIe, 2.2), PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]),
-    rEa: clamp(finiteOr(raw.rEa, 6.8), PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]),
+    rIe,
+    rEa,
     cI,
     cE,
     aSol: clamp(finiteOr(raw.aSol, 1.2), PARAM_BOUNDS.aSol[0], PARAM_BOUNDS.aSol[1]),
@@ -681,6 +701,7 @@ export function identifyEkf2R2C({
   force = false,
 } = {}) {
   const minMassRatio = resolveMinEnvelopeMassRatio(flatProfile?.wallConstruction);
+  const { minRFrac, maxRFrac } = resolveResistanceSplitBounds(flatProfile?.wallConstruction);
   const warmPrior = warmStartEkfParams({ flatProfile, energyCfg, thermal });
   const rawPriorParams = priorEkfState?.params || energyCfg?.learned?.ekfParams || null;
 
@@ -692,15 +713,34 @@ export function identifyEkf2R2C({
     && Number.isFinite(Number(rawPriorParams.cE))
     && Number(rawPriorParams.cE) < Number(rawPriorParams.cI) * minMassRatio * 0.95
   );
-  const resetPriorLock = Boolean(force || legacyLocked || legacyInverted);
+  const rawRFrac = (rawPriorParams && Number.isFinite(Number(rawPriorParams.rIe)) && Number.isFinite(Number(rawPriorParams.rEa)))
+    ? Number(rawPriorParams.rIe) / Math.max(1e-6, Number(rawPriorParams.rIe) + Number(rawPriorParams.rEa))
+    : null;
+  const legacyRFracDrifted = rawRFrac != null && (rawRFrac < minRFrac - 0.01 || rawRFrac > maxRFrac + 0.01);
+  const resetPriorLock = Boolean(force || legacyLocked || legacyInverted || legacyRFracDrifted);
 
-  const startParams = sanitizeEkfParams(rawPriorParams || warmPrior, { minMassRatio });
-  if (legacyLocked && startParams.kWind < warmPrior.kWind * 0.5) {
-    startParams.kWind = clamp(
-      Math.sqrt(startParams.kWind * warmPrior.kWind),
-      PARAM_BOUNDS.kWind[0],
-      PARAM_BOUNDS.kWind[1]
-    );
+  const startParams = sanitizeEkfParams(rawPriorParams || warmPrior, { minMassRatio, minRFrac, maxRFrac });
+  if (resetPriorLock) {
+    // When resetting a drifted/forced state, restore an interior resistance split (at constant rTotal/HTC)
+    // and pull severely drifted wind/solar nuisance params back into the physical prior basin so MAP isn't
+    // trapped on a constraint wall or in a local kWind/HTC trade-off trough.
+    if (legacyRFracDrifted || force) {
+      const rTot = startParams.rIe + startParams.rEa;
+      const warmRFrac = warmPrior.rIe / Math.max(1e-6, warmPrior.rIe + warmPrior.rEa);
+      const safeFrac = clamp(warmRFrac, minRFrac, maxRFrac);
+      startParams.rIe = clamp(rTot * safeFrac, PARAM_BOUNDS.rIe[0], PARAM_BOUNDS.rIe[1]);
+      startParams.rEa = clamp(rTot - startParams.rIe, PARAM_BOUNDS.rEa[0], PARAM_BOUNDS.rEa[1]);
+    }
+    if (startParams.kWind < warmPrior.kWind * 0.5) {
+      startParams.kWind = clamp(
+        Math.sqrt(startParams.kWind * warmPrior.kWind),
+        PARAM_BOUNDS.kWind[0],
+        PARAM_BOUNDS.kWind[1]
+      );
+    }
+    if (startParams.aSol > warmPrior.aSol * 2.0) {
+      startParams.aSol = clamp(warmPrior.aSol, PARAM_BOUNDS.aSol[0], PARAM_BOUNDS.aSol[1]);
+    }
   }
 
   const sorted = (Array.isArray(readings) ? readings : [])
@@ -747,7 +787,7 @@ export function identifyEkf2R2C({
       const k = KEYS[i];
       out[k] = clamp(Math.exp(vec[i]), PARAM_BOUNDS[k][0], PARAM_BOUNDS[k][1]);
     }
-    return sanitizeEkfParams(out, { minMassRatio });
+    return sanitizeEkfParams(out, { minMassRatio, minRFrac, maxRFrac });
   };
 
   // Base Gaussian prior precision in log-space (e.g. sigma_ln = 0.35 -> info = 8.16)
@@ -755,6 +795,78 @@ export function identifyEkf2R2C({
   const prevInfo = !resetPriorLock && Array.isArray(priorEkfState?.infoMatrix) && priorEkfState.infoMatrix.length === KEYS.length
     ? priorEkfState.infoMatrix.map((v, i) => clamp(finiteOr(v, basePriorInfo[i]), basePriorInfo[i], MAX_FISHER_INFO))
     : [...basePriorInfo];
+
+  const computeUncertainty = (p, infoVec, h01 = 0) => {
+    const stdLog = infoVec.map((info) => 1 / Math.sqrt(Math.max(1e-3, info)));
+    const h00 = infoVec[0];
+    const h11 = infoVec[1];
+    const maxCross = 0.92 * Math.sqrt(Math.max(1e-6, h00 * h11));
+    const safeH01 = Number.isFinite(h01) ? clamp(h01, -maxCross, maxCross) : 0;
+    const detH = Math.max(1e-6, h00 * h11 - safeH01 * safeH01);
+    const cov00 = h11 / detH;
+    const cov11 = h00 / detH;
+    const cov01 = -safeH01 / detH;
+    const m = ekfParamsToPhysicalMetrics(p);
+    const rTotal = p.rIe + p.rEa;
+    const g0 = p.rIe / rTotal;
+    const g1 = p.rEa / rTotal;
+    const htcRelVar = Math.max(1e-6, g0 * g0 * cov00 + 2 * g0 * g1 * cov01 + g1 * g1 * cov11);
+    return {
+      metrics: m,
+      uncertainty: {
+        htcCi95: Number(Math.max(3, 1.96 * m.htcWPerK * Math.sqrt(htcRelVar)).toFixed(1)),
+        cEnvCi95: Number(Math.max(0.1, 1.96 * p.cE * stdLog[3]).toFixed(2)),
+        aSolCi95: Number(Math.max(0.1, 1.96 * p.aSol * stdLog[4]).toFixed(2)),
+        kWindCi95: Number(Math.max(0.01, 1.96 * p.kWind * stdLog[5]).toFixed(3)),
+        infoMatrix: [...infoVec],
+      },
+    };
+  };
+
+  // Measure fractional window overlap with prior identification BEFORE running Fisher/MAP sweeps:
+  // falls back to persisted energyCfg.learned.ekfLastIdentifiedAt across service restarts!
+  const winStartTs = sorted[0].ts;
+  const winEndTs = sorted[sorted.length - 1].ts;
+  const winSpanMs = Math.max(1, winEndTs - winStartTs);
+  const priorEndTs = finiteOr(
+    priorEkfState?.identifiedWindowEndTs,
+    finiteOr(energyCfg?.learned?.ekfLastIdentifiedAt, null)
+  );
+  let freshFraction = 1.0;
+  if (!resetPriorLock && priorEndTs != null && priorEndTs > winStartTs) {
+    const overlapMs = Math.max(0, Math.min(winEndTs, priorEndTs) - winStartTs);
+    freshFraction = clamp(1 - overlapMs / winSpanMs, 0, 1);
+  }
+
+  // Static-batch anti-ratchet gate: < 1.5% new telemetry (~< 5h on a 14d window) preserves parameters identically (0.00% drift)
+  if (!resetPriorLock && freshFraction < 0.015) {
+    const prevCross = finiteOr(priorEkfState?.lastCrossHessian, 0);
+    const { metrics, uncertainty } = computeUncertainty(startParams, prevInfo, prevCross);
+    const endState = {
+      ...(preEval.endState || createEkfState({ params: startParams, ts: now })),
+      params: startParams,
+      infoMatrix: prevInfo,
+      identifiedWindowEndTs: Math.max(priorEndTs ?? 0, winEndTs),
+      lastCrossHessian: prevCross,
+      vttMouldIndex: priorEkfState?.vttMouldIndex ?? 0,
+      vttDryHours: priorEkfState?.vttDryHours ?? 0,
+      vttUpdatedTs: priorEkfState?.vttUpdatedTs ?? now,
+    };
+    return {
+      ok: true,
+      skippedStaticBatch: true,
+      params: startParams,
+      metrics,
+      uncertainty,
+      prequentialRmseC: preEval.rmseC,
+      prequentialEnergyAccuracyPct: preEval.energyAccPct,
+      postRmseC: preEval.rmseC,
+      postEnergyAccuracyPct: preEval.energyAccPct,
+      evalPoints: preEval.evalPoints,
+      endState,
+      identifiedAt: priorEndTs ?? now,
+    };
+  }
 
   const phiPrior = toLogVec(startParams);
   const phiWarm = toLogVec(warmPrior);
@@ -815,17 +927,6 @@ export function identifyEkf2R2C({
     gradDiag[i] = (fp - fm) / denom;
   }
 
-  // Measure fractional window overlap with prior identification so repeated 14-day sliding windows
-  // never double-count Fisher information across overlapping days!
-  const winStartTs = sorted[0].ts;
-  const winEndTs = sorted[sorted.length - 1].ts;
-  const winSpanMs = Math.max(1, winEndTs - winStartTs);
-  const priorEndTs = finiteOr(priorEkfState?.identifiedWindowEndTs, null);
-  let freshFraction = 1.0;
-  if (!resetPriorLock && priorEndTs != null && priorEndTs > winStartTs) {
-    const overlapMs = Math.max(0, Math.min(winEndTs, priorEndTs) - winStartTs);
-    freshFraction = clamp(1 - overlapMs / winSpanMs, 0, 1);
-  }
   const freshFisherDiag = batchFisherDiag.map((f) => f * freshFraction);
 
   // Directional Forgetting: retain 100% prior information along unexcited directions!
@@ -838,8 +939,9 @@ export function identifyEkf2R2C({
     return Math.max(basePriorInfo[i], retained);
   });
 
-  // Penalized MAP objective: data NLL + prior precision + gentle structural ratio anchors
-  // (rIe/rEa resistance split, cE/cI mass ratio, and kWind; total HTC = 1000/(rIe+rEa) stays 100% unanchored!)
+  // Penalized MAP objective: exact overlap-weighted batch NLL + prior precision + structural ratio anchors
+  // (rIe/rEa resistance split, cE/cI mass ratio, aSol, and kWind; total HTC = 1000/(rIe+rEa) stays 100% unanchored!)
+  const dataWeight = resetPriorLock ? 1.0 : freshFraction;
   const warmRFracLog = phiWarm[0] - phiWarm[1];
   const warmRatioLog = phiWarm[3] - phiWarm[2];
   const objective = (vec) => {
@@ -850,21 +952,29 @@ export function identifyEkf2R2C({
     }
     const dRFracAnchor = (vec[0] - vec[1]) - warmRFracLog;
     const dRatioAnchor = (vec[3] - vec[2]) - warmRatioLog;
+    const dSolAnchor = vec[4] - phiWarm[4];
     const dWindAnchor = vec[5] - phiWarm[5];
-    pen += 0.5 * (4.0 * dRFracAnchor * dRFracAnchor + 1.5 * dRatioAnchor * dRatioAnchor + 3.0 * dWindAnchor * dWindAnchor);
-    return evalDataNll(vec) + pen;
+    const structPen = 0.5 * (
+      8.0 * dRFracAnchor * dRFracAnchor +
+      1.5 * dRatioAnchor * dRatioAnchor +
+      4.0 * dSolAnchor * dSolAnchor +
+      3.0 * dWindAnchor * dWindAnchor
+    );
+    return dataWeight * evalDataNll(vec) + pen + structPen;
   };
 
   // Bounded damped coordinate Gauss-Newton + pattern refinement (fast, deterministic)
-  let bestVec = [...phiPrior];
+  // Always keep bestVec projected inside the feasible cone so constraint clamping never distorts rTotal or Fisher diffs!
+  const projectVec = (vec) => toLogVec(fromLogVec(vec));
+  let bestVec = projectVec(phiPrior);
   let bestObj = objective(bestVec);
 
   for (let pass = 0; pass < 3; pass++) {
     const stepSize = pass === 0 ? 0.14 : pass === 1 ? 0.06 : 0.025;
     let improved = false;
 
-    // Joint (rIe, rEa) scale step on coarse/medium passes moves HTC directly along constant rIe/rEa ridge
-    if (!isSummerNonHeating && pass < 2) {
+    // Joint (rIe, rEa) scale step moves HTC directly along constant rIe/rEa ridge
+    if (!isSummerNonHeating) {
       const vp = [...bestVec];
       const vm = [...bestVec];
       vp[0] += stepSize; vp[1] += stepSize;
@@ -872,24 +982,25 @@ export function identifyEkf2R2C({
       const op = objective(vp);
       const om = objective(vm);
       const denom = op - 2 * bestObj + om;
+      const maxJointDelta = pass === 0 ? stepSize * 3.0 : stepSize * 1.5;
       if (denom > 1e-4) {
-        const delta = clamp(-0.5 * stepSize * (op - om) / denom, -stepSize * 1.5, stepSize * 1.5);
+        const delta = clamp(-0.5 * stepSize * (op - om) / denom, -maxJointDelta, maxJointDelta);
         const vq = [...bestVec];
         vq[0] += delta; vq[1] += delta;
         const oq = objective(vq);
         if (oq < bestObj && oq <= op && oq <= om) {
-          bestVec = vq;
+          bestVec = projectVec(vq);
           bestObj = oq;
           improved = true;
         } else if (op < bestObj && op <= om) {
-          bestVec = vp; bestObj = op; improved = true;
+          bestVec = projectVec(vp); bestObj = op; improved = true;
         } else if (om < bestObj) {
-          bestVec = vm; bestObj = om; improved = true;
+          bestVec = projectVec(vm); bestObj = om; improved = true;
         }
       } else if (op < bestObj && op <= om) {
-        bestVec = vp; bestObj = op; improved = true;
+        bestVec = projectVec(vp); bestObj = op; improved = true;
       } else if (om < bestObj) {
-        bestVec = vm; bestObj = om; improved = true;
+        bestVec = projectVec(vm); bestObj = om; improved = true;
       }
     }
 
@@ -914,18 +1025,18 @@ export function identifyEkf2R2C({
         vq[i] += delta;
         const oq = objective(vq);
         if (oq < bestObj && oq <= op && oq <= om) {
-          bestVec = vq;
+          bestVec = projectVec(vq);
           bestObj = oq;
           improved = true;
           continue;
         }
       }
       if (op < bestObj && op <= om) {
-        bestVec = vp;
+        bestVec = projectVec(vp);
         bestObj = op;
         improved = true;
       } else if (om < bestObj) {
-        bestVec = vm;
+        bestVec = projectVec(vm);
         bestObj = om;
         improved = true;
       }
@@ -934,6 +1045,7 @@ export function identifyEkf2R2C({
   }
 
   const nextParams = fromLogVec(bestVec);
+  bestVec = toLogVec(nextParams);
   const postEval = evaluateSequenceNll(nextParams, {
     readings: sorted,
     meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
@@ -986,38 +1098,33 @@ export function identifyEkf2R2C({
     const singleWinFloor = basePriorInfo[i] + postFisherDiag[i];
     return Math.min(MAX_FISHER_INFO, Number(Math.max(accum, singleWinFloor).toFixed(2)));
   });
-  const stdLog = nextInfo.map((info) => 1 / Math.sqrt(Math.max(1e-3, info)));
-
-  // Invert full 2x2 (ln rIe, ln rEa) Hessian block to account for off-diagonal coupling in HTC = 1000/(rIe + rEa)
-  const h00 = nextInfo[0];
-  const h11 = nextInfo[1];
+  // Invert full 2x2 (ln rIe, ln rEa) Hessian block to account for off-diagonal coupling in HTC = 1000/(rIe + rEa).
+  // Also evaluate interior joint-scaling curvature along ln(rTotal) (always feasible even when rIe/rTotal sits on a wall-class bound)
+  // so HTC credible intervals reflect true thermal-resistance Fisher precision instead of boundary-clamped zeros.
   const vpp = [...bestVec]; vpp[0] += hStep; vpp[1] += hStep;
   const vpm = [...bestVec]; vpm[0] += hStep; vpm[1] -= hStep;
   const vmp = [...bestVec]; vmp[0] -= hStep; vmp[1] += hStep;
   const vmm = [...bestVec]; vmm[0] -= hStep; vmm[1] -= hStep;
-  const rawCross = (evalDataNll(vpp) - evalDataNll(vpm) - evalDataNll(vmp) + evalDataNll(vmm)) / (4 * hStep * hStep);
-  const maxCross = 0.92 * Math.sqrt(Math.max(1e-6, h00 * h11));
-  const h01 = Number.isFinite(rawCross) ? clamp(rawCross, -maxCross, maxCross) : 0;
-  const detH = Math.max(1e-6, h00 * h11 - h01 * h01);
-  const cov00 = h11 / detH;
-  const cov11 = h00 / detH;
-  const cov01 = -h01 / detH;
-
-  const metrics = ekfParamsToPhysicalMetrics(nextParams);
-  const rTotal = nextParams.rIe + nextParams.rEa;
-  const g0 = nextParams.rIe / rTotal;
-  const g1 = nextParams.rEa / rTotal;
-  const htcRelVar = Math.max(1e-6, g0 * g0 * cov00 + 2 * g0 * g1 * cov01 + g1 * g1 * cov11);
-  const htcCi95 = Number(Math.max(3, 1.96 * metrics.htcWPerK * Math.sqrt(htcRelVar)).toFixed(1));
-  const cEnvCi95 = Number(Math.max(0.1, 1.96 * nextParams.cE * stdLog[3]).toFixed(2));
-  const aSolCi95 = Number(Math.max(0.1, 1.96 * nextParams.aSol * stdLog[4]).toFixed(2));
-  const kWindCi95 = Number(Math.max(0.01, 1.96 * nextParams.kWind * stdLog[5]).toFixed(3));
+  const fpp = evalDataNll(vpp);
+  const fmm = evalDataNll(vmm);
+  const rawCross = (fpp - evalDataNll(vpm) - evalDataNll(vmp) + fmm) / (4 * hStep * hStep);
+  if (!isSummerNonHeating) {
+    const rTotCurv = Math.max(0, (fpp - 2 * postDataNll + fmm) / (hStep * hStep));
+    const effRTotInfo = Math.min(MAX_FISHER_INFO, basePriorInfo[0] + basePriorInfo[1] + rTotCurv);
+    const rTot = nextParams.rIe + nextParams.rEa;
+    const w0 = nextParams.rIe / rTot;
+    const w1 = nextParams.rEa / rTot;
+    nextInfo[0] = Math.min(MAX_FISHER_INFO, Number(Math.max(nextInfo[0], effRTotInfo * w0).toFixed(2)));
+    nextInfo[1] = Math.min(MAX_FISHER_INFO, Number(Math.max(nextInfo[1], effRTotInfo * w1).toFixed(2)));
+  }
+  const { metrics, uncertainty } = computeUncertainty(nextParams, nextInfo, rawCross);
 
   const endState = {
     ...(postEval.endState || createEkfState({ params: nextParams, ts: now })),
     params: nextParams,
     infoMatrix: nextInfo,
     identifiedWindowEndTs: Math.max(priorEndTs ?? 0, winEndTs),
+    lastCrossHessian: Number.isFinite(rawCross) ? Number(rawCross.toFixed(3)) : 0,
     vttMouldIndex: priorEkfState?.vttMouldIndex ?? 0,
     vttDryHours: priorEkfState?.vttDryHours ?? 0,
     vttUpdatedTs: priorEkfState?.vttUpdatedTs ?? now,
@@ -1027,13 +1134,7 @@ export function identifyEkf2R2C({
     ok: true,
     params: nextParams,
     metrics,
-    uncertainty: {
-      htcCi95,
-      cEnvCi95,
-      aSolCi95,
-      kWindCi95,
-      infoMatrix: nextInfo,
-    },
+    uncertainty,
     prequentialRmseC: preEval.rmseC,
     prequentialEnergyAccuracyPct: preEval.energyAccPct,
     postRmseC: postEval.rmseC,

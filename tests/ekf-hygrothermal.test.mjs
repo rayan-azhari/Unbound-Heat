@@ -19,6 +19,7 @@ import {
   warmStartEkfParams,
   sanitizeEkfParams,
   resolveMinEnvelopeMassRatio,
+  resolveResistanceSplitBounds,
   ekfParamsToPhysicalMetrics,
   discretize2R2CExact,
   createEkfState,
@@ -28,6 +29,7 @@ import {
 } from "../src/ekf-2r2c.mjs";
 import {
   computeDynamicWallSurfaceTemp,
+  computeDynamicPlanarWallSurfaceTemp,
   computeSurfaceRhPct,
   vttCriticalRhPct,
   stepVttMouldIndex,
@@ -397,6 +399,52 @@ describe("v3.0.0 Pillar 1: Continuous-Discrete 2R2C Grey-Box EKF-MLE", () => {
       if (traj[i].tEnvC < traj[minEnvIdx].tEnvC) minEnvIdx = i;
     }
     assert.ok(minEnvIdx > minAirIdx, `Wall trough (step ${minEnvIdx}) must lag air trough (step ${minAirIdx}) during morning warm-up`);
+
+    // Resistance-split bounds preserve rTotal (HTC) exactly while preventing unphysical rIe drift
+    const concBounds = resolveResistanceSplitBounds("uninsulated_concrete");
+    assert.deepEqual(concBounds, { minRFrac: 0.16, maxRFrac: 0.33 });
+    assert.deepEqual(resolveResistanceSplitBounds("solid_brick"), { minRFrac: 0.16, maxRFrac: 0.36 });
+    assert.deepEqual(resolveResistanceSplitBounds("insulated"), { minRFrac: 0.15, maxRFrac: 0.40 });
+    const clampedR = sanitizeEkfParams({ rIe: 2.78, rEa: 4.10, cI: 2.5, cE: 5.5 }, { minMassRatio: 2.2, ...concBounds });
+    assert.ok(Math.abs((clampedR.rIe + clampedR.rEa) - (2.78 + 4.10)) < 1e-6, "Clamping rIeFrac must preserve rTotal (HTC)");
+    assert.ok(clampedR.rIe / (clampedR.rIe + clampedR.rEa) <= 0.33 + 1e-6);
+
+    // Static-batch anti-ratchet: repeating identical window must skip optimization (0.00% drift) & preserve uncertainty
+    let staticState = idRes.endState;
+    for (let rep = 0; rep < 3; rep++) {
+      const repRes = identifyEkf2R2C({
+        readings: concreteReadings,
+        gasMeterReadings: concreteGas,
+        flatProfile: concreteFlat,
+        energyCfg: deepMerge(DEFAULT_CONFIG.energy, { boilerOutputKw: 5.5 }),
+        priorEkfState: staticState,
+      });
+      assert.equal(repRes.ok, true);
+      assert.equal(repRes.skippedStaticBatch, true);
+      assert.equal(repRes.params.rIe, idRes.params.rIe, "Static rerun must produce 0.00% rIe drift");
+      assert.equal(repRes.params.aSol, idRes.params.aSol, "Static rerun must produce 0.00% aSol drift");
+      assert.equal(repRes.uncertainty.htcCi95, idRes.uncertainty.htcCi95);
+      staticState = repRes.endState;
+    }
+
+    // Legacy drifted rIeFrac (0.404 > 0.33) & bloated aSol (4.04) auto-heals into concrete bounds
+    const driftedState = createEkfState({
+      tAirC: 21.0,
+      outdoorC: 12.5,
+      params: { rIe: 2.78, rEa: 4.10, cI: 2.5, cE: 5.5, aSol: 4.04, kWind: 0.044, qIntKw: 0.21 },
+      infoMatrix: [250, 250, 250, 250, 19, 250],
+    });
+    const healedDrift = identifyEkf2R2C({
+      readings: concreteReadings,
+      gasMeterReadings: concreteGas,
+      flatProfile: concreteFlat,
+      energyCfg: deepMerge(DEFAULT_CONFIG.energy, { boilerOutputKw: 5.5 }),
+      priorEkfState: driftedState,
+    });
+    assert.equal(healedDrift.ok, true);
+    const healedRFrac = healedDrift.params.rIe / (healedDrift.params.rIe + healedDrift.params.rEa);
+    assert.ok(healedRFrac >= concBounds.minRFrac - 1e-6 && healedRFrac <= concBounds.maxRFrac + 1e-6, `Expected healed rIeFrac in [0.16, 0.33], got ${healedRFrac}`);
+    assert.ok(healedDrift.params.aSol < 3.0, `Expected bloated aSol=4.04 to heal, got ${healedDrift.params.aSol}`);
   });
 });
 
@@ -479,6 +527,53 @@ describe("v3.0.0 Pillar 6: VTT Mould Growth Index & Operative Comfort", () => {
     // Mild winter wall (T_env = 18.5°C vs 20°C air -> radiantChill = 0.26°C < 0.45°C -> zero permanent boost!)
     const mildRes = computeOperativeComfort({ tAirC: 20.0, tEnvC: 18.5, operativeBoostEnabled: true, maxBoostC: 0.5 });
     assert.equal(mildRes.operativeBoostC, 0, "Mild winter steady state must not pin permanent operative boost");
+
+    // Dynamic steady-state anchor uses EKF rEa/(rIe+rEa) so steady anomaly is identically 0.00°C
+    const concProfile = { wallConstruction: "uninsulated_concrete", isTopFloor: true };
+    const ekfP = { rIe: 2.09, rEa: 5.22 }; // rEa/(rIe+rEa) = 0.714
+    const steadyEnvMild = 12.5 + (ekfP.rEa / (ekfP.rIe + ekfP.rEa)) * (21.22 - 12.5);
+    const cornerSteady = computeDynamicWallSurfaceTemp({ tAirC: 21.22, tEnvC: steadyEnvMild, tOutC: 12.5, flatProfile: concProfile, ekfParams: ekfP });
+    const cornerFallback = computeDynamicWallSurfaceTemp({ tAirC: 21.22, tEnvC: null, tOutC: 12.5, flatProfile: concProfile });
+    assert.equal(cornerSteady, cornerFallback, "Dynamic corner surface must match ISO 13788 exactly at EKF steady state");
+
+    // Planar interior wall/ceiling surface matches real 19.0°C measurement at 21.22°C in / 12.5°C out (boost OFF)
+    const planarMild = computeDynamicPlanarWallSurfaceTemp({ tAirC: 21.22, tEnvC: steadyEnvMild, tOutC: 12.5, flatProfile: concProfile, ekfParams: ekfP });
+    assert.ok(Math.abs(planarMild - 19.04) <= 0.1, `Expected concrete planar wall ~19.04°C, got ${planarMild}`);
+    const hygroMild = evaluateHygrothermalState({
+      tAirC: 21.22,
+      rhAirPct: 54.5,
+      tEnvC: steadyEnvMild,
+      tOutC: 12.5,
+      flatProfile: concProfile,
+      comfortCfg: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+      ekfParams: ekfP,
+    });
+    assert.equal(hygroMild.tWallPlanarC, planarMild);
+    assert.equal(hygroMild.operativeBoostC, 0, "Mild 12.5°C steady evening with 19.0°C walls must NOT trigger +0.5°C boost");
+
+    // Cold snap (5°C out) or cold-wall morning lag (-1.0°C anomaly at 11°C out) DOES engage +0.5°C boost cleanly
+    const hygroCold = evaluateHygrothermalState({
+      tAirC: 21.0,
+      rhAirPct: 52,
+      tEnvC: 5.0 + 0.714 * 16.0,
+      tOutC: 5.0,
+      flatProfile: concProfile,
+      comfortCfg: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+      ekfParams: ekfP,
+    });
+    assert.equal(hygroCold.operativeBoostC, 0.5, "Cold 5°C day must engage +0.5°C operative comfort boost");
+
+    const steadyEnv11 = 11.0 + 0.714 * 10.0;
+    const hygroMorningLag = evaluateHygrothermalState({
+      tAirC: 21.0,
+      rhAirPct: 52,
+      tEnvC: steadyEnv11 - 1.0, // 1°C cold-lagged wall after overnight setback
+      tOutC: 11.0,
+      flatProfile: concProfile,
+      comfortCfg: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+      ekfParams: ekfP,
+    });
+    assert.equal(hygroMorningLag.operativeBoostC, 0.5, "Chilly morning wall lag must engage +0.5°C operative boost until walls recharge");
   });
 });
 

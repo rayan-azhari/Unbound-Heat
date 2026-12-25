@@ -36,7 +36,20 @@ export function computeSurfaceRhPct(tAirC, rhAirPct, tSurfC) {
 }
 
 /**
- * Compute dynamic cold-corner internal wall surface temperature (°C).
+ * Resolve the 2R2C model's steady-state envelope temperature fraction rEa / (rIe + rEa)
+ * so dynamic surface anomaly (tEnvC - steadyEnvC) is identically 0°C at steady state.
+ */
+function resolveSteadyEnvFrac(ekfParams = null) {
+  const rIe = Number(ekfParams?.rIe);
+  const rEa = Number(ekfParams?.rEa);
+  if (Number.isFinite(rIe) && Number.isFinite(rEa) && rIe > 0 && rEa > 0) {
+    return clamp(rEa / (rIe + rEa), 0.50, 0.90);
+  }
+  return 0.70;
+}
+
+/**
+ * Compute dynamic cold-corner internal wall surface temperature (°C) for VTT mould safety.
  * Blends 2R2C latent envelope temperature T_env with indoor air T_air and thermal bridge factor f_Rsi.
  */
 export function computeDynamicWallSurfaceTemp({
@@ -44,6 +57,7 @@ export function computeDynamicWallSurfaceTemp({
   tEnvC = null,
   tOutC = null,
   flatProfile = {},
+  ekfParams = null,
 } = {}) {
   if (!Number.isFinite(tAirC)) return null;
   const wall = resolveWallConstruction(flatProfile?.wallConstruction);
@@ -53,7 +67,7 @@ export function computeDynamicWallSurfaceTemp({
   if (Number.isFinite(tEnvC)) {
     // Anchor calm steady-state to ISO 13788 T_out + f_Rsi*(T_air - T_out), plus transient fabric lag anomaly
     const steadySurfC = effOutC + fRsi * (tAirC - effOutC);
-    const steadyEnvC = effOutC + 0.70 * (tAirC - effOutC);
+    const steadyEnvC = effOutC + resolveSteadyEnvFrac(ekfParams) * (tAirC - effOutC);
     const envAnomalyC = tEnvC - steadyEnvC;
     const dynSurfC = clamp(steadySurfC + 0.65 * envAnomalyC, Math.min(effOutC, tAirC), Math.max(effOutC, tAirC));
     return Number(dynSurfC.toFixed(2));
@@ -61,6 +75,35 @@ export function computeDynamicWallSurfaceTemp({
 
   // Fallback before EKF initializes
   return Number((effOutC + fRsi * (tAirC - effOutC)).toFixed(2));
+}
+
+/**
+ * Compute dynamic planar interior external wall/ceiling surface temperature (°C) for Operative MRT.
+ * Anchored to area-weighted planar facade ISO 6946 f_Rsi,planar plus 2R2C thermal-mass lag anomaly.
+ */
+export function computeDynamicPlanarWallSurfaceTemp({
+  tAirC,
+  tEnvC = null,
+  tOutC = null,
+  flatProfile = {},
+  ekfParams = null,
+} = {}) {
+  if (!Number.isFinite(tAirC)) return null;
+  const wall = resolveWallConstruction(flatProfile?.wallConstruction);
+  const fRsiPlanar = flatProfile?.isTopFloor === false
+    ? (wall.fRsiPlanarMidFloor ?? 0.84)
+    : (wall.fRsiPlanarTopFloor ?? 0.80);
+  const effOutC = Number.isFinite(tOutC) ? tOutC : tAirC - 12;
+  const steadyPlanarC = effOutC + fRsiPlanar * (tAirC - effOutC);
+
+  if (Number.isFinite(tEnvC)) {
+    const steadyEnvC = effOutC + resolveSteadyEnvFrac(ekfParams) * (tAirC - effOutC);
+    const envAnomalyC = tEnvC - steadyEnvC;
+    const dynPlanarC = clamp(steadyPlanarC + 0.75 * envAnomalyC, Math.min(effOutC, tAirC), Math.max(effOutC, tAirC));
+    return Number(dynPlanarC.toFixed(2));
+  }
+
+  return Number(steadyPlanarC.toFixed(2));
 }
 
 /**
@@ -139,12 +182,13 @@ export function stepVttMouldIndex({
 
 /**
  * Compute Operative Temperature T_op = 0.5*T_air + 0.5*MRT and opt-in radiant cold-wall comfort boost.
- * Room MRT weights adiabatic interior walls/floor/ceiling (~65% at T_air) against exposed exterior fabric (~35% at T_env)
- * so boost engages genuinely during cold-wall lags rather than permanently offsetting mild winter days.
+ * Room MRT weights adiabatic interior surfaces (~65% at T_air) against exposed exterior interior wall surface
+ * (~35% at tWallSurfaceC, falling back to tEnvC when surface temperature is omitted).
  */
 export function computeOperativeComfort({
   tAirC,
   tEnvC = null,
+  tWallSurfaceC = null,
   exteriorViewFactor = 0.35,
   operativeBoostEnabled = false,
   maxBoostC = 0.5,
@@ -154,6 +198,7 @@ export function computeOperativeComfort({
       available: false,
       tOperativeC: null,
       tEnvC: null,
+      tWallSurfaceC: null,
       radiantChillC: 0,
       operativeBoostC: 0,
       enabled: Boolean(operativeBoostEnabled),
@@ -162,9 +207,11 @@ export function computeOperativeComfort({
   }
 
   const hasEnv = Number.isFinite(tEnvC);
+  const radWallC = Number.isFinite(tWallSurfaceC) ? tWallSurfaceC : (hasEnv ? tEnvC : null);
+  const hasWall = Number.isFinite(radWallC);
   const vf = clamp(Number(exteriorViewFactor ?? 0.35), 0.1, 1.0);
-  const mrtC = hasEnv ? (1 - vf) * tAirC + vf * tEnvC : tAirC;
-  const tOp = hasEnv ? Number((0.5 * tAirC + 0.5 * mrtC).toFixed(2)) : Number(tAirC.toFixed(2));
+  const mrtC = hasWall ? (1 - vf) * tAirC + vf * radWallC : tAirC;
+  const tOp = hasWall ? Number((0.5 * tAirC + 0.5 * mrtC).toFixed(2)) : Number(tAirC.toFixed(2));
   const radiantChillC = Number(Math.max(0, tAirC - tOp).toFixed(2));
   const cap = clamp(Number(maxBoostC ?? 0.5), 0, 1.0);
 
@@ -175,14 +222,15 @@ export function computeOperativeComfort({
   let advisory = "";
   if (radiantChillC >= 0.6) {
     advisory = operativeBoostEnabled
-      ? `Cold fabric walls (${tEnvC.toFixed(1)}°C vs ${tAirC.toFixed(1)}°C air) · Operative comfort boost +${operativeBoostC.toFixed(1)}°C active`
+      ? `Cold fabric walls (${radWallC.toFixed(1)}°C vs ${tAirC.toFixed(1)}°C air) · Operative comfort boost +${operativeBoostC.toFixed(1)}°C active`
       : `Walls are cooler than room air (felt ${tOp.toFixed(1)}°C vs ${tAirC.toFixed(1)}°C air). Enable Operative Comfort Boost in Settings to add up to +${cap.toFixed(1)}°C while walls warm.`;
   }
 
   return {
-    available: hasEnv,
+    available: hasWall,
     tOperativeC: tOp,
     tEnvC: hasEnv ? Number(tEnvC.toFixed(2)) : null,
+    tWallSurfaceC: hasWall ? Number(radWallC.toFixed(2)) : null,
     radiantChillC,
     operativeBoostC,
     enabled: Boolean(operativeBoostEnabled),
@@ -201,9 +249,11 @@ export function evaluateHygrothermalState({
   vttMouldIndex = 0,
   flatProfile = {},
   comfortCfg = {},
+  ekfParams = null,
 } = {}) {
   const sensitivityClass = comfortCfg?.vttSensitivityClass || "medium_resistant";
-  const tSurfC = computeDynamicWallSurfaceTemp({ tAirC, tEnvC, tOutC, flatProfile });
+  const tSurfC = computeDynamicWallSurfaceTemp({ tAirC, tEnvC, tOutC, flatProfile, ekfParams });
+  const tWallPlanarC = computeDynamicPlanarWallSurfaceTemp({ tAirC, tEnvC, tOutC, flatProfile, ekfParams });
   const rhSurfPct = tSurfC != null && Number.isFinite(rhAirPct)
     ? Number(computeSurfaceRhPct(tAirC, rhAirPct, tSurfC).toFixed(1))
     : null;
@@ -237,6 +287,7 @@ export function evaluateHygrothermalState({
   const operative = computeOperativeComfort({
     tAirC,
     tEnvC,
+    tWallSurfaceC: tWallPlanarC,
     operativeBoostEnabled: Boolean(comfortCfg?.operativeBoostEnabled),
     maxBoostC: comfortCfg?.operativeBoostMaxC ?? 0.5,
   });
@@ -246,6 +297,7 @@ export function evaluateHygrothermalState({
     vttMouldIndex: mIdx,
     mouldRiskLevel,
     tSurfC,
+    tWallPlanarC,
     rhSurfPct,
     rhCritPct,
     dewPointC,

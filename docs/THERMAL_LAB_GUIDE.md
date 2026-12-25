@@ -313,24 +313,24 @@ Preset comfort dip tolerances: Eco Saver = 0.6°C · Balanced = 0.2°C · Comfor
 
 ### 2R2C Thermal Twin (EKF-MLE), Operative T_op Comfort Boost & VTT Mould Index
 
-**Level:** `Thermal Lab` — Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio, exact 2-node storage balance, autocorrelation-scaled Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-wall Ojanen (2010) VTT Mould Index and Operative Temperature T_op compensation.
+**Level:** `Thermal Lab` — Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio & rIe/rTotal resistance-split bounds, exact 2-node storage balance, overlap-weighted anti-ratchet updates, autocorrelation-scaled Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-corner Ojanen (2010) VTT Mould Index and planar-surface Operative Temperature T_op compensation.
 
 #### Model, Control & Architecture
 - EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), exact 2-node energy conservation Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt, Joseph-form covariance updates, and span-scaled effective-sample-size weighting (nEffScale) so high-frequency 2-minute Matter ticks never overwhelm half-hourly smart-meter likelihood or saturate Fisher information.
-- Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; cE ∈ [0.6, 18.0] kWh/K) plus gentle structural ratio anchors on ln(rIe/rEa), ln(cE/cI), and ln(kWind) while leaving total HTC completely unanchored. Evaluates boundary-safe Laplace Fisher 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250) and auto-heals legacy locked/inverted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.
-- Operative Temperature blends room air with room MRT assuming 65% adiabatic interior surfaces at T_air and 35% exposed exterior fabric at T_env.
-- VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision with a 6.0-hour dry-period delay before decay.
+- Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; cE ∈ [0.6, 18.0] kWh/K) and wall-class resistance-split bounds rIe/(rIe+rEa) (preserving rTotal so HTC stays 100% unconstrained), plus overlap-weighted Bayesian updates (dataWeight = freshFraction, skipping < 1.5% static reruns for 0.00% drift) and fixed physical anchors on ln(rIe/rEa), ln(cE/cI), ln(aSol), and ln(kWind). Evaluates boundary-safe Laplace Fisher 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250) and auto-heals legacy locked/inverted/drifted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.
+- Operative Temperature blends room air with room MRT assuming 65% adiabatic interior surfaces at T_air and 35% exposed exterior interior wall/ceiling surface T_wall,planar (anchored to planar ISO 6946 f_Rsi,planar plus 0.75 × dynamic EKF wall-lag anomaly, with steady-state anomaly identically 0°C at rEa/(rIe+rEa)).
+- VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision on the conservative 3D cold-corner surface T_surf (f_Rsi = 0.62–0.78) with a 6.0-hour dry-period delay before decay.
 
 #### Key Equations
 ```text
-MRT = 0.65 · T_air + 0.35 · T_env
-T_op = 0.5 · T_air + 0.5 · MRT   ⇒   radiantChillC = max(0, T_air − T_op) = 0.175 · (T_air − T_env)
-T_surf = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,steady), min, max)
+MRT = 0.65 · T_air + 0.35 · T_wall,planar   (T_wall,planar = T_out + f_Rsi,planar·(T_air − T_out) + 0.75·(T_env − T_env,steady))
+T_op = 0.5 · T_air + 0.5 · MRT   ⇒   radiantChillC = max(0, T_air − T_op) = 0.175 · (T_air − T_wall,planar)
+T_surf,corner = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,steady), min, max)   where T_env,steady uses rEa/(rIe+rEa)
 ```
 
 #### Exact Thresholds & Guardrails
-- Physical envelope mass ratio: cE >= 2.2·cI (uninsulated_concrete), 2.0·cI (solid_brick), 1.8·cI (insulated); MAX_FISHER_INFO = 250; summer directional forgetting freezes resistances & wind when active heating slots < 4.
-- Operative boost triggers at radiantChillC >= 0.45°C (T_air − T_env >= 2.57°C), quantized via roundHalf() and capped at operativeBoostMaxC (default +0.5°C); active only on reasonCode === 'schedule' (and carried onto empc_active) with targetC >= 18.0°C.
+- Physical bounds: cE >= 2.2·cI & rIe/rTotal ∈ [0.16, 0.33] (uninsulated_concrete), 2.0·cI & [0.16, 0.36] (solid_brick), 1.8·cI & [0.15, 0.40] (insulated); MAX_FISHER_INFO = 250; static batch skip < 1.5% fresh span; summer directional forgetting freezes resistances & wind when active heating slots < 4.
+- Operative boost triggers at radiantChillC >= 0.45°C (T_air − T_wall,planar >= 2.57°C), quantized via roundHalf() and capped at operativeBoostMaxC (default +0.5°C); active only on reasonCode === 'schedule' (and carried onto empc_active) with targetC >= 18.0°C.
 - VTT risk levels: safe (< 0.20), watch (>= 0.20), elevated (>= 0.80), high (>= 2.00 or dewMargin <= 0.3°C with M >= 0.50); dry delay = 6.0 hours.
 
 #### Operational Guidance

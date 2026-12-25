@@ -42,6 +42,7 @@ import {
 } from "./ekf-2r2c.mjs";
 import {
   computeDynamicWallSurfaceTemp,
+  computeDynamicPlanarWallSurfaceTemp,
   computeSurfaceRhPct,
   stepVttMouldIndex,
   computeOperativeComfort,
@@ -1096,6 +1097,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         tEnvC: nextState.tEnv,
         tOutC: outdoorC,
         flatProfile: fp,
+        ekfParams: nextState.params,
       });
       const rhSurfPct = computeSurfaceRhPct(state.temperatureC, state.humidityPct, tSurfC);
       const vttRes = stepVttMouldIndex({
@@ -1143,6 +1145,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (!res.ok) return res;
 
     this.ekfStates.set(id, res.endState);
+    if (res.skippedStaticBatch) {
+      return res;
+    }
     this.lastEmpcPlan = null;
     try { this.db.saveEkfState?.(id, res.endState); } catch {}
     this.ekfLastSavedAt.set(id, now);
@@ -1197,6 +1202,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       vttMouldIndex: st?.vttMouldIndex ?? 0,
       flatProfile: this.getEffectiveFlatProfile(),
       comfortCfg: this.config.comfort || {},
+      ekfParams: st?.params ?? null,
     });
   }
 
@@ -3824,7 +3830,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Optional Pillar 6 Operative Temperature (T_op = 0.5*T_air + 0.5*T_env) radiant cold-wall boost (opt-in, <= +0.5°C)
+    // Optional Pillar 6 Operative Temperature (T_op = 0.5*T_air + 0.5*MRT) radiant cold-wall boost (opt-in, <= +0.5°C)
     let operativeBoostC = 0;
     if (
       this.config.comfort?.operativeBoostEnabled &&
@@ -3832,9 +3838,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       targetC >= 18.0
     ) {
       const ekfSt = this.ekfStates.get(id) || this.db.getEkfState?.(id);
+      const tWallSurfaceC = computeDynamicPlanarWallSurfaceTemp({
+        tAirC: indoorC,
+        tEnvC: ekfSt?.tEnv ?? null,
+        tOutC: wData?.current?.tempC ?? null,
+        flatProfile: this.getEffectiveFlatProfile(),
+        ekfParams: ekfSt?.params ?? null,
+      });
       const op = computeOperativeComfort({
         tAirC: indoorC,
         tEnvC: ekfSt?.tEnv ?? null,
+        tWallSurfaceC,
         operativeBoostEnabled: true,
         maxBoostC: this.config.comfort?.operativeBoostMaxC ?? 0.5,
       });
