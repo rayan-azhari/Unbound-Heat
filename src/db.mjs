@@ -1319,6 +1319,16 @@ export class ThermostatDB {
     return row?.ts != null ? Number(row.ts) : null;
   }
 
+  getLatestMeterTsBySource(fuel, source) {
+    const row = this.db.prepare("SELECT MAX(ts) as ts FROM meter_readings WHERE fuel = ? AND source = ?").get(String(fuel), String(source));
+    return row?.ts != null ? Number(row.ts) : null;
+  }
+
+  getFirstMeterTsBySource(fuel, source) {
+    const row = this.db.prepare("SELECT MIN(ts) as ts FROM meter_readings WHERE fuel = ? AND source = ?").get(String(fuel), String(source));
+    return row?.ts != null ? Number(row.ts) : null;
+  }
+
   pruneTrailingZeroMeterReadings(fuel = null) {
     // Only prune per-fuel if explicitly requested; avoids cross-fuel truncation bugs
     const watermark = this.getLatestNonZeroMeterTs(fuel);
@@ -1503,7 +1513,7 @@ export class ThermostatDB {
     return this.db.prepare(`
       SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code
       FROM boiler_telemetry WHERE ts >= ? ORDER BY ts ASC LIMIT ?
-    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(10000, Number(limit) || 2000)));
+    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(25000, Number(limit) || 2000)));
   }
 
   insertMpcShadowRun({ ts = Date.now(), horizon = [], shadowCostP = null, actualCostP = null, shadowComfortErr = null, actualComfortErr = null } = {}) {

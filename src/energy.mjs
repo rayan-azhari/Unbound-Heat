@@ -760,7 +760,9 @@ export function simulateModulatingBoiler({
 export class EnergyCostService {
   constructor(getConfig, db = null) {
     this.getConfig = getConfig;
-    this.db = db;
+    this.db = typeof db?.upsertTariffRates === "function" || typeof db?.getTariffRatesSince === "function"
+      ? db
+      : (db?.db ?? null);
     this.timer = null;
     this.liveTariff = null;
     this.liveGasTariff = null;
@@ -905,8 +907,8 @@ export class EnergyCostService {
 
   getActiveElectricityBand(dateObj = new Date()) {
     const cfg = this.getConfig();
-    const tou = cfg.energy?.tou;
-    if (!tou?.enabled) return null;
+    const tou = cfg.energy?.tou || {};
+    if (!tou.enabled && cfg.energy?.tariffMode !== "tou_static") return null;
 
     const tz = cfg.location?.timezone || "Europe/London";
     let parts;
@@ -990,20 +992,23 @@ export class EnergyCostService {
   getActiveGasUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
     const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
-    if (eCfg.tariffMode === "octopus" && this.liveGasTariff?.unitRatePence != null) {
-      const slots = Array.isArray(this.liveGasTariff.slots) ? this.liveGasTariff.slots : [];
+    if (eCfg.tariffMode === "octopus") {
+      const product = this.liveGasTariff?.product || String(eCfg.octopusProduct || "SILVER-24-12-31").replace(/[^A-Za-z0-9-]/g, "");
+      const slots = Array.isArray(this.liveGasTariff?.slots) ? this.liveGasTariff.slots : [];
       const hit = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
-      const persisted = !hit && this.liveGasTariff.product
-        ? this._lookupPersistedSlot(this.liveGasTariff.product, "gas", atMs)
+      const persisted = !hit && product
+        ? this._lookupPersistedSlot(product, "gas", atMs)
         : null;
-      const rate = hit?.ratePence ?? persisted ?? this.liveGasTariff.unitRatePence;
-      return {
-        unitRatePence: rate,
-        source: this.liveGasTariff.source,
-        isDynamicElec: false,
-        p30Pence: null,
-        p80Pence: null,
-      };
+      const rate = hit?.ratePence ?? persisted ?? this.liveGasTariff?.unitRatePence ?? null;
+      if (rate != null) {
+        return {
+          unitRatePence: rate,
+          source: this.liveGasTariff?.source || `Octopus ${product} (cached)`,
+          isDynamicElec: false,
+          p30Pence: null,
+          p80Pence: null,
+        };
+      }
     }
     return {
       unitRatePence: Number(eCfg.unitRatePence ?? 6.24),
@@ -1018,21 +1023,24 @@ export class EnergyCostService {
   getActiveElectricityUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
     const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
-    if (["octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) && this.liveElecTariff) {
-      const slots = Array.isArray(this.liveElecTariff.slots) ? this.liveElecTariff.slots : [];
+    if (["octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)) {
+      const defaultCode = eCfg.tariffMode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
+      const configured = eCfg.tariffMode === "octopus_cosy" ? eCfg.octopusCosyProduct : eCfg.octopusAgileProduct;
+      const product = this.liveElecTariff?.product || String(configured || defaultCode).replace(/[^A-Za-z0-9-]/g, "") || defaultCode;
+      const slots = Array.isArray(this.liveElecTariff?.slots) ? this.liveElecTariff.slots : [];
       const slot = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
-      const persisted = !slot && this.liveElecTariff.product
-        ? this._lookupPersistedSlot(this.liveElecTariff.product, "electricity", atMs)
+      const persisted = !slot && product
+        ? this._lookupPersistedSlot(product, "electricity", atMs)
         : null;
-      const rate = slot?.ratePence ?? persisted ?? this.liveElecTariff.unitRatePence;
+      const rate = slot?.ratePence ?? persisted ?? this.liveElecTariff?.unitRatePence ?? null;
       if (rate != null) {
         return {
           unitRatePence: rate,
-          source: this.liveElecTariff.source,
+          source: this.liveElecTariff?.source || `Octopus ${eCfg.tariffMode === "octopus_cosy" ? "Cosy" : "Agile"} (cached)`,
           isDynamicElec: true,
           slots,
-          p30Pence: this.liveElecTariff.p30Pence ?? null,
-          p80Pence: this.liveElecTariff.p80Pence ?? null,
+          p30Pence: this.liveElecTariff?.p30Pence ?? null,
+          p80Pence: this.liveElecTariff?.p80Pence ?? null,
         };
       }
     }
@@ -1048,6 +1056,18 @@ export class EnergyCostService {
           p80Pence: b.redRatePence,
         };
       }
+    }
+    const isElectricHeat = eCfg.heatingSource === "heat_pump" || eCfg.heatingSource === "electric_direct";
+    const isFixedMode = !eCfg.tariffMode || eCfg.tariffMode === "fixed";
+    const hasExplicitUnitRate = eCfg.unitRatePence != null && eCfg.unitRatePence !== "" && Number.isFinite(Number(eCfg.unitRatePence)) && Number(eCfg.unitRatePence) > 0;
+    if (isElectricHeat && isFixedMode && hasExplicitUnitRate) {
+      return {
+        unitRatePence: Number(eCfg.unitRatePence),
+        source: "Fixed electricity tariff",
+        isDynamicElec: false,
+        p30Pence: null,
+        p80Pence: null,
+      };
     }
     return {
       unitRatePence: Number(eCfg.tou?.amberRatePence ?? 25.0),
@@ -1105,7 +1125,26 @@ export class EnergyCostService {
     const estKwh = sim.available
       ? sim.totalGasKwh
       : Number(((inferredMinutes / 60) * boilerKw).toFixed(2));
-    const estCost = Number(((estKwh * unitRatePence) / 100).toFixed(2));
+    let estCostPence = 0;
+    let effectiveUnitRatePence = unitRatePence;
+    if (sim.available && sim.estBySlot instanceof Map && sim.estBySlot.size > 0) {
+      let slotKwhSum = 0;
+      for (const [slotTs, slotKwh] of sim.estBySlot.entries()) {
+        if (!Number.isFinite(slotKwh) || slotKwh <= 0) continue;
+        const slotTariff = isElectricHeating
+          ? this.getActiveElectricityUnitRatePence(new Date(slotTs))
+          : this.getActiveGasUnitRatePence(new Date(slotTs));
+        const rate = Number.isFinite(slotTariff?.unitRatePence) ? slotTariff.unitRatePence : unitRatePence;
+        estCostPence += slotKwh * rate;
+        slotKwhSum += slotKwh;
+      }
+      if (slotKwhSum > 0) {
+        effectiveUnitRatePence = estCostPence / slotKwhSum;
+      }
+    } else {
+      estCostPence = estKwh * unitRatePence;
+    }
+    const estCost = Number((estCostPence / 100).toFixed(2));
     const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
     const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
 
@@ -1118,7 +1157,7 @@ export class EnergyCostService {
         ? Number(((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay).toFixed(2))
         : Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
     const estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
-    const estTotalHouseholdGasCostGbp = Number(((estTotalHouseholdGasKwh * unitRatePence) / 100).toFixed(2));
+    const estTotalHouseholdGasCostGbp = Number(((estCostPence + nonHeatingEstKwh * effectiveUnitRatePence) / 100).toFixed(2));
 
     const activeElec = this.getActiveElectricityUnitRatePence();
     const avgElecPence = activeElec?.unitRatePence ?? 25.0;
@@ -1137,7 +1176,7 @@ export class EnergyCostService {
       : 0;
     const baselineKwhIf70C = condensingFraction > 0 ? estKwh / (1 - condensingFraction) : estKwh;
     const condensingSavedKwh = Math.max(0, baselineKwhIf70C - estKwh);
-    const condensingSavedGbp = Number(((condensingSavedKwh * unitRatePence) / 100).toFixed(2));
+    const condensingSavedGbp = Number(((condensingSavedKwh * effectiveUnitRatePence) / 100).toFixed(2));
 
     // Compute physics-grounded automation savings (only when outdoor air is actually cold enough to require heat!)
     let savedAwayMin = 0;
@@ -1194,7 +1233,7 @@ export class EnergyCostService {
       }
     }
 
-    const automationSavedGbp = Number(((automationSavedKwh * unitRatePence) / 100).toFixed(2));
+    const automationSavedGbp = Number(((automationSavedKwh * effectiveUnitRatePence) / 100).toFixed(2));
     const totalSavedGbp = Number((condensingSavedGbp + automationSavedGbp).toFixed(2));
 
     return {

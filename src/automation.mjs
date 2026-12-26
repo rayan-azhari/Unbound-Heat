@@ -33,6 +33,7 @@ import {
   SmartMeterService,
   resolveFuelWatermarkBounds,
   filterPublishedMeterRows,
+  mergeMultiRoomTelemetry,
 } from "./smart-meter.mjs";
 import { learnEnvelopeDynamics, runRecursiveCalibration } from "./physics-learner.mjs";
 import {
@@ -274,7 +275,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.config = this.db.getConfig();
     this.configRevision = 1;
-    this.energy = energy || new EnergyCostService(() => this.config, { db: this.db });
+    this.energy = energy || new EnergyCostService(() => this.config, this.db);
     this.smartMeter = smartMeter || new SmartMeterService({
       getConfig: () => this.config,
       saveConfig: (patch) => this.saveSmartMeterPatch(patch),
@@ -782,24 +783,80 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (!reading || !reading.fuel || !Number.isFinite(reading.ts) || this._restoringBackup) return;
     const fuel = reading.fuel;
     const slot = Math.floor(reading.ts / (30 * 60 * 1000)) * (30 * 60 * 1000);
-    const cum = Number.isFinite(reading.cumulativeKwh) ? reading.cumulativeKwh : (Number.isFinite(reading.dayKwh) ? reading.dayKwh : null);
-    if (cum == null || cum < 0) return;
+    const hasCum = reading.cumulativeKwh != null && reading.cumulativeKwh !== "" && Number.isFinite(Number(reading.cumulativeKwh)) && Number(reading.cumulativeKwh) >= 0;
+    const hasDay = reading.dayKwh != null && reading.dayKwh !== "" && Number.isFinite(Number(reading.dayKwh)) && Number(reading.dayKwh) >= 0;
+    const prevMap = this._glowCadLastCum.get(fuel) || {};
+    const useCum = hasCum && (Number(reading.cumulativeKwh) > 0 || (prevMap.cumulative?.val ?? 0) > 0 || !hasDay);
+    const counterKind = useCum ? "cumulative" : (hasDay ? "day" : null);
+    if (!counterKind) return;
+    const val = Number(useCum ? reading.cumulativeKwh : reading.dayKwh);
+    const prev = prevMap[counterKind] || null;
 
-    const prev = this._glowCadLastCum.get(fuel);
-    this._glowCadLastCum.set(fuel, { cum, ts: reading.ts, slot });
-    if (!prev) return;
-    const deltaKwh = cum - prev.cum;
-    if (!Number.isFinite(deltaKwh) || deltaKwh < 0 || deltaKwh > 20) return;
+    const isNewLocalDay = (prevTs, curTs) => {
+      try {
+        const tz = this.config.location?.timezone || "Europe/London";
+        const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
+        return fmt.format(new Date(curTs)) !== fmt.format(new Date(prevTs));
+      } catch {
+        return new Date(curTs).toISOString().slice(0, 10) !== new Date(prevTs).toISOString().slice(0, 10);
+      }
+    };
+
+    const writeSlotDelta = (deltaKwh) => {
+      try {
+        // lint-allow-raw-meter: live Glow CAD slot-delta upsert lookup (write-path)
+        const existing = this.db.getMeterReadingsSince?.(fuel, slot) || [];
+        const curRow = existing.find((r) => Number(r.ts) === slot);
+        const nextKwh = Number(((curRow ? Number(curRow.kwh || 0) : 0) + deltaKwh).toFixed(4));
+        this.db.upsertMeterReadings?.(fuel, [{ ts: slot, kwh: nextKwh }], "glow_cad_mqtt");
+        this._invalidateAnalyticsCache();
+      } catch {}
+    };
+
+    // Ignore Zigbee HAN reboot / dropout 0-sentinel when previous counter was positive (except genuine midnight day-counter reset)
+    if (val === 0 && prev && prev.val > 0) {
+      const isMidnightDayReset = counterKind === "day" && prev.slot !== slot && isNewLocalDay(prev.ts, reading.ts);
+      if (!isMidnightDayReset) return;
+      prevMap[counterKind] = { val: 0, ts: reading.ts, slot };
+      this._glowCadLastCum.set(fuel, prevMap);
+      writeSlotDelta(0);
+      return;
+    }
+
+    if (!prev) {
+      prevMap[counterKind] = { val, ts: reading.ts, slot };
+      this._glowCadLastCum.set(fuel, prevMap);
+      return;
+    }
+
+    const dtMs = reading.ts - prev.ts;
+    if (dtMs <= 0) return;
+    const deltaKwh = val - prev.val;
+    if (!Number.isFinite(deltaKwh) || deltaKwh < 0) {
+      // Genuine midnight day-counter rollover (e.g. 12.40 -> 0.05 next local day): rebase cleanly; ignore same-day glitches
+      if (counterKind === "day" && val > 0 && prev.slot !== slot && isNewLocalDay(prev.ts, reading.ts)) {
+        prevMap[counterKind] = { val, ts: reading.ts, slot };
+        this._glowCadLastCum.set(fuel, prevMap);
+      }
+      return;
+    }
+
+    // Reject physically impossible implied power spikes (> 45 kW across elapsed interval or > 20 kWh jump)
+    const dtHours = Math.max(dtMs / 3600000, 1 / 3600);
+    const impliedKw = deltaKwh / dtHours;
+    if (deltaKwh > 20 || (deltaKwh > 0.25 && impliedKw > 45)) {
+      if (dtMs > 10 * 60 * 1000) {
+        prevMap[counterKind] = { val, ts: reading.ts, slot };
+        this._glowCadLastCum.set(fuel, prevMap);
+      }
+      return;
+    }
+
+    prevMap[counterKind] = { val, ts: reading.ts, slot };
+    this._glowCadLastCum.set(fuel, prevMap);
     if (deltaKwh === 0 && prev.slot === slot) return;
 
-    try {
-      // lint-allow-raw-meter: live Glow CAD slot-delta upsert lookup (write-path)
-      const existing = this.db.getMeterReadingsSince?.(fuel, slot) || [];
-      const curRow = existing.find((r) => Number(r.ts) === slot);
-      const nextKwh = Number(((curRow ? Number(curRow.kwh || 0) : 0) + deltaKwh).toFixed(4));
-      this.db.upsertMeterReadings?.(fuel, [{ ts: slot, kwh: nextKwh }], "glow_cad_mqtt");
-      this._invalidateAnalyticsCache();
-    } catch {}
+    writeSlotDelta(deltaKwh);
   }
 
   async syncOctopusTariffs() {
@@ -1745,13 +1802,13 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.lastOccupancyBuiltAt = now;
       }
     }
-    const pState = this.presence?.getState?.() || { isHome: true };
+    const pState = this.presence?.getState ? this.getEffectivePresenceState(now) : { isHome: true };
     const arrival = evaluatePredictiveArrival({
       histogram: this.occupancyHistogram,
       isHome: Boolean(pState.isHome),
       occupancyCfg: occCfg,
       timezone: tz,
-      leadMinutes: this.config.flatProfile?.maxPreheatMinutes ?? 45,
+      leadMinutes: this.config.flatProfile?.maxPreheatMinutes ?? 90,
       now,
     });
     return {
@@ -1795,12 +1852,23 @@ export class HeatingAutomationEngine extends EventEmitter {
     const wData = this.weather?.getData?.();
     const solarGainActive = Boolean(wData?.exposure?.solarGainActive);
     const matterNodes = typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : [];
+    const busHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.isHealthy?.(now));
+    const busTel = busHealthy ? this.boilerBus.lastTelemetry : null;
+    const anyRoomCalling = matterNodes.some((n) => (
+      Boolean(n?.heatingActive) ||
+      Boolean(n?.heatingInferred) ||
+      (n?.mode === "heat" && n?.targetC != null && n?.temperatureC != null && n.targetC > n.temperatureC + 0.2)
+    ));
+    const boilerActive = busTel
+      ? Boolean(busTel.heatingActive || (busTel.burnerOn && !busTel.dhwActive))
+      : anyRoomCalling;
     const rooms = matterNodes.map((n) => ({
       nodeId: n.nodeId,
       name: this.getRoomConfig(n.nodeId).name,
       thermostat: n,
       solarGainActive,
-      riseRateCPerHr: this.getRecentRiseRateCPerHr(n.nodeId, now),
+      boilerActive,
+      riseRateCPerHr: this.getRecentRiseRateCPerHr(n.nodeId, now, { offStateOnly: true }),
     }));
 
     // Cross-fuel probabilistic gas breakdown (7d) + clean daily-median boiler efficiency ratio samples (30d)
@@ -1814,7 +1882,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     let firstThSlot7d = null;
     const gasRatioSamples = [];
     if (gas7d.length > 0) {
-      const th7d = this.db.getReadingsSince?.(since7d, 10000, primaryId) || [];
+      const rawAll7d = typeof this.db.getAllNodesReadingsSince === "function"
+        ? this.db.getAllNodesReadingsSince(since7d)
+        : (this.db.getReadingsSince?.(since7d, 10000, primaryId) || []);
+      const th7d = mergeMultiRoomTelemetry(rawAll7d, primaryId);
       if (th7d.length >= 2) {
         firstThSlot7d = Math.floor(Number(th7d[0].ts) / 1800000) * 1800000;
         const sim = simulateModulatingBoiler({
@@ -1829,7 +1900,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
       // Aggregate clean space-heating slot ratios by day over up to 30d (immune to individual shower/cooking slots)
       const gas30d = filterPublishedMeterRows(this.db.getMeterReadingsSince?.("gas", since30d) || [], gasBounds);
-      const th30d = gas30d.length >= 48 ? (this.db.getReadingsSince?.(since30d, 15000, primaryId) || []) : [];
+      const rawAll30d = gas30d.length >= 48
+        ? (typeof this.db.getAllNodesReadingsSince === "function"
+            ? this.db.getAllNodesReadingsSince(since30d)
+            : (this.db.getReadingsSince?.(since30d, 15000, primaryId) || []))
+        : [];
+      const th30d = mergeMultiRoomTelemetry(rawAll30d, primaryId);
       if (th30d.length >= 10) {
         const sim30 = simulateModulatingBoiler({
           readings: th30d,
@@ -1890,23 +1966,63 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.db.resolveClearedFddIncidents?.(report.incidents.map((inc) => inc.id), now);
     } catch {}
 
-    // Aggregate optional EMS-ESP / OpenTherm boiler_telemetry rows into 30-min ground-truth slot flags
+    // Aggregate optional EMS-ESP / OpenTherm boiler_telemetry rows into burner-energy-weighted 30-min slot estimates
     let boilerTelemetryBySlot = null;
-    const btRows = this.db.getBoilerTelemetrySince?.(since7d) || [];
+    const btRows = this.db.getBoilerTelemetrySince?.(since7d, 25000) || [];
     if (btRows.length > 0) {
+      const specs = resolveBoilerSpecs(this.config.energy);
+      const isOt = this.config.bridges?.boilerBus?.protocol === "opentherm";
+      const nomEff = 0.90;
       const slotAgg = new Map();
-      for (const row of btRows) {
-        const slot = Math.floor(Number(row.ts) / 1800000) * 1800000;
-        const a = slotAgg.get(slot) || { n: 0, h: 0, d: 0 };
+      for (let i = 0; i < btRows.length; i++) {
+        const row = btRows[i];
+        const ts = Number(row.ts);
+        if (!Number.isFinite(ts)) continue;
+        const slot = Math.floor(ts / 1800000) * 1800000;
+        const nextDt = i + 1 < btRows.length ? Number(btRows[i + 1].ts) - ts : null;
+        const prevDt = i > 0 ? ts - Number(btRows[i - 1].ts) : null;
+        const rawDtMs = (nextDt != null && nextDt > 0 && nextDt <= 5 * 60 * 1000)
+          ? nextDt
+          : ((prevDt != null && prevDt > 0 && prevDt <= 5 * 60 * 1000) ? prevDt : 30000);
+        const dtHr = Math.min(5 * 60 * 1000, Math.max(1000, rawDtMs)) / 3600000;
+
+        const a = slotAgg.get(slot) || { n: 0, h: 0, d: 0, chKwhEst: 0, dhwKwhEst: 0 };
         a.n++;
-        if (row.heating_active) a.h++;
-        if (row.dhw_active) a.d++;
+        const hasMod = row.mod_pct != null && Number.isFinite(Number(row.mod_pct));
+        const pct = hasMod ? Math.max(0, Math.min(100, Number(row.mod_pct))) : null;
+        // On EMS-ESP, mod_pct === 0 means burner OFF (pump overrun / standby); on OpenTherm, 0% with active flame is minChKw.
+        const burnerFiring = pct == null || pct > 0 || isOt;
+        if (row.dhw_active && burnerFiring) {
+          a.d++;
+          const netKw = pct != null
+            ? (isOt
+                ? specs.minChKw + ((specs.maxDhwKw - specs.minChKw) * pct) / 100
+                : Math.max(specs.minChKw, (specs.maxDhwKw * pct) / 100))
+            : specs.maxDhwKw * 0.7;
+          a.dhwKwhEst += (netKw / nomEff) * dtHr;
+        } else if (row.heating_active && burnerFiring) {
+          a.h++;
+          const netKw = pct != null
+            ? (isOt
+                ? specs.minChKw + ((specs.maxChKw - specs.minChKw) * pct) / 100
+                : Math.max(specs.minChKw, (specs.maxChKw * pct) / 100))
+            : (specs.minChKw + specs.maxChKw) * 0.35;
+          a.chKwhEst += (netKw / nomEff) * dtHr;
+        }
         slotAgg.set(slot, a);
       }
       boilerTelemetryBySlot = new Map();
       for (const [slot, a] of slotAgg.entries()) {
         if (a.n > 0) {
-          boilerTelemetryBySlot.set(slot, { heatFrac: a.h / a.n, dhwFrac: a.d / a.n });
+          boilerTelemetryBySlot.set(slot, {
+            heatFrac: a.h / a.n,
+            dhwFrac: a.d / a.n,
+            hActive: a.h,
+            dActive: a.d,
+            samples: a.n,
+            chKwhEst: a.chKwhEst,
+            dhwKwhEst: a.dhwKwhEst,
+          });
         }
       }
     }
@@ -2859,13 +2975,44 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   // Ordinary Least Squares linear slope over recent buffer (immune to single-sample 0.1°C quantization noise)
-  getRecentRiseStats(nodeId, now = Date.now()) {
+  getRecentRiseStats(nodeId, now = Date.now(), { offStateOnly = false, postSetbackGraceMs = 5 * 60 * 1000 } = {}) {
     const allBuf = this.getTempBuffer(nodeId);
-    const shortBuf = allBuf.filter((s) => now - s.ts <= 9 * 60 * 1000 && s.ts <= now);
+    let sourceBuf = allBuf;
+    if (offStateOnly) {
+      const recent = allBuf
+        .filter((s) => s && Number.isFinite(s.ts) && Number.isFinite(s.tempC) && s.ts <= now && now - s.ts <= 30 * 60 * 1000)
+        .sort((a, b) => a.ts - b.ts);
+      const isOffOrSatisfied = (s) => (
+        s.mode === "off" ||
+        (Number.isFinite(s.targetC) && s.targetC <= s.tempC - 0.5)
+      );
+      let lastNonOffIdx = -1;
+      let lastSetbackIdx = -1;
+      for (let i = 0; i < recent.length; i++) {
+        if (!isOffOrSatisfied(recent[i])) {
+          lastNonOffIdx = i;
+        } else if (i > 0) {
+          const prev = recent[i - 1];
+          const cur = recent[i];
+          const modeDropped = prev.mode !== "off" && cur.mode === "off";
+          const targetDropped = Number.isFinite(prev.targetC) && Number.isFinite(cur.targetC) && (prev.targetC - cur.targetC >= 0.5);
+          if (modeDropped || targetDropped) lastSetbackIdx = i;
+        }
+      }
+      if (recent.length === 0 || lastNonOffIdx === recent.length - 1) {
+        return { rateCPerHr: 0, netRiseC: 0, spanMin: 0, samples: 0 };
+      }
+      const offStartIdx = Math.max(lastNonOffIdx + 1, lastSetbackIdx);
+      const hadTransition = lastNonOffIdx >= 0 || lastSetbackIdx > 0;
+      const minTs = hadTransition ? recent[offStartIdx].ts + Math.max(0, postSetbackGraceMs) : -Infinity;
+      sourceBuf = recent.slice(offStartIdx).filter((s) => s.ts >= minTs);
+    }
+
+    const shortBuf = sourceBuf.filter((s) => now - s.ts <= 9 * 60 * 1000 && s.ts <= now);
     let buf = shortBuf;
     const shortSpanMin = shortBuf.length >= 2 ? (shortBuf[shortBuf.length - 1].ts - shortBuf[0].ts) / 60000 : 0;
     if (shortBuf.length < 3 || shortSpanMin < 5) {
-      const medBuf = allBuf.filter((s) => now - s.ts <= 16 * 60 * 1000 && s.ts <= now);
+      const medBuf = sourceBuf.filter((s) => now - s.ts <= 16 * 60 * 1000 && s.ts <= now);
       if (medBuf.length >= 2 && (medBuf[medBuf.length - 1].ts - medBuf[0].ts) / 60000 >= 5) {
         buf = medBuf;
       }
@@ -2896,8 +3043,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     return { rateCPerHr, netRiseC, spanMin: Number(spanMin.toFixed(1)), samples: n };
   }
 
-  getRecentRiseRateCPerHr(nodeId, now = Date.now()) {
-    return this.getRecentRiseStats(nodeId, now).rateCPerHr;
+  getRecentRiseRateCPerHr(nodeId, now = Date.now(), opts = undefined) {
+    return this.getRecentRiseStats(nodeId, now, opts).rateCPerHr;
   }
 
   // --- Open Window Detection (Per Room & Passive Sensors) ---
@@ -3953,16 +4100,30 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (!pState.isHome && !preArrivalActive && !predictiveArrivalActive && !predictiveCooledDown && this.config.occupancy?.predictivePreheatEnabled) {
       const occ = this.getOccupancyStatus(now);
       if (occ.shouldPreheat) {
-        predictiveArrivalActive = true;
-        if (!dryRun) {
-          const cancelMin = Math.max(10, Number(this.config.occupancy?.autoCancelMinutes ?? 30));
-          this.predictivePreArrival = {
-            startedAt: now,
-            expiresAt: now + cancelMin * 60 * 1000,
-            expectedArrivalTime: occ.expectedArrivalTime,
-            confidence: occ.confidence,
-          };
-          this.db.logEvent("presence", "Predictive arrival pre-heat started", occ.reason);
+        const maxLead = Math.max(15, Math.min(180, Number(this.config.flatProfile?.maxPreheatMinutes ?? 90)));
+        const arrivalOffsetMin = Number.isFinite(occ.expectedArrivalOffsetMin) ? occ.expectedArrivalOffsetMin : 30;
+        const arrivalSched = this.getScheduleEvaluation(new Date(now + arrivalOffsetMin * 60 * 1000), { dryRun: true });
+        const arrivalTargetC = Math.max(
+          frostC,
+          Math.min(26, roundHalf((arrivalSched?.currentBlock?.targetC ?? sched.currentBlock.targetC) + room.offsetC))
+        );
+        const curTempC = Number.isFinite(mState?.temperatureC) ? mState.temperatureC : this.config.temperatures.awayC;
+        const deficitC = Math.max(0, arrivalTargetC - curTempC);
+        const heatRate = Math.max(0.4, Number(thermal?.heatUpRateCPerHour || 1.5));
+        const requiredThermalLeadMin = Math.max(15, Math.min(maxLead, Math.ceil((deficitC / heatRate) * 60)));
+        if (arrivalOffsetMin <= requiredThermalLeadMin) {
+          predictiveArrivalActive = true;
+          if (!dryRun) {
+            const cancelMin = Math.max(10, Number(this.config.occupancy?.autoCancelMinutes ?? 30));
+            this.predictivePreArrival = {
+              startedAt: now,
+              expiresAt: now + (arrivalOffsetMin + cancelMin) * 60 * 1000,
+              expectedArrivalTime: occ.expectedArrivalTime,
+              expectedArrivalOffsetMin: arrivalOffsetMin,
+              confidence: occ.confidence,
+            };
+            this.db.logEvent("presence", "Predictive arrival pre-heat started", occ.reason);
+          }
         }
       }
     }
@@ -5269,6 +5430,9 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     const meterStartMs = gas7dReadings.length > 0 ? gas7dReadings[0].ts : null;
     const meterEndMs = gas7dReadings.length > 0 ? gas7dReadings[gas7dReadings.length - 1].ts + 30 * 60 * 1000 : null;
+    const coveredSlots = gas7dReadings.length > 0
+      ? new Set(gas7dReadings.map((r) => Math.floor(Number(r.ts) / 1800000) * 1800000))
+      : null;
     const hddPerformance = computeHddPerformance({
       readings: readings7d,
       summary: summary7d,
@@ -5277,6 +5441,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       estKwh: energy7d?.estKwh ?? 0,
       windowStartMs: meterStartMs,
       windowEndMs: meterEndMs,
+      coveredSlots,
       floorAreaM2: this.config.flatProfile?.floorAreaM2 ?? 60,
     });
 
@@ -5389,7 +5554,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     if (item.applyStrategy) {
-      await this.setControlStrategy(item.applyStrategy);
+      await this.setEmpcStrategy(item.applyStrategy);
     } else if (item.applyPatch) {
       await this.updateConfig(item.applyPatch);
     }
@@ -5398,7 +5563,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.persistRuntime();
     this._invalidateAnalyticsCache();
     this.db.logEvent("advisor", `Applied: ${item.title}`, `Est. saving ~${raw.currency}${item.monthlySavingsGbp.toFixed(2)}/mo`);
-    await this.evaluateAndApply("advisor_apply");
+    if (!item.applyStrategy) {
+      await this.evaluateAndApply("advisor_apply");
+    }
     return { ok: true, applied: { id: item.id, title: item.title } };
   }
 

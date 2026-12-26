@@ -1702,7 +1702,7 @@ if (isMain) {
   const weather = new WeatherService(getConfig);
   const presence = new PresenceService(getConfig, { db });
   const notifications = new NotificationService(getConfig, db);
-  const energy = new EnergyCostService(getConfig, { db });
+  const energy = new EnergyCostService(getConfig, db);
   const grid = new GridCarbonService(getConfig);
   const smartMeter = new SmartMeterService({
     getConfig,

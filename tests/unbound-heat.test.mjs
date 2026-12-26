@@ -2929,4 +2929,151 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
       db.close();
     }
   });
+
+  it("honors tou_static without tou.enabled, fixed electric unitRatePence, and clock-invariant per-slot computeEnergySummary (UH-AUD-33)", () => {
+    // 1. tariffMode="tou_static" activates bands even when tou.enabled=false
+    const touCfg = {
+      location: { timezone: "UTC" },
+      energy: {
+        heatingSource: "heat_pump",
+        tariffMode: "tou_static",
+        unitRatePence: 21.5,
+        tou: { enabled: false, greenStart: "23:00", greenEnd: "06:00", greenRatePence: 14, amberRatePence: 25, redStart: "16:00", redEnd: "19:00", redRatePence: 45 },
+      },
+    };
+    const svcTou = new EnergyCostService(() => touCfg);
+    assert.equal(svcTou.getActiveElectricityBand(new Date("2026-01-15T02:00:00Z"))?.band, "green");
+    assert.equal(svcTou.getActiveElectricityUnitRatePence(new Date("2026-01-15T02:00:00Z")).unitRatePence, 14);
+    assert.equal(svcTou.getActiveElectricityUnitRatePence(new Date("2026-01-15T17:30:00Z")).unitRatePence, 45);
+
+    // 2. Fixed electric heating honors energy.unitRatePence, while gas_boiler aux electricity stays on amberRatePence
+    const svcFixHp = new EnergyCostService(() => ({
+      location: { timezone: "UTC" },
+      energy: { heatingSource: "heat_pump", tariffMode: "fixed", unitRatePence: 21.5, tou: { enabled: false, amberRatePence: 25 } },
+    }));
+    assert.equal(svcFixHp.getActiveElectricityUnitRatePence().unitRatePence, 21.5);
+    const svcFixHpNull = new EnergyCostService(() => ({
+      location: { timezone: "UTC" },
+      energy: { heatingSource: "heat_pump", tariffMode: "fixed", unitRatePence: null, tou: { enabled: false, amberRatePence: 25 } },
+    }));
+    assert.equal(svcFixHpNull.getActiveElectricityUnitRatePence().unitRatePence, 25, "null unitRatePence must not coerce to 0p/kWh");
+    const svcFixGas = new EnergyCostService(() => ({
+      location: { timezone: "UTC" },
+      energy: { heatingSource: "gas_boiler", tariffMode: "fixed", unitRatePence: 6.24, tou: { enabled: false, amberRatePence: 25 } },
+    }));
+    assert.equal(svcFixGas.getActiveElectricityUnitRatePence().unitRatePence, 25);
+
+    // 2b. computeTariffReplay fallback branch (getActiveElectricityBand only) honors tou_static with tou.enabled=false
+    const d0 = Date.UTC(2026, 0, 15, 0, 0, 0);
+    const bandOnlyReplay = computeTariffReplay({
+      elecReadings: [
+        { ts: d0 + 2 * 3600000, kwh: 2.0 }, // 02:00 green 14p => 28p
+        { ts: d0 + 17 * 3600000, kwh: 1.0 }, // 17:00 red 45p => 45p
+      ],
+      elecDays: 1,
+      energyService: { getActiveElectricityBand: (dt) => svcTou.getActiveElectricityBand(dt) },
+      energyCfg: { ...touCfg.energy, tou: { ...touCfg.energy.tou, standingChargePence: 0 } },
+    });
+    assert.equal(bandOnlyReplay.electricity.available, true);
+    assert.equal(bandOnlyReplay.electricity.currentGbp, 0.73);
+
+    // 3. computeEnergySummary integrates sim.estBySlot at each historical slot timestamp (clock-invariant estCost & automationSavedGbp)
+    const svcSpot = new EnergyCostService(() => ({
+      location: { timezone: "UTC" },
+      flatProfile: { floorAreaM2: 60, boilerFlowTempC: 45 },
+      temperatures: { dayC: 21 },
+      energy: {
+        heatingSource: "heat_pump",
+        tariffMode: "tou_static",
+        tou: { enabled: true, greenStart: "00:00", greenEnd: "06:00", greenRatePence: 12, amberRatePence: 24, redStart: "16:00", redEnd: "19:00", redRatePence: 48 },
+      },
+    }));
+    const rows = Array.from({ length: 145 }, (_, i) => {
+      const hr = (i * 10) / 60;
+      const h = hr >= 1 && hr < 5; // All heating occurs strictly during 12p off-peak Green hours
+      const away = hr >= 9 && hr < 15;
+      return { ts: d0 + i * 600000, indoor_c: away ? 17 : (h ? 19 : 21), target_c: away ? 16 : (h ? 21 : 18), outdoor_c: 3, wind_kmh: 10, mode: "heat", heating_inferred: h ? 1 : 0, reason: away ? "away" : "schedule" };
+    });
+    const origElec = svcSpot.getActiveElectricityUnitRatePence.bind(svcSpot);
+    let clockNow = new Date("2026-01-15T03:00:00Z");
+    svcSpot.getActiveElectricityUnitRatePence = (d = clockNow) => origElec(d);
+    const sumAt0300 = svcSpot.computeEnergySummary({ readings: rows, summary: { heatingMinutes: 240 }, hours: 24 });
+    clockNow = new Date("2026-01-15T17:30:00Z");
+    const sumAt1730 = svcSpot.computeEnergySummary({ readings: rows, summary: { heatingMinutes: 240 }, hours: 24 });
+    assert.ok(sumAt0300.estCost > 0);
+    assert.equal(sumAt0300.estCost, sumAt1730.estCost, `Off-peak estCost must not swing 400% when viewed at 17:30 peak (${sumAt0300.estCost} vs ${sumAt1730.estCost})`);
+    assert.equal(sumAt0300.automationSavedGbp, sumAt1730.automationSavedGbp, "automationSavedGbp must also be clock-invariant");
+  });
+
+  it("clamps late-night schedule suggestions to <= 23:45 and preserves Night setback blocks (UH-AUD-35)", () => {
+    const baseSchedules = structuredClone(DEFAULT_CONFIG.schedules);
+
+    // 1. 22:31 boost colliding with 22:30 Night setback must shift Night setback +60m to 23:30 instead of deleting it
+    const s1 = computeScheduleSuggestions({
+      events: [1, 2, 3].map((d) => ({ ts: Date.parse(`2026-01-${11 + d}T22:31:00Z`), category: "boost", title: "Boost", detail: "Target 21.0°C" })),
+      schedules: baseSchedules,
+      timezone: "Europe/London",
+    });
+    assert.equal(s1.length, 1);
+    assert.equal(s1[0].startHHMM, "22:30");
+    const after1 = applyScheduleSuggestion(baseSchedules, s1[0]);
+    assert.ok(after1.weekday.some((b) => b.start === "22:30" && b.targetC === 21.0), "Expected new 22:30 warm block");
+    assert.ok(after1.weekday.some((b) => b.start === "23:30" && b.targetC === 17.5), "Colliding 22:30 Night setback must shift +60m to 23:30");
+
+    // 2. 23:55 boost must clamp to 23:45 (never wrap to 00:00) and leave 00:00 Night setback intact
+    const s2 = computeScheduleSuggestions({
+      events: [1, 2, 3].map((d) => ({ ts: Date.parse(`2026-01-${11 + d}T23:55:00Z`), category: "boost", title: "Boost", detail: "Target 20.5°C" })),
+      schedules: baseSchedules,
+      timezone: "Europe/London",
+    });
+    assert.equal(s2.length, 1);
+    assert.equal(s2[0].startHHMM, "23:45", "23:55 boost must clamp to 23:45 instead of wrapping to 00:00");
+    const after2 = applyScheduleSuggestion(baseSchedules, s2[0]);
+    assert.equal(after2.weekday.find((b) => b.start === "00:00")?.targetC, 17.5, "00:00 Night setback must stay 17.5°C");
+    assert.equal(after2.weekday.find((b) => b.start === "23:45")?.targetC, 20.5);
+
+    // 3. Collision at 23:30 pushing Night setback past midnight inserts a 00:00/00:30 recovery setback when absent
+    const noMidnightSched = {
+      weekday: [
+        { start: "07:00", targetC: 21.0, label: "Day" },
+        { start: "23:30", targetC: 17.5, label: "Night" },
+      ],
+    };
+    const after3 = applyScheduleSuggestion(noMidnightSched, { scheduleKey: "weekday", startHHMM: "23:30", suggestedTargetC: 21.0, label: "Late Evening" });
+    assert.ok(after3.weekday.some((b) => (b.start === "00:00" || b.start === "00:30") && b.targetC === 17.5), "Shifted past-midnight setback must insert 00:00/00:30 recovery block");
+
+    // 4. Existing nearby warm block (22:00) updated to 22:30 must still shift colliding 22:30 Night setback instead of colliding in byStart
+    const nearbyWarmSched = {
+      weekday: [
+        { start: "00:00", targetC: 17.5, label: "Night" },
+        { start: "22:00", targetC: 20.5, label: "Evening" },
+        { start: "22:30", targetC: 17.5, label: "Night" },
+      ],
+    };
+    const after4 = applyScheduleSuggestion(nearbyWarmSched, { scheduleKey: "weekday", startHHMM: "22:30", suggestedTargetC: 21.0, label: "Late Evening" });
+    assert.ok(after4.weekday.some((b) => b.start === "22:30" && b.targetC === 21.0), "Updated warm block must land at 22:30");
+    assert.ok(after4.weekday.some((b) => b.start === "23:30" && b.targetC === 17.5), "Colliding 22:30 Night setback must still shift to 23:30");
+
+    // 5. Shifted +60m Night setback colliding with an existing 23:30 warm block must step to next free slot (23:45) instead of being deleted
+    const lateWarmConflictSched = {
+      weekday: [
+        { start: "00:00", targetC: 17.5, label: "Night" },
+        { start: "22:30", targetC: 17.5, label: "Night" },
+        { start: "23:30", targetC: 20.0, label: "Late TV" },
+      ],
+    };
+    const after5 = applyScheduleSuggestion(lateWarmConflictSched, { scheduleKey: "weekday", startHHMM: "22:30", suggestedTargetC: 21.0, label: "Late Evening" });
+    assert.ok(after5.weekday.some((b) => b.start === "23:30" && b.targetC === 20.0), "Existing 23:30 warm block preserved");
+    assert.ok(after5.weekday.some((b) => b.start === "23:45" && b.targetC === 17.5), "Shifted Night setback moves to free 23:45 slot");
+
+    // 6. Late-evening 23:45 boost on schedule lacking a 00:00 block must insert a 00:00 recovery setback so flat does not heat all night
+    const lateNoMidnightSched = {
+      weekday: [
+        { start: "07:00", targetC: 21.0, label: "Day" },
+        { start: "22:30", targetC: 17.5, label: "Night" },
+      ],
+    };
+    const after6 = applyScheduleSuggestion(lateNoMidnightSched, { scheduleKey: "weekday", startHHMM: "23:45", suggestedTargetC: 20.5, label: "Late Evening" });
+    assert.ok(after6.weekday.some((b) => b.start === "00:00" && b.targetC === 17.5), "Late 23:45 boost without 00:00 block must insert 00:00 Night recovery block");
+  });
 });

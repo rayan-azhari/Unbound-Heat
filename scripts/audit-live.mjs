@@ -222,13 +222,33 @@ async function main() {
 
   // 7. Smart-meter sync health
   const sm7 = st.smartMeter7d;
+  const heatingSource = st.config?.energy?.heatingSource || st.energy7d?.heatingSource || "gas_boiler";
+  const gasLag = sm7?.gasDccLagHours != null && sm7.gasDccLagHours !== "" && Number.isFinite(Number(sm7.gasDccLagHours))
+    ? Number(sm7.gasDccLagHours)
+    : null;
+  const elecLag = sm7?.elecDccLagHours != null && sm7.elecDccLagHours !== "" && Number.isFinite(Number(sm7.elecDccLagHours))
+    ? Number(sm7.elecDccLagHours)
+    : null;
   if (!sm7 || !sm7.enabled) {
     pass("7. Smart-meter sync health", "disabled");
   } else if (sm7.consecutiveFailures === 0 && sm7.lastError == null) {
-    if (sm7.upstreamDelayed) {
+    if (heatingSource === "gas_boiler" && sm7.hasGasResource && gasLag != null && gasLag >= 12) {
+      warn(
+        "7. Smart-meter sync health",
+        `sync healthy, but gas DCC delayed (gasLag=${gasLag}h${elecLag != null ? `, elecLag=${elecLag}h` : ""})`
+      );
+    } else if (heatingSource === "gas_boiler" && sm7.hasGasResource && gasLag == null && sm7.awaitingDcc) {
+      warn(
+        "7. Smart-meter sync health",
+        `sync healthy, awaiting initial gas DCC readings (${elecLag != null ? `elecLag=${elecLag}h` : "no published slots yet"})`
+      );
+    } else if (sm7.upstreamDelayed) {
       warn("7. Smart-meter sync health", `sync healthy, but upstream DCC delayed (${sm7.dccLagHours}h lag)`);
     } else {
-      pass("7. Smart-meter sync health", `consecutiveFailures=0, dccLagHours=${sm7.dccLagHours ?? "n/a"}h`);
+      const lagDetail = gasLag != null || elecLag != null
+        ? `dccLagHours=${sm7.dccLagHours ?? "n/a"}h (gas=${gasLag ?? "n/a"}h, elec=${elecLag ?? "n/a"}h)`
+        : `dccLagHours=${sm7.dccLagHours ?? "n/a"}h`;
+      pass("7. Smart-meter sync health", `consecutiveFailures=0, ${lagDetail}`);
     }
   } else {
     fail("7. Smart-meter sync health", `consecutiveFailures=${sm7.consecutiveFailures}, lastError=${sm7.lastError}`);

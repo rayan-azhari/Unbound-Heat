@@ -90,21 +90,44 @@ export function disaggregateMultiFuelUsage({
     const kwh = Number(g.kwh);
     totalGasKwh += kwh;
 
-    // Ground-truth boiler bus telemetry takes priority when connected (Pillar 3)
-    const bt = boilerTelemetryBySlot?.get?.(slot);
-    if (bt && (bt.dhwFrac != null || bt.heatFrac != null)) {
-      const hFrac = clamp(Number(bt.heatFrac ?? 0), 0, 1);
-      const dFrac = clamp(Number(bt.dhwFrac ?? 0), 0, 1 - hFrac);
-      spaceHeatingKwh += kwh * hFrac;
-      dhwKwh += kwh * dFrac;
-      standbyTrickleKwh += kwh * Math.max(0, 1 - hFrac - dFrac);
-      continue;
-    }
-
     const trickle = Math.min(kwh, standbySlotKwh);
     standbyTrickleKwh += trickle;
     const rem = Math.max(0, kwh - trickle);
     if (rem <= 0.005) continue;
+
+    // Ground-truth boiler bus telemetry takes priority when connected (Pillar 3)
+    const bt = boilerTelemetryBySlot?.get?.(slot);
+    if (bt && (bt.chKwhEst != null || bt.dhwKwhEst != null || bt.dhwFrac != null || bt.heatFrac != null)) {
+      const chEst = Math.max(0, Number(bt.chKwhEst ?? 0));
+      const dhwEst = Math.max(0, Number(bt.dhwKwhEst ?? 0));
+      const hActive = Math.max(0, Number(bt.hActive ?? bt.heatFrac ?? 0));
+      const dActive = Math.max(0, Number(bt.dActive ?? bt.dhwFrac ?? 0));
+      const boilerCapKwh = chEst + dhwEst;
+      const anyFiring = boilerCapKwh > 0.005 || hActive > 0 || dActive > 0;
+
+      if (!anyFiring) {
+        if (hasGasHobOrOven) {
+          hobOvenKwh += rem;
+        } else {
+          standbyTrickleKwh += rem;
+        }
+        continue;
+      }
+
+      let boilerFuelKwh = rem;
+      if (hasGasHobOrOven && boilerCapKwh > 0.005 && rem > boilerCapKwh * 1.25) {
+        const hobExcess = Math.max(0, rem - boilerCapKwh * 1.15);
+        hobOvenKwh += hobExcess;
+        boilerFuelKwh = Math.max(0, rem - hobExcess);
+      }
+
+      const chShare = boilerCapKwh > 0.005
+        ? chEst / boilerCapKwh
+        : (hActive + dActive > 0 ? hActive / (hActive + dActive) : 0);
+      spaceHeatingKwh += boilerFuelKwh * chShare;
+      dhwKwh += boilerFuelKwh * (1 - chShare);
+      continue;
+    }
 
     const expSpace = Math.max(0, Number(expectedSpaceBySlot?.get?.(slot) || 0));
     const elecKwh = elecBySlot.get(slot) ?? null;
@@ -228,8 +251,8 @@ export function evaluateCusumFdd({
     const isSupposedOff = t.mode === "off" || (t.targetC <= t.temperatureC - 1.5);
     const solarActive = Boolean(room.solarGainActive);
     const riseRate = Number(room.riseRateCPerHr ?? 0);
-    // Avoid false alarms from cooking/oven heat when boiler is idle unless rise is unusually steep (>= 0.8°C/h) or another zone is calling
-    const boilerLikelyRunning = room.boilerActive !== undefined ? Boolean(room.boilerActive) : (rooms.length <= 1 || anyOtherZoneHeating);
+    // Avoid false alarms from cooking/oven heat when boiler is idle unless rise is unusually steep (>= 0.85°C/h) or another zone is calling
+    const boilerLikelyRunning = room.boilerActive !== undefined ? Boolean(room.boilerActive) : anyOtherZoneHeating;
     const riseThreshold = boilerLikelyRunning ? 0.45 : 0.85;
     if (isSupposedOff && !solarActive && t.temperatureC >= t.targetC + 1.5 && riseRate >= riseThreshold) {
       incidents.push({

@@ -27,6 +27,7 @@ import {
   buildOccupancyHistograms,
   evaluatePredictiveArrival,
 } from "../src/occupancy-learner.mjs";
+import { computeHddPerformance } from "../src/insights.mjs";
 
 class MockMatter extends EventEmitter {
   constructor(initial = {}) {
@@ -641,6 +642,290 @@ describe("v3.0.0 Pillar 7: Probabilistic Occupancy Pattern Learner & Engine/HTTP
       matter.emit("external_override", { nodeId: 1, prev: 21.0, value: 24.5 });
       await engine.evalChain;
       assert.notEqual(engine.getFullStatus().empc.latestPlan?.forecastMode, "holiday");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("disaggregates 60-sample/slot boiler_telemetry by burner energy (CH + DHW shower + idle hob + simultaneous CH+hob) (UH-AUD-21)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const t0 = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        energy: { boiler: { preset: "worcester_greenstar_4000_25", hasGasHobOrOven: true } },
+        smartMeter: { enabled: true, gasResourceId: "g1", gasLastPublishedTs: t0 },
+      });
+      db.saveConfig(cfg);
+      const [s1, s2, s3, s4] = [t0 - 4 * SLOT_MS, t0 - 3 * SLOT_MS, t0 - 2 * SLOT_MS, t0 - SLOT_MS];
+      db.upsertMeterReadings("gas", [
+        { ts: s1, kwh: 1.20 }, // 12-min TPI CH at 30% modulation
+        { ts: s2, kwh: 1.25 }, // 3-min 25 kW DHW shower at 100% modulation
+        { ts: s3, kwh: 0.90 }, // 0-min boiler firing + gas hob cooking
+        { ts: s4, kwh: 1.70 }, // 10-min low-mod CH (3.0 kW -> ~0.56 kWh) + simultaneous gas hob (~1.06 kWh)
+      ], "glowmarkt");
+
+      for (let k = 0; k < 60; k++) {
+        db.insertBoilerTelemetry({ ts: s1 + k * 30000, flowTempC: 52, returnTempC: 42, modulationPct: k < 24 ? 30 : 0, heatingActive: k < 24, dhwActive: false });
+        db.insertBoilerTelemetry({ ts: s2 + k * 30000, flowTempC: 60, returnTempC: 45, modulationPct: k < 6 ? 100 : 0, heatingActive: false, dhwActive: k < 6 });
+        db.insertBoilerTelemetry({ ts: s3 + k * 30000, flowTempC: 25, returnTempC: 25, modulationPct: 0, heatingActive: false, dhwActive: false });
+        db.insertBoilerTelemetry({ ts: s4 + k * 30000, flowTempC: 46, returnTempC: 39, modulationPct: k < 20 ? 12 : 0, heatingActive: k < 20, dhwActive: false });
+      }
+      db.insertReading({ ts: s1, node_id: 1, indoor_c: 20.0, outdoor_c: 6.0, target_c: 20.5, mode: "heat", heating_inferred: 1 });
+      db.insertReading({ ts: s4 + 1500000, node_id: 1, indoor_c: 20.5, outdoor_c: 6.0, target_c: 20.5, mode: "heat", heating_inferred: 0 });
+
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => null, getAllNodes: () => [] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 6.0 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      const disagg = engine.evaluateFddDiagnostics(t0, { force: true, notifyAcute: false }).disaggregation;
+      assert.ok(disagg.standbyPct < 5, `Standby should be near 0% (not 81.9%), got ${disagg.standbyPct}%`);
+      assert.ok(disagg.spaceHeatingKwh >= 1.70 && disagg.spaceHeatingKwh <= 2.10, `Expected CH ~1.84 kWh, got ${disagg.spaceHeatingKwh}`);
+      assert.ok(Math.abs(disagg.dhwKwh - 1.25) < 0.05, `Expected 3-min DHW shower = 1.25 kWh, got ${disagg.dhwKwh}`);
+      assert.ok(disagg.hobOvenKwh >= 1.75, `Expected idle hob (0.90) + simultaneous hob (~1.0) >= 1.75 kWh, got ${disagg.hobOvenKwh}`);
+
+      // EMS-ESP pump overrun (heatingActive:true, mod_pct:0) during gas-hob cooking must NOT misclassify hob as CH,
+      // and mixed CH + DHW inside the same 30m slot must split proportionally by burner energy
+      const s5 = t0 - 5 * SLOT_MS;
+      const s6 = t0 - 6 * SLOT_MS;
+      db.upsertMeterReadings("gas", [
+        { ts: s5, kwh: 0.80 }, // Pump overrun (mod_pct=0) + hob cooking
+        { ts: s6, kwh: 2.00 }, // Mixed 10m CH @ 25% (~1.11 kWh) + 3m DHW @ 100% (~1.39 kWh)
+      ], "glowmarkt");
+      for (let k = 0; k < 60; k++) {
+        db.insertBoilerTelemetry({ ts: s5 + k * 30000, flowTempC: 35, returnTempC: 32, modulationPct: 0, heatingActive: true, dhwActive: false });
+        db.insertBoilerTelemetry({
+          ts: s6 + k * 30000,
+          flowTempC: 55,
+          returnTempC: 44,
+          modulationPct: k < 20 ? 25 : (k < 26 ? 100 : 0),
+          heatingActive: k < 20,
+          dhwActive: k >= 20 && k < 26,
+        });
+      }
+      db.insertReading({ ts: s6, node_id: 1, indoor_c: 20.0, outdoor_c: 6.0, target_c: 20.5, mode: "heat", heating_inferred: 1 });
+      const disaggMixed = engine.evaluateFddDiagnostics(t0 + 1000, { force: true, notifyAcute: false }).disaggregation;
+      assert.ok(disaggMixed.hobOvenKwh >= disagg.hobOvenKwh + 0.70, `EMS-ESP pump overrun (mod_pct=0) must route hob gas to hobOvenKwh, got +${(disaggMixed.hobOvenKwh - disagg.hobOvenKwh).toFixed(2)}`);
+      assert.ok(disaggMixed.spaceHeatingKwh > disagg.spaceHeatingKwh + 0.70 && disaggMixed.dhwKwh > disagg.dhwKwh + 0.90, "Mixed CH+DHW slot must split fuel across both spaceHeatingKwh and dhwKwh");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("gates predictive arrival pre-heat on thermal lead time, holds until arrival+cancel, and handles Sun->Mon midnight & UK BST spring-forward (UH-AUD-22)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        location: { timezone: "Europe/London" },
+        flatProfile: { heatUpRateCPerHour: 2.0, maxPreheatMinutes: 90 },
+        presence: { enabled: true },
+        occupancy: { learningEnabled: true, predictivePreheatEnabled: true, autoCancelMinutes: 30, minConfidence: 0.75, minHistoryDays: 14 },
+        temperatures: { dayC: 21.0, awayC: 16.0 },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "07:00", targetC: 21.0, label: "Day" }, { start: "22:30", targetC: 17.5, label: "Night" }],
+          weekend: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "08:00", targetC: 21.0, label: "Day" }, { start: "23:00", targetC: 17.5, label: "Night" }],
+        },
+      });
+      db.saveConfig(cfg);
+      const refDay = Date.parse("2026-02-04T00:00:00Z"); // Wednesday
+      const rows = [];
+      for (let d = 1; d <= 21; d++) {
+        const b = refDay - d * 86400000;
+        const we = [0, 6].includes(new Date(b).getUTCDay());
+        for (let s = 0; s < 96; s++) {
+          rows.push({ ts: b + s * 900000, presence_home: !we && s >= 72 && s <= 92 ? 1 : 0 }); // Weekday arrival at 18:00 (slot 72)
+        }
+      }
+      const hist = buildOccupancyHistograms({ readings: rows, timezone: "Europe/London", now: refDay });
+      const roomState = { nodeId: 1, available: true, temperatureC: 19.5, targetC: 16.0, mode: "heat" }; // 1.5°C deficit @ 2.0°C/h = 45m lead
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => roomState, getAllNodes: () => [roomState] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 5.0 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: false, effectiveState: "away" }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.occupancyHistogram = hist;
+      engine.lastOccupancyBuiltAt = refDay + 17 * 3600000;
+
+      // 16:15 & 16:30: > 45m required thermal lead -> must stay Away (no premature 90m burn!)
+      assert.equal(engine.computeDecision(1, Date.parse("2026-02-04T16:15:00Z"), { dryRun: false }).reasonCode, "away");
+      assert.equal(engine.computeDecision(1, Date.parse("2026-02-04T16:30:00Z"), { dryRun: false }).reasonCode, "away");
+
+      // 17:15: 45m before 18:00 arrival -> triggers pre-heat, anchored to expire at 18:30 (arrival + 30m)
+      const d1715 = engine.computeDecision(1, Date.parse("2026-02-04T17:15:00Z"), { dryRun: false });
+      assert.equal(d1715.desiredTargetC, 21.0);
+      assert.equal(engine.predictivePreArrival.expiresAt, Date.parse("2026-02-04T18:30:00Z"));
+
+      // 17:45: still holding warm right up to 18:00 arrival!
+      const d1745 = engine.computeDecision(1, Date.parse("2026-02-04T17:45:00Z"), { dryRun: false });
+      assert.equal(d1745.desiredTargetC, 21.0);
+
+      // 18:35 (nobody arrived within 30m after expected 18:00 arrival): auto-cancels back to Away
+      const d1835 = engine.computeDecision(1, Date.parse("2026-02-04T18:35:00Z"), { dryRun: false });
+      assert.equal(d1835.reasonCode, "away");
+      assert.equal(d1835.desiredTargetC, 16.0);
+
+      // Mid-slot timestamp (17:12 = 48m before 18:00 arrival) must report exact 48m lead, not rounded-up 60m
+      const midSlot = evaluatePredictiveArrival({
+        histogram: hist,
+        isHome: false,
+        occupancyCfg: { predictivePreheatEnabled: true, minConfidence: 0.75, minHistoryDays: 14 },
+        timezone: "Europe/London",
+        leadMinutes: 90,
+        now: Date.parse("2026-02-04T17:12:00Z"),
+      });
+      assert.equal(midSlot.shouldPreheat, true);
+      assert.equal(midSlot.expectedArrivalTime, "18:00");
+      assert.equal(midSlot.expectedArrivalOffsetMin, 48);
+
+      // Sunday 23:30 -> Monday 00:15 must read Monday's weekdayProb, NOT Sunday's weekendProb
+      const sunMonHist = {
+        timezone: "Europe/London",
+        distinctDays: 20,
+        weekdayProb: Array.from({ length: 96 }, (_, s) => (s === 1 ? 0.90 : 0.05)), // Monday 00:15
+        weekendProb: new Array(96).fill(0.05),
+      };
+      const sunMon = evaluatePredictiveArrival({
+        histogram: sunMonHist,
+        isHome: false,
+        occupancyCfg: { predictivePreheatEnabled: true, minConfidence: 0.75, minHistoryDays: 14 },
+        timezone: "Europe/London",
+        leadMinutes: 60,
+        now: Date.parse("2026-02-08T23:30:00Z"), // Sunday 23:30 UTC
+      });
+      assert.equal(sunMon.shouldPreheat, true);
+      assert.equal(sunMon.expectedArrivalTime, "00:15");
+      assert.equal(sunMon.expectedArrivalOffsetMin, 45);
+
+      // UK BST spring-forward (2026-03-29 00:45 GMT -> +15m is 02:00 BST = slot 8, skipping 01:00)
+      const bstHist = {
+        timezone: "Europe/London",
+        distinctDays: 20,
+        weekdayProb: new Array(96).fill(0.05),
+        weekendProb: Array.from({ length: 96 }, (_, s) => (s === 8 ? 0.92 : 0.05)),
+      };
+      const bst = evaluatePredictiveArrival({
+        histogram: bstHist,
+        isHome: false,
+        occupancyCfg: { predictivePreheatEnabled: true, minConfidence: 0.75, minHistoryDays: 14 },
+        timezone: "Europe/London",
+        leadMinutes: 45,
+        now: Date.parse("2026-03-29T00:45:00Z"),
+      });
+      assert.equal(bst.shouldPreheat, true, "BST spring-forward must step in real UTC epoch ms and detect 02:00 BST arrival");
+      assert.equal(bst.expectedArrivalTime, "02:00");
+      assert.equal(bst.expectedArrivalOffsetMin, 15);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("prevents post-setback thermal-inertia passing_trv false positives while catching sustained post-setback climbs (UH-AUD-24)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        notifications: { enabled: true, events: { boilerFault: true } },
+      });
+      db.saveConfig(cfg);
+      const pushes = [];
+      const st = { nodeId: 1, available: true, temperatureC: 21.1, targetC: 16.0, mode: "heat", heatingActive: false, heatingInferred: false };
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 5.0 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: false }), poll() {} });
+      const notifications = { notify: async (e) => pushes.push(e) };
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications });
+
+      const t0 = Date.now();
+      // Negative test: normal heating ramp up to 21.0°C followed by immediate Away/Night setback to 16.0°C
+      engine.tempBuffers.set(1, [
+        { ts: t0 - 480000, tempC: 20.85, targetC: 21.0, mode: "heat" },
+        { ts: t0 - 240000, tempC: 20.98, targetC: 21.0, mode: "heat" },
+        { ts: t0 - 60000, tempC: 21.08, targetC: 21.0, mode: "heat" },
+        { ts: t0, tempC: 21.10, targetC: 16.0, mode: "heat" },
+      ]);
+      const negReport = engine.evaluateFddDiagnostics(t0, { force: true, notifyAcute: true });
+      assert.equal(negReport.incidents.length, 0, "Normal heating ramp + setback must NOT trigger passing_trv");
+      assert.equal(pushes.length, 0);
+
+      // Positive test: genuine passing/stuck-open valve climbing continuously > 5 min AFTER setback
+      const t1 = t0 + 20 * 60000;
+      st.temperatureC = 21.6;
+      engine.tempBuffers.set(1, [
+        { ts: t1 - 20 * 60000, tempC: 20.80, targetC: 21.0, mode: "heat" },
+        { ts: t1 - 18 * 60000, tempC: 20.90, targetC: 16.0, mode: "heat" }, // Setback at -18m; 5m grace ends at -13m
+        { ts: t1 - 12 * 60000, tempC: 21.10, targetC: 16.0, mode: "heat" },
+        { ts: t1 - 6 * 60000, tempC: 21.35, targetC: 16.0, mode: "heat" },
+        { ts: t1, tempC: 21.60, targetC: 16.0, mode: "heat" }, // +2.5°C/h sustained climb after grace!
+      ]);
+      const posReport = engine.evaluateFddDiagnostics(t1, { force: true, notifyAcute: true });
+      assert.ok(posReport.incidents.some((i) => i.id === "fdd:passing_trv:1"), "Sustained post-setback climb must trigger passing_trv");
+      assert.equal(pushes.length, 1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("includes secondary-zone heating in multi-room FDD and fixes zero-space / internal-DCC-gap HDD performance (UH-AUD-37)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const t0 = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        smartMeter: { enabled: true, gasResourceId: "g1", gasLastPublishedTs: t0 },
+      });
+      db.saveConfig(cfg);
+      for (let i = 1; i <= 10; i++) {
+        const sTs = t0 - i * SLOT_MS;
+        db.upsertMeterReadings("gas", [{ ts: sTs, kwh: 1.5 }], "glowmarkt");
+        for (let k = 0; k < 6; k++) {
+          db.insertReading({ ts: sTs + k * 300000, node_id: 1, indoor_c: 20.5, outdoor_c: 5.0, target_c: 18.0, mode: "heat", heating_inferred: 0 });
+          db.insertReading({ ts: sTs + k * 300000, node_id: 2, indoor_c: 19.0, outdoor_c: 5.0, target_c: 21.0, mode: "heat", heating_inferred: 1 });
+        }
+      }
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => null, getAllNodes: () => [] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 5.0 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      const fdd = engine.evaluateFddDiagnostics(t0, { force: true, notifyAcute: false });
+      assert.ok(fdd.disaggregation.spacePct >= 50, `Secondary-room-only heating must count as Space Heating (not 100% DHW), got ${fdd.disaggregation.spacePct}%`);
+
+      // HDD with explicit spaceHeatingKwh === 0 must NOT fall back to dividing 25 kWh DHW/hob gas by HDD
+      const hddRows = Array.from({ length: 7 * 288 }, (_, i) => ({
+        ts: t0 - (7 * 288 - i) * 300000,
+        indoor_c: 19.5,
+        outdoor_c: 5.5, // 10 HDD/day
+        target_c: 16.0,
+        heating_inferred: 0,
+      }));
+      const zeroSpaceHdd = computeHddPerformance({
+        readings: hddRows,
+        spaceHeatingKwh: 0,
+        gasKwh: 25.0,
+        estKwh: 0,
+        windowStartMs: t0 - 7 * 86400000,
+        windowEndMs: t0,
+        floorAreaM2: 60,
+      });
+      assert.equal(zeroSpaceHdd.available, false);
+      assert.equal(zeroSpaceHdd.energyKwh, 0);
+      assert.equal(zeroSpaceHdd.source, "metered_space");
+
+      // HDD with internal 3-day DCC gap must integrate HDD strictly over coveredSlots (4 days -> ~40 HDD, not ~70 HDD)
+      const coveredSlots = new Set();
+      for (const r of hddRows) {
+        const dayIdx = Math.floor((r.ts - (t0 - 7 * 86400000)) / 86400000);
+        if (dayIdx === 0 || dayIdx === 1 || dayIdx === 5 || dayIdx === 6) {
+          coveredSlots.add(Math.floor(r.ts / SLOT_MS) * SLOT_MS);
+        }
+      }
+      const gappedHdd = computeHddPerformance({
+        readings: hddRows,
+        spaceHeatingKwh: 80.0,
+        coveredSlots,
+        floorAreaM2: 60,
+      });
+      assert.equal(gappedHdd.available, true);
+      assert.ok(gappedHdd.hdd >= 38 && gappedHdd.hdd <= 42, `Expected ~40 HDD across 4 covered days (excluding 3-day DCC gap), got ${gappedHdd.hdd}`);
     } finally {
       db.close();
     }

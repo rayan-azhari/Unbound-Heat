@@ -4,7 +4,7 @@
  * 30-Day What-If Replay Coach & Optimal Settings Advisor.
  */
 
-import { simulateFlowTemperature } from "./energy.mjs";
+import { simulateFlowTemperature, computeHeatPumpCop } from "./energy.mjs";
 
 function localParts(ts, timezone = "Europe/London") {
   let parts;
@@ -50,7 +50,7 @@ function parseHHMM(str) {
 }
 
 function formatHHMM(totalMins) {
-  const m = ((Math.round(totalMins / 15) * 15) % 1440 + 1440) % 1440;
+  const m = Math.max(0, Math.min(1425, Math.round(totalMins / 15) * 15));
   const hh = String(Math.floor(m / 60)).padStart(2, "0");
   const mm = String(m % 60).padStart(2, "0");
   return `${hh}:${mm}`;
@@ -141,25 +141,88 @@ export function applyScheduleSuggestion(schedules, suggestion, { frostMinC = 8 }
 
   const minC = Math.max(5, Number(frostMinC ?? 8));
   const clampedTarget = Math.max(minC, Math.min(26, roundHalf(Number(suggestion.suggestedTargetC))));
-  const targetMins = parseHHMM(suggestion.startHHMM);
+  const rawTargetMins = parseHHMM(suggestion.startHHMM);
+  const targetStart = rawTargetMins > 1425 ? "23:45" : (rawTargetMins < 0 ? "00:00" : String(suggestion.startHHMM || "00:00"));
+  const targetMins = parseHHMM(targetStart);
+  const isCoolSetbackBlock = (b) => Number(b?.targetC) <= 18.5 && clampedTarget - Number(b?.targetC) >= 2.0;
+
+  const prevCoolSetbacks = next[key].filter((b) => b && isCoolSetbackBlock(b));
+  const ensureOvernightSetback = (templateBlk) => {
+    const hasOvernightSetback = next[key].some((b) => {
+      const m = parseHHMM(b?.start);
+      return m >= 0 && m <= 60 && Number(b?.targetC) <= 18.5;
+    });
+    if (hasOvernightSetback) return;
+    const occupied = new Set(next[key].map((b) => b?.start));
+    const recoveryStart = ["00:00", "00:30", "00:15", "00:45"].find((s) => !occupied.has(s)) || "00:00";
+    next[key].push({
+      ...templateBlk,
+      start: recoveryStart,
+    });
+  };
+
+  // Preserve any cool Night setback block whose start time collides with targetStart (regardless of whether an existing warm block is updated or inserted)
+  const collidingSetbackIdx = next[key].findIndex((b) => b && b.start === targetStart && isCoolSetbackBlock(b));
+  if (collidingSetbackIdx >= 0) {
+    const setbackBlk = next[key][collidingSetbackIdx];
+    const occupied = new Set(
+      next[key]
+        .filter((_, idx) => idx !== collidingSetbackIdx)
+        .map((b) => b?.start)
+    );
+    occupied.add(targetStart);
+    let candidateMins = parseHHMM(setbackBlk.start) + 60;
+    let chosenStart = null;
+    while (candidateMins <= 1425) {
+      const hhmm = formatHHMM(candidateMins);
+      if (!occupied.has(hhmm)) {
+        chosenStart = hhmm;
+        break;
+      }
+      candidateMins += 15;
+    }
+    if (chosenStart) {
+      next[key][collidingSetbackIdx] = {
+        ...setbackBlk,
+        start: chosenStart,
+      };
+    } else {
+      // Pushed past midnight (or all late slots occupied): remove exact-slot collision and guarantee a 00:00/00:30 overnight setback recovery block
+      next[key].splice(collidingSetbackIdx, 1);
+      ensureOvernightSetback(setbackBlk);
+    }
+  }
+
   const existingIdx = next[key].findIndex((b) => {
     if (Math.abs(parseHHMM(b.start) - targetMins) > 30) return false;
-    const isCoolSetback = Number(b.targetC) <= 18.5 && clampedTarget - Number(b.targetC) >= 2.0;
-    if (isCoolSetback) return false;
+    if (isCoolSetbackBlock(b)) return false;
     return true;
   });
+
   if (existingIdx >= 0) {
     next[key][existingIdx] = {
       ...next[key][existingIdx],
-      start: suggestion.startHHMM,
+      start: targetStart,
       targetC: clampedTarget,
     };
   } else {
     next[key].push({
-      start: suggestion.startHHMM,
+      start: targetStart,
       targetC: clampedTarget,
       label: suggestion.label || "Learned",
     });
+  }
+
+  // If a late-evening warm suggestion (>= 22:00) becomes the last block of the day on a schedule
+  // that previously had a cool Night setback and lacks an overnight 00:00..01:00 setback, add a recovery setback
+  if (targetMins >= 22 * 60 && prevCoolSetbacks.length > 0) {
+    const latestAfter = [...next[key]]
+      .filter((b) => b && typeof b.start === "string")
+      .sort((a, b) => parseHHMM(a.start) - parseHHMM(b.start))
+      .at(-1);
+    if (latestAfter && latestAfter.start === targetStart && Number(latestAfter.targetC) > 18.5) {
+      ensureOvernightSetback(prevCoolSetbacks[prevCoolSetbacks.length - 1]);
+    }
   }
 
   const byStart = new Map();
@@ -259,10 +322,12 @@ export function computeHddPerformance({
   estKwh = 0,
   windowStartMs = null,
   windowEndMs = null,
+  coveredSlots = null,
   baseTempC = 15.5,
   floorAreaM2 = 60,
 } = {}) {
-  const hasExplicitBounds = Number.isFinite(windowStartMs) || Number.isFinite(windowEndMs);
+  const hasCoveredSlots = coveredSlots instanceof Set && coveredSlots.size > 0;
+  const hasExplicitBounds = Number.isFinite(windowStartMs) || Number.isFinite(windowEndMs) || hasCoveredSlots;
   let hdd = (!hasExplicitBounds && Number.isFinite(summary?.hdd) && summary.hdd > 0)
     ? Number(summary.hdd)
     : 0;
@@ -284,6 +349,10 @@ export function computeHddPerformance({
       if (r?.outdoor_c == null) continue;
       if (Number.isFinite(windowStartMs) && r.ts < windowStartMs) continue;
       if (Number.isFinite(windowEndMs) && r.ts > windowEndMs) continue;
+      if (hasCoveredSlots) {
+        const slotKey = Math.floor(r.ts / 1800000) * 1800000;
+        if (!coveredSlots.has(slotKey)) continue;
+      }
       const dtHours = Math.min(r.ts - readings[i - 1].ts, maxGapMs) / 3600000;
       if (dtHours <= 0) continue;
       hdd += (Math.max(0, baseTempC - r.outdoor_c) * dtHours) / 24;
@@ -291,8 +360,9 @@ export function computeHddPerformance({
   }
   hdd = Number(hdd.toFixed(2));
 
-  const useSpaceMetered = spaceHeatingKwh != null && Number(spaceHeatingKwh) > 0;
-  const useTotalMetered = !useSpaceMetered && gasKwh != null && Number(gasKwh) > 0;
+  const hasSpaceDisagg = spaceHeatingKwh !== null && spaceHeatingKwh !== undefined && spaceHeatingKwh !== "" && Number.isFinite(Number(spaceHeatingKwh)) && Number(spaceHeatingKwh) >= 0;
+  const useSpaceMetered = hasSpaceDisagg;
+  const useTotalMetered = !hasSpaceDisagg && gasKwh != null && Number(gasKwh) > 0;
   const energyKwh = Number((useSpaceMetered ? Number(spaceHeatingKwh) : useTotalMetered ? Number(gasKwh) : Number(estKwh || 0)).toFixed(2));
   const source = useSpaceMetered ? "metered_space" : useTotalMetered ? "metered" : "estimated";
   const area = Math.max(20, Number(floorAreaM2 || 60));
@@ -349,7 +419,12 @@ export function computeTariffReplay({
   const gDays = Math.max(0.25, Number(gasDays ?? inferredGasDays) || 1);
   const eDays = Math.max(0.25, Number(elecDays ?? inferredElecDays) || 1);
   const tou = energyCfg?.tou || {};
-  const fallbackRatePence = Number(tou.amberRatePence ?? 25.0);
+  const isElectricHeat = energyCfg?.heatingSource === "heat_pump" || energyCfg?.heatingSource === "electric_direct";
+  const isFixedMode = !energyCfg?.tariffMode || energyCfg?.tariffMode === "fixed";
+  const hasExplicitUnitRate = energyCfg?.unitRatePence != null && energyCfg?.unitRatePence !== "" && Number.isFinite(Number(energyCfg.unitRatePence)) && Number(energyCfg.unitRatePence) > 0;
+  const fallbackRatePence = (isElectricHeat && isFixedMode && hasExplicitUnitRate)
+    ? Number(energyCfg.unitRatePence)
+    : Number(tou.amberRatePence ?? 25.0);
   const currentElecStanding = Math.max(0, Number(tou.standingChargePence ?? 36.0));
   const tz = energyCfg?.timezone || "Europe/London";
   const currency = energyCfg?.currencySymbol || "£";
@@ -382,7 +457,7 @@ export function computeTariffReplay({
           ratePence = res.unitRatePence;
           if (res.source) currentLabel = res.source;
         }
-      } else if (tou.enabled && energyService?.getActiveElectricityBand) {
+      } else if ((tou.enabled || energyCfg?.tariffMode === "tou_static") && energyService?.getActiveElectricityBand) {
         const bandInfo = energyService.getActiveElectricityBand(dt);
         if (bandInfo) ratePence = bandInfo.ratePence;
       }
@@ -606,15 +681,27 @@ export function computeWhatIfReplay({
 } = {}) {
   const list = Array.isArray(readings) ? readings : [];
   const dTarget = Math.max(-3.0, Math.min(2.0, Number(deltaTargetC) || 0));
-  const baseFlowC = Number(flatProfile?.boilerFlowTempC ?? 58);
-  const flowC = Number.isFinite(Number(simFlowTempC))
-    ? Math.max(40, Math.min(80, Number(simFlowTempC)))
+  const heatingSource = energyCfg?.heatingSource || "gas_boiler";
+  const isHp = heatingSource === "heat_pump";
+  const isElec = heatingSource === "electric_direct";
+  const minAllowedFlow = isHp ? 30 : 40;
+  const baseFlowC = Number(flatProfile?.boilerFlowTempC ?? (isHp ? 45 : 58));
+  const hasSimFlow = simFlowTempC !== null && simFlowTempC !== undefined && simFlowTempC !== "" && Number.isFinite(Number(simFlowTempC));
+  const flowC = hasSimFlow
+    ? Math.max(minAllowedFlow, Math.min(80, Number(simFlowTempC)))
     : baseFlowC;
   const baseAwayC = Number(energyCfg?.awayC ?? 16);
-  const simAwayC = Number.isFinite(Number(awaySetbackC))
+  const hasSimAway = awaySetbackC !== null && awaySetbackC !== undefined && awaySetbackC !== "" && Number.isFinite(Number(awaySetbackC));
+  const simAwayC = hasSimAway
     ? Math.max(10, Math.min(20, Number(awaySetbackC)))
     : baseAwayC;
-  const gasRateP = Math.max(1, Number(energyCfg?.unitRatePence ?? 6.24));
+  const hasUnitRate = energyCfg?.unitRatePence != null && energyCfg.unitRatePence !== "" && Number.isFinite(Number(energyCfg.unitRatePence));
+  const unitRateP = Math.max(
+    1,
+    Number((isHp || isElec)
+      ? (hasUnitRate ? energyCfg.unitRatePence : (energyCfg?.tou?.amberRatePence ?? 24.5))
+      : (hasUnitRate ? energyCfg.unitRatePence : 6.24))
+  );
   const currency = energyCfg?.currencySymbol || energyCfg?.currency || "£";
   const htcWPerK = Math.max(30, Number(energyCfg?.learned?.ekfHtcWPerK ?? energyCfg?.boiler?.calibratedHtcWPerK ?? energyCfg?.learned?.htcWPerK ?? 115));
   const cTotalKwhPerK = Math.max(0.8, Number(energyCfg?.learned?.ekfParams ? (energyCfg.learned.ekfParams.cI + energyCfg.learned.ekfParams.cE) : (Number(flatProfile?.floorAreaM2 ?? 60) * 0.045)));
@@ -626,21 +713,31 @@ export function computeWhatIfReplay({
     if (ret <= 54) return 0.96 - ((ret - 35) / 19) * 0.08;
     return Math.max(0.81, 0.88 - ((ret - 54) / 20) * 0.06);
   };
-  const baseEff = effAt(baseFlowC);
-  const simEff = effAt(flowC);
+  const conversionFactorAt = (outC, fC) => {
+    if (isHp) return Math.max(1.2, computeHeatPumpCop(outC, fC));
+    if (isElec) return 1.0;
+    return effAt(fC);
+  };
 
   if (list.length < 4) {
+    const fallbackConv = conversionFactorAt(7.0, flowC);
+    const fallbackEffPct = Math.round(fallbackConv * 100);
     return {
       available: false,
+      heatingSource,
       daysCovered: 0,
       currency,
+      deltaTargetC: dTarget,
+      simFlowTempC: flowC,
+      awaySetbackC: simAwayC,
       baselineKwh: 0,
       simKwh: 0,
       baselineCostGbp: 0,
       simCostGbp: 0,
       deltaMonthlyGbp: 0,
       deltaPct: 0,
-      simEffPct: Math.round(simEff * 100),
+      simEffPct: fallbackEffPct,
+      simSeasonalCop: isHp ? Number(fallbackConv.toFixed(2)) : null,
       summary: "Need at least a few hours of telemetry to replay What-If scenarios.",
     };
   }
@@ -648,6 +745,8 @@ export function computeWhatIfReplay({
   const sorted = [...list].filter((r) => Number.isFinite(r?.ts)).sort((a, b) => a.ts - b.ts);
   let baseNetKwh = 0;
   let simNetKwh = 0;
+  let baseFuelKwh = 0;
+  let simFuelKwh = 0;
   let coveredHours = 0;
 
   const awayDeltaC = simAwayC - baseAwayC;
@@ -663,38 +762,62 @@ export function computeWhatIfReplay({
     const baseT = Number.isFinite(cur.indoor_c) ? cur.indoor_c : 19.5;
     const isAway = cur.presence_home === 0;
     const wasAway = prev.presence_home === 0;
-    if (isAway) awayDurationHr += dtHr;
+
+    const isSystemOff = cur.mode === "off" && baseT > 8.5;
+    const isPassiveAwayCoast = isAway && !cur.heating_inferred && baseT > Math.max(baseAwayC, simAwayC) + 0.3;
+    if (isAway && !isSystemOff && !isPassiveAwayCoast) awayDurationHr += dtHr;
+
     // Delta relative to baseAwayC so a 0°C no-op replay is strictly cost-neutral (no phantom savings!)
-    const simT = isAway
-      ? Math.max(8, Math.min(25, baseT + awayDeltaC))
-      : Math.max(8, baseT + dTarget);
+    const simT = isPassiveAwayCoast
+      ? baseT
+      : isAway
+        ? Math.max(8, Math.min(25, baseT + awayDeltaC))
+        : Math.max(8, baseT + dTarget);
 
     // Steady-state fabric loss net of ~0.22 kW internal gains when heating is active or target > outdoor + 2
     const baseLossKw = Math.max(0, (htcWPerK * Math.max(0, baseT - outC)) / 1000 - 0.22);
     const simLossKw = Math.max(0, (htcWPerK * Math.max(0, simT - outC)) / 1000 - 0.22);
 
-    const activeWeight = (cur.heating_inferred || (Number(cur.target_c ?? baseT) > outC + 2)) ? 1 : 0.25;
-    baseNetKwh += baseLossKw * dtHr * activeWeight;
-    simNetKwh += simLossKw * dtHr * activeWeight;
+    const activeWeight = isSystemOff || isPassiveAwayCoast
+      ? 0
+      : (cur.heating_inferred || (Number(cur.target_c ?? baseT) > outC + 2)) ? 1 : 0.25;
+
+    const stepBaseNet = baseLossKw * dtHr * activeWeight;
+    const stepSimNet = simLossKw * dtHr * activeWeight;
+    const baseConv = conversionFactorAt(outC, baseFlowC);
+    const simConv = conversionFactorAt(outC, flowC);
+    baseNetKwh += stepBaseNet;
+    simNetKwh += stepSimNet;
+    baseFuelKwh += stepBaseNet / baseConv;
+    simFuelKwh += stepSimNet / simConv;
 
     // Account for thermal-mass recovery reheat energy proportional to actual Away duration (bounded by lost mass energy)
     if (wasAway && !isAway) {
-      if (awayDeltaC < -0.1 && awayDurationHr >= 1.5) {
+      if (!isSystemOff && awayDeltaC < -0.1 && awayDurationHr >= 1.5) {
         const lostMassDropC = Math.min(Math.abs(awayDeltaC), awayDurationHr * 0.25);
-        simNetKwh += Math.min(2.0, 0.30 * cTotalKwhPerK * lostMassDropC);
+        const reheatNet = Math.min(2.0, 0.30 * cTotalKwhPerK * lostMassDropC);
+        simNetKwh += reheatNet;
+        simFuelKwh += reheatNet / simConv;
       }
       awayDurationHr = 0;
     }
   }
 
   const daysCovered = Math.max(0.25, coveredHours / 24);
-  const baselineKwh = baseNetKwh / baseEff;
-  const simKwh = simNetKwh / simEff;
-  const baselineCostGbp = (baselineKwh * gasRateP) / 100;
-  const simCostGbp = (simKwh * gasRateP) / 100;
+  const baselineKwh = baseFuelKwh;
+  const simKwh = simFuelKwh;
+  const baselineCostGbp = (baselineKwh * unitRateP) / 100;
+  const simCostGbp = (simKwh * unitRateP) / 100;
   const deltaCostGbp = simCostGbp - baselineCostGbp;
   const deltaMonthlyGbp = (deltaCostGbp / daysCovered) * 30;
   const deltaPct = baselineKwh > 0.1 ? ((simKwh - baselineKwh) / baselineKwh) * 100 : 0;
+
+  const simSeasonalCop = isHp
+    ? Number((simFuelKwh > 0.01 ? simNetKwh / simFuelKwh : conversionFactorAt(7.0, flowC)).toFixed(2))
+    : null;
+  const simEffPct = isHp
+    ? Math.round(simSeasonalCop * 100)
+    : (isElec ? 100 : Math.round(effAt(flowC) * 100));
 
   const verb = deltaMonthlyGbp <= -0.2
     ? `Save ~${currency}${Math.abs(deltaMonthlyGbp).toFixed(2)}/mo (${Math.abs(deltaPct).toFixed(1)}%)`
@@ -702,8 +825,13 @@ export function computeWhatIfReplay({
       ? `Add ~${currency}${deltaMonthlyGbp.toFixed(2)}/mo (+${deltaPct.toFixed(1)}%)`
       : "Roughly cost-neutral (~£0/mo)";
 
+  const effSuffix = isHp
+    ? `${simSeasonalCop.toFixed(2)} est. seasonal COP`
+    : (isElec ? "100% direct electric eff" : `${simEffPct}% est. condensing eff`);
+
   return {
     available: true,
+    heatingSource,
     daysCovered: Number(daysCovered.toFixed(1)),
     currency,
     deltaTargetC: dTarget,
@@ -716,8 +844,9 @@ export function computeWhatIfReplay({
     deltaCostGbp: Number(deltaCostGbp.toFixed(2)),
     deltaMonthlyGbp: Number(deltaMonthlyGbp.toFixed(2)),
     deltaPct: Number(deltaPct.toFixed(1)),
-    simEffPct: Math.round(simEff * 100),
-    summary: `${verb} over last ${daysCovered.toFixed(1)}d replay (${Math.round(simEff * 100)}% est. condensing eff).`,
+    simEffPct,
+    simSeasonalCop,
+    summary: `${verb} over last ${daysCovered.toFixed(1)}d replay (${effSuffix}).`,
   };
 }
 

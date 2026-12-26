@@ -156,7 +156,12 @@ export function trimTrailingUnpublishedSlots(
 
 export function computeElectricityMeterCost({ readings = [], energyService = null, energyCfg = {}, days = 1 }) {
   const tou = energyCfg?.tou || {};
-  const fallbackRatePence = Number(tou.amberRatePence ?? 25.0);
+  const isElectricHeat = energyCfg?.heatingSource === "heat_pump" || energyCfg?.heatingSource === "electric_direct";
+  const isFixedMode = !energyCfg?.tariffMode || energyCfg?.tariffMode === "fixed";
+  const hasExplicitUnitRate = energyCfg?.unitRatePence != null && energyCfg?.unitRatePence !== "" && Number.isFinite(Number(energyCfg.unitRatePence)) && Number(energyCfg.unitRatePence) > 0;
+  const fallbackRatePence = (isElectricHeat && isFixedMode && hasExplicitUnitRate)
+    ? Number(energyCfg.unitRatePence)
+    : Number(tou.amberRatePence ?? 25.0);
   const standingPencePerDay = Math.max(0, Number(tou.standingChargePence ?? 36.0));
   const isDynamicMode = ["octopus_agile", "octopus_cosy"].includes(energyCfg?.tariffMode);
 
@@ -179,7 +184,7 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
       if (dyn?.p30Pence != null && rate <= dyn.p30Pence) greenKwh += kwh;
       else if (dyn?.p80Pence != null && rate >= dyn.p80Pence) redKwh += kwh;
       else amberKwh += kwh;
-    } else if (tou.enabled && energyService?.getActiveElectricityBand) {
+    } else if ((tou.enabled || energyCfg?.tariffMode === "tou_static") && energyService?.getActiveElectricityBand) {
       const bandInfo = energyService.getActiveElectricityBand(dt);
       if (bandInfo) {
         unitCostPence += kwh * bandInfo.ratePence;
@@ -220,7 +225,7 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
  * Merges secondary room firing state into primary telemetry rows for whole-home gas reconciliation
  * so secondary TRV calls don't masquerade as DHW/showers when the primary room is satisfied.
  */
-function mergeMultiRoomTelemetry(allNodeReadings = [], primaryNodeId = 1) {
+export function mergeMultiRoomTelemetry(allNodeReadings = [], primaryNodeId = 1) {
   if (!Array.isArray(allNodeReadings) || allNodeReadings.length === 0) return [];
   const primary = [];
   const secondaryHeatBuckets = new Set();
@@ -528,6 +533,8 @@ export function resolveFuelWatermarkBounds(db, sm = {}, fuel = "gas") {
   const cfgLast = isGas ? sm?.gasLastPublishedTs : sm?.elecLastPublishedTs;
   const dbFirstNonZero = db?.getFirstNonZeroMeterTs?.(fuel) ?? null;
   const dbLastNonZero = db?.getLatestNonZeroMeterTs?.(fuel) ?? null;
+  const latestLocalCadTs = db?.getLatestMeterTsBySource?.(fuel, "glow_cad_mqtt") ?? null;
+  const firstLocalCadTs = db?.getFirstMeterTsBySource?.(fuel, "glow_cad_mqtt") ?? null;
 
   let firstPub = null;
   if (dbFirstNonZero != null && cfgFirst != null) {
@@ -537,9 +544,15 @@ export function resolveFuelWatermarkBounds(db, sm = {}, fuel = "gas") {
   } else if (cfgFirst != null) {
     firstPub = Number(cfgFirst);
   }
+  if (firstLocalCadTs != null) {
+    firstPub = firstPub != null ? Math.min(firstPub, Number(firstLocalCadTs)) : Number(firstLocalCadTs);
+  }
 
-  const lastPub = cfgLast ?? dbLastNonZero ?? null;
-  const hasAnyNonZero = dbFirstNonZero != null;
+  const lastCandidates = [cfgLast, dbLastNonZero, latestLocalCadTs]
+    .filter((v) => v != null && Number.isFinite(Number(v)) && Number(v) > 0)
+    .map(Number);
+  const lastPub = lastCandidates.length > 0 ? Math.max(...lastCandidates) : null;
+  const hasAnyNonZero = dbFirstNonZero != null || latestLocalCadTs != null;
   return { firstPub, lastPub, hasAnyNonZero };
 }
 
@@ -1027,20 +1040,35 @@ export class SmartMeterService extends EventEmitter {
     const gasLatestPub = gasBounds.lastPub;
     const elecLatestPub = elecBounds.lastPub;
 
+    const nowMs = Date.now();
     const latestPublishedTs = Math.max(gasLatestPub || 0, elecLatestPub || 0) || null;
     const gasPublishedEndMs = gasLatestPub != null ? gasLatestPub + SLOT_MS : null;
+    const elecPublishedEndMs = elecLatestPub != null ? elecLatestPub + SLOT_MS : null;
     const publishedEndMs = latestPublishedTs != null ? latestPublishedTs + SLOT_MS : null;
     const windowEndMs = untilMs != null && gasPublishedEndMs != null
       ? Math.min(gasPublishedEndMs, untilMs)
       : (untilMs ?? gasPublishedEndMs ?? publishedEndMs);
-    const dccLagHours = publishedEndMs != null
-      ? Number(Math.max(0, (Date.now() - publishedEndMs) / 3600000).toFixed(1))
+    const gasDccLagHours = gasPublishedEndMs != null
+      ? Number(Math.max(0, (nowMs - gasPublishedEndMs) / 3600000).toFixed(1))
       : null;
+    const elecDccLagHours = elecPublishedEndMs != null
+      ? Number(Math.max(0, (nowMs - elecPublishedEndMs) / 3600000).toFixed(1))
+      : null;
+
+    const isGasHeating = (eCfg.heatingSource || "gas_boiler") === "gas_boiler";
+    const hasGasResource = Boolean(sm.gasResourceId);
+    const hasElecResource = Boolean(sm.elecResourceId);
+    const primaryFuelIsGas = isGasHeating && (hasGasResource || (!hasElecResource && gasLatestPub != null));
+    const dccLagHours = primaryFuelIsGas
+      ? (gasDccLagHours ?? elecDccLagHours)
+      : (elecDccLagHours ?? gasDccLagHours);
 
     const gasReadings = filterPublishedMeterRows(this.db.getMeterReadingsSince("gas", sinceMs, untilMs), gasBounds);
     const elecReadings = filterPublishedMeterRows(this.db.getMeterReadingsSince("electricity", sinceMs, untilMs), elecBounds);
 
-    const awaitingDcc = gasReadings.length === 0 && elecReadings.length === 0;
+    const awaitingDcc = primaryFuelIsGas
+      ? gasReadings.length === 0
+      : (hasElecResource ? elecReadings.length === 0 : (gasReadings.length === 0 && elecReadings.length === 0));
     const gasCoveredHours = Number((gasReadings.length * 0.5).toFixed(1));
     const elecCoveredHours = Number((elecReadings.length * 0.5).toFixed(1));
 
@@ -1269,6 +1297,8 @@ export class SmartMeterService extends EventEmitter {
       elecLatestPublishedTs: elecLatestPub,
       publishedEndMs,
       dccLagHours,
+      gasDccLagHours,
+      elecDccLagHours,
       currency,
       gas: {
         kwh: gasKwh,

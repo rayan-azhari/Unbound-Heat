@@ -25,41 +25,78 @@ export function parseGlowCadPayload(topic, payloadStr, now = Date.now()) {
   const isGas = tLower.includes("gas") || obj.gasmeter != null;
   const isElec = tLower.includes("elec") || obj.electricitymeter != null;
 
+  const numOrNaN = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
+
   if (isGas) {
     const gm = obj.gasmeter || obj;
     const energy = gm.energy?.import || gm;
-    const rawDay = Number(energy.day ?? energy.dayKwh ?? NaN);
-    const rawCum = Number(energy.cumulative ?? energy.cumulativeKwh ?? NaN);
-    const rawVol = Number(energy.cumulativevol ?? NaN);
-    const units = String(energy.units || "kWh").toLowerCase();
-    const mult = units.includes("m3") || units.includes("m³") ? UK_GAS_M3_TO_KWH : 1;
-    const dayKwh = Number.isFinite(rawDay) ? Number((rawDay * mult).toFixed(3)) : null;
-    const cumulativeKwh = Number.isFinite(rawCum)
-      ? Number((rawCum * mult).toFixed(3))
+    const units = String(energy.units || gm.energy?.units || "kWh").trim().toLowerCase();
+    const mult = (units.includes("m3") || units.includes("m³"))
+      ? UK_GAS_M3_TO_KWH
+      : (units === "wh" ? 0.001 : 1);
+    const hasRawDay = energy.day != null && energy.day !== "";
+    const rawDay = numOrNaN(hasRawDay ? energy.day : energy.dayKwh);
+    const dayMult = hasRawDay ? mult : 1;
+    const hasRawCum = energy.cumulative != null && energy.cumulative !== "";
+    const rawCum = numOrNaN(hasRawCum ? energy.cumulative : energy.cumulativeKwh);
+    const cumMult = hasRawCum ? mult : 1;
+    const rawVol = numOrNaN(energy.cumulativevol);
+    const dayKwh = Number.isFinite(rawDay) ? Number((rawDay * dayMult).toFixed(3)) : null;
+    const cumulativeKwh = Number.isFinite(rawCum) && (rawCum > 0 || !Number.isFinite(rawVol) || rawVol <= 0)
+      ? Number((rawCum * cumMult).toFixed(3))
       : (Number.isFinite(rawVol) ? Number((rawVol * UK_GAS_M3_TO_KWH).toFixed(3)) : null);
+    const hasNestedGasPwr = gm.power && typeof gm.power === "object" && gm.power.value != null && gm.power.value !== "";
+    const hasExplicitGasPwrW = !hasNestedGasPwr && gm.powerWatts != null && gm.powerWatts !== "";
+    const gasPwrRaw = hasNestedGasPwr ? gm.power.value : (hasExplicitGasPwrW ? gm.powerWatts : (typeof gm.power === "number" ? gm.power : null));
+    const gasPwrUnits = hasExplicitGasPwrW ? "w" : String(gm.power?.units || "kW").trim().toLowerCase();
+    const gasPwrNum = numOrNaN(gasPwrRaw);
+    const powerWatts = Number.isFinite(gasPwrNum)
+      ? Math.round(gasPwrUnits === "kw" ? gasPwrNum * 1000 : gasPwrNum)
+      : null;
     return {
       ts: now,
       fuel: "gas",
       source: "glow_cad_mqtt",
       dayKwh,
       cumulativeKwh,
-      powerWatts: Number.isFinite(Number(gm.power?.value)) ? Math.round(Number(gm.power.value) * 1000) : null,
+      powerWatts,
     };
   }
 
   if (isElec) {
     const em = obj.electricitymeter || obj;
-    const pwr = em.power?.value ?? em.powerWatts ?? em.power;
-    const pwrUnits = String(em.power?.units || "kW").toLowerCase();
-    const powerWatts = Number.isFinite(Number(pwr))
-      ? Math.round(pwrUnits === "kw" ? Number(pwr) * 1000 : Number(pwr))
+    const hasNestedPower = em.power && typeof em.power === "object" && em.power.value != null && em.power.value !== "";
+    const hasExplicitPowerWatts = !hasNestedPower && em.powerWatts != null && em.powerWatts !== "";
+    const pwr = hasNestedPower ? em.power.value : (hasExplicitPowerWatts ? em.powerWatts : (typeof em.power === "number" ? em.power : null));
+    const pwrUnits = hasExplicitPowerWatts ? "w" : String(em.power?.units || "kW").trim().toLowerCase();
+    const pwrNum = numOrNaN(pwr);
+    const powerWatts = Number.isFinite(pwrNum)
+      ? Math.round(pwrUnits === "kw" ? pwrNum * 1000 : pwrNum)
       : null;
-    const impDay = Number(em.energy?.import?.day ?? NaN);
-    const impCum = Number(em.energy?.import?.cumulative ?? NaN);
-    const expPower = em.power?.export ?? em.exportWatts ?? null;
-    // Derive export watts from explicit export field OR signed negative import power (standard Glow CAD JSON)
-    const derivedExportW = expPower != null && Number.isFinite(Number(expPower))
-      ? Math.max(0, Math.round(Number(expPower)))
+
+    const impEnergy = em.energy?.import || {};
+    const impUnits = String(impEnergy.units || em.energy?.units || "kWh").trim().toLowerCase();
+    const impMult = impUnits === "wh" ? 0.001 : 1;
+    const hasImpDay = impEnergy.day != null && impEnergy.day !== "";
+    const hasImpCum = impEnergy.cumulative != null && impEnergy.cumulative !== "";
+    const impDay = numOrNaN(hasImpDay ? impEnergy.day : em.dayKwh);
+    const impCum = numOrNaN(hasImpCum ? impEnergy.cumulative : em.cumulativeKwh);
+    const impDayMult = hasImpDay ? impMult : 1;
+    const impCumMult = hasImpCum ? impMult : 1;
+
+    const hasNestedExport = em.power && typeof em.power === "object" && em.power.export != null && em.power.export !== "";
+    const hasExplicitExportWatts = !hasNestedExport && em.exportWatts != null && em.exportWatts !== "";
+    const expPower = hasNestedExport ? em.power.export : (hasExplicitExportWatts ? em.exportWatts : null);
+    const hasExplicitExportUnits = !hasExplicitExportWatts && em.power?.exportUnits != null && String(em.power.exportUnits).trim() !== "";
+    const expUnits = hasExplicitExportWatts
+      ? "w"
+      : String(em.power?.exportUnits || em.power?.units || "kW").trim().toLowerCase();
+    // Derive export watts from explicit export field OR signed negative import power (standard Glow CAD JSON).
+    // Note: some Glow CAD bridges report `power.units = "kW"` while still emitting `power.export` in raw Watts (> 50).
+    const expNum = numOrNaN(expPower);
+    const scaleExpAsKw = expUnits === "kw" && (hasExplicitExportUnits || Math.abs(expNum) <= 50);
+    const derivedExportW = Number.isFinite(expNum)
+      ? Math.max(0, Math.round(scaleExpAsKw ? expNum * 1000 : expNum))
       : (powerWatts != null && powerWatts < 0 ? Math.abs(powerWatts) : 0);
     return {
       ts: now,
@@ -67,8 +104,8 @@ export function parseGlowCadPayload(topic, payloadStr, now = Date.now()) {
       source: "glow_cad_mqtt",
       powerWatts,
       exportWatts: derivedExportW,
-      dayKwh: Number.isFinite(impDay) ? Number(impDay.toFixed(3)) : null,
-      cumulativeKwh: Number.isFinite(impCum) ? Number(impCum.toFixed(3)) : null,
+      dayKwh: Number.isFinite(impDay) ? Number((impDay * impDayMult).toFixed(3)) : null,
+      cumulativeKwh: Number.isFinite(impCum) ? Number((impCum * impCumMult).toFixed(3)) : null,
     };
   }
 

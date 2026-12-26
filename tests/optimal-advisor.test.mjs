@@ -9,7 +9,7 @@ import { ThermostatDB } from "../src/db.mjs";
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
-import { computeOptimalSettingsAdvisor } from "../src/insights.mjs";
+import { computeOptimalSettingsAdvisor, computeWhatIfReplay } from "../src/insights.mjs";
 import { renderOptimalAdvisorHtml } from "../public/js/room-grid.mjs";
 
 function makeTempDb() {
@@ -372,5 +372,198 @@ describe("Optimal Settings Advisor (insights, automation, HTTP API & UI renderer
       snoozedCount: 0,
     });
     assert.match(emptyHtml, /No further zero-comfort-loss changes needed/);
+  });
+
+  it("applies empc_promote recommendation via POST /api/advisor/apply without crashing (UH-AUD-10)", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        control: { strategy: "empc_shadow", empcPreset: "balanced" },
+      });
+      db.saveConfig(cfg);
+      const nowMs = Date.now();
+      for (let d = 0; d < 5; d++) {
+        for (let h = 0; h < 24; h += 2) {
+          db.insertReading({
+            ts: nowMs - ((5 - d) * 24 - h) * 3600000,
+            node_id: 1,
+            indoor_c: 20.8,
+            target_c: 21.0,
+            humidity_pct: 48,
+            mode: "heat",
+            heating_inferred: 1,
+            outdoor_c: 5.0,
+            presence_home: 1,
+            reason: "schedule",
+          });
+        }
+      }
+
+      const matter = new StubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 5.0, humidityPct: 70 }, exposure: { windHeatLossMultiplier: 1.0 }, upcoming: [] });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, enabled: true });
+      presence.poll = () => {};
+
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      Object.assign(engine.ensureEkfState(1), {
+        ts: nowMs,
+        lastObsTs: nowMs,
+        tAir: 20.8,
+        tEnv: 19.5,
+        lastInnovationZ: 0.1,
+        prequentialRmseC: 0.14,
+      });
+      engine.lastEmpcPlan = {
+        ok: true,
+        computedAt: nowMs,
+        counterfactualSavingsPence: 18.0,
+        comfortRmseC: 0.16,
+        baselineComfortRmseC: 0.20,
+      };
+      const app = createAppServer({ engine, presence, weather, db, matter, host: "127.0.0.1", port: 0, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const base = `http://127.0.0.1:${port}`;
+
+      try {
+        const adv = await (await fetch(`${base}/api/advisor`)).json();
+        assert.ok(adv.recommendations.some((r) => r.id === "empc_promote"), "Expected empc_promote recommendation");
+
+        const res = await fetch(`${base}/api/advisor/apply`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: base },
+          body: JSON.stringify({ id: "empc_promote" }),
+        });
+        assert.equal(res.status, 200, "POST /api/advisor/apply empc_promote must return HTTP 200");
+        const body = await res.json();
+        assert.equal(body.ok, true);
+        assert.equal(engine.getConfig().control.strategy, "empc_active");
+      } finally {
+        app.closeAll();
+        await new Promise((resolve) => app.server.close(resolve));
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("keeps no-op GET /api/simulate/what-if neutral, logs zero fuel when mode=off, and uses COP on heat pumps (UH-AUD-23, UH-AUD-17)", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        flatProfile: { boilerFlowTempC: 58 },
+        temperatures: { awayC: 18.0 },
+      });
+      db.saveConfig(cfg);
+      const nowMs = Date.now();
+      for (let i = 0; i < 48 * 4; i++) {
+        db.insertReading({
+          ts: nowMs - (48 * 4 - i) * 30 * 60000,
+          node_id: 1,
+          indoor_c: 20.5,
+          target_c: 20.5,
+          outdoor_c: 6.0,
+          mode: "heat",
+          heating_inferred: i % 3 === 0 ? 1 : 0,
+          presence_home: 1,
+        });
+      }
+
+      const matter = new StubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 6.0, humidityPct: 70 }, exposure: { windHeatLossMultiplier: 1.0 } });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, enabled: true });
+      presence.poll = () => {};
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      const app = createAppServer({ engine, presence, weather, db, matter, host: "127.0.0.1", port: 0, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const base = `http://127.0.0.1:${port}`;
+
+      try {
+        // 1. Omitted flowTempC & awaySetbackC over HTTP must NOT coerce null -> 40°C / 10°C
+        const noop = await (await fetch(`${base}/api/simulate/what-if`)).json();
+        assert.equal(noop.available, true);
+        assert.equal(noop.simFlowTempC, 58);
+        assert.equal(noop.awaySetbackC, 18);
+        assert.equal(noop.deltaMonthlyGbp, 0);
+      } finally {
+        app.closeAll();
+        await new Promise((resolve) => app.server.close(resolve));
+      }
+
+      // 2. 30-day mode === "off" must report 0 kWh baseline & simulated fuel
+      const offNow = Date.parse("2026-01-20T12:00:00Z");
+      const offRows = Array.from({ length: 14 * 288 }, (_, i) => ({
+        ts: offNow - i * 300000,
+        indoor_c: 20.0,
+        outdoor_c: 13.5,
+        target_c: 7.0,
+        mode: "off",
+        heating_inferred: 0,
+        presence_home: 1,
+      }));
+      const offReplay = computeWhatIfReplay({
+        readings: offRows,
+        flatProfile: { ...DEFAULT_CONFIG.flatProfile, boilerFlowTempC: 65 },
+        energyCfg: DEFAULT_CONFIG.energy,
+        deltaTargetC: -1.0,
+        simFlowTempC: 50,
+        awaySetbackC: 16,
+      });
+      assert.equal(offReplay.baselineKwh, 0);
+      assert.equal(offReplay.simKwh, 0);
+      assert.equal(offReplay.deltaMonthlyGbp, 0);
+
+      // 3. Heat pump What-If replay uses COP (not gas condensing curve) and allows flow down to 30°C
+      const hpRows = Array.from({ length: 7 * 96 }, (_, i) => ({
+        ts: offNow - i * 900000,
+        indoor_c: 20.5,
+        outdoor_c: 5.0,
+        target_c: 20.5,
+        mode: "heat",
+        heating_inferred: 1,
+        presence_home: 1,
+      }));
+      const hpReplay = computeWhatIfReplay({
+        readings: hpRows,
+        flatProfile: { ...DEFAULT_CONFIG.flatProfile, boilerFlowTempC: 50 },
+        energyCfg: { ...DEFAULT_CONFIG.energy, heatingSource: "heat_pump", unitRatePence: 24.5, awayC: 16 },
+        deltaTargetC: 0,
+        simFlowTempC: 35,
+        awaySetbackC: null,
+      });
+      assert.equal(hpReplay.heatingSource, "heat_pump");
+      assert.equal(hpReplay.simFlowTempC, 35);
+      assert.ok(hpReplay.simSeasonalCop >= 3.5, `Expected seasonal COP >= 3.5 at 35°C flow / 5°C outdoor, got ${hpReplay.simSeasonalCop}`);
+      assert.ok(hpReplay.deltaMonthlyGbp < -5, `Lowering HP flow 50->35°C should save > £5/mo via COP boost, got ${hpReplay.deltaMonthlyGbp}`);
+      assert.match(hpReplay.summary, /seasonal COP/);
+
+      // 4. Passive non-firing Away coasting above both baseAwayC and simAwayC must NOT add fake reheat penalty on return
+      const coastRows = Array.from({ length: 60 }, (_, i) => ({
+        ts: offNow + i * 300000,
+        indoor_c: 20.5,
+        outdoor_c: 12.0,
+        target_c: i < 48 ? 16.0 : 20.5,
+        mode: "heat",
+        heating_inferred: 0,
+        presence_home: i < 48 ? 0 : 1,
+      }));
+      const coastReplay = computeWhatIfReplay({
+        readings: coastRows,
+        flatProfile: DEFAULT_CONFIG.flatProfile,
+        energyCfg: { ...DEFAULT_CONFIG.energy, awayC: 16.0 },
+        deltaTargetC: 0,
+        simFlowTempC: null,
+        awaySetbackC: 14.0,
+      });
+      assert.equal(coastReplay.simKwh, coastReplay.baselineKwh);
+      assert.equal(coastReplay.deltaMonthlyGbp, 0);
+    } finally {
+      cleanup();
+    }
   });
 });

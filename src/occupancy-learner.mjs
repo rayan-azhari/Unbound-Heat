@@ -141,6 +141,7 @@ export function evaluatePredictiveArrival({
       minHistoryDays: minDays,
       confidence: 0,
       expectedArrivalSlot: null,
+      expectedArrivalOffsetMin: null,
       reason: `Learning occupancy (${histogram?.distinctDays || 0}/${minDays} days)`,
     };
   }
@@ -149,22 +150,43 @@ export function evaluatePredictiveArrival({
   const curve = info.isWeekend ? histogram.weekendProb : histogram.weekdayProb;
   const curProb = curve?.[info.slot] ?? 0;
 
-  // Look ahead across leadMinutes (typically 2-4 15-min slots) for a strong home transition
-  const lookSlots = Math.max(1, Math.min(8, Math.ceil(Math.max(15, leadMinutes) / 15)));
-  let bestProb = 0;
-  let bestSlot = null;
-  for (let offset = 1; offset <= lookSlots; offset++) {
-    const s = (info.slot + offset) % SLOTS_PER_DAY;
-    const p = curve?.[s];
-    if (p != null && p > bestProb) {
-      bestProb = p;
-      bestSlot = s;
+  // Look ahead in real UTC epoch milliseconds aligned to upcoming 15-min slot boundaries so midnight
+  // day-type transitions (Sun->Mon, Fri->Sat), DST transitions (UK BST spring-forward/fall-back),
+  // and mid-slot timestamps (e.g. 17:12 -> 48m to 18:00) always report the exact local slot and lead minutes.
+  const maxLookMs = Math.max(15, Math.min(180, Number(leadMinutes) || 45)) * 60000;
+  const SLOT_MS = 15 * 60000;
+  const nextSlotBoundaryMs = (Math.floor(now / SLOT_MS) + 1) * SLOT_MS;
+  let firstArrivalOffsetMin = null;
+  let firstArrivalSlot = null;
+  let firstArrivalProb = 0;
+  let peakProb = 0;
+  let peakSlot = null;
+  let peakOffsetMin = null;
+
+  for (let stepTs = nextSlotBoundaryMs; stepTs <= now + maxLookMs; stepTs += SLOT_MS) {
+    const stepInfo = getLocalDaySlot(stepTs, timezone);
+    const stepCurve = stepInfo.isWeekend ? histogram.weekendProb : histogram.weekdayProb;
+    const p = stepCurve?.[stepInfo.slot];
+    if (p == null) continue;
+    const offsetMin = Math.max(1, Math.round((stepTs - now) / 60000));
+    if (p > peakProb) {
+      peakProb = p;
+      peakSlot = stepInfo.slot;
+      peakOffsetMin = offsetMin;
+    }
+    if (firstArrivalOffsetMin == null && p >= minConf && curProb <= 0.55 && (p - curProb) >= 0.20) {
+      firstArrivalOffsetMin = offsetMin;
+      firstArrivalSlot = stepInfo.slot;
+      firstArrivalProb = p;
     }
   }
 
   // Genuine rising arrival transition: typically away right now (curProb <= 0.55) AND sharp jump to high home probability soon
-  const risingEdge = bestProb >= minConf && curProb <= 0.55 && (bestProb - curProb) >= 0.20;
+  const risingEdge = firstArrivalOffsetMin != null;
   const shouldPreheat = Boolean(enabled && !isHome && risingEdge);
+  const chosenSlot = risingEdge ? firstArrivalSlot : peakSlot;
+  const chosenProb = risingEdge ? firstArrivalProb : peakProb;
+  const expectedArrivalOffsetMin = risingEdge ? firstArrivalOffsetMin : peakOffsetMin;
 
   const fmtSlot = (s) => {
     if (s == null) return null;
@@ -180,13 +202,14 @@ export function evaluatePredictiveArrival({
     distinctDays: histogram.distinctDays,
     minHistoryDays: minDays,
     currentHomeProb: Number((curProb || 0).toFixed(2)),
-    confidence: Number(bestProb.toFixed(2)),
-    expectedArrivalTime: fmtSlot(bestSlot),
-    expectedArrivalSlot: bestSlot,
+    confidence: Number(chosenProb.toFixed(2)),
+    expectedArrivalTime: fmtSlot(chosenSlot),
+    expectedArrivalSlot: chosenSlot,
+    expectedArrivalOffsetMin,
     reason: shouldPreheat
-      ? `Likely arrival around ${fmtSlot(bestSlot)} (${Math.round(bestProb * 100)}% confidence)`
+      ? `Likely arrival around ${fmtSlot(chosenSlot)} (${Math.round(chosenProb * 100)}% confidence)`
       : (risingEdge && !isHome
-          ? `Habitual arrival around ${fmtSlot(bestSlot)} (${Math.round(bestProb * 100)}%) — predictive pre-heat opt-in is off`
+          ? `Habitual arrival around ${fmtSlot(chosenSlot)} (${Math.round(chosenProb * 100)}%) — predictive pre-heat opt-in is off`
           : "No imminent arrival pattern"),
   };
 }

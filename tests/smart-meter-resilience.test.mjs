@@ -5,8 +5,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 import { EventEmitter } from "node:events";
 import { ThermostatDB } from "../src/db.mjs";
@@ -16,9 +19,13 @@ import {
   resolveFuelWatermarkBounds,
   filterPublishedMeterRows,
   computeRoutineLookbackDays,
+  computeElectricityMeterCost,
 } from "../src/smart-meter.mjs";
 import { EnergyCostService } from "../src/energy.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
+import { parseGlowCadPayload } from "../src/local-meter.mjs";
+
+const execFileAsync = promisify(execFile);
 
 function jsonResponse(status, body) {
   return {
@@ -477,6 +484,307 @@ describe("Smart meter sync resilience (Glowmarkt / Bright)", () => {
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists Agile tariff slots into SQLite tariff_rates and looks up evicted/offline historical rates (UH-AUD-18)", async () => {
+    const db = new ThermostatDB(":memory:");
+    const origFetch = globalThis.fetch;
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        energy: {
+          heatingSource: "heat_pump",
+          tariffMode: "octopus_agile",
+          octopusAgileProduct: "AGILE-24-10-01",
+          octopusRegion: "C",
+        },
+      });
+      db.saveConfig(cfg);
+      const oldMs = Date.parse("2026-01-10T02:00:00Z");
+      const liveMs = Math.floor(Date.now() / 1800000) * 1800000;
+
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            { valid_from: new Date(oldMs).toISOString(), valid_to: new Date(oldMs + 1800000).toISOString(), value_inc_vat: 8.0 },
+            { valid_from: new Date(liveMs).toISOString(), valid_to: new Date(liveMs + 1800000).toISOString(), value_inc_vat: 58.0 },
+          ],
+        }),
+      });
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => ({}), getAllNodes: () => [] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 6 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      await engine.energy.refreshTariff();
+      const persisted = db.getTariffRatesSince("AGILE-24-10-01", "electricity", 0);
+      assert.equal(persisted.length, 2, "refreshTariff() must persist slots into SQLite tariff_rates");
+
+      // Evict the historical slot from in-memory liveElecTariff via a narrower fetch
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            { valid_from: new Date(liveMs).toISOString(), valid_to: new Date(liveMs + 1800000).toISOString(), value_inc_vat: 58.0 },
+          ],
+        }),
+      });
+      await engine.energy.refreshTariff();
+      assert.equal(
+        engine.energy.getActiveElectricityUnitRatePence(new Date(oldMs)).unitRatePence,
+        8.0,
+        "Evicted historical Agile slot must resolve from SQLite tariff_rates instead of live 58p spot rate"
+      );
+
+      // Defensive { db } wrapper unwrapping + offline restart SQLite lookup without any live fetch
+      const offlineSvc = new EnergyCostService(() => cfg, { db });
+      assert.equal(
+        offlineSvc.getActiveElectricityUnitRatePence(new Date(oldMs)).unitRatePence,
+        8.0,
+        "Offline EnergyCostService with { db } wrapper must still resolve persisted historical slots from SQLite"
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      db.close();
+    }
+  });
+
+  it("retains live glow_cad_mqtt readings (including 0.0 kWh slots) when Bright cloud watermark lags (UH-AUD-19)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const alignedNow = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        smartMeter: {
+          enabled: true,
+          gasResourceId: "g1",
+          gasLastPublishedTs: alignedNow - 18 * 3600000, // 18h lagging Bright cloud watermark
+        },
+        bridges: { glowCad: { enabled: true } },
+      });
+      // Seed 24 half-hour local Glow CAD slots including genuine 0.0 kWh idle slots at the tail
+      const cadRows = Array.from({ length: 24 }, (_, i) => ({
+        ts: alignedNow - (24 - i) * SLOT_MS,
+        kwh: i >= 20 ? 0.0 : 0.75,
+      }));
+      db.upsertMeterReadings("gas", cadRows, "glow_cad_mqtt");
+
+      const bounds = resolveFuelWatermarkBounds(db, cfg.smartMeter, "gas");
+      assert.equal(bounds.lastPub, alignedNow - SLOT_MS, "Watermark must advance to latest glow_cad_mqtt slot");
+      const svc = new SmartMeterService({ getConfig: () => cfg, saveConfig: () => {}, db });
+      const summary = svc.getMeteredSummary({ sinceMs: alignedNow - 86400000, untilMs: alignedNow, hours: 24 });
+      assert.equal(summary.gas.intervals, 24, "All 24 local Glow CAD slots (including trailing 0.0 kWh slots) must be retained");
+      assert.equal(summary.gas.kwh, 15.0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects Glow CAD HAN 0-sentinel reboot spikes and scales W/kW/Wh payloads accurately (UH-AUD-20)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => ({}), getAllNodes: () => [] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 6 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      const slot = Math.floor(Date.now() / 1800000) * 1800000 + 60000;
+      engine._ingestGlowCadReading({ ts: slot, fuel: "gas", dayKwh: 12.40, cumulativeKwh: null });
+      engine._ingestGlowCadReading({ ts: slot + 10000, fuel: "gas", dayKwh: 0, cumulativeKwh: null }); // HAN drop sentinel
+      engine._ingestGlowCadReading({ ts: slot + 20000, fuel: "gas", dayKwh: 12.41, cumulativeKwh: null }); // HAN recovery
+
+      const rows = db.getMeterReadingsSince("gas", slot - 60000);
+      assert.equal(rows.length, 1);
+      assert.ok(Math.abs(rows[0].kwh - 0.01) < 0.001, `Expected 0.01 kWh real delta instead of 12.41 phantom spike, got ${rows[0].kwh}`);
+
+      // Physically impossible > 45 kW jump (e.g. +5.0 kWh in 10s = 1800 kW) must also be rejected
+      engine._ingestGlowCadReading({ ts: slot + 30000, fuel: "gas", dayKwh: 17.41, cumulativeKwh: null });
+      const afterSpike = db.getMeterReadingsSince("gas", slot - 60000);
+      assert.ok(Math.abs(afterSpike[0].kwh - 0.01) < 0.001, `Expected impossible 1800 kW spike to be rejected, got ${afterSpike[0].kwh}`);
+
+      // Unit scaling across W, kW, and Wh
+      const jitter5W = parseGlowCadPayload("glow/CAD/SENSOR/electricitymeter", JSON.stringify({ powerWatts: -5 }));
+      assert.equal(jitter5W.powerWatts, -5);
+      assert.equal(jitter5W.exportWatts, 5, "Explicit powerWatts must never multiply by 1000");
+
+      const exportKw = parseGlowCadPayload("glow/CAD/SENSOR/electricitymeter", JSON.stringify({ power: { value: 0, export: 1.8, units: "kW" } }));
+      assert.equal(exportKw.exportWatts, 1800, "1.8 kW export must scale to 1800 W");
+
+      const elecWh = parseGlowCadPayload("glow/CAD/SENSOR/electricitymeter", JSON.stringify({
+        electricitymeter: {
+          power: { value: 1250, units: "W" },
+          energy: { import: { day: 3500, cumulative: 120000, units: "Wh" } },
+        },
+      }));
+      assert.equal(elecWh.powerWatts, 1250);
+      assert.equal(elecWh.dayKwh, 3.5);
+      assert.equal(elecWh.cumulativeKwh, 120);
+
+      const gasWh = parseGlowCadPayload("glow/CAD/SENSOR/gasmeter", JSON.stringify({
+        gasmeter: {
+          power: { value: 4500, units: "W" },
+          energy: { import: { day: 2500, cumulative: 500000, units: "Wh" } },
+        },
+      }));
+      assert.equal(gasWh.powerWatts, 4500);
+      assert.equal(gasWh.dayKwh, 2.5);
+      assert.equal(gasWh.cumulativeKwh, 500);
+
+      // Edge cases: gas cumulative:0 with cumulativevol > 0, explicit exportUnits:"kW", explicit dayKwh under Wh units
+      const gasVolFallback = parseGlowCadPayload("glow/CAD/SENSOR/gasmeter", JSON.stringify({
+        gasmeter: { energy: { import: { day: 12.4, cumulative: 0, cumulativevol: 100, units: "kWh" } } },
+      }));
+      assert.ok(gasVolFallback.cumulativeKwh > 1118 && gasVolFallback.cumulativeKwh < 1120);
+      const explicitKwExp = parseGlowCadPayload("glow/CAD/SENSOR/electricitymeter", JSON.stringify({
+        electricitymeter: { power: { value: 0, export: 60, exportUnits: "kW" } },
+      }));
+      assert.equal(explicitKwExp.exportWatts, 60000);
+      const explicitDayKwh = parseGlowCadPayload("glow/CAD/SENSOR/electricitymeter", JSON.stringify({
+        electricitymeter: { dayKwh: 12.4, energy: { units: "Wh" } },
+      }));
+      assert.equal(explicitDayKwh.dayKwh, 12.4);
+
+      // Same-day dayKwh downward glitch across a 30m boundary must NOT rebase & inject a phantom spike
+      const t1359 = Date.parse("2026-01-15T13:59:00Z");
+      engine._glowCadLastCum.clear();
+      engine._ingestGlowCadReading({ ts: t1359, fuel: "electricity", dayKwh: 12.40, cumulativeKwh: null });
+      engine._ingestGlowCadReading({ ts: t1359 + 60000, fuel: "electricity", dayKwh: 0.50, cumulativeKwh: null });
+      engine._ingestGlowCadReading({ ts: t1359 + 21 * 60000, fuel: "electricity", dayKwh: 12.45, cumulativeKwh: null });
+      const elecRows = db.getMeterReadingsSince("electricity", t1359 - 60000);
+      assert.equal(elecRows.length, 1);
+      assert.ok(Math.abs(elecRows[0].kwh - 0.05) < 0.001, `Expected 0.05 kWh (not 11.95 kWh phantom spike), got ${elecRows[0].kwh}`);
+
+      // UK BST midnight day-counter reset (22:59Z = 23:59 BST -> 23:00Z = 00:00 BST) rebases cleanly and records 00:00 slot
+      const tBst2359 = Date.parse("2026-07-15T22:59:00Z");
+      engine._glowCadLastCum.clear();
+      engine._ingestGlowCadReading({ ts: tBst2359, fuel: "electricity", dayKwh: 8.40, cumulativeKwh: null });
+      engine._ingestGlowCadReading({ ts: tBst2359 + 60000, fuel: "electricity", dayKwh: 0, cumulativeKwh: null });
+      engine._ingestGlowCadReading({ ts: tBst2359 + 11 * 60000, fuel: "electricity", dayKwh: 0.25, cumulativeKwh: null });
+      const bstRows = db.getMeterReadingsSince("electricity", tBst2359);
+      assert.equal(bstRows.length, 1);
+      assert.ok(Math.abs(bstRows[0].kwh - 0.25) < 0.001, `Expected 0.25 kWh after BST midnight rollover, got ${bstRows[0].kwh}`);
+
+      // cumulativeKwh: 0 (unpopulated register) must not mask positive dayKwh deltas
+      const tCumZero = Date.parse("2026-01-16T10:00:00Z");
+      engine._glowCadLastCum.clear();
+      engine._ingestGlowCadReading({ ts: tCumZero, fuel: "electricity", dayKwh: 5.00, cumulativeKwh: 0 });
+      engine._ingestGlowCadReading({ ts: tCumZero + 60000, fuel: "electricity", dayKwh: 5.40, cumulativeKwh: 0 });
+      const cumZeroRows = db.getMeterReadingsSince("electricity", tCumZero - 60000);
+      const hitZero = cumZeroRows.find((r) => r.ts === tCumZero);
+      assert.ok(hitZero && Math.abs(hitZero.kwh - 0.40) < 0.001, `Expected 0.40 kWh from dayKwh when cumulativeKwh=0, got ${hitZero?.kwh}`);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports per-fuel gasDccLagHours independently and verifies audit-live.mjs Check #7 runtime behavior (UH-AUD-36)", async () => {
+    const db = new ThermostatDB(":memory:");
+    let mockServer = null;
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const t0 = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        energy: { heatingSource: "gas_boiler" },
+        smartMeter: {
+          enabled: true,
+          gasResourceId: "g1",
+          elecResourceId: "e1",
+          gasLastPublishedTs: t0 - 48 * 3600000,
+          elecLastPublishedTs: t0 - SLOT_MS,
+        },
+      });
+      db.upsertMeterReadings("gas", [{ ts: t0 - 48.5 * 3600000, kwh: 1.8 }], "glowmarkt");
+      db.upsertMeterReadings("electricity", Array.from({ length: 48 }, (_, i) => ({
+        ts: t0 - (i + 1) * SLOT_MS,
+        kwh: 0.35,
+      })), "glowmarkt");
+
+      const svc = new SmartMeterService({ getConfig: () => cfg, saveConfig: () => {}, db });
+      const summary = svc.getMeteredSummary({ sinceMs: t0 - 86400000, untilMs: t0, hours: 24 });
+      assert.equal(summary.gas.intervals, 0);
+      assert.equal(summary.electricity.intervals, 48);
+      assert.ok(summary.gasDccLagHours >= 47, `Expected gasDccLagHours >= 47h, got ${summary.gasDccLagHours}`);
+      assert.ok(summary.elecDccLagHours <= 1.0, `Expected elecDccLagHours <= 1h, got ${summary.elecDccLagHours}`);
+      assert.ok(summary.dccLagHours >= 47, `Primary dccLagHours on gas_boiler must follow gas lag, got ${summary.dccLagHours}`);
+      assert.equal(summary.upstreamDelayed, true);
+      assert.equal(summary.awaitingDcc, true);
+
+      // Fixed electric heating honors unitRatePence in computeElectricityMeterCost too (UH-AUD-33)
+      const hpElecCost = computeElectricityMeterCost({
+        readings: [{ ts: t0 - SLOT_MS, kwh: 10.0 }],
+        energyCfg: { heatingSource: "heat_pump", tariffMode: "fixed", unitRatePence: 21.5, tou: { enabled: false, amberRatePence: 25, standingChargePence: 0 } },
+        days: 1,
+      });
+      assert.equal(hpElecCost.unitCostGbp, 2.15);
+
+      // Runtime-verify scripts/audit-live.mjs Check #7 against a local mock HTTP server
+      let activeSm7 = {
+        enabled: true,
+        consecutiveFailures: 0,
+        lastError: null,
+        hasGasResource: true,
+        gasDccLagHours: 48.0,
+        elecDccLagHours: 0.5,
+        dccLagHours: 48.0,
+        upstreamDelayed: false, // Even if upstreamDelayed were false, Check #7 must catch gasDccLagHours >= 12!
+        awaitingDcc: true,
+        reconciliation: null,
+      };
+      mockServer = http.createServer((req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.url === "/healthz") {
+          return res.end(JSON.stringify({ ok: true, matterConnected: true, dbIntegrity: true }));
+        }
+        if (req.url === "/api/status") {
+          return res.end(JSON.stringify({
+            ok: true,
+            matterConnected: true,
+            config: { energy: { heatingSource: "gas_boiler" }, control: { strategy: "priority_rules", empcPreset: "balanced" }, bridges: { boilerBus: { enabled: false } } },
+            thermostat: { available: true, temperatureC: 20.0, targetC: 20.5, mode: "heat", stale: false },
+            decision: { reasonCode: "schedule", desiredTargetC: 20.5 },
+            ekf: null,
+            empc: null,
+            smartMeter7d: activeSm7,
+            energy7d: { heatingSource: "gas_boiler" },
+            fdd: null,
+            advisor: { recommendations: [] },
+            bridges: { boilerBus: { enabled: false } },
+          }));
+        }
+        if (req.url?.startsWith("/api/empc/plan")) {
+          return res.end(JSON.stringify({ ok: false, reason: "disabled" }));
+        }
+        res.end(JSON.stringify({ ok: true }));
+      });
+      await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+      const { port } = mockServer.address();
+
+      // Case A: 48h gas lag with 0.5h fresh elec must trigger WARN gas DCC delayed
+      const runA = await execFileAsync(process.execPath, ["scripts/audit-live.mjs", "--url", `http://127.0.0.1:${port}`]).catch((e) => e);
+      assert.match(String(runA.stdout || ""), /WARN.*7\. Smart-meter sync health.*gas DCC delayed \(gasLag=48h, elecLag=0\.5h\)/);
+
+      // Case B: gasDccLagHours: null / elecDccLagHours: null must NOT coerce null -> 0h
+      activeSm7 = {
+        enabled: true,
+        consecutiveFailures: 0,
+        lastError: null,
+        hasGasResource: true,
+        gasDccLagHours: null,
+        elecDccLagHours: null,
+        dccLagHours: null,
+        upstreamDelayed: false,
+        awaitingDcc: true,
+        reconciliation: null,
+      };
+      const runB = await execFileAsync(process.execPath, ["scripts/audit-live.mjs", "--url", `http://127.0.0.1:${port}`]).catch((e) => e);
+      assert.match(String(runB.stdout || ""), /WARN.*7\. Smart-meter sync health.*awaiting initial gas DCC readings/);
+      assert.doesNotMatch(String(runB.stdout || ""), /gas=0h|elec=0h/);
+    } finally {
+      if (mockServer) await new Promise((r) => mockServer.close(r));
+      db.close();
     }
   });
 });
