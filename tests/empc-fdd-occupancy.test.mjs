@@ -482,4 +482,69 @@ describe("v3.0.0 Pillar 7: Probabilistic Occupancy Pattern Learner & Engine/HTTP
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("stamps resolved_ts on cleared fdd_incidents and prunes >400d tariff_rates, >365d events & >365d resolved FDD (UH-AUD-43)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const now = Date.now();
+      const st = { connected: true, available: true, nodeId: 1, temperatureC: 20, targetC: 21, mode: "heat" };
+      const dummy = Object.assign(new EventEmitter(), {
+        connected: true,
+        nodeId: 1,
+        getState: () => st,
+        getAllNodes: () => [st],
+        getAllSensors: () => [],
+        getData: () => ({ current: { tempC: 5 } }),
+        refresh() {},
+        poll: async () => ({}),
+      });
+      const engine = new HeatingAutomationEngine({ db, matter: dummy, weather: dummy, presence: dummy });
+
+      // 1. Trigger short_cycling FDD incident, verify active in DB, then clear and verify resolved_ts is stamped
+      const t0 = now - 3 * 3600000;
+      for (let i = 0; i < 40; i++) {
+        db.insertReading({ ts: t0 + i * 180000, node_id: 1, indoor_c: 20, target_c: 21, mode: "heat", heating_inferred: i % 2, outdoor_c: 5 });
+      }
+      const rep1 = engine.evaluateFddDiagnostics(t0 + 125 * 60000, { force: true });
+      assert.ok(rep1.incidents.length >= 1);
+      assert.ok(db.getActiveFddIncidents().length >= 1);
+
+      const tClear = t0 + 10 * 3600000;
+      for (let i = 0; i < 24; i++) {
+        db.insertReading({ ts: tClear - (24 - i) * 300000, node_id: 1, indoor_c: 21, target_c: 21, mode: "heat", heating_inferred: 0, outdoor_c: 7 });
+      }
+      const rep2 = engine.evaluateFddDiagnostics(tClear, { force: true });
+      assert.equal(rep2.incidents.length, 0);
+      assert.equal(db.getActiveFddIncidents().length, 0, "Cleared FDD incidents must be stamped with resolved_ts");
+
+      // 2. Bounded daily pruning deletes expired >400d tariff_rates, >365d events & >365d resolved FDD while keeping readings/meters/unresolved FDD
+      const old450d = now - 450 * 86400000;
+      const fresh10d = now - 10 * 86400000;
+      db.insertReading({ ts: old450d, node_id: 1, indoor_c: 19.5, target_c: 20.0, heating_inferred: 1 });
+      db.upsertMeterReadings("gas", [{ ts: old450d, kwh: 2.1 }], "glowmarkt");
+      db.db.prepare("INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c) VALUES (?, ?, ?, ?)").run(old450d, "cooldown", 0.4, 14);
+      db.db.prepare("INSERT INTO events (ts, category, title, detail) VALUES (?, ?, ?, ?)").run(old450d, "action", "OldEvent", "");
+      db.db.prepare("INSERT INTO events (ts, category, title, detail) VALUES (?, ?, ?, ?)").run(fresh10d, "action", "RecentEvent", "");
+      db.upsertTariffRates("AGILE-OLD", "electricity", [{ validFrom: old450d, validTo: old450d + 1800000, ratePence: 15 }]);
+      db.upsertTariffRates("AGILE-FRESH", "electricity", [{ validFrom: fresh10d, validTo: fresh10d + 1800000, ratePence: 18 }]);
+      db.db.prepare(
+        "INSERT INTO fdd_incidents (id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run("old_resolved", "short_cycling", 1, "warning", 5, old450d, old450d, old450d + 3600000, "old");
+      db.upsertFddIncident({ id: "still_active_old", kind: "under_heating", nodeId: 1, severity: "warning", score: 6, ts: old450d, detail: "active" });
+
+      db.pruneBoilerAndMpcData(60, 30, { nowTs: now });
+
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM events WHERE title = 'OldEvent'").get().n, 0);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM events WHERE title = 'RecentEvent'").get().n, 1);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM tariff_rates WHERE product = 'AGILE-OLD'").get().n, 0);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM tariff_rates WHERE product = 'AGILE-FRESH'").get().n, 1);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM fdd_incidents WHERE id = 'old_resolved'").get().n, 0);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM fdd_incidents WHERE id = 'still_active_old'").get().n, 1);
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM readings WHERE ts = ?").get(old450d).n, 1, "Historical readings must be kept forever");
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM meter_readings WHERE ts = ?").get(old450d).n, 1, "Historical meter_readings must be kept forever");
+      assert.equal(db.db.prepare("SELECT COUNT(*) as n FROM thermal_samples WHERE ts = ?").get(old450d).n, 1, "Historical thermal_samples must be kept forever");
+    } finally {
+      db.close();
+    }
+  });
 });

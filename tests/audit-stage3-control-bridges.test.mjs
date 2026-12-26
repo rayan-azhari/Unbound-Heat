@@ -15,6 +15,7 @@ import { deriveRadiatorRatedKwAtDt50 } from "../src/energy.mjs";
 import { estimateNetHeatingPowerKw } from "../src/ekf-2r2c.mjs";
 import { LocalMeterBridgeService, parseGlowCadPayload, evaluateSolarPvDump, planHeatPumpLegionellaCycle } from "../src/local-meter.mjs";
 import { HomeAssistantBridge } from "../src/ha-bridge.mjs";
+import { MatterThermostatClient } from "../src/matter-client.mjs";
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uh-stage3-"));
@@ -654,6 +655,154 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
       const owSteps = engine.buildEmpcHorizonSteps(1, { now, horizonHours: 24 });
       assert.ok(owSteps.slice(0, 2).every((s) => s.targetC === 8.0 && s.maxU === 0));
       assert.equal(owSteps[2].targetC, 21.5);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("clears frozen temperature on Matter 0x8000 sentinel and triggers empc_active fallback on silent thermistor + relay echoes (UH-AUD-05)", () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const matter = new MatterThermostatClient({ nodeId: 1 });
+      matter.connected = true;
+      const now = Date.now();
+      const staleTs = now - 120 * 60000;
+      matter.applyNodeSnapshot({
+        node_id: 1,
+        available: true,
+        attributes: { "1/513/0": 1950, "1/513/18": 2000, "1/513/28": 4 },
+      });
+      Object.assign(matter.nodes.get(1), { lastReportAt: staleTs, lastTempReportAt: staleTs });
+
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 3.0, windKmh: 10 }, upcoming: [] }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.updateConfig({ control: { strategy: "empc_active", empcPreset: "balanced" } });
+      Object.assign(engine.ensureEkfState(1), { ts: staleTs, lastObsTs: staleTs, lastTempReportAt: staleTs });
+
+      // Non-temperature relay update (513/41) must NOT mask a 120m silent thermistor or advance EKF lastObsTs
+      matter.handleAttributeUpdate(1, "1/513/41", 1);
+      assert.equal(matter.getState(1).stale, true, "120m silent 513/0 thermistor must remain stale despite 513/41 relay update");
+      const dec = engine.computeDecision(1, now, { dryRun: true });
+      assert.notEqual(dec.reasonCode, "empc_active", "empc_active must fall back when temperature observations are >30m stale");
+      assert.equal(dec.details.empcApplied?.fallback, true);
+
+      // Matter 0x8000 (-32768) invalid temperature sentinel must clear temperatureC to null and mark stale immediately
+      matter.applyNodeSnapshot({
+        node_id: 1,
+        available: true,
+        attributes: { "1/513/0": 2025, "1/513/18": 2000, "1/513/28": 4 },
+      });
+      assert.equal(matter.getState(1).temperatureC, 20.25);
+      assert.equal(matter.getState(1).stale, false);
+
+      matter.handleAttributeUpdate(1, "1/513/0", -32768);
+      assert.equal(matter.getState(1).temperatureC, null, "0x8000 sentinel must clear frozen room temperature to null");
+      assert.equal(matter.getState(1).stale, true, "0x8000 thermistor fault must mark thermostat state stale immediately");
+      const decFault = engine.computeDecision(1, Date.now(), { dryRun: true });
+      assert.notEqual(decFault.reasonCode, "empc_active");
+
+      // Boot-time 0x8000 snapshot on a brand-new node must ALSO report stale=true immediately
+      matter.applyNodeSnapshot({
+        node_id: 2,
+        available: true,
+        attributes: { "1/513/0": -32768, "1/513/18": 2000, "1/513/28": 4 },
+      });
+      assert.equal(matter.getState(2).temperatureC, null);
+      assert.equal(matter.getState(2).stale, true, "Boot-time 0x8000 snapshot must immediately mark node stale");
+
+      // Post-restart updateEkfAndVtt on a 25-minute-old snapshot must NOT refresh lastObsTs to now
+      const agedTs = now - 25 * 60000;
+      const eAged = new HeatingAutomationEngine({ db, matter, weather, presence });
+      const stAged = eAged.ensureEkfState(1);
+      Object.assign(stAged, { ts: agedTs, lastObsTs: agedTs });
+      delete stAged.lastTempReportAt;
+      const steppedAged = eAged.updateEkfAndVtt(
+        { nodeId: 1, available: true, stale: false, temperatureC: 19.5, targetC: 20.0, mode: "heat", lastTempReportAt: agedTs },
+        1,
+        now
+      );
+      assert.equal(steppedAged.lastObsTs, agedTs, "updateEkfAndVtt must preserve original sensor lastTempReportAt as lastObsTs");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("persists preArrival, valveExercise, openWindowClearedAt, and split-restart VTT 6h dry-delay progress (UH-AUD-25)", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const mkDeps = (tempC = 18.5, rhPct = 42) => {
+        const st = {
+          connected: true,
+          available: true,
+          nodeId: 1,
+          temperatureC: tempC,
+          humidityPct: rhPct,
+          targetC: 16,
+          mode: "heat",
+          lastTempReportAt: Date.now(),
+        };
+        return {
+          matter: Object.assign(new EventEmitter(), {
+            connected: true,
+            nodeId: 1,
+            getState: () => ({ ...st }),
+            getAllNodes: () => [{ ...st }],
+            getAllSensors: () => [],
+            setTargetTemperature: async () => ({ ok: true }),
+            setSystemMode: async () => ({ ok: true }),
+          }),
+          weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 12, windKmh: 5 } }), refresh() {} }),
+          presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: false, effectiveState: "away" }), poll: async () => ({ isHome: false }) }),
+        };
+      };
+
+      const e1 = new HeatingAutomationEngine({ db, ...mkDeps() });
+      const now = Date.now();
+      await e1.triggerPreArrival({ minutesAway: 15, holdMinutes: 45, person: "Rayan" });
+      e1.valveExercise.set(1, { startedAt: now, expiresAt: now + 180000, targetC: 25 });
+      e1.openWindowClearedAt.set(1, now - 30000);
+      e1.persistRuntime();
+
+      // Simulate 4.5 hours of dry conditions on elevated VTT mould index (1.20), then flush via prepareShutdown
+      const tStart = now - 6 * 3600000;
+      const ekf1 = e1.ensureEkfState(1);
+      Object.assign(ekf1, {
+        ts: tStart,
+        lastObsTs: tStart,
+        tAir: 21.0,
+        tEnv: 19.5,
+        vttMouldIndex: 1.20,
+        vttDryHours: 0,
+        vttUpdatedTs: tStart,
+      });
+      e1.updateEkfAndVtt({ nodeId: 1, temperatureC: 21.0, humidityPct: 38, targetC: 21.0, mode: "heat", lastTempReportAt: tStart + 4.5 * 3600000 }, 1, tStart + 4.5 * 3600000);
+      // Re-add valveExercise after verify before crash simulation vs shutdown flush: test both runtime & EKF flush
+      await e1.prepareShutdown();
+      // Re-seed valveExercise into runtime to verify constructor hydration across non-graceful restart
+      e1.valveExercise.set(1, { startedAt: now, expiresAt: now + 180000, targetC: 25 });
+      e1.persistRuntime();
+
+      const savedMid = db.getEkfState(1);
+      assert.ok(savedMid.vttDryHours >= 4.4 && savedMid.vttDryHours <= 4.6, `Expected ~4.5h persisted vttDryHours, got ${savedMid.vttDryHours}`);
+      assert.equal(savedMid.vttMouldIndex, 1.20, "Mould index should not decay before 6.0h Ojanen dry delay completes");
+
+      // Restart engine and apply another 2.0h of dry conditions (4.5h + 2.0h = 6.5h > 6.0h threshold -> must decay!)
+      const e2 = new HeatingAutomationEngine({ db, ...mkDeps(21.0, 38) });
+      assert.ok(e2.preArrival && e2.preArrival.person === "Rayan", "preArrival must survive restart");
+      assert.equal(e2.valveExercise.get(1)?.targetC, 25, "valveExercise must survive restart");
+      assert.equal(e2.computeDecision(1, new Date(), { dryRun: true }).reasonCode, "valve_exercise");
+      e2.valveExercise.clear();
+      assert.equal(e2.computeDecision(1, new Date(), { dryRun: true }).reasonCode, "pre_arrival");
+      assert.equal(e2.openWindowClearedAt.get(1), now - 30000, "openWindowClearedAt must survive restart");
+
+      const afterStep = e2.updateEkfAndVtt(
+        { nodeId: 1, temperatureC: 21.0, humidityPct: 38, targetC: 21.0, mode: "heat", lastTempReportAt: tStart + 6.5 * 3600000 },
+        1,
+        tStart + 6.5 * 3600000
+      );
+      assert.ok(afterStep.vttDryHours >= 6.4, `Expected cumulative vttDryHours >= 6.4h across restart, got ${afterStep.vttDryHours}`);
+      assert.ok(afterStep.vttMouldIndex < 1.20, `Expected VTT mould index decay after 4.5h + 2.0h dry hours, got ${afterStep.vttMouldIndex}`);
     } finally {
       cleanup();
     }

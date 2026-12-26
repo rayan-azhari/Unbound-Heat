@@ -653,4 +653,96 @@ describe("v3.0.0 Milestone 3A Integration: SQLite v3 Migration, Engine Wiring & 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("persists lastInnovationZ across restarts and enforces immediate |z| >= 4.0 empc_active fallback on boot (UH-AUD-04)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const now = Date.now();
+      const mkDeps = () => {
+        const st = { connected: true, available: true, stale: false, nodeId: 1, temperatureC: 17.5, humidityPct: 50, targetC: 21.0, mode: "heat", lastTempReportAt: now };
+        return {
+          matter: Object.assign(new EventEmitter(), {
+            connected: true,
+            nodeId: 1,
+            getState: () => ({ ...st }),
+            getAllNodes: () => [{ ...st }],
+            getAllSensors: () => [],
+          }),
+          weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 5.0, windKmh: 10 } }), refresh() {} }),
+          presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll: async () => ({ isHome: true }) }),
+        };
+      };
+
+      const d1 = mkDeps();
+      const e1 = new HeatingAutomationEngine({ db, ...d1 });
+      e1.updateConfig({ control: { strategy: "empc_active", empcPreset: "balanced" } });
+      const ekf = e1.ensureEkfState(1);
+      Object.assign(ekf, {
+        ts: now - 30000,
+        lastObsTs: now - 30000,
+        tAir: 22.8,
+        tEnv: 22.0,
+        P: [[0.02, 0], [0, 0.2]],
+        lastInnovationC: -5.3,
+        lastInnovationZ: -8.5,
+      });
+      db.saveEkfState(1, ekf);
+      assert.notEqual(e1.computeDecision(1, now, { dryRun: true }).reasonCode, "empc_active");
+
+      // Simulate service restart onto the same SQLite DB
+      const d2 = mkDeps();
+      const e2 = new HeatingAutomationEngine({ db, ...d2 });
+      // Even BEFORE matter "ready" fires, persisted lastInnovationZ + live prior z-check must block empc_active
+      const preReadyDec = e2.computeDecision(1, now + 2000, { dryRun: true });
+      assert.notEqual(preReadyDec.reasonCode, "empc_active");
+      assert.equal(preReadyDec.details.empcApplied?.fallback, true);
+      assert.ok(Math.abs(e2.getEkfSummary(1).lastInnovationZ) >= 4.0);
+
+      // And AFTER matter "ready" fires, updateEkfAndVtt steps EKF and maintains |z| >= 4.0 fallback
+      d2.matter.emit("ready");
+      const postReadyDec = e2.computeDecision(1, now + 5000, { dryRun: true });
+      assert.notEqual(postReadyDec.reasonCode, "empc_active");
+      assert.equal(postReadyDec.details.empcApplied?.fallback, true);
+      assert.ok(Math.abs(e2.getEkfSummary(1).lastInnovationZ) >= 4.0);
+
+      // Verify existing v3.3.0 SQLite upgrade path where ekf_state lacks the 4 new columns (NULL after ensureColumn)
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "uh-v330-mig-"));
+      const migPath = path.join(tmpDir, "legacy.db");
+      try {
+        const rawDb = new DatabaseSync(migPath);
+        rawDb.exec(`
+          CREATE TABLE ekf_state (
+            node_id INTEGER PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            t_air REAL,
+            t_env REAL,
+            p_json TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            info_matrix_json TEXT,
+            vtt_mould_index REAL NOT NULL DEFAULT 0,
+            vtt_updated_ts INTEGER
+          );
+        `);
+        rawDb.prepare(`
+          INSERT INTO ekf_state (node_id, ts, t_air, t_env, p_json, params_json, vtt_mould_index, vtt_updated_ts)
+          VALUES (1, ?, 22.8, 22.0, '[[0.02,0],[0,0.2]]', '{"rIe":2,"rEa":5,"cI":0.6,"cE":2.8,"aSol":1.2,"kWind":0.14,"qIntKw":0.21}', 0.4, ?)
+        `).run(now - 20000, now - 20000);
+        rawDb.close();
+
+        const upgradedDb = new ThermostatDB(migPath);
+        const dMig = mkDeps();
+        const eMig = new HeatingAutomationEngine({ db: upgradedDb, ...dMig });
+        eMig.updateConfig({ control: { strategy: "empc_active", empcPreset: "balanced" } });
+        const migSummary = eMig.getEkfSummary(1);
+        assert.equal(migSummary.healthy, false, "Diverged legacy v3.3.0 EKF row with NULL last_innovation_z must report healthy=false immediately");
+        assert.ok(Math.abs(migSummary.lastInnovationZ) >= 4.0);
+        assert.notEqual(eMig.computeDecision(1, now + 1000, { dryRun: true }).reasonCode, "empc_active");
+        upgradedDb.close();
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

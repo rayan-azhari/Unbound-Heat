@@ -365,4 +365,340 @@ describe("v3.0.0 Pillar 3 & 4: Pure-JS MQTT 3.1.1, Boiler Bus (EMS-ESP/OpenTherm
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("retries failed offline BoilerBus fail-safe resets, resets on bridge disable, and recovers persisted flow after crash (UH-AUD-06)", async () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const calls = [];
+      let online = true;
+      const st = { connected: true, available: true, nodeId: 1, temperatureC: 21.0, targetC: 17.5, mode: "off" };
+      const mkEngine = () => {
+        const matter = Object.assign(new EventEmitter(), {
+          connected: true,
+          nodeId: 1,
+          getState: () => st,
+          getAllNodes: () => [st],
+          getAllSensors: () => [],
+          setTargetTemperature: async () => ({ ok: true }),
+          setSystemMode: async () => ({ ok: true }),
+        });
+        const dummy = Object.assign(new EventEmitter(), {
+          getData: () => ({ current: { tempC: 8.0 } }),
+          refresh() {},
+          getState: () => ({ isHome: true }),
+          poll: async () => ({}),
+        });
+        const eng = new HeatingAutomationEngine({ db, matter, weather: dummy, presence: dummy });
+        eng.boilerBus.fetchImpl = async (_url, opts) => {
+          const val = opts?.body ? JSON.parse(opts.body).value : null;
+          calls.push({ val, online });
+          if (!online) throw new Error("EHOSTUNREACH");
+          return { ok: true, status: 200, json: async () => ({}) };
+        };
+        return eng;
+      };
+
+      const engine = mkEngine();
+      engine.updateConfig({
+        flatProfile: { boilerFlowTempC: 55 },
+        bridges: {
+          boilerBus: {
+            enabled: true,
+            transport: "http",
+            baseUrl: "http://192.168.1.50",
+            autoModulateFlow: true,
+            minFlowC: 38,
+            maxFlowC: 68,
+            staleAfterSec: 60,
+          },
+        },
+      });
+      const t0 = Date.now();
+      engine.boilerBus._ingest({ curflowtemp: 40, burngas: "off", curburnpow: 0, servicecode: "0H" }, t0);
+      await engine.evaluateAndApply("idle");
+      assert.equal(engine.boilerBus.lastCommandedFlowC, 38);
+      assert.equal(db.getRuntimeState().boilerBusLastCommandedFlowC, 38, "Commanded 38°C flow must persist in runtime state");
+
+      // 1. Offline stale check fails -> subsequent checkFailSafe when online MUST retry and succeed (resetting to 55°C)
+      online = false;
+      engine.boilerBus.checkFailSafe(t0 + 70000);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(engine.boilerBus.lastCommandedFlowC, 38, "Failed offline reset must retain lastCommandedFlowC=38 for retry");
+      assert.equal(engine.boilerBus.pendingFailSafeReset, true);
+
+      online = true;
+      engine.boilerBus.checkFailSafe(t0 + 95000);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(engine.boilerBus.lastCommandedFlowC, null, "Recovered retry must clear lastCommandedFlowC");
+      assert.equal(calls.at(-1)?.val, 55);
+      assert.equal(db.getRuntimeState().boilerBusLastCommandedFlowC, null);
+
+      // 2. Disabling bridges.boilerBus.enabled while pinned at 38°C resets hardware back to 55°C before stopping
+      engine.boilerBus._ingest({ curflowtemp: 40, burngas: "off", curburnpow: 0, servicecode: "0H" }, t0 + 100000);
+      await engine.evaluateAndApply("idle2");
+      assert.equal(engine.boilerBus.lastCommandedFlowC, 38);
+
+      const countBeforeDisable = calls.length;
+      engine.updateConfig({ bridges: { boilerBus: { enabled: false } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(calls.length > countBeforeDisable, "Disabling boilerBus must send hardware flow reset");
+      assert.equal(calls.at(-1)?.val, 55);
+      assert.equal(engine.boilerBus.lastCommandedFlowC, null);
+
+      // 3. Crash recovery: persisted boilerBusLastCommandedFlowC=38 hydrates on restart and resets on checkFailSafe
+      engine.updateConfig({ bridges: { boilerBus: { enabled: true, autoModulateFlow: true } } });
+      await engine.evalChain;
+      db.saveRuntimeState({ ...db.getRuntimeState(), boilerBusLastCommandedFlowC: 38 });
+      const crashedEngine = mkEngine();
+      assert.equal(crashedEngine.boilerBus.lastCommandedFlowC, 38);
+      crashedEngine.boilerBus.checkFailSafe(t0 + 300000);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(crashedEngine.boilerBus.lastCommandedFlowC, null);
+      assert.equal(calls.at(-1)?.val, 55);
+
+      // 4. Disabled while EMS-ESP is offline: periodic evaluateAndApply("tick") retries reset once EMS-ESP recovers
+      crashedEngine.boilerBus._ingest({ curflowtemp: 40, burngas: "off", curburnpow: 0, servicecode: "0H" }, t0 + 310000);
+      await crashedEngine.evaluateAndApply("idle3");
+      assert.equal(crashedEngine.boilerBus.lastCommandedFlowC, 38);
+      online = false;
+      crashedEngine.updateConfig({ bridges: { boilerBus: { enabled: false } } });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(crashedEngine.boilerBus.lastCommandedFlowC, 38);
+      assert.equal(crashedEngine.boilerBus.pendingFailSafeReset, true);
+
+      online = true;
+      crashedEngine.boilerBus._lastFailSafeAttemptAt = t0 - 60000;
+      await crashedEngine.evaluateAndApply("tick");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(crashedEngine.boilerBus.lastCommandedFlowC, null, "Offline disable must complete 55°C reset on later tick once online");
+
+      // 5. Real TCP MQTT crash recovery & MQTT-only bridge disable flush 55°C reset cleanly
+      const broker = createMockMqttBroker();
+      await new Promise((r) => broker.server.listen(0, "127.0.0.1", r));
+      const mPort = broker.server.address().port;
+      try {
+        const dbMq = new ThermostatDB(":memory:");
+        dbMq.saveConfig({
+          flatProfile: { boilerFlowTempC: 55 },
+          bridges: {
+            mqtt: { enabled: true, host: "127.0.0.1", port: mPort },
+            boilerBus: { enabled: true, transport: "mqtt", baseUrl: "", autoModulateFlow: false, minFlowC: 38, maxFlowC: 68 },
+          },
+        });
+        dbMq.saveRuntimeState({ boilerBusLastCommandedFlowC: 38 });
+        const mqEng = new HeatingAutomationEngine({
+          db: dbMq,
+          matter: crashedEngine.matter,
+          weather: crashedEngine.weather,
+          presence: crashedEngine.presence,
+        });
+        mqEng.startBridges();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(mqEng.boilerBus.lastCommandedFlowC, null, "MQTT crash recovery must reset 38°C -> 55°C once MQTT connects");
+        assert.equal(broker.receivedPublishes.at(-1)?.payload, "55");
+
+        // Command 38°C over MQTT, then disable ONLY bridges.mqtt.enabled -> must flush 55°C before disconnecting
+        broker.receivedPublishes.length = 0;
+        mqEng.timer = setInterval(() => {}, 60000);
+        mqEng.timer.unref();
+        mqEng.updateConfig({ bridges: { boilerBus: { autoModulateFlow: true } } });
+        await new Promise((r) => setTimeout(r, 60));
+        mqEng.boilerBus._ingest({ curflowtemp: 40, burngas: "off", curburnpow: 0, servicecode: "0H" }, Date.now());
+        await mqEng.evaluateAndApply("idle_mqtt");
+        assert.equal(mqEng.boilerBus.lastCommandedFlowC, 38);
+        mqEng.updateConfig({ bridges: { mqtt: { enabled: false } } });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(mqEng.boilerBus.lastCommandedFlowC, null);
+        assert.equal(broker.receivedPublishes.at(-1)?.payload, "55", "Disabling bridges.mqtt must flush 55°C fail-safe reset first");
+        clearInterval(mqEng.timer);
+        mqEng.stopBridges();
+        dbMq.close();
+      } finally {
+        await broker.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("prunes removed HA entities, tolerates per-entity 404s, resyncs on WS auth_ok, and expires stale HA overrides after 60m (UH-AUD-07)", async () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const st = { connected: true, available: true, nodeId: 1, temperatureC: 19.0, targetC: 21.0, mode: "heat" };
+      const matter = Object.assign(new EventEmitter(), { connected: true, nodeId: 1, getState: () => st, getAllNodes: () => [st], getAllSensors: () => [] });
+      const dummy = Object.assign(new EventEmitter(), {
+        getData: () => ({ current: { tempC: 5.0 } }),
+        refresh() {},
+        getState: () => ({ isHome: false, effectiveState: "away" }),
+        poll: async () => ({}),
+      });
+      const engine = new HeatingAutomationEngine({ db, matter, weather: dummy, presence: dummy });
+
+      let lastWs = null;
+      class MockWs {
+        constructor(url) { this.url = url; this.handlers = {}; lastWs = this; }
+        addEventListener(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
+        send() {}
+        close() { (this.handlers.close || []).forEach((fn) => fn()); }
+        emit(ev, payload) { (this.handlers[ev] || []).forEach((fn) => fn(payload)); }
+      }
+      engine.haBridge.WebSocketImpl = MockWs;
+
+      const entityStates = {
+        "binary_sensor.faulty_win": { status: 200, state: "on" },
+        "person.guest": { status: 200, state: "home" },
+        "person.rayan": { status: 200, state: "not_home" },
+      };
+      let haReachable = true;
+      engine.haBridge.fetchImpl = async (url) => {
+        if (!haReachable) throw new Error("ECONNREFUSED");
+        const id = decodeURIComponent(url.split("/api/states/")[1]);
+        const entry = entityStates[id] || { status: 404 };
+        return {
+          ok: entry.status === 200,
+          status: entry.status,
+          json: async () => ({ entity_id: id, state: entry.state, attributes: {} }),
+        };
+      };
+
+      const t0 = Date.now();
+      engine.updateConfig({
+        bridges: {
+          ha: {
+            enabled: true,
+            baseUrl: "http://192.168.1.10:8123",
+            token: "tok",
+            windowContactEntities: ["binary_sensor.faulty_win"],
+            personEntities: ["person.guest", "person.rayan"],
+          },
+        },
+      });
+      await engine.haBridge.poll();
+      assert.equal(engine.computeDecision(1, t0, { dryRun: true }).reasonCode, "open_window");
+      assert.equal(engine.getEffectivePresenceState(t0).effectiveState, "home");
+
+      // 1. Single-entity 404 clears that stale entity without aborting remaining entities
+      entityStates["binary_sensor.faulty_win"] = { status: 404 };
+      entityStates["person.rayan"] = { status: 200, state: "home" };
+      const pollOk = await engine.haBridge.poll();
+      assert.equal(pollOk, true);
+      assert.equal(engine.haBridge.isAnyWindowContactOpen(t0 + 1000), false);
+      assert.equal(engine.haBridge.personHomeStates.get("person.rayan"), true);
+
+      // 2. Removing configured entities in updateConfig immediately unlatches open_window & guest presence
+      entityStates["binary_sensor.faulty_win"] = { status: 200, state: "on" };
+      entityStates["person.rayan"] = { status: 200, state: "not_home" };
+      await engine.haBridge.poll();
+      assert.equal(engine.computeDecision(1, t0 + 2000, { dryRun: true }).reasonCode, "open_window");
+
+      engine.updateConfig({
+        bridges: {
+          ha: {
+            windowContactEntities: [],
+            personEntities: ["person.rayan"],
+          },
+        },
+      });
+      assert.notEqual(engine.computeDecision(1, t0 + 3000, { dryRun: true }).reasonCode, "open_window");
+      assert.equal(engine.getEffectivePresenceState(t0 + 3000).effectiveState, "away");
+
+      // 3. WebSocket auth_ok immediately triggers poll() resync for transitions missed while disconnected
+      engine.updateConfig({
+        bridges: {
+          ha: {
+            windowContactEntities: ["binary_sensor.faulty_win"],
+            personEntities: ["person.rayan"],
+          },
+        },
+      });
+      entityStates["binary_sensor.faulty_win"] = { status: 200, state: "off" };
+      engine.haBridge.openContactEntities.add("binary_sensor.faulty_win");
+      engine.haBridge.stopped = false;
+      engine.haBridge._connectWebSocket();
+      assert.ok(lastWs);
+      lastWs.emit("message", { data: JSON.stringify({ type: "auth_ok" }) });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(engine.haBridge.isAnyWindowContactOpen(Date.now()), false, "WS auth_ok must resync missed window closure");
+
+      // 4. 60-minute continuous HA outage fail-safe releases stale open-window & presence and logs warning event
+      const outageStart = Date.now();
+      engine.haBridge.ingestEntityState({ entity_id: "binary_sensor.faulty_win", state: "on" }, outageStart);
+      engine.haBridge.ingestEntityState({ entity_id: "person.rayan", state: "home" }, outageStart);
+      haReachable = false;
+      lastWs.close();
+      await engine.haBridge.poll();
+      assert.equal(engine.haBridge.connected, false);
+      assert.equal(engine.haBridge.wsConnected, false);
+
+      // At +30m (< 60m), state is still held
+      assert.equal(engine.haBridge.isAnyWindowContactOpen(outageStart + 30 * 60000), true);
+      // At +61m (> 60m), stale overrides auto-release and log a warning event
+      assert.equal(engine.computeDecision(1, outageStart + 61 * 60000, { dryRun: true }).reasonCode !== "open_window", true);
+      assert.equal(engine.getEffectivePresenceState(outageStart + 61 * 60000).effectiveState, "away");
+      const warnEvents = db.getRecentEvents(10).filter((e) => e.title.includes("Home Assistant bridge stale states released"));
+      assert.equal(warnEvents.length, 1, "Expected one-time warning event when stale HA states auto-release after 60m");
+
+      // 5. Half-open zombie WebSocket (wsConnected=true without TCP FIN while HTTP poll is offline >60m) ALSO auto-releases
+      const zombieStart = outageStart + 120 * 60000;
+      engine.haBridge.ingestEntityState({ entity_id: "binary_sensor.faulty_win", state: "on" }, zombieStart);
+      engine.haBridge.wsConnected = true;
+      engine.haBridge.connected = false;
+      assert.equal(engine.haBridge.isAnyWindowContactOpen(zombieStart + 61 * 60000), false, "Zombie half-open WS must expire after 60m when HTTP is down");
+      assert.equal(engine.haBridge.wsConnected, false);
+      engine.haBridge.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("blocks DNS-rebound .lan / .local non-LAN IPs on MqttClient and HomeAssistantBridge WebSocket (UH-AUD-27)", async () => {
+    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    const metadataLookup = async () => [{ address: "169.254.169.254", family: 4 }];
+
+    // 1. MqttClient refuses to open socket or transmit credentials when rebind.lan resolves to public IP
+    const mqErrors = [];
+    const mq = new MqttClient({
+      host: "rebind.lan",
+      port: 1883,
+      username: "u",
+      password: "secret",
+      allowRemote: false,
+      lookupImpl: publicLookup,
+    });
+    mq.on("error", (err) => mqErrors.push(err.message));
+    mq.connect();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mq.socket, null, "MqttClient must never open TCP socket to DNS-rebound public IP");
+    assert.equal(mqErrors.length, 1);
+    assert.match(mqErrors[0], /Blocked non-local resolved IP "93\.184\.216\.34"/);
+    mq.disconnect();
+
+    // 2. HomeAssistantBridge refuses to instantiate WebSocket when ha.local resolves to 169.254.169.254
+    let wsOpened = false;
+    class SpyWs {
+      constructor() { wsOpened = true; }
+      addEventListener() {}
+      close() {}
+    }
+    const ha = new HomeAssistantBridge({
+      WebSocketImpl: SpyWs,
+      lookupImpl: metadataLookup,
+      getConfig: () => ({
+        bridges: {
+          ha: {
+            enabled: true,
+            allowRemote: false,
+            baseUrl: "http://ha.local:8123",
+            token: "llat-secret",
+          },
+        },
+      }),
+    });
+    ha.stopped = false;
+    ha._connectWebSocket();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(wsOpened, false, "HomeAssistantBridge must never open WebSocket when .local resolves to 169.254.169.254");
+    assert.match(ha.lastError || "", /Blocked non-local resolved IP "169\.254\.169\.254"/);
+    ha.stop();
+  });
 });

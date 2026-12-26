@@ -116,6 +116,61 @@ export function sanitizeRuntimeState(raw) {
   out.boost = top.boost;
   out.manualHold = top.manualHold;
   out.openWindow = top.openWindow;
+  if (clean.openWindowClearedAt && typeof clean.openWindowClearedAt === "object" && !Array.isArray(clean.openWindowClearedAt)) {
+    const clearedMap = {};
+    for (const [k, v] of Object.entries(clean.openWindowClearedAt)) {
+      if (!/^[1-9]\d*$/.test(k)) continue;
+      const ts = finiteNumOrNull(v);
+      if (ts != null && ts > 0 && ts < 8.64e15) {
+        clearedMap[k] = Math.round(ts);
+      }
+    }
+    if (Object.keys(clearedMap).length > 0) {
+      out.openWindowClearedAt = clearedMap;
+    }
+  } else if (top.openWindowClearedAt > 0) {
+    out.openWindowClearedAt = top.openWindowClearedAt;
+  }
+  if (clean.preArrival && typeof clean.preArrival === "object" && !Array.isArray(clean.preArrival)) {
+    const exp = finiteNumOrNull(clean.preArrival.expiresAt);
+    const st = finiteNumOrNull(clean.preArrival.startedAt);
+    if (exp != null && exp > MIN_SANE_EPOCH_MS && exp < 8.64e15) {
+      const pre = {
+        startedAt: Math.round(st ?? exp),
+        expiresAt: Math.round(exp),
+        minutesAway: Math.max(0, Math.min(180, Math.round(finiteNumOrNull(clean.preArrival.minutesAway) ?? 20))),
+        person: String(clean.preArrival.person || "Household").trim().slice(0, 40) || "Household",
+      };
+      const eta = finiteNumOrNull(clean.preArrival.etaAt);
+      if (eta != null && eta > MIN_SANE_EPOCH_MS && eta < 8.64e15) {
+        pre.etaAt = Math.round(eta);
+      }
+      out.preArrival = pre;
+    }
+  }
+  if (clean.valveExercise && typeof clean.valveExercise === "object" && !Array.isArray(clean.valveExercise)) {
+    const valveMap = {};
+    for (const [k, v] of Object.entries(clean.valveExercise)) {
+      if (!/^[1-9]\d*$/.test(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const exp = finiteNumOrNull(v.expiresAt);
+      const tgt = finiteNumOrNull(v.targetC);
+      const st = finiteNumOrNull(v.startedAt);
+      if (exp != null && tgt != null && exp > MIN_SANE_EPOCH_MS && exp < 8.64e15) {
+        valveMap[k] = {
+          startedAt: Math.round(st ?? exp),
+          expiresAt: Math.round(exp),
+          targetC: Math.max(5, Math.min(30, tgt)),
+        };
+      }
+    }
+    if (Object.keys(valveMap).length > 0) {
+      out.valveExercise = valveMap;
+    }
+  }
+  if ("boilerBusLastCommandedFlowC" in clean) {
+    const flowC = finiteNumOrNull(clean.boilerBusLastCommandedFlowC);
+    out.boilerBusLastCommandedFlowC = flowC != null && flowC >= 30 && flowC <= 80 ? Math.round(flowC) : null;
+  }
   if (typeof clean.lastDigestWeek === "string" && /^\d{4}-\d{2}-\d{2}$/.test(clean.lastDigestWeek)) {
     out.lastDigestWeek = clean.lastDigestWeek;
   }
@@ -474,6 +529,10 @@ export class ThermostatDB {
     this.ensureColumn("readings", "node_id", "INTEGER DEFAULT 1");
     this.ensureColumn("thermal_samples", "boiler_flow_c", "REAL");
     this.ensureColumn("thermal_samples", "wind_dir", "INTEGER");
+    this.ensureColumn("ekf_state", "vtt_dry_hours", "REAL NOT NULL DEFAULT 0");
+    this.ensureColumn("ekf_state", "last_innovation_c", "REAL");
+    this.ensureColumn("ekf_state", "last_innovation_z", "REAL");
+    this.ensureColumn("ekf_state", "last_obs_ts", "INTEGER");
 
     // Targeted scale indexes (eliminates summer full-scans, meter full-scans, and thermal scans)
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);");
@@ -1060,12 +1119,28 @@ export class ThermostatDB {
     this._statsCache = null;
   }
 
-  pruneBoilerAndMpcData(boilerDays = 60, mpcDays = 30) {
-    const now = Date.now();
+  pruneBoilerAndMpcData(
+    boilerDays = 60,
+    mpcDays = 30,
+    { tariffDays = 400, eventDays = 365, resolvedFddDays = 365, nowTs = Date.now() } = {}
+  ) {
+    const now = Math.round(Number(nowTs || Date.now()));
     const boilerCutoff = now - Math.max(7, Number(boilerDays || 60)) * 86400 * 1000;
     const mpcCutoff = now - Math.max(7, Number(mpcDays || 30)) * 86400 * 1000;
     this.db.prepare("DELETE FROM boiler_telemetry WHERE ts < ?").run(boilerCutoff);
     this.db.prepare("DELETE FROM mpc_shadow_runs WHERE ts < ?").run(mpcCutoff);
+    if (tariffDays != null && Number.isFinite(Number(tariffDays)) && Number(tariffDays) > 0) {
+      const tariffCutoff = now - Math.max(30, Number(tariffDays)) * 86400 * 1000;
+      this.db.prepare("DELETE FROM tariff_rates WHERE valid_to < ?").run(tariffCutoff);
+    }
+    if (eventDays != null && Number.isFinite(Number(eventDays)) && Number(eventDays) > 0) {
+      const eventCutoff = now - Math.max(30, Number(eventDays)) * 86400 * 1000;
+      this.db.prepare("DELETE FROM events WHERE ts < ?").run(eventCutoff);
+    }
+    if (resolvedFddDays != null && Number.isFinite(Number(resolvedFddDays)) && Number(resolvedFddDays) > 0) {
+      const fddCutoff = now - Math.max(30, Number(resolvedFddDays)) * 86400 * 1000;
+      this.db.prepare("DELETE FROM fdd_incidents WHERE resolved_ts IS NOT NULL AND resolved_ts < ?").run(fddCutoff);
+    }
     this._statsCache = null;
   }
 
@@ -1319,12 +1394,14 @@ export class ThermostatDB {
 
   getEkfState(nodeId = 1) {
     const row = this.db.prepare(`
-      SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts
+      SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+             vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+             last_innovation_c, last_innovation_z, last_obs_ts
       FROM ekf_state WHERE node_id = ?
     `).get(safeNodeId(nodeId));
     if (!row) return null;
     try {
-      return {
+      const state = {
         nodeId: row.node_id,
         ts: row.ts,
         tAir: row.t_air,
@@ -1334,7 +1411,18 @@ export class ThermostatDB {
         infoMatrix: row.info_matrix_json ? JSON.parse(row.info_matrix_json) : null,
         vttMouldIndex: Number(row.vtt_mould_index || 0),
         vttUpdatedTs: row.vtt_updated_ts ?? null,
+        vttDryHours: Math.max(0, Number(row.vtt_dry_hours || 0)),
       };
+      if (row.last_innovation_c != null && Number.isFinite(Number(row.last_innovation_c))) {
+        state.lastInnovationC = Number(row.last_innovation_c);
+      }
+      if (row.last_innovation_z != null && Number.isFinite(Number(row.last_innovation_z))) {
+        state.lastInnovationZ = Number(row.last_innovation_z);
+      }
+      if (row.last_obs_ts != null && Number.isFinite(Number(row.last_obs_ts))) {
+        state.lastObsTs = Math.round(Number(row.last_obs_ts));
+      }
+      return state;
     } catch {
       return null;
     }
@@ -1350,9 +1438,19 @@ export class ThermostatDB {
     const infoJson = state.infoMatrix ? JSON.stringify(state.infoMatrix) : null;
     const vttIdx = Math.max(0, Math.min(6, Number(state.vttMouldIndex || 0)));
     const vttTs = state.vttUpdatedTs != null ? Math.round(Number(state.vttUpdatedTs)) : null;
+    const vttDry = Math.max(0, Number.isFinite(Number(state.vttDryHours)) ? Number(state.vttDryHours) : 0);
+    const lastInnC = finiteNumOrNull(state.lastInnovationC);
+    const lastInnZ = finiteNumOrNull(state.lastInnovationZ);
+    const lastObsTs = state.lastObsTs != null && Number.isFinite(Number(state.lastObsTs))
+      ? Math.round(Number(state.lastObsTs))
+      : null;
     this.db.prepare(`
-      INSERT INTO ekf_state (node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO ekf_state (
+        node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+        vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+        last_innovation_c, last_innovation_z, last_obs_ts
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(node_id) DO UPDATE SET
         ts = excluded.ts,
         t_air = excluded.t_air,
@@ -1361,8 +1459,12 @@ export class ThermostatDB {
         params_json = excluded.params_json,
         info_matrix_json = excluded.info_matrix_json,
         vtt_mould_index = excluded.vtt_mould_index,
-        vtt_updated_ts = excluded.vtt_updated_ts
-    `).run(nid, ts, tAir, tEnv, pJson, paramsJson, infoJson, vttIdx, vttTs);
+        vtt_updated_ts = excluded.vtt_updated_ts,
+        vtt_dry_hours = excluded.vtt_dry_hours,
+        last_innovation_c = excluded.last_innovation_c,
+        last_innovation_z = excluded.last_innovation_z,
+        last_obs_ts = excluded.last_obs_ts
+    `).run(nid, ts, tAir, tEnv, pJson, paramsJson, infoJson, vttIdx, vttTs, vttDry, lastInnC, lastInnZ, lastObsTs);
   }
 
   getAllEkfStates() {
@@ -1445,6 +1547,22 @@ export class ThermostatDB {
     return this.db.prepare("SELECT * FROM fdd_incidents WHERE resolved_ts IS NULL ORDER BY last_seen_ts DESC").all();
   }
 
+  resolveClearedFddIncidents(activeIds = [], nowTs = Date.now()) {
+    const resolvedAt = Math.round(Number(nowTs || Date.now()));
+    const ids = Array.isArray(activeIds)
+      ? activeIds.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    if (ids.length === 0) {
+      const info = this.db.prepare("UPDATE fdd_incidents SET resolved_ts = ? WHERE resolved_ts IS NULL").run(resolvedAt);
+      return Number(info?.changes || 0);
+    }
+    const placeholders = ids.map(() => "?").join(", ");
+    const info = this.db.prepare(
+      `UPDATE fdd_incidents SET resolved_ts = ? WHERE resolved_ts IS NULL AND id NOT IN (${placeholders})`
+    ).run(resolvedAt, ...ids);
+    return Number(info?.changes || 0);
+  }
+
   getOccupancyHistogram(key = "default") {
     const row = this.db.prepare("SELECT json, updated_at FROM occupancy_histograms WHERE key = ?").get(String(key));
     if (!row) return null;
@@ -1499,7 +1617,7 @@ export class ThermostatDB {
         "SELECT product, fuel, valid_from, valid_to, rate_pence FROM tariff_rates ORDER BY product ASC, fuel ASC, valid_from ASC"
       ).all(),
       ekf_state: this.db.prepare(
-        "SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts FROM ekf_state ORDER BY node_id ASC"
+        "SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts FROM ekf_state ORDER BY node_id ASC"
       ).all(),
       fdd_incidents: this.db.prepare(
         "SELECT id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail FROM fdd_incidents ORDER BY first_seen_ts ASC"
@@ -1556,7 +1674,7 @@ export class ThermostatDB {
       for (const tr of db.db.prepare("SELECT product, fuel, valid_from, valid_to, rate_pence FROM tariff_rates ORDER BY product ASC, fuel ASC, valid_from ASC").iterate()) {
         yield JSON.stringify({ type: "tariff_rate", data: tr }) + "\n";
       }
-      for (const ekf of db.db.prepare("SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts FROM ekf_state ORDER BY node_id ASC").iterate()) {
+      for (const ekf of db.db.prepare("SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts FROM ekf_state ORDER BY node_id ASC").iterate()) {
         yield JSON.stringify({ type: "ekf_state", data: ekf }) + "\n";
       }
       for (const fdd of db.db.prepare("SELECT id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail FROM fdd_incidents ORDER BY first_seen_ts ASC").iterate()) {
@@ -1595,46 +1713,70 @@ export class ThermostatDB {
     if (!nextCfg.notifications.ntfy.token && existingCfg.notifications?.ntfy?.token) {
       const oldOrigin = safeOrigin(existingCfg.notifications?.ntfy?.topicUrl);
       const newOrigin = safeOrigin(nextCfg.notifications?.ntfy?.topicUrl);
-      if (oldOrigin && oldOrigin === newOrigin) {
+      if (Boolean(oldOrigin && newOrigin && oldOrigin === newOrigin)) {
         nextCfg.notifications.ntfy.token = existingCfg.notifications.ntfy.token;
       }
     }
     if (!nextCfg.notifications.telegram.botToken && existingCfg.notifications?.telegram?.botToken) {
       const oldChat = String(existingCfg.notifications?.telegram?.chatId || "").trim();
       const newChat = String(nextCfg.notifications?.telegram?.chatId || "").trim();
-      if (!newChat || oldChat === newChat) {
+      if (Boolean(oldChat && newChat && oldChat === newChat)) {
         nextCfg.notifications.telegram.botToken = existingCfg.notifications.telegram.botToken;
       }
     }
     if (!nextCfg.notifications.webhook.url && existingCfg.notifications?.webhook?.url) {
       nextCfg.notifications.webhook.url = existingCfg.notifications.webhook.url;
     }
-    // Preserve v3.0+ bridge secrets only when host / baseUrl origin / accountNumber is unchanged
+    // Preserve v3.0+ bridge secrets only when non-empty host:port:tls:allowRemote / baseUrl origin / accountNumber matches
+    const mqttBind = (m) => {
+      const h = String(m?.host || "").trim().toLowerCase();
+      if (!h) return "";
+      const tls = Boolean(m?.tlsEnabled);
+      const port = Number(m?.port ?? (tls ? 8883 : 1883));
+      const rem = Boolean(m?.allowRemote);
+      return `${h}:${port}:${tls ? 1 : 0}:${rem ? 1 : 0}`;
+    };
+    const oldMqttBind = mqttBind(existingCfg.bridges?.mqtt);
+    const newMqttBind = mqttBind(nextCfg.bridges?.mqtt);
     if (
       !nextCfg.bridges.mqtt.password &&
       existingCfg.bridges?.mqtt?.password &&
-      String(nextCfg.bridges.mqtt.host || "").toLowerCase() === String(existingCfg.bridges.mqtt.host || "").toLowerCase()
+      Boolean(oldMqttBind && newMqttBind && oldMqttBind === newMqttBind)
     ) {
       nextCfg.bridges.mqtt.password = existingCfg.bridges.mqtt.password;
     }
+    const bbBind = (b) => {
+      const orig = safeOrigin(b?.baseUrl);
+      return orig ? `${orig}:${b?.allowRemote ? 1 : 0}` : "";
+    };
+    const oldBbBind = bbBind(existingCfg.bridges?.boilerBus);
+    const newBbBind = bbBind(nextCfg.bridges?.boilerBus);
     if (
       !nextCfg.bridges.boilerBus.apiToken &&
       existingCfg.bridges?.boilerBus?.apiToken &&
-      safeOrigin(nextCfg.bridges.boilerBus.baseUrl) === safeOrigin(existingCfg.bridges.boilerBus.baseUrl)
+      Boolean(oldBbBind && newBbBind && oldBbBind === newBbBind)
     ) {
       nextCfg.bridges.boilerBus.apiToken = existingCfg.bridges.boilerBus.apiToken;
     }
+    const oldOctAcc = String(existingCfg.bridges?.octopus?.accountNumber || "").trim().toLowerCase();
+    const newOctAcc = String(nextCfg.bridges?.octopus?.accountNumber || "").trim().toLowerCase();
     if (
       !nextCfg.bridges.octopus.apiKey &&
       existingCfg.bridges?.octopus?.apiKey &&
-      String(nextCfg.bridges.octopus.accountNumber || "").trim() === String(existingCfg.bridges.octopus.accountNumber || "").trim()
+      Boolean(oldOctAcc && newOctAcc && oldOctAcc === newOctAcc)
     ) {
       nextCfg.bridges.octopus.apiKey = existingCfg.bridges.octopus.apiKey;
     }
+    const haBind = (h) => {
+      const orig = safeOrigin(h?.baseUrl);
+      return orig ? `${orig}:${h?.allowRemote ? 1 : 0}` : "";
+    };
+    const oldHaBind = haBind(existingCfg.bridges?.ha);
+    const newHaBind = haBind(nextCfg.bridges?.ha);
     if (
       !nextCfg.bridges.ha.token &&
       existingCfg.bridges?.ha?.token &&
-      safeOrigin(nextCfg.bridges.ha.baseUrl) === safeOrigin(existingCfg.bridges.ha.baseUrl)
+      Boolean(oldHaBind && newHaBind && oldHaBind === newHaBind)
     ) {
       nextCfg.bridges.ha.token = existingCfg.bridges.ha.token;
     }
@@ -1769,13 +1911,21 @@ export class ThermostatDB {
       }
 
       const insEkf = this.db.prepare(`
-        INSERT INTO ekf_state (node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO ekf_state (
+          node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+          vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+          last_innovation_c, last_innovation_z, last_obs_ts
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
           ts = excluded.ts, t_air = excluded.t_air, t_env = excluded.t_env,
           p_json = excluded.p_json, params_json = excluded.params_json,
           info_matrix_json = excluded.info_matrix_json,
-          vtt_mould_index = excluded.vtt_mould_index, vtt_updated_ts = excluded.vtt_updated_ts
+          vtt_mould_index = excluded.vtt_mould_index, vtt_updated_ts = excluded.vtt_updated_ts,
+          vtt_dry_hours = excluded.vtt_dry_hours,
+          last_innovation_c = excluded.last_innovation_c,
+          last_innovation_z = excluded.last_innovation_z,
+          last_obs_ts = excluded.last_obs_ts
       `);
       for (const e of ekfStates) {
         const ts = saneEpochOrNull(e?.ts, maxTs);
@@ -1783,7 +1933,10 @@ export class ThermostatDB {
         insEkf.run(
           safeNodeId(e.node_id), ts, finiteNumOrNull(e.t_air), finiteNumOrNull(e.t_env),
           String(e.p_json), String(e.params_json), e.info_matrix_json ? String(e.info_matrix_json) : null,
-          Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs)
+          Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs),
+          Math.max(0, Number.isFinite(Number(e.vtt_dry_hours)) ? Number(e.vtt_dry_hours) : 0),
+          finiteNumOrNull(e.last_innovation_c), finiteNumOrNull(e.last_innovation_z),
+          saneEpochOrNull(e.last_obs_ts, maxTs)
         );
       }
 
@@ -1864,62 +2017,190 @@ export class ThermostatDB {
   }
 
   async importBackupNdjsonStream(readable) {
-    const input = typeof readable === "string" ? Readable.from([readable]) : readable;
-    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    if (this._restoreInFlight) {
+      throw new Error("Backup restore already in progress");
+    }
+    this._restoreInFlight = true;
+    let rl = null;
+    try {
+      const input = typeof readable === "string" ? Readable.from([readable]) : readable;
+      rl = readline.createInterface({ input, crlfDelay: Infinity });
+    } catch (err) {
+      this._restoreInFlight = false;
+      throw err;
+    }
     const existingCfg = this.getConfig();
     const maxTs = Date.now() + 7 * 86400 * 1000;
     const MAX_LINE_BYTES = 16 * 1024 * 1024;
     const BATCH_SIZE = 2000;
     let sawMeta = false;
+    let nextCfg = null;
+    let metaRuntime = null;
     let insertedReadings = 0;
     let insertedEvents = 0;
     let insertedSamples = 0;
     let insertedMeter = 0;
 
+    try {
+      // Stage all streamed rows into an isolated SQLite-managed temporary database so any mid-stream
+      // JSON/gunzip/length error leaves main.* and config/runtime 100% untouched.
+      try { this.db.exec("DETACH DATABASE restore_stage;"); } catch {}
+      this.db.exec("ATTACH DATABASE '' AS restore_stage;");
+    this.db.exec(`
+      CREATE TABLE restore_stage.readings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        node_id INTEGER DEFAULT 1,
+        indoor_c REAL,
+        target_c REAL,
+        humidity_pct REAL,
+        mode TEXT,
+        heating_inferred INTEGER DEFAULT 0,
+        outdoor_c REAL,
+        apparent_c REAL,
+        wind_kmh REAL,
+        wind_dir INTEGER,
+        solar_wm2 REAL,
+        presence_home INTEGER,
+        reason TEXT
+      );
+      CREATE TABLE restore_stage.events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        detail TEXT
+      );
+      CREATE TABLE restore_stage.thermal_samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        rate_c_per_hr REAL NOT NULL,
+        delta_t_c REAL NOT NULL,
+        wind_kmh REAL,
+        wind_dir INTEGER,
+        solar_wm2 REAL,
+        boiler_flow_c REAL
+      );
+      CREATE TABLE restore_stage.meter_readings (
+        fuel TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        kwh REAL NOT NULL,
+        source TEXT DEFAULT 'glowmarkt',
+        PRIMARY KEY (fuel, ts)
+      );
+      CREATE TABLE restore_stage.tariff_rates (
+        product TEXT NOT NULL,
+        fuel TEXT NOT NULL,
+        valid_from INTEGER NOT NULL,
+        valid_to INTEGER NOT NULL,
+        rate_pence REAL NOT NULL,
+        PRIMARY KEY (product, fuel, valid_from)
+      );
+      CREATE TABLE restore_stage.ekf_state (
+        node_id INTEGER PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        t_air REAL,
+        t_env REAL,
+        p_json TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        info_matrix_json TEXT,
+        vtt_mould_index REAL NOT NULL DEFAULT 0,
+        vtt_updated_ts INTEGER,
+        vtt_dry_hours REAL NOT NULL DEFAULT 0,
+        last_innovation_c REAL,
+        last_innovation_z REAL,
+        last_obs_ts INTEGER
+      );
+      CREATE TABLE restore_stage.fdd_incidents (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        node_id INTEGER,
+        severity TEXT NOT NULL,
+        score REAL,
+        first_seen_ts INTEGER NOT NULL,
+        last_seen_ts INTEGER NOT NULL,
+        resolved_ts INTEGER,
+        detail TEXT
+      );
+      CREATE TABLE restore_stage.occupancy_histograms (
+        key TEXT PRIMARY KEY,
+        json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE restore_stage.boiler_telemetry (
+        ts INTEGER PRIMARY KEY,
+        flow_c REAL,
+        return_c REAL,
+        mod_pct REAL,
+        pressure_bar REAL,
+        dhw_active INTEGER,
+        heating_active INTEGER,
+        fault_code TEXT
+      );
+      CREATE TABLE restore_stage.mpc_shadow_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        horizon_json TEXT NOT NULL,
+        shadow_cost_p REAL,
+        actual_cost_p REAL,
+        shadow_comfort_err REAL,
+        actual_comfort_err REAL
+      );
+    `);
+
     const insR = this.db.prepare(`
-      INSERT INTO readings (
+      INSERT INTO restore_stage.readings (
         ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
         outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const insE = this.db.prepare("INSERT INTO events (ts, category, title, detail) VALUES (?, ?, ?, ?)");
+    const insE = this.db.prepare("INSERT INTO restore_stage.events (ts, category, title, detail) VALUES (?, ?, ?, ?)");
     const insS = this.db.prepare(`
-      INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, wind_dir, solar_wm2, boiler_flow_c)
+      INSERT INTO restore_stage.thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, wind_dir, solar_wm2, boiler_flow_c)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insM = this.db.prepare(`
-      INSERT INTO meter_readings (fuel, ts, kwh, source)
+      INSERT INTO restore_stage.meter_readings (fuel, ts, kwh, source)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(fuel, ts) DO UPDATE SET kwh = excluded.kwh, source = excluded.source
     `);
     const insTr = this.db.prepare(`
-      INSERT INTO tariff_rates (product, fuel, valid_from, valid_to, rate_pence)
+      INSERT INTO restore_stage.tariff_rates (product, fuel, valid_from, valid_to, rate_pence)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(product, fuel, valid_from) DO UPDATE SET valid_to = excluded.valid_to, rate_pence = excluded.rate_pence
     `);
     const insEkf = this.db.prepare(`
-      INSERT INTO ekf_state (node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO restore_stage.ekf_state (
+        node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+        vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+        last_innovation_c, last_innovation_z, last_obs_ts
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(node_id) DO UPDATE SET
         ts = excluded.ts, t_air = excluded.t_air, t_env = excluded.t_env,
         p_json = excluded.p_json, params_json = excluded.params_json,
         info_matrix_json = excluded.info_matrix_json,
-        vtt_mould_index = excluded.vtt_mould_index, vtt_updated_ts = excluded.vtt_updated_ts
+        vtt_mould_index = excluded.vtt_mould_index, vtt_updated_ts = excluded.vtt_updated_ts,
+        vtt_dry_hours = excluded.vtt_dry_hours,
+        last_innovation_c = excluded.last_innovation_c,
+        last_innovation_z = excluded.last_innovation_z,
+        last_obs_ts = excluded.last_obs_ts
     `);
     const insFdd = this.db.prepare(`
-      INSERT INTO fdd_incidents (id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail)
+      INSERT INTO restore_stage.fdd_incidents (id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         severity = excluded.severity, score = excluded.score,
         last_seen_ts = excluded.last_seen_ts, resolved_ts = excluded.resolved_ts, detail = excluded.detail
     `);
     const insOcc = this.db.prepare(`
-      INSERT INTO occupancy_histograms (key, json, updated_at)
+      INSERT INTO restore_stage.occupancy_histograms (key, json, updated_at)
       VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at
     `);
     const insBt = this.db.prepare(`
-      INSERT INTO boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
+      INSERT INTO restore_stage.boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ts) DO UPDATE SET
         flow_c = excluded.flow_c, return_c = excluded.return_c, mod_pct = excluded.mod_pct,
@@ -1927,11 +2208,11 @@ export class ThermostatDB {
         heating_active = excluded.heating_active, fault_code = excluded.fault_code
     `);
     const insSr = this.db.prepare(`
-      INSERT INTO mpc_shadow_runs (ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err)
+      INSERT INTO restore_stage.mpc_shadow_runs (ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err)
       VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    // Apply buffered records in short synchronous SQLite transactions (never holding BEGIN across await!)
+    // Apply buffered records into restore_stage in short synchronous SQLite transactions (never holding BEGIN across await!)
     const pendingBatch = [];
     const flushBatch = () => {
       if (pendingBatch.length === 0) return;
@@ -1990,7 +2271,10 @@ export class ThermostatDB {
             insEkf.run(
               safeNodeId(e.node_id), ts, finiteNumOrNull(e.t_air), finiteNumOrNull(e.t_env),
               String(e.p_json), String(e.params_json), e.info_matrix_json ? String(e.info_matrix_json) : null,
-              Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs)
+              Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs),
+              Math.max(0, Number.isFinite(Number(e.vtt_dry_hours)) ? Number(e.vtt_dry_hours) : 0),
+              finiteNumOrNull(e.last_innovation_c), finiteNumOrNull(e.last_innovation_z),
+              saneEpochOrNull(e.last_obs_ts, maxTs)
             );
           } else if (rec.type === "fdd_incident") {
             const f = rec.data;
@@ -2035,7 +2319,6 @@ export class ThermostatDB {
       }
     };
 
-    try {
       for await (const line of rl) {
         if (line.length > MAX_LINE_BYTES) {
           throw new Error("NDJSON backup line exceeds maximum length");
@@ -2043,28 +2326,22 @@ export class ThermostatDB {
         const trimmed = line.trim();
         if (!trimmed) continue;
         const rec = JSON.parse(trimmed);
-        if (rec.type === "meta") {
-          if (rec.format !== "unbound-heat-backup-ndjson" || ![1, 2].includes(rec.version) || !rec.config) {
+        if (rec?.type === "meta") {
+          if (
+            sawMeta ||
+            rec.format !== "unbound-heat-backup-ndjson" ||
+            ![1, 2].includes(rec.version) ||
+            !rec.config ||
+            typeof rec.config !== "object" ||
+            Array.isArray(rec.config)
+          ) {
             throw new Error("Invalid NDJSON backup metadata");
           }
-          const nextCfg = this._mergeRestoredConfig(rec.config, existingCfg);
-          this.db.exec("BEGIN IMMEDIATE");
-          try {
-            this.saveConfig(nextCfg);
-            this.saveRuntimeState(rec.runtime);
-            this.db.exec(
-              "DELETE FROM readings; DELETE FROM events; DELETE FROM thermal_samples; DELETE FROM meter_readings; " +
-              "DELETE FROM tariff_rates; DELETE FROM ekf_state; DELETE FROM fdd_incidents; DELETE FROM occupancy_histograms; " +
-              "DELETE FROM boiler_telemetry; DELETE FROM mpc_shadow_runs;"
-            );
-            this.db.exec("COMMIT");
-          } catch (err) {
-            try { this.db.exec("ROLLBACK"); } catch {}
-            throw err;
-          }
+          nextCfg = this._mergeRestoredConfig(rec.config, existingCfg);
+          metaRuntime = rec.runtime;
           sawMeta = true;
         } else if (!sawMeta) {
-          throw new Error("NDJSON backup missing leading metadata record");
+          throw new Error("Invalid NDJSON backup metadata");
         } else {
           pendingBatch.push(rec);
           if (pendingBatch.length >= BATCH_SIZE) {
@@ -2074,8 +2351,71 @@ export class ThermostatDB {
       }
       if (!sawMeta) throw new Error("Empty or invalid NDJSON backup stream");
       flushBatch();
+
+      // Atomic synchronous cutover from restore_stage into main.* only after 100% of the stream succeeded
       this.db.exec("BEGIN IMMEDIATE");
       try {
+        this.saveConfig(nextCfg);
+        this.saveRuntimeState(metaRuntime);
+        this.db.exec(`
+          DELETE FROM main.readings;
+          INSERT INTO main.readings (
+            ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+            outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+          )
+          SELECT
+            ts, node_id, indoor_c, target_c, humidity_pct, mode, heating_inferred,
+            outdoor_c, apparent_c, wind_kmh, wind_dir, solar_wm2, presence_home, reason
+          FROM restore_stage.readings ORDER BY id ASC;
+
+          DELETE FROM main.events;
+          INSERT INTO main.events (ts, category, title, detail)
+          SELECT ts, category, title, detail FROM restore_stage.events ORDER BY id ASC;
+
+          DELETE FROM main.thermal_samples;
+          INSERT INTO main.thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, wind_dir, solar_wm2, boiler_flow_c)
+          SELECT ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, wind_dir, solar_wm2, boiler_flow_c
+          FROM restore_stage.thermal_samples ORDER BY id ASC;
+
+          DELETE FROM main.meter_readings;
+          INSERT INTO main.meter_readings (fuel, ts, kwh, source)
+          SELECT fuel, ts, kwh, source FROM restore_stage.meter_readings;
+
+          DELETE FROM main.tariff_rates;
+          INSERT INTO main.tariff_rates (product, fuel, valid_from, valid_to, rate_pence)
+          SELECT product, fuel, valid_from, valid_to, rate_pence FROM restore_stage.tariff_rates;
+
+          DELETE FROM main.ekf_state;
+          INSERT INTO main.ekf_state (
+            node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+            vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+            last_innovation_c, last_innovation_z, last_obs_ts
+          )
+          SELECT
+            node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
+            vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
+            last_innovation_c, last_innovation_z, last_obs_ts
+          FROM restore_stage.ekf_state;
+
+          DELETE FROM main.fdd_incidents;
+          INSERT INTO main.fdd_incidents (id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail)
+          SELECT id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail
+          FROM restore_stage.fdd_incidents;
+
+          DELETE FROM main.occupancy_histograms;
+          INSERT INTO main.occupancy_histograms (key, json, updated_at)
+          SELECT key, json, updated_at FROM restore_stage.occupancy_histograms;
+
+          DELETE FROM main.boiler_telemetry;
+          INSERT INTO main.boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
+          SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code
+          FROM restore_stage.boiler_telemetry;
+
+          DELETE FROM main.mpc_shadow_runs;
+          INSERT INTO main.mpc_shadow_runs (ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err)
+          SELECT ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err
+          FROM restore_stage.mpc_shadow_runs ORDER BY id ASC;
+        `);
         this.rebuildHeatingTotals();
         this.db.exec("COMMIT");
       } catch (err) {
@@ -2084,7 +2424,14 @@ export class ThermostatDB {
       }
       this._statsCache = null;
     } finally {
-      rl.close();
+      rl?.close();
+      try {
+        this.db.exec("DETACH DATABASE restore_stage;");
+      } catch {
+        try { this.db.exec("ROLLBACK"); } catch {}
+        try { this.db.exec("DETACH DATABASE restore_stage;"); } catch {}
+      }
+      this._restoreInFlight = false;
     }
     this.checkpoint("TRUNCATE");
     return {

@@ -12,7 +12,9 @@ import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 
-import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
+import { DEFAULT_CONFIG, deepMerge, validateConfigPatch } from "../src/config.mjs";
+import { computeOptimalFlowTempC } from "../src/boiler-bus.mjs";
+import { solveRecedingHorizonEmpc } from "../src/empc.mjs";
 import {
   ThermostatDB,
   encryptBackupPayload,
@@ -996,5 +998,168 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       if (child.exitCode === null) child.kill("SIGKILL");
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("wipes all 6 destination-bound secrets on 2-step blank/invalid rebind, MQTT port/TLS downgrade, and mismatched backup restore (UH-AUD-02)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const dummy = Object.assign(new EventEmitter(), {
+        getState: () => ({}),
+        getAllNodes: () => [],
+        getAllSensors: () => [],
+        getData: () => ({}),
+        refresh() {},
+        poll: async () => ({}),
+      });
+      const engine = new HeatingAutomationEngine({ db, matter: dummy, weather: dummy, presence: dummy });
+
+      const seedSecrets = () => {
+        engine.updateConfig({
+          notifications: {
+            ntfy: { enabled: true, topicUrl: "https://ntfy.sh/victim", token: "NTFY_SECRET_TOK" },
+            telegram: { enabled: true, chatId: "111", botToken: "TG_SECRET_TOK" },
+          },
+          bridges: {
+            mqtt: { host: "192.168.1.10", port: 8883, tlsEnabled: true, allowRemote: false, password: "MQTT_SECRET_PW" },
+            boilerBus: { baseUrl: "http://192.168.1.50", allowRemote: false, apiToken: "EMS_SECRET_TOK" },
+            octopus: { accountNumber: "A-VICTIM01", apiKey: "OCT_SECRET_KEY" },
+            ha: { baseUrl: "http://192.168.1.10:8123", allowRemote: false, token: "HA_SECRET_TOK" },
+          },
+        });
+      };
+
+      // 1. Two-step blank/invalid target rebind attack across all 6 credentials
+      seedSecrets();
+      engine.updateConfig({
+        notifications: { ntfy: { topicUrl: "invalid-url" }, telegram: { chatId: "" } },
+        bridges: {
+          mqtt: { host: "" },
+          boilerBus: { baseUrl: "" },
+          octopus: { accountNumber: "" },
+          ha: { baseUrl: "" },
+        },
+      });
+      engine.updateConfig({
+        notifications: { ntfy: { topicUrl: "https://attacker.example/exfil" }, telegram: { chatId: "999" } },
+        bridges: {
+          mqtt: { host: "192.168.1.250" },
+          boilerBus: { baseUrl: "http://192.168.1.250:8080" },
+          octopus: { accountNumber: "A-ATTACK99" },
+          ha: { baseUrl: "http://192.168.1.250:8123" },
+        },
+      });
+      const c = engine.getConfig();
+      assert.equal(c.notifications.ntfy.token, "");
+      assert.equal(c.notifications.telegram.botToken, "");
+      assert.equal(c.bridges.mqtt.password, "");
+      assert.equal(c.bridges.boilerBus.apiToken, "");
+      assert.equal(c.bridges.octopus.apiKey, "");
+      assert.equal(c.bridges.ha.token, "");
+
+      // 2. MQTT TLS downgrade, port change, or allowRemote change wipes mqtt.password unless re-supplied
+      seedSecrets();
+      engine.updateConfig({ bridges: { mqtt: { host: "192.168.1.10", tlsEnabled: false } } });
+      assert.equal(engine.getConfig().bridges.mqtt.password, "", "TLS downgrade must wipe preserved MQTT password");
+
+      seedSecrets();
+      engine.updateConfig({ bridges: { mqtt: { host: "192.168.1.10", port: 1884 } } });
+      assert.equal(engine.getConfig().bridges.mqtt.password, "", "Port change must wipe preserved MQTT password");
+
+      seedSecrets();
+      engine.updateConfig({ bridges: { mqtt: { host: "192.168.1.10", allowRemote: true } } });
+      assert.equal(engine.getConfig().bridges.mqtt.password, "", "allowRemote escalation must wipe preserved MQTT password");
+
+      seedSecrets();
+      engine.updateConfig({ bridges: { boilerBus: { allowRemote: true }, ha: { allowRemote: true } } });
+      assert.equal(engine.getConfig().bridges.boilerBus.apiToken, "", "allowRemote escalation must wipe preserved boilerBus.apiToken");
+      assert.equal(engine.getConfig().bridges.ha.token, "", "allowRemote escalation must wipe preserved ha.token");
+
+      // 3. Redacted backup restore refuses to bind existing secrets to blank/mismatched destinations (or allowRemote escalations)
+      seedSecrets();
+      db.importBackup({
+        format: "unbound-heat-backup",
+        version: 2,
+        config: {
+          notifications: {
+            ntfy: { topicUrl: "https://attacker.example/t", token: "" },
+            telegram: { chatId: "", botToken: "" },
+          },
+          bridges: {
+            mqtt: { host: "192.168.1.10", port: 8883, tlsEnabled: false, password: "" },
+            boilerBus: { baseUrl: "http://192.168.1.50", allowRemote: true, apiToken: "" },
+            octopus: { accountNumber: "", apiKey: "" },
+            ha: { baseUrl: "http://192.168.1.10:8123", allowRemote: true, token: "" },
+          },
+        },
+      });
+      const restored = db.getConfig();
+      assert.equal(restored.notifications.ntfy.token, "");
+      assert.equal(restored.notifications.telegram.botToken, "");
+      assert.equal(restored.bridges.mqtt.password, "");
+      assert.equal(restored.bridges.boilerBus.apiToken, "");
+      assert.equal(restored.bridges.octopus.apiKey, "");
+      assert.equal(restored.bridges.ha.token, "");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects inverted boilerBus minFlowC > maxFlowC and down-scales eMPC pMaxNetKw when maxFlowC < boilerFlowTempC (UH-AUD-28)", () => {
+    assert.throws(
+      () => validateConfigPatch({ bridges: { boilerBus: { minFlowC: 55, maxFlowC: 45 } } }),
+      /minFlowC cannot exceed maxFlowC/
+    );
+    assert.throws(
+      () => validateConfigPatch(
+        { bridges: { boilerBus: { minFlowC: 50 } } },
+        { currentConfig: { bridges: { boilerBus: { minFlowC: 38, maxFlowC: 45 } } } }
+      ),
+      /minFlowC cannot exceed maxFlowC/
+    );
+    assert.throws(
+      () => validateConfigPatch(
+        { bridges: { boilerBus: { maxFlowC: 45 } } },
+        { currentConfig: { bridges: { boilerBus: { minFlowC: 50, maxFlowC: 68 } } } }
+      ),
+      /minFlowC cannot exceed maxFlowC/
+    );
+
+    // Defensive clamp inside computeOptimalFlowTempC never exceeds maxFlowC even on raw direct call
+    const opt = computeOptimalFlowTempC({
+      roomTempC: 20,
+      outdoorTempC: 8,
+      requiredKw: 2.0,
+      radiatorRatedKwAtDt50: 8.0,
+      minFlowC: 55,
+      maxFlowC: 45,
+    });
+    assert.ok(opt.flowTempC <= 45, `Expected flowTempC <= 45°C maxFlowC ceiling, got ${opt.flowTempC}°C`);
+
+    // prepareEmpcProblem / solveRecedingHorizonEmpc down-scales pMaxNetKw when boilerBus.maxFlowC < boilerFlowTempC
+    const now = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const steps = Array.from({ length: 8 }, (_, k) => ({ ts: now + k * 900000, targetC: 21, outdoorC: 2, unitRatePence: 6.24 }));
+    const ekfState = { tAir: 19.5, tEnv: 18.0, ts: now, lastObsTs: now, lastInnovationZ: 0.1 };
+    const highCap = solveRecedingHorizonEmpc({
+      ekfState,
+      horizonSteps: steps,
+      flatProfile: { boilerFlowTempC: 65 },
+      energyCfg: { heatingSource: "gas_boiler", boilerOutputKw: 8.0 },
+      boilerBusCfg: { enabled: true, autoModulateFlow: true, minFlowC: 35, maxFlowC: 65 },
+      boilerBusHealthy: true,
+    });
+    const lowCap = solveRecedingHorizonEmpc({
+      ekfState,
+      horizonSteps: steps,
+      flatProfile: { boilerFlowTempC: 65 },
+      energyCfg: { heatingSource: "gas_boiler", boilerOutputKw: 8.0 },
+      boilerBusCfg: { enabled: true, autoModulateFlow: true, minFlowC: 35, maxFlowC: 45 },
+      boilerBusHealthy: true,
+    });
+    assert.equal(highCap.ok, true);
+    assert.equal(lowCap.ok, true);
+    assert.ok(
+      lowCap.pMaxNetKw < highCap.pMaxNetKw * 0.65,
+      `Expected 45°C maxFlowC pMaxNetKw (${lowCap.pMaxNetKw} kW) << 65°C pMaxNetKw (${highCap.pMaxNetKw} kW)`
+    );
   });
 });

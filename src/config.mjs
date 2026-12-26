@@ -1144,6 +1144,11 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("mqttCommandTopic" in br.boilerBus) br.boilerBus.mqttCommandTopic = String(br.boilerBus.mqttCommandTopic || "").trim().slice(0, 128);
       if ("minFlowC" in br.boilerBus) br.boilerBus.minFlowC = Math.round(clampFinite(br.boilerBus.minFlowC, 30, 55, "bridges.boilerBus.minFlowC"));
       if ("maxFlowC" in br.boilerBus) br.boilerBus.maxFlowC = Math.round(clampFinite(br.boilerBus.maxFlowC, 45, 80, "bridges.boilerBus.maxFlowC"));
+      const effMinFlow = "minFlowC" in br.boilerBus ? br.boilerBus.minFlowC : Number(currentConfig?.bridges?.boilerBus?.minFlowC ?? 38);
+      const effMaxFlow = "maxFlowC" in br.boilerBus ? br.boilerBus.maxFlowC : Number(currentConfig?.bridges?.boilerBus?.maxFlowC ?? 68);
+      if (effMinFlow > effMaxFlow) {
+        throw new Error("Invalid config: bridges.boilerBus.minFlowC cannot exceed maxFlowC");
+      }
       if ("pollIntervalSec" in br.boilerBus) br.boilerBus.pollIntervalSec = Math.round(clampFinite(br.boilerBus.pollIntervalSec, 10, 300, "bridges.boilerBus.pollIntervalSec"));
       if ("staleAfterSec" in br.boilerBus) br.boilerBus.staleAfterSec = Math.round(clampFinite(br.boilerBus.staleAfterSec, 30, 600, "bridges.boilerBus.staleAfterSec"));
     }

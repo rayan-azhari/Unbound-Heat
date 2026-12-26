@@ -2871,4 +2871,62 @@ describe("Batch 3 DCC watermark alignment, Tomorrow Override, explainability, an
     assert.ok(rcConc.htcWPerK > rcIns.htcWPerK, `Expected concrete HTC prior (${rcConc.htcWPerK}) > insulated (${rcIns.htcWPerK})`);
     assert.equal(rcConc.wallConstruction, "uninsulated_concrete");
   });
+
+  it("preserves daytime awayGraceMinutes and mDNS lastIp TCP/62078 wake-probe target across service restarts (UH-AUD-38)", async () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const t0 = Date.UTC(2026, 11, 25, 14, 0, 0); // 14:00 UTC daytime (outside Sleep Lock)
+      const getCfg = () => ({
+        location: { timezone: "Europe/London" },
+        presence: {
+          enabled: true,
+          awayGraceMinutes: 15,
+          devices: [{ id: "p1", name: "iPhone", ip: "", mac: "", mdnsMatch: "rayan-iphone", enabled: true }],
+        },
+      });
+
+      const p1 = new PresenceService(getCfg, {
+        db,
+        execAsyncImpl: async () => ({ ok: true, stdout: "" }),
+        tcpProbeImpl: async () => ({ alive: true }),
+        mdnsScanImpl: async () => [{ serviceName: "rayan-iphone", ip: "192.168.1.42" }],
+      });
+      await p1.poll(t0);
+      assert.equal(p1.getState().isHome, true);
+      p1.stop();
+
+      // Simulate daytime restart 2 minutes later while iPhone is in Wi-Fi power-save (not broadcasting mDNS)
+      const probedIps = [];
+      const p2 = new PresenceService(getCfg, {
+        db,
+        execAsyncImpl: async () => ({ ok: true, stdout: "" }),
+        tcpProbeImpl: async (ip) => {
+          probedIps.push(ip);
+          return { alive: false };
+        },
+        mdnsScanImpl: async () => [],
+      });
+      await p2.poll(t0 + 2 * 60000);
+      assert.deepEqual(probedIps, ["192.168.1.42"], "First post-restart poll must TCP/62078 wake-probe persisted mDNS lastIp");
+      assert.equal(p2.getState().isHome, true, "Presence must remain Home within 15m awayGraceMinutes across daytime restart");
+
+      // Once 16 minutes (> 15m grace) elapse with zero responses, Auto-Away engages normally
+      await p2.poll(t0 + 16 * 60000);
+      assert.equal(p2.getState().isHome, false);
+
+      // Explicit geofence exit still bypasses grace window immediately even across restart
+      await p1.poll(t0 + 20 * 60000);
+      p1.recordGeofenceEvent({ action: "exit", person: "Rayan", now: t0 + 21 * 60000 });
+      const p3 = new PresenceService(getCfg, {
+        db,
+        execAsyncImpl: async () => ({ ok: true, stdout: "" }),
+        tcpProbeImpl: async () => ({ alive: false }),
+        mdnsScanImpl: async () => [],
+      });
+      await p3.poll(t0 + 22 * 60000);
+      assert.equal(p3.getState().isHome, false, "Explicit geofence exit must stay Away across restart");
+    } finally {
+      db.close();
+    }
+  });
 });

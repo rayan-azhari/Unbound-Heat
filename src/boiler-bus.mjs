@@ -19,6 +19,14 @@ function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
+function safeClampFlow(v, minF, maxF) {
+  const rawMax = Number.isFinite(Number(maxF)) ? Number(maxF) : 68;
+  const rawMin = Number.isFinite(Number(minF)) ? Number(minF) : 38;
+  const hi = clamp(rawMax, 30, 80);
+  const lo = Math.min(hi, Math.max(30, rawMin));
+  return clamp(Number(v), lo, hi);
+}
+
 function numOrNull(v) {
   if (v == null || v === "") return null;
   const n = Number(v);
@@ -48,9 +56,10 @@ export function computeOptimalFlowTempC({
   const hasDirectKw = requiredKw != null && Number.isFinite(Number(requiredKw));
   const u = clamp(Number(demandRatio ?? 0), 0, 1);
   if ((hasDirectKw && Number(requiredKw) <= 0.05) || (!hasDirectKw && u <= 0.02)) {
+    const idleFlow = Math.round(safeClampFlow(minFlowC, minFlowC, maxFlowC));
     return {
-      flowTempC: Math.round(minFlowC),
-      estReturnTempC: Math.round(Math.max(Number(roomTempC) + 0.5, minFlowC - radDeltaTC * 0.4)),
+      flowTempC: idleFlow,
+      estReturnTempC: Math.round(Math.max(Number(roomTempC) + 0.5, idleFlow - radDeltaTC * 0.4)),
       condensing: true,
       requiredKw: 0,
     };
@@ -66,7 +75,7 @@ export function computeOptimalFlowTempC({
   const denom = 1 - Math.exp(-effDeltaT / Math.max(2, dtLmtd));
   const dt1 = denom > 1e-4 ? (effDeltaT / denom) : (dtLmtd + effDeltaT * 0.5);
   const rawFlow = Number(roomTempC) + dt1;
-  const flowTempC = Math.round(clamp(rawFlow, minFlowC, maxFlowC));
+  const flowTempC = Math.round(safeClampFlow(rawFlow, minFlowC, maxFlowC));
   const estReturnTempC = Number(Math.max(Number(roomTempC) + 0.5, flowTempC - effDeltaT).toFixed(1));
 
   return {
@@ -132,12 +141,13 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
  * Local Boiler Bus Service (EMS-ESP HTTP/MQTT or OpenTherm HTTP/MQTT) with automatic fail-safe reversion.
  */
 export class BoilerBusService extends EventEmitter {
-  constructor({ getConfig, db = null, mqtt = null, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ getConfig, db = null, mqtt = null, fetchImpl = globalThis.fetch, onPersistCommandedFlow = null } = {}) {
     super();
     this.getConfig = getConfig;
     this.db = db;
     this.mqtt = mqtt;
     this.fetchImpl = fetchImpl;
+    this.onPersistCommandedFlow = onPersistCommandedFlow;
     this.timer = null;
     this.failSafeTimer = null;
     this.latest = null;
@@ -146,6 +156,9 @@ export class BoilerBusService extends EventEmitter {
     this.lastCommandedFlowC = null;
     this.lastCommandAt = null;
     this.failSafeReverted = false;
+    this.pendingFailSafeReset = false;
+    this._failSafeResetInFlight = false;
+    this._lastFailSafeAttemptAt = 0;
     this.lastError = null;
     this._mqttHandler = null;
   }
@@ -277,14 +290,12 @@ export class BoilerBusService extends EventEmitter {
 
   /**
    * Command modulated flow temperature setpoint over EMS-ESP / OpenTherm.
-   * Refuses safely if bridge is disabled or unhealthy.
+   * Refuses safely if bridge is disabled or unhealthy (unless allowDisabled is set for fail-safe reset).
    */
-  async setFlowTemperature(flowTempC) {
+  async setFlowTemperature(flowTempC, { allowDisabled = false, isFailSafeReset = false, now = Date.now() } = {}) {
     const cfg = this._cfg();
-    if (!cfg.enabled) return { ok: false, reason: "Boiler bridge disabled" };
-    const minF = Number(cfg.minFlowC ?? 38);
-    const maxF = Number(cfg.maxFlowC ?? 68);
-    const targetC = Math.round(clamp(Number(flowTempC), minF, maxF));
+    if (!cfg.enabled && !allowDisabled) return { ok: false, reason: "Boiler bridge disabled" };
+    const targetC = Math.round(safeClampFlow(flowTempC, cfg.minFlowC ?? 38, cfg.maxFlowC ?? 68));
 
     try {
       if (cfg.transport === "mqtt" && this.mqtt?.connected) {
@@ -307,14 +318,23 @@ export class BoilerBusService extends EventEmitter {
         return { ok: false, reason: "No boiler transport connected" };
       }
 
-      this.lastCommandedFlowC = targetC;
-      this.lastCommandAt = Date.now();
+      if (!isFailSafeReset) {
+        this.lastCommandedFlowC = targetC;
+        this.pendingFailSafeReset = false;
+        try { this.onPersistCommandedFlow?.(this.lastCommandedFlowC); } catch {}
+      }
+      this.lastCommandAt = now;
       this.lastError = null;
       return { ok: true, flowTempC: targetC };
     } catch (err) {
       this.lastError = err.message;
-      this.failSafeReverted = true;
-      this.emit("failsafe", { reason: err.message });
+      if (!isFailSafeReset) {
+        this.failSafeReverted = true;
+        if (this.lastCommandedFlowC != null) {
+          this.pendingFailSafeReset = true;
+        }
+        this.emit("failsafe", { reason: err.message });
+      }
       return { ok: false, revertedToFailSafe: true, reason: err.message };
     }
   }
@@ -323,38 +343,69 @@ export class BoilerBusService extends EventEmitter {
    * Best-effort hardware fail-safe reset: writes safe baseline flow temperature (e.g. flatProfile.boilerFlowTempC = 55°C)
    * back to EMS-ESP / OpenTherm so the boiler is never left pinned at a low modulated setpoint on stale telemetry or shutdown.
    */
-  async revertToFailSafeFlow(fallbackFlowC = null) {
+  async revertToFailSafeFlow(fallbackFlowC = null, { allowDisabled = false, now = Date.now() } = {}) {
     const cfg = this._cfg();
-    if (!cfg.enabled || this.lastCommandedFlowC == null) {
+    if ((!cfg.enabled && !allowDisabled) || this.lastCommandedFlowC == null) {
       return { ok: false, skipped: true };
     }
-    const safeFlow = Math.round(clamp(
+    const safeFlow = Math.round(safeClampFlow(
       Number(fallbackFlowC ?? this.getConfig?.()?.flatProfile?.boilerFlowTempC ?? 55),
-      Number(cfg.minFlowC ?? 38),
-      Number(cfg.maxFlowC ?? 68)
+      cfg.minFlowC ?? 38,
+      cfg.maxFlowC ?? 68
     ));
-    const res = await this.setFlowTemperature(safeFlow);
-    if (res.ok) {
-      this.lastCommandedFlowC = null;
+    this._failSafeResetInFlight = true;
+    try {
+      const res = await this.setFlowTemperature(safeFlow, { allowDisabled, isFailSafeReset: true, now });
+      if (res.reason !== "No boiler transport connected") {
+        this._lastFailSafeAttemptAt = now;
+      }
+      if (res.ok) {
+        this.lastCommandedFlowC = null;
+        this.pendingFailSafeReset = false;
+        try { this.onPersistCommandedFlow?.(null); } catch {}
+      } else {
+        this.pendingFailSafeReset = true;
+      }
+      return { ...res, revertedFlowC: safeFlow };
+    } finally {
+      this._failSafeResetInFlight = false;
     }
-    return { ...res, revertedFlowC: safeFlow };
   }
 
   /**
-   * Deterministic fail-safe check: if telemetry is stale (> staleAfterSec), revert boiler control.
+   * Deterministic fail-safe check: if telemetry is stale (> staleAfterSec), revert boiler control
+   * and retry hardware flow reset across transient Wi-Fi outages until it succeeds.
    */
   checkFailSafe(now = Date.now()) {
     const cfg = this._cfg();
-    if (!cfg.enabled) return { healthy: false, reverted: false };
+    if (!cfg.enabled) {
+      if (
+        this.pendingFailSafeReset &&
+        this.lastCommandedFlowC != null &&
+        !this._failSafeResetInFlight &&
+        (now - this._lastFailSafeAttemptAt >= 15000)
+      ) {
+        this.revertToFailSafeFlow(null, { allowDisabled: true, now }).catch(() => {});
+      }
+      return { healthy: false, reverted: false };
+    }
     const staleMs = Math.max(30000, Number(cfg.staleAfterSec ?? 120) * 1000);
     const stale = !this.latest || (now - this.latest.ts > staleMs);
     if (stale && !this.failSafeReverted) {
       this.failSafeReverted = true;
+      if (this.lastCommandedFlowC != null) {
+        this.pendingFailSafeReset = true;
+      }
       const reason = "Boiler telemetry stale — reverted to local relay / built-in boiler curve";
       this.emit("failsafe", { reason });
-      if (this.lastCommandedFlowC != null) {
-        this.revertToFailSafeFlow().catch(() => {});
-      }
+    }
+    if (
+      this.pendingFailSafeReset &&
+      this.lastCommandedFlowC != null &&
+      !this._failSafeResetInFlight &&
+      (now - this._lastFailSafeAttemptAt >= 15000)
+    ) {
+      this.revertToFailSafeFlow(null, { allowDisabled: true, now }).catch(() => {});
     }
     return { healthy: !stale, reverted: this.failSafeReverted };
   }

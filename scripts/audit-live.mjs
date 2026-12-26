@@ -105,10 +105,19 @@ async function main() {
   // 4. 2R2C EKF twin
   const ekf = st.ekf;
   const absZ = Math.abs(Number(ekf?.lastInnovationZ ?? NaN));
-  if (ekf && ekf.healthy === true && Number.isFinite(absZ) && absZ < 3.5 && Number.isFinite(Number(ekf.htcWPerK))) {
-    pass("4. 2R2C EKF digital twin", `healthy=true, |z|=${absZ.toFixed(2)}, HTC=${ekf.htcWPerK} W/K, tauEnv=${ekf.tauEnvHours}h`);
+  const ekfAirErrC = Math.abs(Number(th?.temperatureC ?? NaN) - Number(ekf?.tAirC ?? NaN));
+  if (
+    ekf &&
+    ekf.healthy === true &&
+    Number.isFinite(absZ) &&
+    absZ < 3.5 &&
+    Number.isFinite(ekfAirErrC) &&
+    ekfAirErrC < 1.0 &&
+    Number.isFinite(Number(ekf.htcWPerK))
+  ) {
+    pass("4. 2R2C EKF digital twin", `healthy=true, |z|=${absZ.toFixed(2)}, |dT|=${ekfAirErrC.toFixed(2)}C, HTC=${ekf.htcWPerK} W/K, tauEnv=${ekf.tauEnvHours}h`);
   } else {
-    fail("4. 2R2C EKF digital twin", `healthy=${ekf?.healthy}, z=${ekf?.lastInnovationZ}, HTC=${ekf?.htcWPerK}`);
+    fail("4. 2R2C EKF digital twin", `healthy=${ekf?.healthy}, z=${ekf?.lastInnovationZ}, |dT|=${Number.isFinite(ekfAirErrC) ? ekfAirErrC.toFixed(2) : "NaN"}C, HTC=${ekf?.htcWPerK}`);
   }
 
   // 5. Live 24h eMPC plan

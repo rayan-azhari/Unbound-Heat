@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { Readable } from "node:stream";
 import { EventEmitter } from "node:events";
 
 import { ThermostatDB, createEncryptedNdjsonStream, decryptNdjsonStreamBuffer } from "../src/db.mjs";
@@ -278,5 +279,101 @@ describe("Stage 1 Hardening: Data, Streaming Backups & Security", () => {
     assert.equal(probedIp, "192.168.1.77");
     assert.equal(st.isHome, true);
     assert.equal(st.devices[0].method, "arp-mac+tcp");
+  });
+
+  it("atomically rolls back >2,000-row truncated NDJSON, .ndjson.gz, and inner-corrupt UHBK3 restores (UH-AUD-03)", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const baseTs = Date.now() - 3600 * 1000;
+      db.saveConfig({ ...DEFAULT_CONFIG, location: { ...DEFAULT_CONFIG.location, city: "Edinburgh" } });
+      db.saveRuntimeState({
+        boost: { targetC: 22.5, startedAt: baseTs, expiresAt: baseTs + 7200 * 1000, durationMinutes: 60 },
+      });
+      db.insertReading({ ts: baseTs, node_id: 1, indoor_c: 21.2, target_c: 21.5, heating_inferred: 1 });
+      db.logEvent("action", "Original Event", "must survive failed restore");
+      db.upsertMeterReadings("gas", [{ ts: baseTs, kwh: 3.5 }], "glowmarkt");
+      db.upsertTariffRates("AGILE-ORIG", "electricity", [{ validFrom: baseTs, validTo: baseTs + 1800000, ratePence: 14.2 }]);
+
+      const assertPreExistingIntact = (label) => {
+        assert.equal(db.getConfig().location.city, "Edinburgh", `${label}: config must remain Edinburgh`);
+        assert.equal(db.getRuntimeState().boost?.targetC, 22.5, `${label}: runtime boost must remain intact`);
+        const stats = db.getDbStats();
+        assert.equal(stats.readingsCount, 1, `${label}: readingsCount must remain 1`);
+        assert.equal(stats.eventsCount, 1, `${label}: eventsCount must remain 1`);
+        assert.equal(stats.meterReadingsCount, 1, `${label}: meterReadingsCount must remain 1`);
+        assert.equal(db.getTariffRatesSince("AGILE-ORIG", "electricity", baseTs - 1000).length, 1, `${label}: tariff_rates must remain intact`);
+      };
+
+      // Build >2,500 valid NDJSON rows (crosses BATCH_SIZE = 2000) followed by a truncated JSON line
+      const lines = [
+        JSON.stringify({
+          type: "meta",
+          format: "unbound-heat-backup-ndjson",
+          version: 2,
+          config: { location: { city: "WipedCity" } },
+          runtime: { boost: null },
+        }),
+      ];
+      for (let i = 0; i < 2505; i++) {
+        lines.push(JSON.stringify({
+          type: "reading",
+          data: { ts: baseTs - (2600 - i) * 60000, node_id: 1, indoor_c: 19.0, target_c: 20.0, heating_inferred: 0 },
+        }));
+      }
+      lines.push('{"type":"reading","data":{"TRUNCATED');
+      const corruptNdjson = lines.join("\n");
+
+      // 1. Plain NDJSON failing after first 2,000-row batch flush
+      await assert.rejects(() => db.importBackupNdjsonStream(Readable.from([corruptNdjson])));
+      assertPreExistingIntact("truncated >2000-row NDJSON");
+
+      // 2. Truncated .ndjson.gz gunzip stream aborting mid-decompression
+      const validNdjson = lines.slice(0, 2200).join("\n") + "\n";
+      const gzFull = zlib.gzipSync(Buffer.from(validNdjson, "utf8"));
+      const gzTrunc = gzFull.subarray(0, gzFull.length - 10);
+      const gunzip = zlib.createGunzip();
+      Readable.from([gzTrunc]).pipe(gunzip);
+      await assert.rejects(() => db.importBackupNdjsonStream(gunzip));
+      assertPreExistingIntact("truncated .ndjson.gz");
+
+      // 3. Valid UHBK3 AES-256-GCM outer tag wrapping inner-corrupt >2,500-row NDJSON
+      const enc = await createEncryptedNdjsonStream(Readable.from([corruptNdjson]), "correct-horse-battery");
+      const chunks = [];
+      for await (const c of enc) chunks.push(c);
+      const decStream = await decryptNdjsonStreamBuffer(Buffer.concat(chunks), "correct-horse-battery");
+      await assert.rejects(() => db.importBackupNdjsonStream(decStream));
+      assertPreExistingIntact("inner-corrupt UHBK3");
+
+      // 4. Non-meta leading {"type":"header"} record rejected with explicit Invalid NDJSON backup metadata
+      await assert.rejects(
+        () => db.importBackupNdjsonStream('{"type":"header","version":1}\n'),
+        /Invalid NDJSON backup metadata/
+      );
+      assertPreExistingIntact("non-meta header record");
+
+      // 5. Concurrent overlapping restore is rejected cleanly & interleaved WAL telemetry writes during >2,000-row restore succeed atomically
+      const validBigLines = lines.slice(0, 2205);
+      async function* interleavedChunks() {
+        for (let i = 0; i < validBigLines.length; i += 450) {
+          yield validBigLines.slice(i, i + 450).join("\n") + "\n";
+          db.insertReading({ ts: baseTs - 9999000 + i, node_id: 1, indoor_c: 18.0, target_c: 18.0, heating_inferred: 0 });
+          db.insertBoilerTelemetry({ ts: baseTs - 9999000 + i, flowTempC: 45, returnTempC: 35, modulationPct: 20, heatingActive: true });
+          await new Promise((r) => setTimeout(r, 4));
+        }
+      }
+      const pFirst = db.importBackupNdjsonStream(Readable.from(interleavedChunks()));
+      await new Promise((r) => setTimeout(r, 2));
+      await assert.rejects(
+        () => db.importBackupNdjsonStream(Readable.from([validNdjson])),
+        /Backup restore already in progress/
+      );
+      const okRes = await pFirst;
+      assert.equal(okRes.readings, 2204);
+      assert.equal(db.getDbStats().readingsCount, 2204);
+      assert.equal(db.getDbStats().boilerTelemetryCount, 0);
+      assert.equal(db.db.prepare("PRAGMA database_list").all().length, 1, "restore_stage must always be detached");
+    } finally {
+      cleanup();
+    }
   });
 });

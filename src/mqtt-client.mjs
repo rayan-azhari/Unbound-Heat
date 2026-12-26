@@ -18,7 +18,7 @@ import { EventEmitter } from "node:events";
 const MAX_MQTT_PACKET_BYTES = 262144; // 256 KiB cap against broker OOM / quadratic concat DoS
 const MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB cap for local HTTP bridge responses
 
-function isLocalLanIp(rawIp) {
+export function isLocalLanIp(rawIp) {
   const ip = String(rawIp || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
   const fam = net.isIP(ip);
   if (fam === 4) {
@@ -67,6 +67,68 @@ export function isLocalLanHost(rawHost) {
   return false;
 }
 
+function makePinnedLookup(address, family) {
+  return (_host, opts, cb) => {
+    const callback = typeof opts === "function" ? opts : cb;
+    if (opts && typeof opts === "object" && opts.all) {
+      callback(null, [{ address, family }]);
+    } else {
+      callback(null, address, family);
+    }
+  };
+}
+
+/**
+ * Shared DNS-pinned local host resolver for HTTP, MQTT TCP/TLS, and Home Assistant WebSocket bridges.
+ * Verifies every returned A/AAAA record against `isLocalLanIp` when `allowRemote` is false.
+ */
+export async function resolvePinnedLocalHost(rawHost, {
+  allowRemote = false,
+  lookupImpl = dns.promises.lookup,
+} = {}) {
+  const hostname = String(rawHost || "").trim().replace(/^\[|\]$/g, "");
+  if (!hostname) {
+    throw new Error("Bridge host is empty");
+  }
+  if (!allowRemote && !isLocalLanHost(hostname)) {
+    throw new Error(`Blocked non-local bridge host "${hostname}"`);
+  }
+
+  const ipFamily = net.isIP(hostname);
+  if (ipFamily) {
+    if (!allowRemote && !isLocalLanIp(hostname)) {
+      throw new Error(`Blocked non-local bridge IP "${hostname}"`);
+    }
+    return {
+      hostname,
+      address: hostname,
+      family: ipFamily,
+      lookup: makePinnedLookup(hostname, ipFamily),
+    };
+  }
+
+  const resolved = await lookupImpl(hostname, { all: true });
+  const list = Array.isArray(resolved) ? resolved : (resolved ? [resolved] : []);
+  if (list.length === 0) throw new Error(`Failed to resolve bridge host "${hostname}"`);
+  let chosen = null;
+  for (const entry of list) {
+    const addr = typeof entry === "string" ? entry : entry?.address;
+    const fam = Number(entry?.family) || net.isIP(addr);
+    if (!addr || (fam !== 4 && fam !== 6)) continue;
+    if (!allowRemote && !isLocalLanIp(addr)) {
+      throw new Error(`Blocked non-local resolved IP "${addr}" for bridge host "${hostname}"`);
+    }
+    if (!chosen) chosen = { address: addr, family: fam };
+  }
+  if (!chosen) throw new Error(`Failed to resolve bridge host "${hostname}"`);
+  return {
+    hostname,
+    address: chosen.address,
+    family: chosen.family,
+    lookup: makePinnedLookup(chosen.address, chosen.family),
+  };
+}
+
 /**
  * DNS-pinned local bridge HTTP(S) request helper with redirect rejection (no 3xx Authorization leaks)
  * and resolved-IP validation against `isLocalLanIp` when `allowRemote` is false.
@@ -83,35 +145,7 @@ export async function pinnedLocalHttpRequest(rawUrl, {
   if (!["http:", "https:"].includes(url.protocol)) {
     throw new Error("Bridge URL must use http or https");
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
-  if (!allowRemote && !isLocalLanHost(hostname)) {
-    throw new Error(`Blocked non-local bridge host "${hostname}"`);
-  }
-
-  let address = hostname;
-  let family = net.isIP(hostname);
-  if (family) {
-    if (!allowRemote && !isLocalLanIp(hostname)) {
-      throw new Error(`Blocked non-local bridge IP "${hostname}"`);
-    }
-  } else {
-    const resolved = await lookupImpl(hostname, { all: true });
-    const list = Array.isArray(resolved) ? resolved : [resolved];
-    if (list.length === 0) throw new Error(`Failed to resolve bridge host "${hostname}"`);
-    let chosen = null;
-    for (const entry of list) {
-      const addr = typeof entry === "string" ? entry : entry?.address;
-      const fam = Number(entry?.family) || net.isIP(addr);
-      if (!addr || (fam !== 4 && fam !== 6)) continue;
-      if (!allowRemote && !isLocalLanIp(addr)) {
-        throw new Error(`Blocked non-local resolved IP "${addr}" for bridge host "${hostname}"`);
-      }
-      if (!chosen) chosen = { address: addr, family: fam };
-    }
-    if (!chosen) throw new Error(`Failed to resolve bridge host "${hostname}"`);
-    address = chosen.address;
-    family = chosen.family;
-  }
+  const { hostname, lookup } = await resolvePinnedLocalHost(url.hostname, { allowRemote, lookupImpl });
 
   const isHttps = url.protocol === "https:";
   const mod = isHttps ? https : http;
@@ -132,15 +166,8 @@ export async function pinnedLocalHttpRequest(rawUrl, {
         method,
         headers: reqHeaders,
         timeout: timeoutMs,
-        ...(isHttps ? { servername: hostname } : {}),
-        lookup: (_host, opts, cb) => {
-          const callback = typeof opts === "function" ? opts : cb;
-          if (opts && typeof opts === "object" && opts.all) {
-            callback(null, [{ address, family }]);
-          } else {
-            callback(null, address, family);
-          }
-        },
+        ...(isHttps && !net.isIP(hostname) ? { servername: hostname } : {}),
+        lookup,
       },
       (res) => {
         const status = res.statusCode || 0;
@@ -342,6 +369,7 @@ export class MqttClient extends EventEmitter {
     clientId = `unbound-heat-${Math.floor(Math.random() * 1e6)}`,
     keepaliveSec = 45,
     allowRemote = false,
+    lookupImpl = dns.promises.lookup,
   } = {}) {
     super();
     this.host = String(host || "127.0.0.1").trim();
@@ -352,10 +380,12 @@ export class MqttClient extends EventEmitter {
     this.clientId = String(clientId);
     this.keepaliveSec = Math.max(15, Number(keepaliveSec) || 45);
     this.allowRemote = Boolean(allowRemote);
+    this.lookupImpl = lookupImpl;
 
     this.socket = null;
     this.connected = false;
     this.stopped = true;
+    this._openGen = 0;
     this.rxBuf = Buffer.alloc(0);
     this.nextPacketId = 1;
     this.subscriptions = new Set();
@@ -388,43 +418,70 @@ export class MqttClient extends EventEmitter {
     if (this.stopped) return;
     this._cleanupSocket();
     this.rxBuf = Buffer.alloc(0);
+    const openGen = ++this._openGen;
 
-    const onConnect = () => {
-      const pkt = buildConnectPacket({
-        clientId: this.clientId,
-        username: this.username,
-        password: this.password,
-        keepaliveSec: this.keepaliveSec,
+    const attachSocket = ({ hostname, lookup }) => {
+      if (this.stopped || this._openGen !== openGen) return;
+      const onConnect = () => {
+        const pkt = buildConnectPacket({
+          clientId: this.clientId,
+          username: this.username,
+          password: this.password,
+          keepaliveSec: this.keepaliveSec,
+        });
+        this.socket?.write(pkt);
+        this._clearConnackTimer();
+        this.connackTimer = setTimeout(() => {
+          if (!this.connected && this.socket) {
+            this.lastError = "MQTT CONNACK timed out";
+            this.socket.destroy();
+          }
+        }, 10000);
+        this.connackTimer.unref?.();
+      };
+
+      const sock = this.tlsEnabled
+        ? tls.connect({ host: hostname, port: this.port, ...(net.isIP(hostname) ? {} : { servername: hostname }), lookup }, onConnect)
+        : net.createConnection({ host: hostname, port: this.port, lookup }, onConnect);
+      this.socket = sock;
+
+      sock.on("data", (chunk) => this._handleData(chunk));
+      sock.on("error", (err) => {
+        this.lastError = err.message;
+        if (this.listenerCount("error") > 0) this.emit("error", err);
       });
-      this.socket?.write(pkt);
-      this._clearConnackTimer();
-      this.connackTimer = setTimeout(() => {
-        if (!this.connected && this.socket) {
-          this.lastError = "MQTT CONNACK timed out";
-          this.socket.destroy();
-        }
-      }, 10000);
-      this.connackTimer.unref?.();
+      sock.on("close", () => {
+        const wasConn = this.connected;
+        this.connected = false;
+        this._clearPing();
+        this._clearConnackTimer();
+        if (wasConn) this.emit("disconnect");
+        if (!this.stopped) this._scheduleReconnect();
+      });
     };
 
-    const sock = this.tlsEnabled
-      ? tls.connect({ host: this.host, port: this.port, servername: this.host }, onConnect)
-      : net.createConnection({ host: this.host, port: this.port }, onConnect);
-    this.socket = sock;
+    const cleanHost = this.host.replace(/^\[|\]$/g, "");
+    const ipFamily = net.isIP(cleanHost);
+    if (ipFamily) {
+      if (!this.allowRemote && !isLocalLanIp(cleanHost)) {
+        const err = new Error(`Blocked non-local bridge IP "${cleanHost}"`);
+        this.lastError = err.message;
+        if (this.listenerCount("error") > 0) this.emit("error", err);
+        return;
+      }
+      attachSocket({ hostname: cleanHost, lookup: makePinnedLookup(cleanHost, ipFamily) });
+      return;
+    }
 
-    sock.on("data", (chunk) => this._handleData(chunk));
-    sock.on("error", (err) => {
-      this.lastError = err.message;
-      this.emit("error", err);
-    });
-    sock.on("close", () => {
-      const wasConn = this.connected;
-      this.connected = false;
-      this._clearPing();
-      this._clearConnackTimer();
-      if (wasConn) this.emit("disconnect");
-      if (!this.stopped) this._scheduleReconnect();
-    });
+    resolvePinnedLocalHost(cleanHost, { allowRemote: this.allowRemote, lookupImpl: this.lookupImpl }).then(
+      (pinned) => attachSocket(pinned),
+      (err) => {
+        if (this.stopped || this._openGen !== openGen) return;
+        this.lastError = err.message;
+        if (this.listenerCount("error") > 0) this.emit("error", err);
+        if (!this.stopped) this._scheduleReconnect();
+      }
+    );
   }
 
   _handleData(chunk) {
@@ -563,12 +620,26 @@ export class MqttClient extends EventEmitter {
 
   disconnect() {
     this.stopped = true;
+    this._openGen++;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.connected && this.socket) {
-      try { this.socket.write(Buffer.from([0xe0, 0x00])); } catch {} // DISCONNECT
+      const sock = this.socket;
+      this.socket = null;
+      this.connected = false;
+      this._clearPing();
+      this._clearConnackTimer();
+      try {
+        sock.removeAllListeners();
+        sock.on("error", () => {});
+        sock.end(Buffer.from([0xe0, 0x00])); // Flush pending PUBLISH + DISCONNECT cleanly before teardown
+        setTimeout(() => { try { sock.destroy(); } catch {} }, 250).unref?.();
+      } catch {
+        try { sock.destroy(); } catch {}
+      }
+      return;
     }
     this.connected = false;
     this._cleanupSocket();

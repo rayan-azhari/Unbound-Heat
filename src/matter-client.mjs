@@ -129,7 +129,16 @@ function quantizeSetpoint(celsius, stepC = 0.5) {
 }
 
 function isStale(st, now = Date.now()) {
-  return Boolean(st?.available && st?.lastReportAt && now - st.lastReportAt > STALE_THRESHOLD_MS);
+  if (!st?.available) return false;
+  const hasTempCluster = st.thermostatEp != null || st.tempSensorEp != null;
+  if (hasTempCluster) {
+    if (st.tempFault || (st.lastTempReportAt != null && st.temperatureC == null)) {
+      return true;
+    }
+    const refTs = st.lastTempReportAt ?? st.firstSeenAt ?? st.lastReportAt;
+    return Boolean(refTs && now - refTs > STALE_THRESHOLD_MS);
+  }
+  return Boolean(st.lastReportAt && now - st.lastReportAt > STALE_THRESHOLD_MS);
 }
 
 export class MatterThermostatClient extends EventEmitter {
@@ -506,6 +515,10 @@ export class MatterThermostatClient extends EventEmitter {
         batteryPct: null,
         lastUpdatedAt: null,
         lastReportAt: null,
+        lastTempReportAt: null,
+        lastTempEmitAt: null,
+        firstSeenAt: null,
+        tempFault: false,
       };
 
       const prevTemp = existing.temperatureC;
@@ -538,7 +551,10 @@ export class MatterThermostatClient extends EventEmitter {
 
       const tPrefix = `${thermostatEp}/513`;
       const hPrefix = `${humidityEp}/1029`;
-      if (`${tPrefix}/0` in a) existing.temperatureC = parseMatterTemp(a[`${tPrefix}/0`]);
+      if (`${tPrefix}/0` in a) {
+        existing.temperatureC = parseMatterTemp(a[`${tPrefix}/0`]);
+        existing.tempFault = existing.temperatureC == null;
+      }
       if (`${tPrefix}/18` in a) {
         const parsedTarget = parseMatterTemp(a[`${tPrefix}/18`]);
         if (parsedTarget != null) {
@@ -598,9 +614,16 @@ export class MatterThermostatClient extends EventEmitter {
         (prevRun != null && existing.runningState !== prevRun);
 
       existing.lastUpdatedAt = now;
+      if (node.available && existing.firstSeenAt == null) {
+        existing.firstSeenAt = now;
+      }
       // Do NOT fabricate freshness on reconnect/node_updated unless first-ever snapshot or measurement genuinely changed
       if (node.available && (existing.lastReportAt == null || measuredChanged)) {
         existing.lastReportAt = now;
+      }
+      if (node.available && existing.temperatureC != null && (existing.lastTempReportAt == null || prevTemp !== existing.temperatureC)) {
+        existing.lastTempReportAt = now;
+        existing.lastTempEmitAt = now;
       }
 
       this.nodes.set(logicalId, existing);
@@ -652,6 +675,10 @@ export class MatterThermostatClient extends EventEmitter {
         batteryPct: null,
         lastUpdatedAt: null,
         lastReportAt: null,
+        lastTempReportAt: null,
+        lastTempEmitAt: null,
+        firstSeenAt: null,
+        tempFault: false,
       };
       const prevTemp = existingSensor.temperatureC;
       const prevHum = existingSensor.humidityPct;
@@ -671,7 +698,10 @@ export class MatterThermostatClient extends EventEmitter {
       if (a[`${powerSourceEp}/47/12`] != null && Number.isFinite(Number(a[`${powerSourceEp}/47/12`]))) {
         existingSensor.batteryPct = Math.max(0, Math.min(100, Math.round(Number(a[`${powerSourceEp}/47/12`]) / 2)));
       }
-      if (`${tempSensorEp}/1026/0` in a) existingSensor.temperatureC = parseMatterTemp(a[`${tempSensorEp}/1026/0`]);
+      if (`${tempSensorEp}/1026/0` in a) {
+        existingSensor.temperatureC = parseMatterTemp(a[`${tempSensorEp}/1026/0`]);
+        existingSensor.tempFault = existingSensor.temperatureC == null;
+      }
       if (`${humidityEp}/1029/0` in a) existingSensor.humidityPct = parseMatterHumidity(a[`${humidityEp}/1029/0`]);
 
       const measuredChanged =
@@ -679,8 +709,14 @@ export class MatterThermostatClient extends EventEmitter {
         (prevHum != null && existingSensor.humidityPct !== prevHum);
 
       existingSensor.lastUpdatedAt = now;
+      if (node.available && existingSensor.firstSeenAt == null) {
+        existingSensor.firstSeenAt = now;
+      }
       if (node.available && (existingSensor.lastReportAt == null || measuredChanged)) {
         existingSensor.lastReportAt = now;
+      }
+      if (node.available && existingSensor.temperatureC != null && (existingSensor.lastTempReportAt == null || prevTemp !== existingSensor.temperatureC)) {
+        existingSensor.lastTempReportAt = now;
       }
       this.sensors.set(logicalId, existingSensor);
       sensorIds.push(logicalId);
@@ -765,16 +801,27 @@ export class MatterThermostatClient extends EventEmitter {
     const wasAvailable = st.available;
     let changed = false;
 
-    // Any live attribute_updated from the node confirms reachability, even if value is unchanged
+    // Any valid live attribute_updated from the node confirms reachability, except 0x8000 fault sentinels & controller write echoes
     st.available = true;
-    st.lastReportAt = now;
+    let isInvalidTempSentinel = false;
+    let isMatchedControllerEcho = false;
 
     if (attrPath === `${tPrefix}/0`) {
       const temp = parseMatterTemp(value);
       if (temp != null) {
+        st.tempFault = false;
         st.lastTempReportAt = now;
-        if (temp !== st.temperatureC) {
+        const heartbeatDue = !st.lastTempEmitAt || (now - st.lastTempEmitAt >= 60 * 1000);
+        if (temp !== st.temperatureC || heartbeatDue) {
           st.temperatureC = temp;
+          st.lastTempEmitAt = now;
+          changed = true;
+        }
+      } else {
+        isInvalidTempSentinel = true;
+        if (!st.tempFault || st.temperatureC !== null) {
+          st.tempFault = true;
+          st.temperatureC = null;
           changed = true;
         }
       }
@@ -785,8 +832,14 @@ export class MatterThermostatClient extends EventEmitter {
         st.targetC = target;
         if (!isHalfDegree(target)) st.setpointStepC = 0.1;
         changed = true;
-        if (prev != null && Math.abs(prev - target) >= 0.05 && !this._matchControllerWrite(nodeId, "target", target, st)) {
-          this.emit("external_override", { nodeId, kind: "target", prev, value: target, ts: now });
+        if (prev != null && Math.abs(prev - target) >= 0.05) {
+          if (this._matchControllerWrite(nodeId, "target", target, st)) {
+            isMatchedControllerEcho = true;
+          } else {
+            this.emit("external_override", { nodeId, kind: "target", prev, value: target, ts: now });
+          }
+        } else if (this.isRecentControllerWrite(nodeId, "target", target)) {
+          isMatchedControllerEcho = true;
         }
       }
     } else if (attrPath === `${tPrefix}/17`) {
@@ -818,8 +871,14 @@ export class MatterThermostatClient extends EventEmitter {
       const prev = st.mode;
       st.mode = mode;
       changed = true;
-      if (prev != null && prev !== mode && !this._matchControllerWrite(nodeId, "mode", mode, st)) {
-        this.emit("external_override", { nodeId, kind: "mode", prev, value: mode, ts: now });
+      if (prev != null && prev !== mode) {
+        if (this._matchControllerWrite(nodeId, "mode", mode, st)) {
+          isMatchedControllerEcho = true;
+        } else {
+          this.emit("external_override", { nodeId, kind: "mode", prev, value: mode, ts: now });
+        }
+      } else if (this.isRecentControllerWrite(nodeId, "mode", mode)) {
+        isMatchedControllerEcho = true;
       }
     } else if (attrPath === `${tPrefix}/8` && value != null) {
       const pi = Number(value);
@@ -859,6 +918,10 @@ export class MatterThermostatClient extends EventEmitter {
       }
     }
 
+    if (!isInvalidTempSentinel && !isMatchedControllerEcho) {
+      st.lastReportAt = now;
+    }
+
     if (changed || !wasAvailable) {
       st.lastUpdatedAt = now;
       this.emit("node_state", { nodeId, state: this.getState(nodeId) });
@@ -873,13 +936,24 @@ export class MatterThermostatClient extends EventEmitter {
     const pPrefix = `${st.powerSourceEp ?? 0}/47`;
     const wasAvailable = st.available;
     let changed = false;
+    let isInvalidTempSentinel = false;
 
     st.available = true;
-    st.lastReportAt = now;
 
     if (attrPath === `${st.tempSensorEp}/1026/0`) {
       const temp = parseMatterTemp(value);
-      if (temp !== st.temperatureC) { st.temperatureC = temp; changed = true; }
+      if (temp != null) {
+        st.tempFault = false;
+        st.lastTempReportAt = now;
+        if (temp !== st.temperatureC) { st.temperatureC = temp; changed = true; }
+      } else {
+        isInvalidTempSentinel = true;
+        if (!st.tempFault || st.temperatureC !== null) {
+          st.tempFault = true;
+          st.temperatureC = null;
+          changed = true;
+        }
+      }
     } else if (attrPath === `${st.humidityEp}/1029/0`) {
       const hum = parseMatterHumidity(value);
       if (hum !== st.humidityPct) { st.humidityPct = hum; changed = true; }
@@ -893,6 +967,9 @@ export class MatterThermostatClient extends EventEmitter {
         const pct = Math.max(0, Math.min(100, Math.round(Number(value) / 2)));
         if (pct !== st.batteryPct) { st.batteryPct = pct; changed = true; }
       }
+    }
+    if (!isInvalidTempSentinel) {
+      st.lastReportAt = now;
     }
     if (changed || !wasAvailable) {
       st.lastUpdatedAt = now;
@@ -1137,6 +1214,10 @@ export class MatterThermostatClient extends EventEmitter {
         batteryPct: null,
         lastUpdatedAt: null,
         lastReportAt: null,
+        lastTempReportAt: null,
+        lastTempEmitAt: null,
+        firstSeenAt: null,
+        tempFault: false,
       };
     }
     return {

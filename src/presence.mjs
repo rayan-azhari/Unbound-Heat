@@ -681,6 +681,26 @@ export class PresenceService extends EventEmitter {
       if (Number.isFinite(Number(saved.explicitExitAt)) && Number(saved.explicitExitAt) > 0) {
         this.explicitExitAt = Number(saved.explicitExitAt);
       }
+      if (saved.devices && typeof saved.devices === "object" && !Array.isArray(saved.devices)) {
+        let count = 0;
+        for (const [id, d] of Object.entries(saved.devices)) {
+          if (!id || count >= 32 || !d || typeof d !== "object" || Array.isArray(d)) continue;
+          const lastSeenAt = Number.isFinite(Number(d.lastSeenAt)) && Number(d.lastSeenAt) > 0 ? Number(d.lastSeenAt) : null;
+          const lastIp = typeof d.lastIp === "string" && d.lastIp ? d.lastIp.slice(0, 64) : null;
+          const lastMac = typeof d.lastMac === "string" && d.lastMac ? d.lastMac.slice(0, 32) : null;
+          const method = typeof d.method === "string" && d.method ? d.method.slice(0, 48) : null;
+          this.deviceStatus.set(String(id), {
+            id: String(id),
+            online: false,
+            lastSeenAt,
+            lastIp,
+            lastMac,
+            method,
+            macRotated: false,
+          });
+          count++;
+        }
+      }
     } catch {}
   }
 
@@ -690,12 +710,25 @@ export class PresenceService extends EventEmitter {
       const now = Date.now();
       if (!force && now - this.lastPersistedAt < 5 * 60 * 1000) return;
       this.lastPersistedAt = now;
+      const devicesMap = {};
+      let count = 0;
+      for (const [id, st] of this.deviceStatus.entries()) {
+        if (!id || count >= 32) break;
+        devicesMap[String(id)] = {
+          lastSeenAt: Number.isFinite(st?.lastSeenAt) ? st.lastSeenAt : null,
+          lastIp: typeof st?.lastIp === "string" && st.lastIp ? st.lastIp.slice(0, 64) : null,
+          lastMac: typeof st?.lastMac === "string" && st.lastMac ? st.lastMac.slice(0, 32) : null,
+          method: typeof st?.method === "string" && st.method ? st.method.slice(0, 48) : null,
+        };
+        count++;
+      }
       this.db.saveRawEntry(PRESENCE_DB_KEY, {
         isHome: this.state.isHome,
         anyoneSeenEver: this.state.anyoneSeenEver,
         lastAnyoneSeenAt: this.state.lastAnyoneSeenAt,
         awaySinceAt: this.state.awaySinceAt,
         explicitExitAt: this.explicitExitAt,
+        devices: devicesMap,
       });
     } catch {}
   }
@@ -769,6 +802,7 @@ export class PresenceService extends EventEmitter {
 
   stop() {
     this.stopped = true;
+    this.persistState(true);
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -943,6 +977,7 @@ export class PresenceService extends EventEmitter {
         const activeStatuses = [];
         let anyOnlineNow = false;
         let anyWithinGrace = false;
+        let ipChanged = false;
 
         for (const dev of latestDevices) {
           const prev = this.deviceStatus.get(dev.id) || {
@@ -1060,7 +1095,14 @@ export class PresenceService extends EventEmitter {
           }
 
           const lastSeenAt = seenNow ? now : prev.lastSeenAt;
-          const withinGrace = Boolean(lastSeenAt && now - lastSeenAt < graceMs);
+          const withinGrace = Boolean(
+            lastSeenAt &&
+            now - lastSeenAt < graceMs &&
+            (!this.explicitExitAt || lastSeenAt >= this.explicitExitAt)
+          );
+          if (seenIp && seenIp !== prev.lastIp) {
+            ipChanged = true;
+          }
 
           const nextStatus = {
             id: dev.id,
@@ -1110,9 +1152,9 @@ export class PresenceService extends EventEmitter {
           // Overnight Sleep Lock: protect against 3 AM Wi-Fi deep-sleep false Auto-Away
           computedHome = true;
           sleepLocked = true;
-        } else if (!this.state.anyoneSeenEver) {
-          // Safety on cold boot: stay Home during initial grace window before declaring Away
-          computedHome = now - this.state.lastAnyoneSeenAt < graceMs;
+        } else if (!explicitExitActive && this.state.lastAnyoneSeenAt && (now - this.state.lastAnyoneSeenAt < graceMs)) {
+          // Safety across cold boot & daytime restarts: stay Home during awayGraceMinutes before declaring Away
+          computedHome = true;
         } else {
           computedHome = false;
         }
@@ -1133,7 +1175,7 @@ export class PresenceService extends EventEmitter {
           lastScanAt: now,
         };
 
-        this.persistState(prevEffective !== effectiveHome);
+        this.persistState(prevEffective !== effectiveHome || ipChanged);
 
         if (prevEffective !== effectiveHome) {
           this.emit("changed", this.getState());

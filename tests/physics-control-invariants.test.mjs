@@ -1021,4 +1021,78 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
     }
     assert.ok(maxGradErr < 1e-4, `Adjoint gradient mismatch under noPreheat=true: maxErr=${maxGradErr}`);
   });
+
+  it("enforces Priority 0 frost_guard floor across minOffMinutes dwell guard and primary open_window multi-room relay (UH-AUD-01)", async () => {
+    const { db, cleanup } = makeTempDb("uh-frost01-");
+    try {
+      const nodes = new Map([
+        [1, { nodeId: 1, connected: true, available: true, temperatureC: 19.0, targetC: 21.0, humidityPct: 50, mode: "heat" }],
+        [2, { nodeId: 2, connected: true, available: true, temperatureC: 6.5, targetC: 17.5, humidityPct: 60, mode: "heat" }],
+      ]);
+      const matter = Object.assign(new EventEmitter(), {
+        connected: true,
+        getState: (id = 1) => nodes.get(Number(id)),
+        getAllNodes: () => [...nodes.values()],
+        getAllSensors: () => [],
+        async setSystemMode(m, { nodeId = 1 } = {}) { nodes.get(Number(nodeId)).mode = m; return { ok: true }; },
+        async setTargetTemperature(t, { nodeId = 1 } = {}) { nodes.get(Number(nodeId)).targetC = t; return { ok: true }; },
+      });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: -4.0, windKmh: 15 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.updateConfig({
+        mode: { activeMode: "auto" },
+        temperatures: { frostMinC: 8.0, dayC: 21.0 },
+        control: { minOnMinutes: 6, minOffMinutes: 15 },
+        multiRoom: { masterBoilerRelayMode: "aggregated" },
+        rooms: { 1: { name: "Living", offsetC: 0 }, 2: { name: "Nursery", offsetC: 0 } },
+      });
+
+      // Case 1: Secondary room at 6.5°C (frostGuardFloorActive under schedule) MUST override primary open_window relay suppression
+      const now = Date.now();
+      engine.getRoomOverrides(1).openWindow = { detectedAt: now - 60000, expiresAt: now + 900000, dropC: 1.1, minTempSeenC: 19.0 };
+      await engine.evaluateAndApply("open_window_detected");
+      assert.equal(engine.frostGuardActive.get(2), true);
+      assert.equal(nodes.get(1).mode, "heat", "Primary master relay must turn ON for freezing secondary room even during primary open_window");
+      assert.ok(nodes.get(1).targetC >= 20.0, `Expected primary relay target >= 20.0°C, got ${nodes.get(1).targetC}°C`);
+
+      // Case 2: Primary room drops to 7.2°C right after an off-period within minOffMinutes -> must NEVER be held off by dwell guard
+      nodes.get(2).temperatureC = 18.5; // Clear secondary frost demand
+      await engine.evaluateAndApply("open_window_detected"); // Primary now OFF under open_window
+      assert.equal(nodes.get(1).mode, "off");
+
+      engine.getRoomOverrides(1).openWindow.expiresAt = Date.now() - 1000;
+      nodes.get(1).temperatureC = 7.2;
+      const dec = await engine.evaluateAndApply("tick");
+      assert.equal(dec.details.frostGuardFloorActive, true);
+      assert.notEqual(dec.details.dwellGuardActive, true, "Actuator dwell guard must never hold a freezing room OFF");
+      assert.equal(dec.desiredMode, "heat");
+      assert.equal(nodes.get(1).mode, "heat");
+      assert.ok(nodes.get(1).targetC >= 8.5);
+
+      // Case 3: Secondary room at 6.5°C MUST bypass primary minOffMinutes dwell hold (even when primary target >= minRelayTarget or primary temp is null)
+      nodes.get(1).temperatureC = 20.0;
+      nodes.get(2).temperatureC = 18.5;
+      engine.frostGuardActive.clear();
+      engine.getRoomOverrides(1).openWindow = { detectedAt: Date.now() - 30000, expiresAt: Date.now() + 900000, dropC: 1.1, minTempSeenC: 20.0 };
+      await engine.evaluateAndApply("open_window_detected");
+      assert.equal(nodes.get(1).mode, "off");
+
+      engine.getRoomOverrides(1).openWindow.expiresAt = Date.now() - 1000;
+      nodes.get(2).temperatureC = 6.5; // Secondary freezes while primary (20.0°C -> 21.0°C schedule) is inside minOffMinutes!
+      const decSecDwell = await engine.evaluateAndApply("tick");
+      assert.notEqual(decSecDwell.details.dwellGuardActive, true, "Secondary frost_guard must bypass primary minOffMinutes dwell hold");
+      assert.equal(decSecDwell.desiredMode, "heat");
+      assert.equal(nodes.get(1).mode, "heat");
+
+      // Also rescues freezing secondary room when primary thermistor has 0x8000 fault (temperatureC === null)
+      nodes.get(1).temperatureC = null;
+      nodes.get(1).mode = "off";
+      const decNullPrimary = await engine.evaluateAndApply("tick");
+      assert.equal(decNullPrimary.desiredMode, "heat");
+      assert.equal(nodes.get(1).mode, "heat");
+    } finally {
+      cleanup();
+    }
+  });
 });

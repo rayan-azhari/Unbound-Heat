@@ -271,11 +271,15 @@ export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0,
 export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), params = null, infoMatrix = null } = {}) {
   const p = sanitizeEkfParams(params || {});
   const rFrac = p.rEa / (p.rIe + p.rEa);
+  const initTs = Math.round(Number(ts || Date.now()));
+  const hasAir = tAirC != null && Number.isFinite(Number(tAirC));
+  const airVal = hasAir ? Number(tAirC) : 19.5;
   // Steady-state initial wall temperature sits between outdoor and indoor air weighted by R_ea / (R_ie + R_ea)
-  const initTEnv = outdoorC + rFrac * (tAirC - outdoorC);
+  const initTEnv = outdoorC + rFrac * (airVal - outdoorC);
   return {
-    ts: Math.round(Number(ts || Date.now())),
-    tAir: Number(tAirC),
+    ts: initTs,
+    lastObsTs: hasAir ? initTs : null,
+    tAir: airVal,
     tEnv: Number(initTEnv.toFixed(3)),
     P: [[0.16, 0.04], [0.04, 1.5]],
     params: p,
@@ -283,7 +287,8 @@ export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), 
     lastInnovationC: 0,
     lastInnovationZ: 0,
     vttMouldIndex: 0,
-    vttUpdatedTs: Math.round(Number(ts || Date.now())),
+    vttDryHours: 0,
+    vttUpdatedTs: initTs,
   };
 }
 
@@ -337,13 +342,14 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
   const pm10 = fp10 * phi[0][0] + fp11 * phi[0][1];
   const pm11 = Math.max(1e-6, fp10 * phi[1][0] + fp11 * phi[1][1] + qEnv);
 
-  // If no valid air temperature measurement (prediction-only step), return prior directly
+  // If no valid air temperature measurement (prediction-only step), return prior directly without advancing lastObsTs
   const tAirObs = obs?.tAirObs != null && Number.isFinite(Number(obs.tAirObs)) ? Number(obs.tAirObs) : null;
   if (tAirObs === null) {
     return {
       state: {
         ...baseState,
         ts: obsTs,
+        lastObsTs: baseState.lastObsTs ?? null,
         tAir: x0Pred,
         tEnv: x1Pred,
         P: [[pm00, (pm01 + pm10) / 2], [(pm01 + pm10) / 2, pm11]],
@@ -383,6 +389,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
     state: {
       ...baseState,
       ts: obsTs,
+      lastObsTs: obsTs,
       tAir: x0Post,
       tEnv: x1Post,
       P: [[post00, post01], [post01, post11]],

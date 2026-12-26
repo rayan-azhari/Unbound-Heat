@@ -88,15 +88,37 @@ export function shouldFallbackToPriorityRules({
   if (!ekfState || !Number.isFinite(ekfState.tAir) || !Number.isFinite(ekfState.tEnv)) {
     return { fallback: true, reason: "EKF state unavailable" };
   }
-  if (mState?.stale) {
-    return { fallback: true, reason: "Thermostat telemetry stale" };
+  if (mState) {
+    if (mState.available === false) {
+      return { fallback: true, reason: "Thermostat unavailable" };
+    }
+    if (
+      mState.stale ||
+      (Number.isFinite(mState.lastTempReportAt) && Number.isFinite(now) && (now - mState.lastTempReportAt) > maxStaleMs)
+    ) {
+      return { fallback: true, reason: "Thermostat telemetry stale" };
+    }
+    if ("temperatureC" in mState && !Number.isFinite(mState.temperatureC)) {
+      return { fallback: true, reason: "Thermostat temperature unavailable" };
+    }
   }
-  if (Number.isFinite(ekfState.ts) && Number.isFinite(now) && (now - ekfState.ts) > maxStaleMs) {
-    return { fallback: true, reason: `EKF state stale (${Math.round((now - ekfState.ts) / 60000)}m old)` };
+  const obsTs = Number.isFinite(ekfState.lastObsTs) && Number.isFinite(ekfState.ts)
+    ? Math.min(ekfState.lastObsTs, ekfState.ts)
+    : (ekfState.lastObsTs ?? ekfState.ts);
+  if (Number.isFinite(obsTs) && Number.isFinite(now) && (now - obsTs) > maxStaleMs) {
+    return { fallback: true, reason: `EKF state stale (${Math.round((now - obsTs) / 60000)}m old)` };
   }
   const z = Number(ekfState.lastInnovationZ ?? 0);
   if (!Number.isFinite(z) || Math.abs(z) >= maxAbsZ) {
     return { fallback: true, reason: `EKF innovation anomaly (|z|=${Math.abs(z).toFixed(1)} >= ${maxAbsZ})` };
+  }
+  if (mState && Number.isFinite(mState.temperatureC)) {
+    const p00 = Number(ekfState.P?.[0]?.[0]);
+    const priorVar = Math.max(0.01, Number.isFinite(p00) ? p00 : 0.16) + 0.0225;
+    const zPrior = (Number(mState.temperatureC) - Number(ekfState.tAir)) / Math.sqrt(priorVar);
+    if (!Number.isFinite(zPrior) || Math.abs(zPrior) >= maxAbsZ) {
+      return { fallback: true, reason: `EKF prior innovation anomaly (|z|=${Math.abs(zPrior).toFixed(1)} >= ${maxAbsZ})` };
+    }
   }
   return { fallback: false, reason: null };
 }
@@ -554,19 +576,23 @@ function prepareEmpcProblem({
   const isBusModulating = Boolean(boilerBusCfg?.enabled && boilerBusCfg?.autoModulateFlow && boilerBusHealthy);
   const effControlType = isBusModulating ? "modulating" : specs.controlType;
   const minFlowC = isBusModulating ? Math.max(30, Math.min(55, Number(boilerBusCfg?.minFlowC ?? 38))) : flowC;
-  const maxFlowC = isBusModulating ? Math.max(flowC, Math.min(80, Number(boilerBusCfg?.maxFlowC ?? 68))) : flowC;
+  const maxFlowC = isBusModulating ? clamp(Number(boilerBusCfg?.maxFlowC ?? 68), minFlowC, 80) : flowC;
 
   const nomEff = specs.heatingSource === "gas_boiler"
     ? computeBoilerCondensingEfficiency(flowC, { controlType: effControlType }) / 100
     : 1.0;
   let pMaxNetKw = Math.min(specs.maxChKw, Math.max(1.5, specs.warmupGasKw * nomEff));
-  if (isBusModulating && specs.heatingSource === "gas_boiler" && maxFlowC > flowC + 0.5) {
+  if (isBusModulating && specs.heatingSource === "gas_boiler" && Math.abs(maxFlowC - flowC) > 0.5) {
     const qRad50 = deriveRadiatorRatedKwAtDt50({ flatProfile, energyCfg });
     const dt1 = Math.max(2, maxFlowC - 20);
     const dt2 = Math.max(1, Math.min(dt1 - 0.5, maxFlowC - 11 - 20));
     const lmtdMax = Math.abs(dt1 - dt2) < 0.01 ? dt1 : (dt1 - dt2) / Math.log(dt1 / dt2);
     const scaledMaxKw = qRad50 * Math.pow(lmtdMax / 50, 1.3);
-    pMaxNetKw = Math.min(specs.maxChKw, Math.max(pMaxNetKw, scaledMaxKw));
+    if (maxFlowC > flowC) {
+      pMaxNetKw = Math.min(specs.maxChKw, Math.max(pMaxNetKw, scaledMaxKw));
+    } else {
+      pMaxNetKw = Math.max(1.2, Math.min(pMaxNetKw, scaledMaxKw));
+    }
   }
 
   const presetKey = EMPC_PRESETS[preset] ? preset : "balanced";
@@ -637,6 +663,7 @@ export function evaluateEmpcObjectiveAndGradient({
  */
 export function solveRecedingHorizonEmpc({
   ekfState,
+  mState = null,
   horizonSteps = [],
   preset = "balanced",
   carbonWeight = 0.15,
@@ -650,7 +677,7 @@ export function solveRecedingHorizonEmpc({
 } = {}) {
   const tStart = performance.now();
   const refNow = Number.isFinite(horizonSteps?.[0]?.ts) ? horizonSteps[0].ts : Date.now();
-  const guard = shouldFallbackToPriorityRules({ ekfState, now: refNow });
+  const guard = shouldFallbackToPriorityRules({ ekfState, mState, now: refNow });
   if (guard.fallback || !Array.isArray(horizonSteps) || horizonSteps.length < 4) {
     return {
       ok: false,

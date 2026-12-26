@@ -298,6 +298,8 @@ export class HeatingAutomationEngine extends EventEmitter {
           this.openWindowClearedAt.set(idNum, tsNum);
         }
       }
+    } else if (Number.isFinite(savedRuntime.openWindowClearedAt) && savedRuntime.openWindowClearedAt > 0) {
+      this.openWindowClearedAt.set(this.getPrimaryNodeId(), Number(savedRuntime.openWindowClearedAt));
     }
 
     if (savedRuntime.rooms && typeof savedRuntime.rooms === "object") {
@@ -356,7 +358,17 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // v3.0.0+ opt-in local hardware & ecosystem bridges (disabled by default)
     this.mqttClient = null;
-    this.boilerBus = new BoilerBusService({ getConfig: () => this.config, db: this.db });
+    this.boilerBus = new BoilerBusService({
+      getConfig: () => this.config,
+      db: this.db,
+      onPersistCommandedFlow: () => this.persistRuntime(),
+    });
+    if (Number.isFinite(savedRuntime.boilerBusLastCommandedFlowC)) {
+      this.boilerBus.lastCommandedFlowC = savedRuntime.boilerBusLastCommandedFlowC;
+      if (!this.config.bridges?.boilerBus?.enabled || !this.config.bridges?.boilerBus?.autoModulateFlow) {
+        this.boilerBus.pendingFailSafeReset = true;
+      }
+    }
     this.boilerBus.on("failsafe", ({ reason } = {}) => {
       this._lastAutoFlowC = null;
       this.db.logEvent("alert", "Boiler bus fail-safe activated", reason || "Reverted to safe baseline flow temperature");
@@ -379,6 +391,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.haBridge = new HomeAssistantBridge({ getConfig: () => this.config });
     this.haBridge.on("window_contact", () => this.evaluateAndApply("ha_window_contact"));
     this.haBridge.on("presence_change", () => this.evaluateAndApply("ha_presence"));
+    this.haBridge.on("stale_expired", ({ detail } = {}) => {
+      this.db.logEvent(
+        "alert",
+        "Home Assistant bridge stale states released",
+        detail || "Home Assistant unreachable for >60m; auto-released stale open-window and presence states."
+      );
+      this.evaluateAndApply("ha_stale_expired");
+    });
     this.valveExercise = new Map();
     if (savedRuntime.valveExercise && typeof savedRuntime.valveExercise === "object") {
       for (const [k, v] of Object.entries(savedRuntime.valveExercise)) {
@@ -509,6 +529,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       snoozedAdvice: snoozedObj,
       lastDigestWeek: this.lastDigestWeek,
       preArrival: this.preArrival,
+      boilerBusLastCommandedFlowC: this.boilerBus?.lastCommandedFlowC ?? null,
     });
   }
 
@@ -520,9 +541,14 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   bindEvents() {
     this._bind(this.matter, "ready", () => {
-      this.seedTempBuffersFromDb(Date.now(), { onlyEmpty: true });
+      const readyNow = Date.now();
+      this.seedTempBuffersFromDb(readyNow, { onlyEmpty: true });
       for (const id of this.getRoomIds()) {
-        this.recordTempSample(this.getRoomState(id), id);
+        const mState = this.getRoomState(id);
+        this.recordTempSample(mState, id);
+        if (mState?.available !== false && Number.isFinite(mState?.temperatureC)) {
+          this.updateEkfAndVtt(mState, id, readyNow);
+        }
       }
       this.evaluateAndApply("matter_ready");
     });
@@ -684,6 +710,11 @@ export class HeatingAutomationEngine extends EventEmitter {
         allowRemote: br.mqtt.allowRemote,
       });
       this.mqttClient.on("error", () => {});
+      this.mqttClient.on("connect", () => {
+        if (this.boilerBus.pendingFailSafeReset && this.boilerBus.lastCommandedFlowC != null) {
+          this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {});
+        }
+      });
       this.boilerBus.mqtt = this.mqttClient;
       this.localMeter.mqtt = this.mqttClient;
       this.mqttClient.connect();
@@ -692,6 +723,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.localMeter.mqtt = null;
     }
     this.boilerBus.start();
+    if (
+      this.boilerBus.pendingFailSafeReset &&
+      this.boilerBus.lastCommandedFlowC != null &&
+      ((br.boilerBus?.transport || "http") !== "mqtt" || this.mqttClient?.connected)
+    ) {
+      this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {});
+    }
     this.localMeter.start();
     this.haBridge.start();
   }
@@ -767,11 +805,11 @@ export class HeatingAutomationEngine extends EventEmitter {
     return { ...res, appliedEnergyPatch: patchEnergy };
   }
 
-  getEffectivePresenceState() {
+  getEffectivePresenceState(now = Date.now()) {
     const base = this.presence.getState();
     const haCfg = this.config.bridges?.ha;
     if (haCfg?.enabled && Array.isArray(haCfg.personEntities) && haCfg.personEntities.length > 0) {
-      const haHome = this.haBridge?.isAnyoneHomeFromHa?.();
+      const haHome = this.haBridge?.isAnyoneHomeFromHa?.(now);
       if (haHome === true && !base.isHome && !base.forced) {
         return { ...base, isHome: true, effectiveState: "home", haPresenceActive: true };
       }
@@ -832,6 +870,10 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   async prepareShutdown() {
     const ops = [];
+    // 0. Flush throttled in-memory 2R2C EKF + VTT dry-delay states so restarts never lose progress
+    for (const [nodeId, st] of this.ekfStates.entries()) {
+      try { this.db.saveEkfState?.(nodeId, st); } catch {}
+    }
     // 1. Revert any temporary elevated valve_exercise setpoints back to normal schedule target
     for (const [nodeId] of this.valveExercise.entries()) {
       const sched = this.getScheduleEvaluation(new Date(), { dryRun: true });
@@ -845,7 +887,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.valveExercise.clear();
     // 2. Best-effort reset of EMS-ESP / OpenTherm flow temp back to safe baseline (e.g. 55°C)
     if (this.boilerBus?.lastCommandedFlowC != null) {
-      ops.push(this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55).catch(() => {}));
+      ops.push(this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {}));
     }
     if (ops.length > 0) {
       await Promise.allSettled(ops);
@@ -1072,7 +1114,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // Gate EKF measurement update strictly on fresh temperature reports (predict-only on non-temp events)
     const hasTempTs = Number.isFinite(state.lastTempReportAt);
-    const isFreshTemp = !hasTempTs || prev.lastTempReportAt == null || state.lastTempReportAt > prev.lastTempReportAt;
+    const prevRefTempTs = prev.lastTempReportAt ?? prev.lastObsTs ?? null;
+    const isFreshTemp = !hasTempTs || prevRefTempTs == null || state.lastTempReportAt > prevRefTempTs;
     const step = stepEkf2R2C(prev, {
       ts: now,
       tAirObs: isFreshTemp ? state.temperatureC : null,
@@ -1087,6 +1130,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       ...step.state,
       lastTempReportAt: hasTempTs ? state.lastTempReportAt : (prev.lastTempReportAt ?? null),
     };
+    if (hasTempTs && Number.isFinite(nextState.lastObsTs)) {
+      nextState.lastObsTs = Math.min(nextState.lastObsTs, state.lastTempReportAt);
+    }
 
     // Advance Pillar 6 VTT Mould Growth Index using dynamic wall surface temp T_surf(T_env, T_air, T_out)
     if (Number.isFinite(state.humidityPct)) {
@@ -1169,9 +1215,24 @@ export class HeatingAutomationEngine extends EventEmitter {
   getEkfSummary(nodeId = null) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const st = this.ensureEkfState(id);
+    const mState = this.getRoomState(id);
     const metrics = ekfParamsToPhysicalMetrics(st.params);
     const unc = this.config.energy?.learned?.ekfUncertainty || null;
-    const z = Number(st.lastInnovationZ || 0);
+    let innC = st.lastInnovationC != null && Number.isFinite(Number(st.lastInnovationC)) ? Number(st.lastInnovationC) : null;
+    let z = st.lastInnovationZ != null && Number.isFinite(Number(st.lastInnovationZ)) ? Number(st.lastInnovationZ) : null;
+    if (z === null) {
+      if (Number.isFinite(mState?.temperatureC) && Number.isFinite(st.tAir)) {
+        const p00 = Number(st.P?.[0]?.[0]);
+        const priorVar = Math.max(0.01, Number.isFinite(p00) ? p00 : 0.16) + 0.0225;
+        innC = Number((Number(mState.temperatureC) - Number(st.tAir)).toFixed(3));
+        z = Number((innC / Math.sqrt(priorVar)).toFixed(2));
+      } else {
+        innC = 0;
+        z = 0;
+      }
+    } else if (innC === null) {
+      innC = 0;
+    }
     return {
       nodeId: id,
       tAirC: Number((st.tAir ?? 0).toFixed(2)),
@@ -1181,9 +1242,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       cEnvCi95: unc?.cEnvCi95 ?? null,
       aSolCi95: unc?.aSolCi95 ?? null,
       kWindCi95: unc?.kWindCi95 ?? null,
-      lastInnovationC: Number(st.lastInnovationC || 0),
+      lastInnovationC: innC,
       lastInnovationZ: z,
-      healthy: Math.abs(z) < 3.5,
+      healthy: Number.isFinite(z) && Math.abs(z) < 3.5,
       rmseC: this.config.energy?.learned?.ekfRmseC ?? null,
       lastIdentifiedAt: this.config.energy?.learned?.ekfLastIdentifiedAt ?? null,
     };
@@ -1406,6 +1467,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const bbHealthy = Boolean(bbCfg?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
     const plan = solveRecedingHorizonEmpc({
       ekfState,
+      mState: this.getRoomState(id),
       horizonSteps: steps,
       preset: this.config.control?.empcPreset || "balanced",
       carbonWeight: this.config.control?.empcCarbonWeight ?? 0.15,
@@ -1652,6 +1714,9 @@ export class HeatingAutomationEngine extends EventEmitter {
         });
       } catch {}
     }
+    try {
+      this.db.resolveClearedFddIncidents?.(report.incidents.map((inc) => inc.id), now);
+    } catch {}
 
     // Aggregate optional EMS-ESP / OpenTherm boiler_telemetry rows into 30-min ground-truth slot flags
     let boilerTelemetryBySlot = null;
@@ -1747,7 +1812,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
         const prevOrigin = extractOriginSafe(prevN.ntfy?.topicUrl);
         const nextOrigin = "topicUrl" in sec ? extractOriginSafe(sec.topicUrl) : prevOrigin;
-        const originChanged = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
+        const originChanged = prevOrigin !== nextOrigin || Boolean("topicUrl" in sec && sec.topicUrl && !nextOrigin);
         const suppliedNewToken = typeof sec.token === "string" && sec.token.trim().length > 0;
         if (clrTok || clrTopic || (originChanged && !suppliedNewToken)) {
           sec.token = "";
@@ -1761,7 +1826,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         delete sec.clearBotToken;
         const prevChat = String(prevN.telegram?.chatId || "").trim();
         const nextChat = "chatId" in sec ? String(sec.chatId || "").trim() : prevChat;
-        const chatChanged = Boolean(prevChat && nextChat && prevChat !== nextChat);
+        const chatChanged = prevChat !== nextChat;
         const suppliedNewToken = typeof sec.botToken === "string" && sec.botToken.trim().length > 0;
         if (clr || (chatChanged && !suppliedNewToken)) {
           sec.botToken = "";
@@ -1781,37 +1846,85 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
-    // Preserve or explicitly clear v3.0.0+ bridge secrets (clearing automatically if target host/origin/account changes!)
+    // Preserve or explicitly clear v3.0.0+ bridge secrets (clearing automatically if target host/port/tls/origin/account changes or blanks!)
     let bridgesChanged = false;
+    let shouldRevertBoilerFlowBeforeDisable = false;
+    const fallbackFlowBeforeDisable = cleanPatch.flatProfile?.boilerFlowTempC ?? this.config.flatProfile?.boilerFlowTempC ?? 55;
     if (cleanPatch.bridges && typeof cleanPatch.bridges === "object") {
       bridgesChanged = true;
       const prevB = this.config.bridges || {};
-      const preserveBridgeSecret = (sectionName, field, clearFlag, targetKey, useOrigin = false) => {
+      if (
+        this.boilerBus?.lastCommandedFlowC != null &&
+        prevB.boilerBus?.enabled &&
+        (
+          cleanPatch.bridges.boilerBus?.enabled === false ||
+          cleanPatch.bridges.boilerBus?.autoModulateFlow === false ||
+          (prevB.boilerBus?.transport === "mqtt" && prevB.mqtt?.enabled && cleanPatch.bridges.mqtt?.enabled === false)
+        )
+      ) {
+        shouldRevertBoilerFlowBeforeDisable = true;
+      }
+      if (cleanPatch.bridges.mqtt && typeof cleanPatch.bridges.mqtt === "object") {
+        const sec = cleanPatch.bridges.mqtt;
+        const prevM = prevB.mqtt || {};
+        const clr = Boolean(sec.clearPassword);
+        delete sec.clearPassword;
+        const prevHost = String(prevM.host || "").trim().toLowerCase();
+        const nextHost = "host" in sec ? String(sec.host || "").trim().toLowerCase() : prevHost;
+        const prevTls = Boolean(prevM.tlsEnabled);
+        const nextTls = "tlsEnabled" in sec ? Boolean(sec.tlsEnabled) : prevTls;
+        const prevPort = Number(prevM.port ?? (prevTls ? 8883 : 1883));
+        const nextPort = "port" in sec ? Number(sec.port) : prevPort;
+        const prevAllowRemote = Boolean(prevM.allowRemote);
+        const nextAllowRemote = "allowRemote" in sec ? Boolean(sec.allowRemote) : prevAllowRemote;
+        const prevBind = prevHost ? `${prevHost}:${prevPort}:${prevTls ? 1 : 0}:${prevAllowRemote ? 1 : 0}` : "";
+        const nextBind = nextHost ? `${nextHost}:${nextPort}:${nextTls ? 1 : 0}:${nextAllowRemote ? 1 : 0}` : "";
+        const targetChanged = prevBind !== nextBind;
+        const suppliedNew = typeof sec.password === "string" && sec.password.trim().length > 0;
+        if (clr || (targetChanged && !suppliedNew)) {
+          sec.password = "";
+        } else if ("password" in sec && (sec.password === "" || sec.password == null)) {
+          sec.password = prevM.password || "";
+        }
+      }
+      const preserveBridgeSecret = (sectionName, field, clearFlag, targetKey, useOrigin = false, bindAllowRemote = false) => {
         const sec = cleanPatch.bridges[sectionName];
         if (!sec || typeof sec !== "object") return;
         const clr = Boolean(sec[clearFlag]);
         delete sec[clearFlag];
-        const prevVal = prevB[sectionName]?.[targetKey];
+        const prevSec = prevB[sectionName] || {};
+        const prevVal = prevSec[targetKey];
         const nextVal = targetKey in sec ? sec[targetKey] : prevVal;
-        const prevNorm = useOrigin ? extractOriginSafe(prevVal) : String(prevVal || "").trim().toLowerCase();
-        const nextNorm = useOrigin ? extractOriginSafe(nextVal) : String(nextVal || "").trim().toLowerCase();
-        const targetChanged = Boolean(prevNorm && nextNorm && prevNorm !== nextNorm);
+        const basePrevNorm = useOrigin ? extractOriginSafe(prevVal) : String(prevVal || "").trim().toLowerCase();
+        const baseNextNorm = useOrigin ? extractOriginSafe(nextVal) : String(nextVal || "").trim().toLowerCase();
+        const prevRem = Boolean(prevSec.allowRemote);
+        const nextRem = "allowRemote" in sec ? Boolean(sec.allowRemote) : prevRem;
+        const prevNorm = bindAllowRemote && basePrevNorm ? `${basePrevNorm}:${prevRem ? 1 : 0}` : basePrevNorm;
+        const nextNorm = bindAllowRemote && baseNextNorm ? `${baseNextNorm}:${nextRem ? 1 : 0}` : baseNextNorm;
+        const targetChanged = prevNorm !== nextNorm || Boolean(useOrigin && (targetKey in sec) && nextVal && !baseNextNorm);
         const suppliedNew = typeof sec[field] === "string" && sec[field].trim().length > 0;
         if (clr || (targetChanged && !suppliedNew)) {
           sec[field] = "";
         } else if (field in sec && (sec[field] === "" || sec[field] == null)) {
-          sec[field] = prevB[sectionName]?.[field] || "";
+          sec[field] = prevSec[field] || "";
         }
       };
-      preserveBridgeSecret("mqtt", "password", "clearPassword", "host", false);
-      preserveBridgeSecret("boilerBus", "apiToken", "clearApiToken", "baseUrl", true);
-      preserveBridgeSecret("octopus", "apiKey", "clearApiKey", "accountNumber", false);
-      preserveBridgeSecret("ha", "token", "clearToken", "baseUrl", true);
+      preserveBridgeSecret("boilerBus", "apiToken", "clearApiToken", "baseUrl", true, true);
+      preserveBridgeSecret("octopus", "apiKey", "clearApiKey", "accountNumber", false, false);
+      preserveBridgeSecret("ha", "token", "clearToken", "baseUrl", true, true);
+    }
+
+    if (shouldRevertBoilerFlowBeforeDisable) {
+      this._lastAutoFlowC = null;
+      this.boilerBus.revertToFailSafeFlow(fallbackFlowBeforeDisable, { allowDisabled: true }).catch(() => {});
     }
 
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
-    if (bridgesChanged && this.timer) {
-      this.startBridges();
+    if (bridgesChanged) {
+      this.haBridge?.pruneConfiguredEntities?.();
+      if (this.timer) {
+        this.startBridges();
+      }
     }
     this.configRevision++;
     this._invalidateAnalyticsCache();
@@ -1880,6 +1993,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.coastInLatch.clear();
       this.coastInCooldownUntil.clear();
       this.openWindowClearedAt.clear();
+      if (savedRuntime.openWindowClearedAt && typeof savedRuntime.openWindowClearedAt === "object") {
+        for (const [k, ts] of Object.entries(savedRuntime.openWindowClearedAt)) {
+          const idNum = Number(k);
+          const tsNum = Number(ts);
+          if (Number.isInteger(idNum) && idNum > 0 && Number.isFinite(tsNum) && tsNum > 0) {
+            this.openWindowClearedAt.set(idNum, tsNum);
+          }
+        }
+      } else if (Number.isFinite(savedRuntime.openWindowClearedAt) && savedRuntime.openWindowClearedAt > 0) {
+        this.openWindowClearedAt.set(this.getPrimaryNodeId(), Number(savedRuntime.openWindowClearedAt));
+      }
       this.followMeLastComp.clear();
       this.followMeStallTracker.clear();
       this.ekfStates.clear();
@@ -1892,6 +2016,17 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.lastOccupancyBuiltAt = 0;
       this.predictivePreArrival = null;
       this.valveExercise.clear();
+      if (savedRuntime.valveExercise && typeof savedRuntime.valveExercise === "object") {
+        for (const [k, v] of Object.entries(savedRuntime.valveExercise)) {
+          const nid = Number(k);
+          if (Number.isInteger(nid) && nid > 0 && v && Number(v.expiresAt) > now && Number.isFinite(Number(v.targetC))) {
+            this.valveExercise.set(nid, v);
+          }
+        }
+      }
+      this.boilerBus.lastCommandedFlowC = Number.isFinite(savedRuntime.boilerBusLastCommandedFlowC)
+        ? savedRuntime.boilerBusLastCommandedFlowC
+        : null;
       this.actuatorLastState.clear();
       this.thermalTracker = null;
       this.overshootTracker = null;
@@ -3394,7 +3529,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     // 2. Open Window Pause (0-second HA binary window contact OR statistical temperature drop)
-    if (this.config.bridges?.ha?.enabled && this.haBridge?.isAnyWindowContactOpen?.()) {
+    if (this.config.bridges?.ha?.enabled && this.haBridge?.isAnyWindowContactOpen?.(now)) {
       clearAutoLatches();
       return finalizeWithFrostFloor({
         nodeId: id,
@@ -3402,7 +3537,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredTargetC: mState.targetC ?? this.config.temperatures.awayC,
         reasonCode: "open_window",
         reasonText: "Open window contact sensor active (HA bridge) — paused immediately",
-        details: { haWindowContacts: this.haBridge.getStatus().openWindows, sched, thermal, followMe },
+        details: { haWindowContacts: this.haBridge.getStatus(now).openWindows, sched, thermal, followMe },
         evaluatedAt: now,
       });
     }
@@ -3998,8 +4133,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       "external_override",
       "backup_restore",
     ]);
+    const isFrostDecision = (d) =>
+      d?.reasonCode === "frost_guard" ||
+      Boolean(d?.details?.frostGuardFloorActive) ||
+      Boolean(d?.details?.secondaryFrostGuard);
     const immediateReasons = new Set(["frost_guard", "system_off", "open_window", "boost", "manual_hold", "valve_exercise"]);
-    if (immediateTriggers.has(trigger) || immediateReasons.has(decision.reasonCode)) {
+    if (immediateTriggers.has(trigger) || immediateReasons.has(decision.reasonCode) || isFrostDecision(decision)) {
       return { decision, held: false };
     }
     if (mState.temperatureC == null) return { decision, held: false };
@@ -4051,6 +4190,11 @@ export class HeatingAutomationEngine extends EventEmitter {
       computedByNode.set(id, this.computeDecision(id));
     }
 
+    const isFrostDecision = (d) =>
+      d?.reasonCode === "frost_guard" ||
+      Boolean(d?.details?.frostGuardFloorActive) ||
+      Boolean(d?.details?.secondaryFrostGuard);
+
     // 2. Opt-in Multi-Room Master Boiler Relay Aggregation (for local-only Matter TRVs)
     if (
       this.config.multiRoom?.masterBoilerRelayMode === "aggregated" &&
@@ -4059,39 +4203,50 @@ export class HeatingAutomationEngine extends EventEmitter {
     ) {
       const pDec = computedByNode.get(primaryId);
       const pState = this.getRoomState(primaryId);
-      const pCanNormalRelay = !["system_off", "open_window", "frost_guard"].includes(pDec.reasonCode);
-      if (pState?.temperatureC != null) {
-        const demandingRooms = [];
-        let hasSecondaryFrost = false;
-        for (const id of ids) {
-          if (id === primaryId) continue;
-          const sState = this.getRoomState(id);
-          const sDec = computedByNode.get(id);
-          if (!sState?.available || sState.temperatureC == null) continue;
-          if (sDec?.desiredMode !== "heat" || sDec.reasonCode === "open_window") continue;
-          const isSecFrost = sDec.reasonCode === "frost_guard";
-          if (!isSecFrost && !pCanNormalRelay) continue;
-          if (isSecFrost || (sDec.desiredTargetC - sState.temperatureC >= 0.5)) {
-            demandingRooms.push(this.getRoomConfig(id).name);
-            if (isSecFrost) hasSecondaryFrost = true;
-          }
+      const pHasTemp = pState?.temperatureC != null && Number.isFinite(pState.temperatureC);
+      const pCanNormalRelay = pHasTemp && !["system_off", "open_window", "frost_guard"].includes(pDec.reasonCode);
+      const demandingRooms = [];
+      let hasSecondaryFrost = false;
+      for (const id of ids) {
+        if (id === primaryId) continue;
+        const sState = this.getRoomState(id);
+        const sDec = computedByNode.get(id);
+        if (!sState?.available || sState.temperatureC == null) continue;
+        if (sDec?.desiredMode !== "heat" || sDec.reasonCode === "open_window") continue;
+        const isSecFrost = isFrostDecision(sDec);
+        if (!isSecFrost && !pCanNormalRelay) continue;
+        if (isSecFrost || (sDec.desiredTargetC - sState.temperatureC >= 0.5)) {
+          demandingRooms.push(this.getRoomConfig(id).name);
+          if (isSecFrost) hasSecondaryFrost = true;
         }
-        if (demandingRooms.length > 0) {
-          const minRelayTarget = Math.min(25.0, roundHalf(pState.temperatureC + 1.0));
-          if (pDec.desiredMode !== "heat" || pDec.desiredTargetC < minRelayTarget) {
-            const aggDec = {
-              ...pDec,
-              desiredMode: "heat",
-              desiredTargetC: Math.max(pDec.desiredTargetC, minRelayTarget),
-              reasonCode: hasSecondaryFrost ? "frost_guard" : "multiroom_demand",
-              reasonText: hasSecondaryFrost
-                ? `Frost-guard master relay demand from ${demandingRooms.join(", ")} (calling ${Math.max(pDec.desiredTargetC, minRelayTarget).toFixed(1)}°C)`
-                : `Master boiler demand from ${demandingRooms.join(", ")} (calling ${Math.max(pDec.desiredTargetC, minRelayTarget).toFixed(1)}°C)`,
-              details: { ...(pDec.details || {}), demandingRooms, secondaryFrostGuard: hasSecondaryFrost },
-            };
-            aggDec.details.explainSteps = this.buildExplainSteps(aggDec, this.getRoomConfig(primaryId), this.getEffectivePresenceState());
-            computedByNode.set(primaryId, aggDec);
-          }
+      }
+      if (demandingRooms.length > 0 && (pHasTemp || hasSecondaryFrost)) {
+        const minRelayTarget = pHasTemp
+          ? Math.min(25.0, roundHalf(pState.temperatureC + 1.0))
+          : Math.min(25.0, roundHalf(Math.max(pState?.targetC ?? 21.0, 21.0) + 1.5));
+        if (pDec.desiredMode !== "heat" || pDec.desiredTargetC < minRelayTarget) {
+          const basePrimaryTarget = pDec.desiredMode === "heat" ? pDec.desiredTargetC : minRelayTarget;
+          const aggTarget = Math.max(basePrimaryTarget, minRelayTarget);
+          const aggDec = {
+            ...pDec,
+            desiredMode: "heat",
+            desiredTargetC: aggTarget,
+            reasonCode: hasSecondaryFrost ? "frost_guard" : "multiroom_demand",
+            reasonText: hasSecondaryFrost
+              ? `Frost-guard master relay demand from ${demandingRooms.join(", ")} (calling ${aggTarget.toFixed(1)}°C)`
+              : `Master boiler demand from ${demandingRooms.join(", ")} (calling ${aggTarget.toFixed(1)}°C)`,
+            details: { ...(pDec.details || {}), demandingRooms, secondaryFrostGuard: hasSecondaryFrost },
+          };
+          aggDec.details.explainSteps = this.buildExplainSteps(aggDec, this.getRoomConfig(primaryId), this.getEffectivePresenceState(now));
+          computedByNode.set(primaryId, aggDec);
+        } else if (hasSecondaryFrost) {
+          // Primary is already calling >= minRelayTarget, but MUST still carry secondaryFrostGuard so dwell guard never holds master relay OFF!
+          const aggDec = {
+            ...pDec,
+            details: { ...(pDec.details || {}), demandingRooms, secondaryFrostGuard: true },
+          };
+          aggDec.details.explainSteps = this.buildExplainSteps(aggDec, this.getRoomConfig(primaryId), this.getEffectivePresenceState(now));
+          computedByNode.set(primaryId, aggDec);
         }
       }
     }
@@ -4101,7 +4256,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       const zoneInputs = ids.map((id) => {
         const s = this.getRoomState(id);
         const d = computedByNode.get(id);
-        const paused = !s?.available || d?.desiredMode !== "heat" || ["open_window", "system_off", "holiday"].includes(d?.reasonCode);
+        const paused = !s?.available || d?.desiredMode !== "heat" || (!isFrostDecision(d) && ["open_window", "system_off", "holiday"].includes(d?.reasonCode));
         const calling = !paused && s?.temperatureC != null && (d.desiredTargetC - s.temperatureC >= 0.5);
         return { nodeId: id, temperatureC: s?.temperatureC, targetC: d?.desiredTargetC, calling, paused };
       });
@@ -4152,7 +4307,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
         // Guard against race: if a physical/manual override arrived while setSystemMode was in flight, do not overwrite it!
         const holdAfterMode = this.getRoomOverrides(id).manualHold;
-        const overrideArrivedMidFlight = holdAfterMode && holdAfterMode !== holdBeforeMode && decision.reasonCode !== "frost_guard";
+        const overrideArrivedMidFlight = holdAfterMode && holdAfterMode !== holdBeforeMode && !isFrostDecision(decision);
         if (
           !overrideArrivedMidFlight &&
           decision.desiredMode === "heat" &&
@@ -4249,6 +4404,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       // Auto-modulate turned off: revert hardware setpoint cleanly back to flatProfile.boilerFlowTempC
       await this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55).catch(() => {});
       this._lastAutoFlowC = null;
+    } else if (!bbCfg?.enabled && this.boilerBus.pendingFailSafeReset && this.boilerBus.lastCommandedFlowC != null) {
+      // Bridge was disabled while EMS-ESP/OpenTherm was offline: retry pending hardware flow reset on periodic ticks
+      this.boilerBus.checkFailSafe(now);
     }
 
     this.evaluateWatchdogs();
@@ -4777,6 +4935,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (const id of this.getRoomIds()) {
       const mState = this.getRoomState(id);
       if (mState.temperatureC == null) continue;
+      if (
+        mState.available !== false &&
+        !mState.stale &&
+        Number.isFinite(mState.temperatureC) &&
+        (now - (this.ekfStates.get(id)?.ts || 0) >= 90 * 1000)
+      ) {
+        this.updateEkfAndVtt(mState, id, now);
+      }
       const dec = this.roomDecisions.get(id) || this.lastDecision;
       this.db.insertReading({
         ts: now,
