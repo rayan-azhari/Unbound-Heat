@@ -321,39 +321,98 @@ export function simulateFlowTemperature({
   controlType = "relay_tpi",
   roomTempC = 20,
 } = {}) {
-  const curFlow = Math.max(30, Math.min(80, Number(currentFlowC) || 58));
-  const simFlow = Math.max(30, Math.min(80, Number(simFlowC) || 55));
+  const rawCur = currentFlowC !== null && currentFlowC !== undefined && currentFlowC !== "" && Number.isFinite(Number(currentFlowC))
+    ? Number(currentFlowC)
+    : 58;
+  const rawSim = simFlowC !== null && simFlowC !== undefined && simFlowC !== "" && Number.isFinite(Number(simFlowC))
+    ? Number(simFlowC)
+    : 55;
+  const curFlow = Math.max(30, Math.min(80, rawCur));
+  const simFlow = Math.max(30, Math.min(80, rawSim));
+  const roomC = Number.isFinite(Number(roomTempC)) ? Number(roomTempC) : 20;
   const rHeatCur = Math.max(0.1, Number(currentHeatUpRate) || 1.5);
   const rCool = Math.max(0.05, Number(coolDownRate) || 0.45);
 
   const lmtdWithDt = (flowC, dtW) => {
-    const dt1 = Math.max(1.5, flowC - roomTempC);
-    const dt2 = Math.max(0.5, (flowC - dtW) - roomTempC);
+    const dt1 = Math.max(0.5, flowC - roomC);
+    const dt2 = Math.max(0.25, Math.min(dt1, (flowC - dtW) - roomC));
     if (Math.abs(dt1 - dt2) < 0.01) return dt1;
     return (dt1 - dt2) / Math.log(dt1 / dt2);
   };
 
-  // Solve coupled constant-pump-flow radiator heat balance Q(LMTD) = m_dot * c_p * ΔT_w
-  // so ΔT_w narrows naturally at low flow temperatures and T_return never drops below T_room!
-  const curDesignDt = Math.max(2, Math.min(14, (curFlow - roomTempC) * 0.6));
-  const curLmtd = lmtdWithDt(curFlow, curDesignDt);
-  const maxSimDt = Math.max(1.5, (simFlow - roomTempC) * 0.85);
-  let simDtW = Math.min(curDesignDt, maxSimDt);
-  let emissionRatio = 1;
-  for (let iter = 0; iter < 6; iter++) {
-    const simLmtd = lmtdWithDt(simFlow, simDtW);
-    emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
-    simDtW = Math.max(1.5, Math.min(maxSimDt, curDesignDt * emissionRatio));
+  // Canonical coupled hydronic loop solver: Q(LMTD) = m_dot * c_p * ΔT_w with ErP pump regulation ceiling (<= 14 K).
+  // f(ΔT_w) = ΔT_w - min(14, 14 * (LMTD(T_flow, ΔT_w) / LMTD_ref)^1.3) is strictly monotone increasing (f' >= 1),
+  // so 24 bisection steps converge to < 1e-6 K with zero oscillation and baseline-independent T_return!
+  const refDesignFlowC = Math.max(58, roomC + 38);
+  const refLmtd = lmtdWithDt(refDesignFlowC, 14);
+  const solveHydronicDeltaT = (flowC) => {
+    const avail = flowC - roomC;
+    if (avail <= 0.5) return 0;
+    const hiBound = Math.min(14, Math.max(0.25, avail * 0.85));
+    const loBound = Math.min(0.25, hiBound);
+    const evalF = (dtW) => {
+      const lmtd = lmtdWithDt(flowC, dtW);
+      const targetDt = Math.min(14, 14 * Math.pow(lmtd / Math.max(1, refLmtd), 1.3));
+      return dtW - Math.min(hiBound, Math.max(loBound, targetDt));
+    };
+    if (evalF(loBound) >= 0) return loBound;
+    if (evalF(hiBound) <= 0) return hiBound;
+    let lo = loBound;
+    let hi = hiBound;
+    for (let iter = 0; iter < 24; iter++) {
+      const mid = 0.5 * (lo + hi);
+      if (evalF(mid) <= 0) lo = mid;
+      else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+  };
+
+  const curDtW = solveHydronicDeltaT(curFlow);
+  const curEffPct = computeBoilerCondensingEfficiency(curFlow, {
+    controlType,
+    designDeltaTC: curDtW,
+  });
+
+  // Second-Law guard: when flow temperature cannot transfer heat to the room (simFlow <= roomTempC + 0.5),
+  // radiator emission is 0, water cannot warm above simFlow, and no gas savings may be claimed.
+  if (simFlow <= roomC + 0.5) {
+    const estReturnC = Number(simFlow.toFixed(1));
+    const simEffPct = computeBoilerCondensingEfficiency(simFlow, { controlType, designDeltaTC: 0 });
+    const simNetHeatUpRate = Number((-rCool).toFixed(2));
+    const condensingStatus = estReturnC <= 46
+      ? "Deep Condensing"
+      : estReturnC <= 54
+        ? "Condensing"
+        : estReturnC <= 60
+          ? "Partial Condensing"
+          : "Non-Condensing";
+    return {
+      currentFlowC: curFlow,
+      simFlowC: simFlow,
+      estReturnC,
+      condensingStatus,
+      currentEffPct: curEffPct,
+      efficiencyPct: simEffPct,
+      emissionRatio: 0,
+      heatUpRateCPerHr: simNetHeatUpRate,
+      underpowered: true,
+      pctGasDelta: 0,
+      monthlySavingsGbp: 0,
+      heatingSeasonSavingsGbp: 0,
+      warning: `At ${simFlow}°C flow, radiator output drops below heat loss (${simNetHeatUpRate}°C/h) — room may fail to reach target in winter.`,
+    };
   }
+
+  const simDtW = solveHydronicDeltaT(simFlow);
+  const curLmtd = curFlow <= roomC + 0.5 ? 0.5 : lmtdWithDt(curFlow, curDtW);
   const simLmtd = lmtdWithDt(simFlow, simDtW);
-  emissionRatio = Math.pow(simLmtd / Math.max(1, curLmtd), 1.3);
+  const emissionRatio = simFlow === curFlow ? 1 : Math.pow(simLmtd / Math.max(0.5, curLmtd), 1.3);
 
   // Gross radiator heat-up capability scales with EN 442 emissionRatio; net rise subtracts envelope loss R_cool
   const grossCur = rHeatCur + rCool;
   const simNetHeatUpRate = Number((grossCur * emissionRatio - rCool).toFixed(2));
   const underpowered = simNetHeatUpRate <= 0.05;
 
-  const curEffPct = computeBoilerCondensingEfficiency(curFlow, { controlType, designDeltaTC: curDesignDt });
   const simEffPct = computeBoilerCondensingEfficiency(simFlow, { controlType, designDeltaTC: simDtW });
   const pctGasDelta = Number((((curEffPct / simEffPct) - 1) * 100).toFixed(1));
   const weeklyCostGbp = (Math.max(0, Number(weeklyGasKwh) || 0) * Math.max(0, Number(gasRatePence) || 6.24)) / 100;
@@ -361,7 +420,7 @@ export function simulateFlowTemperature({
   const heatingSeasonSavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 30).toFixed(0));
   const monthlySavingsGbp = Number((weeklyCostGbp * (1 - curEffPct / simEffPct) * 4.33).toFixed(2));
 
-  const estReturnC = Number(Math.max(roomTempC + 0.5, simFlow - simDtW).toFixed(1));
+  const estReturnC = Number(Math.min(simFlow, Math.max(roomC + 0.25, simFlow - simDtW)).toFixed(1));
   const condensingStatus = estReturnC <= 46
     ? "Deep Condensing"
     : estReturnC <= 54
@@ -395,7 +454,9 @@ export function deriveHomeThermalParams({ flatProfile = {}, energyCfg = {}, ther
   const wall = resolveWallConstruction(flatProfile?.wallConstruction);
   const flowC = Number(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const areaM2 = Math.max(20, Number(flatProfile?.floorAreaM2 ?? thermal?.floorAreaM2 ?? 60));
-  const nominalEffPct = computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType });
+  const nominalEffPct = specs.heatingSource === "gas_boiler"
+    ? computeBoilerCondensingEfficiency(flowC, { controlType: specs.controlType })
+    : 100;
   const nomEff = nominalEffPct / 100;
 
   // Do NOT artificially force warmupNetKw up to specs.minChKw (small cycling flats emit < minChKw on average)

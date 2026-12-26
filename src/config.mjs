@@ -961,7 +961,7 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("ekfRmseC" in l) {
         l.ekfRmseC = l.ekfRmseC === null || l.ekfRmseC === "" ? null : clampFinite(l.ekfRmseC, 0, 10, "energy.learned.ekfRmseC");
       }
-      nullableClamp("ekfHtcWPerK", 20, 1500, 1);
+      nullableClamp("ekfHtcWPerK", 20, 2000, 1);
       if ("ekfParams" in l && l.ekfParams !== null && !isPlainObject(l.ekfParams)) {
         throw new Error("Invalid config: energy.learned.ekfParams must be an object or null");
       }

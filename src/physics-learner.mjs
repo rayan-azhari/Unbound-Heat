@@ -715,6 +715,31 @@ export function runRecursiveCalibration({
     }
   }
 
+  // Non-gas heating sources (heat_pump, electric_direct): never fit SMETS2 gas-hob/DHW meter slots against space heating!
+  const isGasHeating = (energyCfg?.heatingSource || "gas_boiler") === "gas_boiler";
+  if (!isGasHeating) {
+    return {
+      changed,
+      skippedStaticBatch: !changed,
+      energyPatch: { learned: nextLearned },
+      diagnostics: {
+        evaluatedSlots: nextLearned.evaluatedSlots,
+        pairedSlots: 0,
+        maintenanceSlots: 0,
+        coldStartSlots: 0,
+        warmupSlots: 0,
+        accuracyPct: nextLearned.accuracyPct,
+        outOfSampleAccuracyPct: nextLearned.outOfSampleAccuracyPct,
+        maeKwhPerSlot: nextLearned.maeKwhPerSlot,
+        maeKwhPerHour: nextLearned.maeKwhPerHour,
+        biasPct: nextLearned.biasPct,
+        confidence: nextLearned.confidence,
+        envelope: envDyn,
+      },
+      summaryNotes,
+    };
+  }
+
   // Event-driven watermark gate: if no >=6h of new gas data arrived and not forced, exit cleanly with ZERO drift!
   if (!hasNewGasBatch && !force) {
     return {

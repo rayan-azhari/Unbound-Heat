@@ -18,7 +18,15 @@ import {
   deriveRadiatorRatedKwAtDt50,
   resolveBoilerSpecs,
 } from "../src/energy.mjs";
-import { estimateNetHeatingPowerKw } from "../src/ekf-2r2c.mjs";
+import {
+  estimateNetHeatingPowerKw,
+  createEkfState,
+  discretize2R2CExact,
+  warmStartEkfParams,
+  sanitizeEkfParams,
+  ekfParamsToPhysicalMetrics,
+} from "../src/ekf-2r2c.mjs";
+import { validateConfigPatch } from "../src/config.mjs";
 import {
   BoilerBusService,
   computeOptimalFlowTempC,
@@ -1094,5 +1102,275 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("drives weather-compensated boilerBus flow + 60s keep-alives when Follow-Me elevates empc_active demand (UH-AUD-12)", async () => {
+    const { db, cleanup } = makeTempDb("uh-fm-empc12-");
+    try {
+      const now = Date.now();
+      const primary = { nodeId: 1, connected: true, available: true, temperatureC: 21.5, targetC: 21.0, humidityPct: 50, mode: "heat", lastReportAt: now, lastTempReportAt: now };
+      const bedroom = { nodeId: 2, connected: true, available: true, temperatureC: 19.0, humidityPct: 52, lastReportAt: now, lastTempReportAt: now };
+      const matter = Object.assign(new EventEmitter(), {
+        connected: true,
+        getState: () => primary,
+        getAllNodes: () => [primary],
+        getAllSensors: () => [primary, bedroom],
+        async setSystemMode(m) { primary.mode = m; return { ok: true }; },
+        async setTargetTemperature(t) { primary.targetC = t; return { ok: true }; },
+      });
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 2.0, windKmh: 10 }, upcoming: [] }), refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      const writes = [];
+      engine.updateConfig({
+        location: { timezone: "UTC" },
+        control: { strategy: "empc_active", empcPreset: "balanced", minOnMinutes: 0, minOffMinutes: 0 },
+        sensorControl: { mode: "schedule", nightStart: "00:00", nightEnd: "23:59", nightSensorIds: [2], daySensorIds: [2] },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 21.0, label: "Day" }],
+          weekend: [{ start: "00:00", targetC: 21.0, label: "Day" }],
+        },
+        bridges: { boilerBus: { enabled: true, autoModulateFlow: true, transport: "http", baseUrl: "http://192.168.1.40", minFlowC: 38, maxFlowC: 65 } },
+      });
+      engine.boilerBus.fetchImpl = async (_u, opts) => {
+        if (opts?.method === "POST") writes.push(JSON.parse(opts.body).value);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      };
+      engine.boilerBus._ingest({ curflowtemp: 48, rettemp: 38, curburnpow: 30, burngas: "on", heatingactive: "on" }, now);
+      Object.assign(engine.ensureEkfState(1), { ts: now, lastObsTs: now, tAir: 21.5, tEnv: 19.5, lastInnovationZ: 0.1 });
+
+      const dec = await engine.evaluateAndApply("tick");
+      assert.equal(dec.reasonCode, "empc_active");
+      assert.equal(engine.lastEmpcPlan.u0, 0, "Primary-twin eMPC alone has u0=0 because primary air 21.5°C > 21.0°C");
+      assert.equal(dec.desiredTargetC, 23.5, "Follow-Me must elevate desiredTargetC for cold 19.0°C bedroom");
+      assert.ok(writes.length >= 1 && writes.at(-1) > 42, `BoilerBus must command weather-comp flow > 42°C (not starved 38°C), got ${writes.at(-1)}°C`);
+      assert.equal(engine.getBridgesStatus().boilerBus.recommendedFlow.flowTempC, writes.at(-1), "API recommendedFlow must match commanded flow");
+
+      // Verify 60s Worcester selflowtemp keep-alive fires during Follow-Me demand even when u0 === 0
+      const prevCount = writes.length;
+      engine._lastAutoFlowCommandAt = Date.now() - 65000;
+      await engine.evaluateAndApply("keepalive_tick");
+      assert.equal(writes.length, prevCount + 1, "60s selflowtemp keep-alive must fire during Follow-Me empc_active demand");
+
+      // Follow-Me steady-state TPI hold (0.15 <= gap < 0.4, e.g. +0.3°C gap while u0=0) must hold maintenance flow (>38°C) + keep-alive
+      primary.temperatureC = 21.2;
+      bedroom.temperatureC = 20.7;
+      Object.assign(engine.ensureEkfState(1), { ts: now, lastObsTs: now, tAir: 21.2, tEnv: 20.0, lastInnovationZ: 0.1 });
+      engine._invalidateEmpcPlanCache();
+      const decHold = await engine.evaluateAndApply("fm_steady_hold");
+      assert.equal(decHold.reasonCode, "empc_active");
+      assert.equal(decHold.desiredTargetC, 21.5);
+      assert.ok(writes.at(-1) > 40, `Follow-Me +0.3°C TPI hold must keep condensing flow > 40°C (not 38°C), got ${writes.at(-1)}°C`);
+
+      // Single-zone cold-wall operativeBoost (+0.5°C, no Follow-Me) must preserve low-duty empcKw & match energy.learned.htcWPerK in status
+      engine.updateConfig({
+        sensorControl: { mode: "primary", daySensorIds: [], nightSensorIds: [] },
+        comfort: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+        control: { strategy: "empc_active", empcPreset: "eco", minOnMinutes: 0, minOffMinutes: 0 },
+        energy: { learned: { htcWPerK: 210, ekfHtcWPerK: null }, boiler: { calibratedHtcWPerK: null } },
+      });
+      await engine.evalChain;
+      primary.temperatureC = 20.6;
+      Object.assign(engine.ensureEkfState(1), { ts: Date.now(), lastObsTs: Date.now(), tAir: 20.6, tEnv: 14.0, lastInnovationZ: 0.1 });
+      engine._invalidateEmpcPlanCache();
+      const decOp = await engine.evaluateAndApply("op_boost_only");
+      const busOp = engine._resolveBoilerBusDemand(decOp, 20.6, 2.0, 210);
+      assert.ok(engine.lastEmpcPlan.u0 > 0.05 && engine.lastEmpcPlan.u0 < 0.5);
+      assert.equal(busOp.demandRatio, engine.lastEmpcPlan.u0, "Single-zone operativeBoost must not override low-duty empcU0 with 100% Follow-Me ramp");
+      assert.equal(engine.getBridgesStatus().boilerBus.recommendedFlow.flowTempC, writes.at(-1), "learned.htcWPerK flow must match between command & status");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("quantizes moderate-duty Agile pre-charging above flat schedule target and floors u0 >= 0.08 maintenance >= curAir (UH-AUD-13)", () => {
+    const now = Date.UTC(2026, 0, 15, 14, 30, 0);
+    // 1. Moderate-duty (0.25 <= u0 < 0.65) Agile pre-charging ahead of 16:00-19:00 48p/kWh peak
+    const agileSteps = Array.from({ length: 48 }, (_, k) => {
+      const ts = now + k * 900000;
+      const hr = new Date(ts + 900000).getUTCHours() + new Date(ts + 900000).getUTCMinutes() / 60;
+      const pk = hr > 16 && hr <= 19;
+      return {
+        ts,
+        targetC: hr >= 8 && hr < 23 ? 21.0 : 17.5,
+        outdoorC: 7.0,
+        windKmh: 8,
+        solarWm2: 0,
+        unitRatePence: pk ? 48 : 6,
+        gridGco2: pk ? 300 : 50,
+      };
+    });
+    const pAgile = solveRecedingHorizonEmpc({
+      ekfState: { tAir: 21.0, tEnv: 19.8, ts: now, lastObsTs: now, lastInnovationZ: 0.1, params: { rIe: 2, rEa: 6, cI: 0.6, cE: 2.8, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 } },
+      horizonSteps: agileSteps,
+      preset: "eco",
+      carbonWeight: 0.3,
+      flatProfile: { boilerFlowTempC: 45 },
+      energyCfg: { heatingSource: "heat_pump", boiler: { controlType: "modulating", maxChKw: 8 }, boilerOutputKw: 5.5 },
+    });
+    assert.equal(pAgile.ok, true);
+    assert.ok(pAgile.u0 >= 0.25, `Expected active pre-charge u0 >= 0.25, got ${pAgile.u0}`);
+    assert.ok(
+      pAgile.desiredTargetC >= 21.5 && pAgile.desiredTargetC <= 22.5,
+      `Agile pre-charge at curAir=21.0°C must step desiredTargetC >= 21.5°C within tMax, got ${pAgile.desiredTargetC}°C`
+    );
+
+    // 2. Low-duty maintenance (u0 >= 0.08) at 0°C outdoor under eco preset must NEVER quantize below curAir (20.60°C)
+    const coldSteps = Array.from({ length: 48 }, (_, k) => ({
+      ts: now + k * 900000,
+      targetC: 21.0,
+      outdoorC: 0.0,
+      windKmh: 15,
+      solarWm2: 0,
+      unitRatePence: 6.24,
+      gridGco2: 180,
+    }));
+    const pMaint = solveRecedingHorizonEmpc({
+      ekfState: { tAir: 20.60, tEnv: 19.1, ts: now, lastObsTs: now, lastInnovationZ: 0.1, params: { rIe: 2, rEa: 5.5, cI: 0.55, cE: 2.5, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 } },
+      horizonSteps: coldSteps,
+      preset: "eco",
+      flatProfile: { boilerFlowTempC: 55 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+    });
+    assert.equal(pMaint.ok, true);
+    assert.ok(pMaint.u0 >= 0.08, `Expected maintenance duty u0 >= 0.08, got ${pMaint.u0}`);
+    assert.ok(pMaint.desiredTargetC >= 20.60, `u0=${pMaint.u0} >= 0.08 must never quantize desiredTargetC (${pMaint.desiredTargetC}°C) below curAir=20.60°C`);
+  });
+
+  it("harvests negative Octopus Agile plunge pricing within tMax without ratcheting and syncs GraphQL gasTariffCode (UH-AUD-34)", async () => {
+    const now = Date.UTC(2026, 0, 15, 1, 0, 0);
+    const ekf = createEkfState({ tAirC: 20.0, outdoorC: 4.0, ts: now });
+    const mkSteps = (rateP) => Array.from({ length: 48 }, (_, k) => ({
+      ts: now + k * 900000,
+      outdoorC: 4.0,
+      solarWm2: 0,
+      targetC: 20.0,
+      unitRatePence: k < 12 ? rateP : 28.0,
+      gridGco2: 100,
+    }));
+    const hpCfg = { heatingSource: "heat_pump", unitRatePence: 24.5, boilerOutputKw: 6.0, boiler: { controlType: "modulating", maxChKw: 8 } };
+    const pNeg12 = solveRecedingHorizonEmpc({ ekfState: ekf, horizonSteps: mkSteps(-12.0), preset: "balanced", energyCfg: hpCfg, flatProfile: { boilerFlowTempC: 45 } });
+    const pPos05 = solveRecedingHorizonEmpc({ ekfState: ekf, horizonSteps: mkSteps(0.5), preset: "balanced", energyCfg: hpCfg, flatProfile: { boilerFlowTempC: 45 } });
+    assert.equal(pNeg12.ok, true);
+    assert.ok(
+      pNeg12.projectedCostPence < pPos05.projectedCostPence - 15,
+      `Negative -12p/kWh Agile plunge cost (${pNeg12.projectedCostPence}p) must be well below +0.5p cost (${pPos05.projectedCostPence}p)`
+    );
+
+    // Closed-loop 16-tick (4h) receding-horizon -30p/kWh plunge must strictly enforce tMax = 20.0 + 1.0 = 21.0°C (no ratchet!)
+    let clEkf = createEkfState({ tAirC: 20.0, outdoorC: 4.0, ts: now });
+    let maxAirSeen = 20.0;
+    for (let tick = 0; tick < 16; tick++) {
+      const tNow = now + tick * 900000;
+      const hSteps = Array.from({ length: 32 }, (_, k) => ({
+        ts: tNow + k * 900000,
+        outdoorC: 4.0,
+        solarWm2: 0,
+        targetC: 20.0,
+        unitRatePence: tick + k < 16 ? -30.0 : 28.0,
+        gridGco2: 80,
+      }));
+      const pl = solveRecedingHorizonEmpc({
+        ekfState: { ...clEkf, ts: tNow, lastObsTs: tNow },
+        horizonSteps: hSteps,
+        preset: "balanced",
+        energyCfg: hpCfg,
+        flatProfile: { boilerFlowTempC: 45 },
+      });
+      const { phi, g } = discretize2R2CExact(clEkf.params, { dtHours: 0.25, outdoorC: 4.0, pHeatNetKw: pl.u0 * pl.pMaxNetKw, windMult: 1.0 });
+      clEkf = {
+        ...clEkf,
+        ts: tNow + 900000,
+        lastObsTs: tNow + 900000,
+        tAir: phi[0][0] * clEkf.tAir + phi[0][1] * clEkf.tEnv + g[0],
+        tEnv: phi[1][0] * clEkf.tAir + phi[1][1] * clEkf.tEnv + g[1],
+      };
+      maxAirSeen = Math.max(maxAirSeen, clEkf.tAir);
+    }
+    assert.ok(maxAirSeen >= 20.7 && maxAirSeen <= 21.15, `Closed-loop plunge must pre-charge near 21.0°C tMax without ratcheting, got ${maxAirSeen.toFixed(2)}°C`);
+
+    // Analytical adjoint gradient must match central finite differences under negative Agile rates
+    const uCand = Array.from({ length: 24 }, (_, k) => 0.15 + 0.55 * ((k % 5) / 5));
+    const plunge24 = mkSteps(-28.0).slice(0, 24);
+    const evBase = evaluateEmpcObjectiveAndGradient({ ekfState: ekf, horizonSteps: plunge24, u: uCand, preset: "balanced", energyCfg: hpCfg, flatProfile: { boilerFlowTempC: 45 } });
+    let maxFdErr = 0;
+    for (let k = 0; k < 24; k++) {
+      const eps = 1e-5;
+      const up = [...uCand]; up[k] += eps;
+      const um = [...uCand]; um[k] -= eps;
+      const fp = evaluateEmpcObjectiveAndGradient({ ekfState: ekf, horizonSteps: plunge24, u: up, preset: "balanced", energyCfg: hpCfg, flatProfile: { boilerFlowTempC: 45 } }).totalObj;
+      const fm = evaluateEmpcObjectiveAndGradient({ ekfState: ekf, horizonSteps: plunge24, u: um, preset: "balanced", energyCfg: hpCfg, flatProfile: { boilerFlowTempC: 45 } }).totalObj;
+      maxFdErr = Math.max(maxFdErr, Math.abs((fp - fm) / (2 * eps) - evBase.grad[k]));
+    }
+    assert.ok(maxFdErr < 1e-4, `Adjoint FD mismatch under negative Agile plunge rates: ${maxFdErr}`);
+
+    // syncOctopusTariffs persists GraphQL gasTariffCode into energy.octopusProduct & sets tariffMode="octopus" on Tracker gas homes
+    const { db, cleanup } = makeTempDb("uh-oct-gas34-");
+    try {
+      const st = { nodeId: 1, connected: true, available: true, temperatureC: 20.0, targetC: 20.0, mode: "heat" };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter: Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st], getAllSensors: () => [] }),
+        weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 6.0 } }), refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({
+        energy: { heatingSource: "gas_boiler", tariffMode: "fixed" },
+        bridges: { octopus: { enabled: true, accountNumber: "A-GAS1234", apiKey: "sk_live_demo" } },
+      });
+      let n = 0;
+      engine.localMeter.fetchImpl = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => (++n === 1
+          ? { data: { obtainKrakenToken: { token: "jwt_tok" } } }
+          : {
+              data: {
+                account: {
+                  electricityAgreements: [{ tariff: { tariffCode: "E-1R-VAR-22-11-01-G" } }],
+                  gasAgreements: [{ tariff: { tariffCode: "G-1R-SILVER-24-10-01-G" } }],
+                },
+              },
+            }),
+      });
+      const syncRes = await engine.syncOctopusTariffs();
+      assert.equal(syncRes.ok, true);
+      assert.equal(engine.getConfig().energy.octopusProduct, "SILVER-24-10-01");
+      assert.equal(engine.getConfig().energy.octopusRegion, "G");
+      assert.equal(engine.getConfig().energy.tariffMode, "octopus");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("supports large-home 2R2C PARAM_BOUNDS up to 500 m² / 2000 W/K without 714.3 W/K truncation (UH-AUD-39)", () => {
+    for (const wallConstruction of ["insulated", "solid_brick", "uninsulated_concrete"]) {
+      for (const targetHtc of [60, 180, 450, 750, 1050, 1500, 1900, 2000]) {
+        const areaM2 = Math.min(500, Math.max(30, Math.round(targetHtc / 3.2)));
+        const warm = warmStartEkfParams({
+          flatProfile: { floorAreaM2: areaM2, wallConstruction },
+          energyCfg: { boiler: { calibratedHtcWPerK: targetHtc } },
+        });
+        const metrics = ekfParamsToPhysicalMetrics(warm);
+        assert.ok(
+          Math.abs(metrics.htcWPerK - targetHtc) <= 1.0,
+          `warmStartEkfParams(${wallConstruction}, ${targetHtc} W/K) truncated to ${metrics.htcWPerK} W/K`
+        );
+      }
+    }
+    // Verify 2000 W/K at maxRFrac=0.40 ("insulated" ceiling) stays strictly interior to PARAM_BOUNDS without 1818.2 W/K truncation
+    const p2000MaxSplit = sanitizeEkfParams({ rIe: 0.20, rEa: 0.30, cI: 1.5, cE: 5.0 }, { minMassRatio: 1.8, minRFrac: 0.15, maxRFrac: 0.40 });
+    assert.equal(ekfParamsToPhysicalMetrics(p2000MaxSplit).htcWPerK, 2000);
+    assert.ok(p2000MaxSplit.rEa > 0.28 * Math.exp(0.04), "2000 W/K maxRFrac=0.40 must retain interior Fisher stencil clearance above rEa floor");
+
+    const patch = validateConfigPatch({
+      flatProfile: { floorAreaM2: 480 },
+      energy: { boiler: { calibratedHtcWPerK: 1850 }, learned: { ekfHtcWPerK: 1850 } },
+    });
+    assert.equal(patch.energy.boiler.calibratedHtcWPerK, 1850);
+    assert.equal(patch.energy.learned.ekfHtcWPerK, 1850);
   });
 });

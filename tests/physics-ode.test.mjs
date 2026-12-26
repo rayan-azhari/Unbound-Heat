@@ -7,11 +7,15 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
+import { ThermostatDB } from "../src/db.mjs";
+import { HeatingAutomationEngine } from "../src/automation.mjs";
 import {
   INTERNAL_GAIN_W_PER_M2,
   computeHeatPumpCop,
+  deriveHomeThermalParams,
   simulateFlowTemperature,
   simulateModulatingBoiler,
 } from "../src/energy.mjs";
@@ -20,6 +24,13 @@ import {
   runRecursiveCalibration,
 } from "../src/physics-learner.mjs";
 import {
+  identifyEkf2R2C,
+  createEkfState,
+  discretize2R2CExact,
+} from "../src/ekf-2r2c.mjs";
+import {
+  WeatherService,
+  parseExposedWalls,
   computeSolarPosition,
   computeMultiFacadeVerticalIrradiance,
   computeWindHeatLossMultiplier,
@@ -404,5 +415,288 @@ describe("v2.6.0 Physics, 2R2C ODE Validation & Flow/Heat-Pump Models", () => {
       walls: [{ bearing: 180, weight: 1.0 }],
     });
     assert.ok(sydNorth > sydSouth + 100, `Sydney North (${sydNorth}) should exceed South (${sydSouth})`);
+  });
+
+  it("decouples heat_pump & electric_direct from gas-hob meters and gas condensing efficiency curves (UH-AUD-17)", () => {
+    const hpEnergy = {
+      heatingSource: "heat_pump",
+      unitRatePence: 24.5,
+      boilerOutputKw: 6.0,
+      boiler: { controlType: "modulating", minChKw: 2.0, maxChKw: 8.0, hasGasHobOrOven: true },
+    };
+    const elecEnergy = { ...hpEnergy, heatingSource: "electric_direct" };
+    const fp = { floorAreaM2: 80, wallConstruction: "solid_brick", boilerFlowTempC: 45 };
+
+    // 1. deriveHomeThermalParams must NOT attenuate heat_pump / electric_direct boilerOutputKw by gas condensing efficiency
+    const dhHp = deriveHomeThermalParams({ flatProfile: fp, energyCfg: hpEnergy });
+    const dhElec = deriveHomeThermalParams({ flatProfile: fp, energyCfg: elecEnergy });
+    assert.equal(dhHp.nominalEffPct, 100);
+    assert.equal(dhHp.warmupNetKw, 6.0);
+    assert.equal(dhElec.nominalEffPct, 100);
+    assert.equal(dhElec.warmupNetKw, 6.0);
+
+    // 2. Dual-fuel heat_pump home with gas hob: EKF & recursive calibration must ignore SMETS2 gas-hob slots
+    const trueP = { rIe: 1.8, rEa: 4.867, cI: 0.8, cE: 3.6, aSol: 1.5, kWind: 0.14, qIntKw: 0.28 }; // True HTC = 150.0 W/K
+    const startMs = Date.UTC(2026, 0, 15, 0, 0, 0);
+    let tI = 20.0;
+    let tE = 16.5;
+    const readings = [];
+    const gasHob = [];
+    for (let k = 0; k < 4 * 96; k++) {
+      const ts = startMs + k * 900000;
+      const hr = (k * 0.25) % 24;
+      const targetC = hr >= 7 && hr < 22 ? 21.0 : 18.0;
+      const pHeat = tI < targetC ? 4.5 : 0;
+      const { phi, g } = discretize2R2CExact(trueP, { dtHours: 0.25, outdoorC: 3.0, pHeatNetKw: pHeat, windMult: 1.0 });
+      [tI, tE] = [phi[0][0] * tI + phi[0][1] * tE + g[0], phi[1][0] * tI + phi[1][1] * tE + g[1]];
+      readings.push({
+        ts,
+        indoor_c: Number(tI.toFixed(2)),
+        target_c: targetC,
+        outdoor_c: 3.0,
+        wind_kmh: 0,
+        wind_dir: 270,
+        solar_wm2: 0,
+        mode: "heat",
+        reason: "schedule",
+        pi_heating_demand: pHeat > 0 ? 75 : 0,
+        heating_inferred: pHeat > 0 ? 1 : 0,
+      });
+      if (k % 2 === 0) gasHob.push({ ts, kwh: hr === 18.5 ? 0.45 : 0.0 });
+    }
+    const prior = createEkfState({ tAirC: 20.0, outdoorC: 3.0, ts: startMs, params: trueP });
+    const ekfWithHob = identifyEkf2R2C({ readings, gasMeterReadings: gasHob, flatProfile: fp, energyCfg: hpEnergy, priorEkfState: prior, now: startMs + 5 * 86400000 });
+    const ekfWithoutHob = identifyEkf2R2C({ readings, gasMeterReadings: [], flatProfile: fp, energyCfg: hpEnergy, priorEkfState: prior, now: startMs + 5 * 86400000 });
+    assert.equal(ekfWithHob.metrics.htcWPerK, ekfWithoutHob.metrics.htcWPerK, "Heat-pump EKF HTC must be 100% invariant to gas-hob smart meter readings");
+    assert.ok(ekfWithHob.metrics.htcWPerK >= 135 && ekfWithHob.metrics.htcWPerK <= 165, `Expected ~150 W/K, got ${ekfWithHob.metrics.htcWPerK}`);
+
+    const calHp = runRecursiveCalibration({
+      gasMeterReadings: gasHob,
+      thermostatReadings: readings,
+      thermalSamples: [],
+      flatProfile: fp,
+      energyCfg: hpEnergy,
+      now: startMs + 5 * 86400000,
+      force: true,
+    });
+    assert.equal(calHp.diagnostics.pairedSlots, 0, "runRecursiveCalibration must skip gas-meter pairing on heat_pump");
+    assert.equal(calHp.energyPatch.boilerOutputKw, undefined);
+
+    // 3. getBoilerModulationState uses COP on heat_pump and 1.0 on electric_direct (not ~0.90 gas condensing curve)
+    const db = new ThermostatDB(":memory:");
+    try {
+      const st = { nodeId: 1, connected: true, available: true, temperatureC: 19.0, targetC: 21.0, mode: "heat" };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter: Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st], getAllSensors: () => [] }),
+        weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 7.0, windKmh: 8 } }), refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({ flatProfile: fp, energy: hpEnergy });
+      const modHp = engine.getBoilerModulationState(st, 1);
+      const expectedCop = computeHeatPumpCop(7.0, 45);
+      assert.ok(modHp.estimatedNetKw > 2.0);
+      assert.ok(
+        Math.abs(modHp.estimatedGasKw - modHp.estimatedNetKw / expectedCop) <= 0.05,
+        `Heat-pump modulation input draw (${modHp.estimatedGasKw} kW) must equal netKw / COP (${(modHp.estimatedNetKw / expectedCop).toFixed(2)} kW)`
+      );
+      const hpRates = engine.getEffectiveThermalRates();
+      assert.equal(hpRates.estimatedEfficiencyPct, Math.round(expectedCop * 100));
+      assert.match(hpRates.condensingStatus, /Heat pump \(COP/);
+
+      engine.updateConfig({ energy: { heatingSource: "electric_direct" } });
+      const modElec = engine.getBoilerModulationState(st, 1);
+      assert.equal(modElec.estimatedGasKw, modElec.estimatedNetKw, "Direct electric input kW must equal net thermal kW (100% eff)");
+      const elecRates = engine.getEffectiveThermalRates();
+      assert.equal(elecRates.estimatedEfficiencyPct, 100);
+      assert.equal(elecRates.condensingStatus, "Direct electric (100%)");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("aligns 24h eMPC forecast solar irradiance with multi-facade EKF vertical irradiance across morning & afternoon sun (UH-AUD-31)", async () => {
+    const db = new ThermostatDB(":memory:");
+    const origFetch = globalThis.fetch;
+    try {
+      const t0 = Date.UTC(2026, 3, 15, 7, 0, 0); // April 15, 07:00 UTC
+      const times = Array.from({ length: 14 }, (_, i) => Math.floor(t0 / 1000) + i * 3600);
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          current: {
+            time: times[0],
+            temperature_2m: 9.0,
+            relative_humidity_2m: 65,
+            wind_speed_10m: 10,
+            wind_direction_10m: 250,
+            shortwave_radiation: 280,
+            direct_radiation: 190,
+            global_tilted_irradiance: 520,
+            direct_normal_irradiance_instant: 600,
+            diffuse_radiation_instant: 80,
+            shortwave_radiation_instant: 280,
+            weather_code: 1,
+          },
+          hourly: {
+            time: times,
+            temperature_2m: times.map(() => 11.0),
+            relative_humidity_2m: times.map(() => 60),
+            wind_speed_10m: times.map(() => 10),
+            wind_direction_10m: times.map(() => 250),
+            shortwave_radiation: times.map(() => 420),
+            direct_radiation: times.map(() => 310),
+            // Single-facade East-only GTI from Open-Meteo drops to 87 W/m² at 16:00 UTC!
+            global_tilted_irradiance: times.map((sec) => (new Date(sec * 1000).getUTCHours() < 12 ? 580 : 87)),
+            direct_normal_irradiance_instant: times.map(() => 700),
+            diffuse_radiation_instant: times.map(() => 90),
+            cloud_cover: times.map(() => 15),
+          },
+        }),
+      });
+
+      const cfgObj = deepMerge(DEFAULT_CONFIG, {
+        location: { latitude: 51.5, longitude: -0.14, timezone: "UTC" },
+        flatProfile: { exposedWalls: ["East (long)", "West (long)"] },
+      });
+      const weatherSvc = new WeatherService(() => cfgObj);
+      await weatherSvc.refresh();
+
+      const walls = parseExposedWalls(cfgObj.flatProfile.exposedWalls);
+      const slot0800 = weatherSvc.getData().upcoming.find((u) => u.ts === Date.UTC(2026, 3, 15, 8, 0, 0));
+      const slot1600 = weatherSvc.getData().upcoming.find((u) => u.ts === Date.UTC(2026, 3, 15, 16, 0, 0));
+      const expected0800 = computeMultiFacadeVerticalIrradiance({
+        dni: 700, dhi: 90, ghi: 420, directHoriz: 310, latitude: 51.5, longitude: -0.14, utcMs: Date.UTC(2026, 3, 15, 8, 0, 0), walls,
+      });
+      const expected1600 = computeMultiFacadeVerticalIrradiance({
+        dni: 700, dhi: 90, ghi: 420, directHoriz: 310, latitude: 51.5, longitude: -0.14, utcMs: Date.UTC(2026, 3, 15, 16, 0, 0), walls,
+      });
+      assert.equal(slot0800.tilted_irradiance, expected0800);
+      assert.equal(slot1600.tilted_irradiance, expected1600);
+      assert.ok(slot1600.tilted_irradiance > 600, `Afternoon West facade sun must be > 600 W/m² (not single-East 87 W/m²), got ${slot1600.tilted_irradiance}`);
+
+      const st = { nodeId: 1, connected: true, available: true, temperatureC: 20.0, targetC: 20.0, mode: "heat", lastTempReportAt: t0 };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter: Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st], getAllSensors: () => [] }),
+        weather: weatherSvc,
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({
+        location: { latitude: 51.5, longitude: -0.14, timezone: "UTC" },
+        flatProfile: { exposedWalls: ["East (long)", "West (long)"] },
+      });
+      const steps = engine.buildEmpcHorizonSteps(1, { now: t0, horizonHours: 12 });
+      const step0800 = steps.find((s) => s.ts === Date.UTC(2026, 3, 15, 8, 0, 0));
+      const step1600 = steps.find((s) => s.ts === Date.UTC(2026, 3, 15, 16, 0, 0));
+      assert.equal(step0800.solarWm2, expected0800);
+      assert.equal(step1600.solarWm2, expected1600);
+
+      // Partial Open-Meteo payload (null direct_normal_irradiance_instant + valid direct_radiation) & high-latitude preceding-hour sunset
+      const tApr1600 = Date.UTC(2026, 3, 15, 16, 0, 0);
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          current: { time: tApr1600 / 1000, temperature_2m: 12, weather_code: 1 },
+          hourly: {
+            time: [tApr1600 / 1000],
+            temperature_2m: [12],
+            shortwave_radiation: [420],
+            direct_radiation: [310],
+            global_tilted_irradiance: [87],
+            direct_normal_irradiance_instant: [null],
+            diffuse_radiation_instant: [90],
+          },
+        }),
+      });
+      await weatherSvc.refresh();
+      assert.ok(
+        weatherSvc.getData().upcoming[0].tilted_irradiance > 500,
+        `Partial null-DNI payload with direct_radiation=310 must use multi-facade fallback (>500 W/m², not 87), got ${weatherSvc.getData().upcoming[0].tilted_irradiance}`
+      );
+
+      const tEdin = Date.UTC(2026, 0, 18, 16, 0, 0); // Edinburgh Jan 18 16:00 UTC: 15:30 midpoint elev=3.75° (>1°), 16:00 elev=0.72° (<1°)
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          current: { time: tEdin / 1000 - 3600, temperature_2m: 4, weather_code: 1 },
+          hourly: {
+            time: [tEdin / 1000],
+            temperature_2m: [4],
+            shortwave_radiation: [110],
+            direct_radiation: [55],
+            global_tilted_irradiance: [210],
+            direct_normal_irradiance: [420], // preceding-hour average (no *_instant)
+            diffuse_radiation: [35],
+          },
+        }),
+      });
+      Object.assign(cfgObj.location, { latitude: 55.95, longitude: -3.19, timezone: "UTC" });
+      cfgObj.flatProfile.exposedWalls = ["South (long)", "West (long)"];
+      engine.updateConfig({
+        location: { latitude: 55.95, longitude: -3.19, timezone: "UTC" },
+        flatProfile: { exposedWalls: ["South (long)", "West (long)"] },
+      });
+      await weatherSvc.refresh();
+      const edinTilted = weatherSvc.getData().upcoming[0].tilted_irradiance;
+      const edinStep = engine.buildEmpcHorizonSteps(1, { now: tEdin, horizonHours: 4 })[0];
+      assert.ok(edinTilted > 500, `Edinburgh 15:00-16:00 preceding-hour SW sun must be > 500 W/m², got ${edinTilted}`);
+      assert.equal(edinStep.solarWm2, edinTilted, "buildEmpcHorizonSteps must evaluate preceding-hour DNI at 15:30 midpoint, not post-sunset 16:00");
+    } finally {
+      globalThis.fetch = origFetch;
+      db.close();
+    }
+  });
+
+  it("enforces monotone bisection, estReturnC <= simFlowC, and baseline-independent condensingStatus in simulateFlowTemperature (UH-AUD-32)", () => {
+    const sim75From45 = simulateFlowTemperature({ currentFlowC: 45, simFlowC: 75, roomTempC: 20 });
+    const sim75From75 = simulateFlowTemperature({ currentFlowC: 75, simFlowC: 75, roomTempC: 20 });
+    assert.equal(sim75From45.estReturnC, sim75From75.estReturnC);
+    assert.equal(sim75From45.condensingStatus, "Non-Condensing");
+    assert.equal(sim75From75.condensingStatus, "Non-Condensing");
+
+    const flow30InRoom30 = simulateFlowTemperature({ currentFlowC: 55, simFlowC: 30, roomTempC: 30 });
+    assert.ok(flow30InRoom30.estReturnC <= 30, `Return temp ${flow30InRoom30.estReturnC}°C must never exceed flow 30°C`);
+    assert.equal(flow30InRoom30.emissionRatio, 0);
+    assert.equal(flow30InRoom30.underpowered, true);
+    assert.equal(flow30InRoom30.monthlySavingsGbp, 0);
+    assert.equal(flow30InRoom30.heatingSeasonSavingsGbp, 0);
+
+    // Exhaustive [30..80] x [30..80] x [18, 25, 32] grid sweep
+    for (const roomTempC of [18, 25, 32]) {
+      const statusBySimFlow = new Map();
+      for (let currentFlowC = 30; currentFlowC <= 80; currentFlowC += 5) {
+        let prevEmission = -1;
+        let prevReturn = -Infinity;
+        for (let simFlowC = 30; simFlowC <= 80; simFlowC += 5) {
+          const r = simulateFlowTemperature({ currentFlowC, simFlowC, roomTempC });
+          assert.ok(Number.isFinite(r.estReturnC) && Number.isFinite(r.emissionRatio) && Number.isFinite(r.efficiencyPct));
+          assert.ok(r.estReturnC <= simFlowC, `Second-law violation: estReturnC=${r.estReturnC} > simFlowC=${simFlowC} at room=${roomTempC}`);
+          if (simFlowC <= roomTempC + 0.5) {
+            assert.equal(r.emissionRatio, 0);
+            assert.equal(r.monthlySavingsGbp, 0);
+            assert.equal(r.underpowered, true);
+          } else if (currentFlowC > roomTempC + 0.5) {
+            assert.ok(r.emissionRatio > prevEmission, `Non-monotone emissionRatio at cur=${currentFlowC}, sim=${simFlowC}, room=${roomTempC}`);
+          }
+          assert.ok(r.estReturnC >= prevReturn - 1e-6, `Non-monotone estReturnC at sim=${simFlowC}, room=${roomTempC}`);
+          prevEmission = r.emissionRatio;
+          prevReturn = r.estReturnC;
+
+          if (statusBySimFlow.has(simFlowC)) {
+            assert.equal(
+              r.condensingStatus,
+              statusBySimFlow.get(simFlowC),
+              `condensingStatus at simFlowC=${simFlowC}, room=${roomTempC} must be independent of currentFlowC=${currentFlowC}`
+            );
+          } else {
+            statusBySimFlow.set(simFlowC, r.condensingStatus);
+          }
+        }
+      }
+    }
   });
 });

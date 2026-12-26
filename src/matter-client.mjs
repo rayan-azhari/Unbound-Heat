@@ -811,7 +811,7 @@ export class MatterThermostatClient extends EventEmitter {
       if (temp != null) {
         st.tempFault = false;
         st.lastTempReportAt = now;
-        const heartbeatDue = !st.lastTempEmitAt || (now - st.lastTempEmitAt >= 60 * 1000);
+        const heartbeatDue = !st.lastTempEmitAt || (Math.abs(now - st.lastTempEmitAt) >= 60 * 1000);
         if (temp !== st.temperatureC || heartbeatDue) {
           st.temperatureC = temp;
           st.lastTempEmitAt = now;
@@ -945,7 +945,12 @@ export class MatterThermostatClient extends EventEmitter {
       if (temp != null) {
         st.tempFault = false;
         st.lastTempReportAt = now;
-        if (temp !== st.temperatureC) { st.temperatureC = temp; changed = true; }
+        const heartbeatDue = !st.lastTempEmitAt || (Math.abs(now - st.lastTempEmitAt) >= 60 * 1000);
+        if (temp !== st.temperatureC || heartbeatDue) {
+          st.temperatureC = temp;
+          st.lastTempEmitAt = now;
+          changed = true;
+        }
       } else {
         isInvalidTempSentinel = true;
         if (!st.tempFault || st.temperatureC !== null) {

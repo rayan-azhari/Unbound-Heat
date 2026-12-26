@@ -185,8 +185,8 @@ export async function syncOctopusAccountTariffs({
       body: JSON.stringify({
         query: `query($acct: String!) {
           account(accountNumber: $acct) {
-            electricityAgreements(active: true) { tariff { ... on StandardTariff { tariffCode } ... on HalfHourlyTariff { tariffCode } } }
-            gasAgreements(active: true) { tariff { ... on StandardTariff { tariffCode } } }
+            electricityAgreements(active: true) { tariff { ... on StandardTariff { tariffCode } ... on DayNightTariff { tariffCode } ... on ThreeRateTariff { tariffCode } ... on HalfHourlyTariff { tariffCode } ... on PrepayTariff { tariffCode } } }
+            gasAgreements(active: true) { tariff { ... on StandardTariff { tariffCode } ... on HalfHourlyTariff { tariffCode } ... on PrepayTariff { tariffCode } } }
           }
         }`,
         variables: { acct: accountNumber },
@@ -199,8 +199,10 @@ export async function syncOctopusAccountTariffs({
       throw new Error(`Octopus account error: ${acctJson.errors[0]?.message || "GraphQL error"}`);
     }
     const acct = acctJson?.data?.account;
-    const elecCode = acct?.electricityAgreements?.[0]?.tariff?.tariffCode || null;
-    const gasCode = acct?.gasAgreements?.[0]?.tariff?.tariffCode || null;
+    const elecList = Array.isArray(acct?.electricityAgreements) ? acct.electricityAgreements : [];
+    const gasList = Array.isArray(acct?.gasAgreements) ? acct.gasAgreements : [];
+    const elecCode = elecList.find((a) => a?.tariff?.tariffCode)?.tariff?.tariffCode || null;
+    const gasCode = gasList.find((a) => a?.tariff?.tariffCode)?.tariff?.tariffCode || null;
     return { ok: true, elecTariffCode: elecCode, gasTariffCode: gasCode, syncedAt: Date.now() };
   } catch (err) {
     return { ok: false, error: err.message };

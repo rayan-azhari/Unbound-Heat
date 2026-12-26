@@ -547,4 +547,102 @@ describe("v3.0.0 Pillar 7: Probabilistic Occupancy Pattern Learner & Engine/HTTP
       db.close();
     }
   });
+
+  it("immediately invalidates cached lastEmpcPlan on updateConfig, setEmpcStrategy, updateRoomConfig, applySuggestion & early window close (UH-AUD-29)", async () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const now = Date.now();
+      const st = { nodeId: 1, connected: true, available: true, temperatureC: 20.45, targetC: 20.0, humidityPct: 50, mode: "heat", lastTempReportAt: now };
+      const matter = Object.assign(new EventEmitter(), {
+        connected: true,
+        getState: () => st,
+        getAllNodes: () => [st],
+        getAllSensors: () => [],
+        async setSystemMode(m) { st.mode = m; return { ok: true }; },
+        async setTargetTemperature(t) { st.targetC = t; return { ok: true }; },
+      });
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 3.0, windKmh: 10 }, upcoming: [] }), refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({
+        control: { strategy: "empc_active", empcPreset: "eco", minOnMinutes: 0, minOffMinutes: 0 },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 18.0, label: "Low" }],
+          weekend: [{ start: "00:00", targetC: 18.0, label: "Low" }],
+        },
+      });
+      Object.assign(engine.ensureEkfState(1), { ts: now, lastObsTs: now, tAir: 20.45, tEnv: 19.0, lastInnovationZ: 0.1 });
+      await engine.evaluateAndApply("init");
+      assert.ok(st.targetC <= 18.0, `Expected low coast target <= 18.0°C, got ${st.targetC}°C`);
+
+      // 1. Schedule edit via updateConfig + preset switch via setEmpcStrategy must immediately command warm target
+      engine.updateConfig({
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 23.0, label: "Warm" }],
+          weekend: [{ start: "00:00", targetC: 23.0, label: "Warm" }],
+        },
+      });
+      await engine.evalChain;
+      assert.ok(st.targetC >= 21.0, `Expected immediate schedule update target >= 21.0°C without 5m cache lag, got ${st.targetC}°C`);
+
+      const plan = await engine.setEmpcStrategy({ strategy: "empc_active", empcPreset: "comfort" });
+      assert.equal(engine.lastDecision.details.empcApplied.preset, "comfort");
+      assert.equal(st.targetC, plan.desiredTargetC, "Matter targetC must immediately converge to returned setEmpcStrategy plan");
+
+      // 2. Room offset change via updateRoomConfig invalidates lastEmpcPlan immediately
+      await engine.updateRoomConfig(1, { name: "Living Room", offsetC: -3.0 });
+      assert.ok(st.targetC <= 20.5, `Expected -3.0°C room offset to lower eMPC Matter target immediately, got ${st.targetC}°C`);
+
+      // 3. Early open-window closure invalidates lastEmpcPlan and resumes heating immediately
+      await engine.updateRoomConfig(1, { name: "Living Room", offsetC: 0 });
+      engine.getRoomOverrides(1).openWindow = {
+        detectedAt: Date.now() - 8 * 60000,
+        expiresAt: Date.now() + 15 * 60000,
+        dropC: 0.9,
+        minTempSeenC: 19.5,
+      };
+      await engine.evaluateAndApply("open_window_detected");
+      assert.equal(st.mode, "off");
+      st.temperatureC = 19.8;
+      engine.checkOpenWindow(st, 1);
+      await engine.evalChain;
+      assert.equal(st.mode, "heat");
+      assert.ok(st.targetC >= 20.5);
+
+      // 4. holidayReturnAt expiry & external_override must immediately invalidate cached holiday/auto lastEmpcPlan
+      const holBase = Date.now();
+      engine.updateConfig({
+        mode: { activeMode: "holiday", holidayReturnAt: new Date(holBase + 60000).toISOString() },
+        temperatures: { holidayC: 14.0, dayC: 21.0 },
+      });
+      await engine.evalChain;
+      st.temperatureC = 21.5;
+      st.lastTempReportAt = holBase;
+      Object.assign(engine.ensureEkfState(1), { ts: holBase, lastObsTs: holBase, tAir: 21.5, tEnv: 20.5, lastInnovationZ: 0.1 });
+      const holPlan = engine.computeEmpcPlan(1, { now: holBase });
+      assert.equal(holPlan.ok, true);
+      assert.equal(holPlan.forecastMode, "holiday");
+      assert.equal(holPlan.desiredTargetC, 14);
+
+      // Even dryRun right after holidayReturnAt passes must NOT reuse the stale 14°C holiday plan!
+      const dryAfterHol = engine.computeDecision(1, holBase + 90000, { dryRun: true });
+      assert.equal(dryAfterHol.reasonCode, "empc_active");
+      assert.ok(dryAfterHol.desiredTargetC >= 22.0, `dryRun post-holiday decision must not stick at 14°C, got ${dryAfterHol.desiredTargetC}°C`);
+      const liveAfterHol = engine.computeDecision(1, holBase + 90000, { dryRun: false });
+      assert.equal(engine.getConfig().mode.activeMode, "auto");
+      assert.equal(liveAfterHol.reasonCode, "empc_active");
+      assert.ok(liveAfterHol.desiredTargetC >= 22.0, `Live post-holiday decision must not stick at 14°C, got ${liveAfterHol.desiredTargetC}°C`);
+
+      // Physical wall dial override must clear stale auto lastEmpcPlan from getFullStatus().empc.latestPlan
+      st.targetC = 24.5;
+      matter.emit("external_override", { nodeId: 1, prev: 21.0, value: 24.5 });
+      await engine.evalChain;
+      assert.notEqual(engine.getFullStatus().empc.latestPlan?.forecastMode, "holiday");
+    } finally {
+      db.close();
+    }
+  });
 });

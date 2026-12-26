@@ -923,8 +923,9 @@ export class SmartMeterService extends EventEmitter {
       }
 
       // Event-driven watermark-gated physics calibration (only updates when >=6h of NEW gas data arrived!)
+      const isGasHeating = (fullCfg.energy?.heatingSource || "gas_boiler") === "gas_boiler";
       let calibratedKw = null;
-      if (sm.autoCalibrateBoilerKw !== false && gasId) {
+      if (sm.autoCalibrateBoilerKw !== false && gasId && isGasHeating) {
         const calRes = this.runPhysicsCalibration({ nowMs, force: false });
         calibratedKw = calRes.calibratedKw;
       }
@@ -959,9 +960,13 @@ export class SmartMeterService extends EventEmitter {
     const nid = Number(nodeId ?? fullCfg.matter?.nodeId ?? 1);
     const since14d = nowMs - 14 * 86400 * 1000;
     const since365d = nowMs - 365 * 86400 * 1000;
-    const gasBounds = resolveFuelWatermarkBounds(this.db, sm, "gas");
-    const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
-    const gas14d = filterPublishedMeterRows(rawGas14d, gasBounds);
+    const isGasHeating = (fullCfg.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+    let gas14d = [];
+    if (isGasHeating) {
+      const gasBounds = resolveFuelWatermarkBounds(this.db, sm, "gas");
+      const rawGas14d = this.db.getMeterReadingsSince?.("gas", since14d) || [];
+      gas14d = filterPublishedMeterRows(rawGas14d, gasBounds);
+    }
 
     // Never downsample telemetry fed to physics calibration, and aggregate across all Matter rooms!
     const allNodes14d = typeof this.db.getAllNodesReadingsSince === "function"

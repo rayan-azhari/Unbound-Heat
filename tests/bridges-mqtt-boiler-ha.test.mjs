@@ -29,6 +29,7 @@ import {
   normalizeBoilerTelemetry,
   BoilerBusService,
 } from "../src/boiler-bus.mjs";
+import { estimateNetHeatingPowerKw } from "../src/ekf-2r2c.mjs";
 import {
   parseGlowCadPayload,
   evaluateSolarPvDump,
@@ -700,5 +701,142 @@ describe("v3.0.0 Pillar 3 & 4: Pure-JS MQTT 3.1.1, Boiler Bus (EMS-ESP/OpenTherm
     assert.equal(wsOpened, false, "HomeAssistantBridge must never open WebSocket when .local resolves to 169.254.169.254");
     assert.match(ha.lastError || "", /Blocked non-local resolved IP "169\.254\.169\.254"/);
     ha.stop();
+  });
+
+  it("normalizes OpenTherm string flags, delivers minChKw on active 0% modulation flame, and ignores normal Worcester service codes (UH-AUD-14)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      // 1. OpenTherm string "off" / "0" / "false" flags must never coerce to true
+      const otStr = normalizeBoilerTelemetry({
+        boiler_temp: 48,
+        return_temp: 38,
+        rel_mod_level: 45,
+        flame: "on",
+        dhw_mode: "off",
+        ch_mode: "on",
+        fault: "off",
+      }, "opentherm");
+      assert.equal(otStr.burnerOn, true);
+      assert.equal(otStr.dhwActive, false, 'OpenTherm dhw_mode: "off" must normalize to false');
+      assert.equal(otStr.heatingActive, true);
+      assert.equal(otStr.faultCode, null, 'OpenTherm fault: "off" must normalize to null');
+      const otStrKw = estimateNetHeatingPowerKw(
+        { indoor_c: 19.5, target_c: 21, mode: "heat", heating_inferred: 1 },
+        { boilerTelemetry: otStr }
+      );
+      assert.ok(otStrKw > 10.0 && otStrKw < 13.5, `Expected ~11.7 kW active OpenTherm CH output, got ${otStrKw}`);
+
+      // 2. OpenTherm v2.2 MsgID 17: rel_mod_level = 0% with active CH flame means firing at minChKw (~2.84 kW net), NOT 0 kW!
+      const otMin = normalizeBoilerTelemetry({
+        boiler_temp: 42,
+        return_temp: 34,
+        rel_mod_level: 0,
+        flame: true,
+        dhw_active: false,
+        ch_active: true,
+      }, "opentherm");
+      const otMinKw = estimateNetHeatingPowerKw(
+        { indoor_c: 20.5, target_c: 21, mode: "heat", heating_inferred: 1 },
+        { boilerTelemetry: otMin }
+      );
+      assert.ok(otMinKw >= 2.5 && otMinKw <= 3.1, `Expected minChKw * eff (~2.84 kW) on active 0% OT flame, got ${otMinKw}`);
+
+      // Whereas flame: "off" (or false) at rel_mod_level: 0 (or residual non-zero) MUST return 0 kW
+      const otOff = normalizeBoilerTelemetry({
+        boiler_temp: 38,
+        return_temp: 34,
+        rel_mod_level: 15,
+        flame: "off",
+        dhw_mode: "off",
+        ch_mode: "on",
+      }, "opentherm");
+      assert.equal(otOff.burnerOn, false);
+      assert.equal(estimateNetHeatingPowerKw({ indoor_c: 19, target_c: 21, mode: "heat", heating_inferred: 1 }, { boilerTelemetry: otOff }), 0);
+
+      // OpenTherm gateways omitting MsgID 17 (rel_mod_level -> modulationPct: null) with active CH flame must still deliver >= minChKw * eff
+      const otNoMod = normalizeBoilerTelemetry({
+        boiler_temp: 48,
+        return_temp: 39,
+        flame: 1,
+        ch_active: 1,
+        dhw_active: 0,
+      }, "opentherm");
+      assert.equal(otNoMod.modulationPct, null);
+      assert.equal(otNoMod.burnerOn, true);
+      const otNoModKw = estimateNetHeatingPowerKw(
+        { indoor_c: 21.4, target_c: 21.0, outdoor_c: 3.0, mode: "heat", heating_inferred: 0 },
+        { boilerTelemetry: otNoMod }
+      );
+      assert.ok(otNoModKw >= 2.5, `Active OT flame without MsgID 17 must deliver >= minChKw * eff, got ${otNoModKw} kW`);
+
+      // 3. Normal Worcester Bosch / Buderus operating service codes (including boot "---" & "~H") map to faultCode: null, while "EA" reports fault
+      const svc = new BoilerBusService({
+        db,
+        getConfig: () => ({ bridges: { boilerBus: { enabled: true, protocol: "ems_esp" } } }),
+      });
+      const t0 = Date.UTC(2026, 0, 15, 10, 0, 0);
+      const normalCodes = ["0H", "=H", "-H", "~H", "0A", "0C", "0E", "0L", "0P", "0U", "0Y", "200", "201", "202", "203", "204", "205", "208", "305", "---"];
+      normalCodes.forEach((code, idx) => {
+        const norm = svc._ingest({ curflowtemp: 48, rettemp: 39, burngas: "on", curburnpow: 25, heatingactive: "on", wwactive: "off", servicecode: code }, t0 + idx * 1000);
+        assert.equal(norm.faultCode, null, `Normal EMS service code "${code}" must not be classified as a fault`);
+      });
+      assert.equal(db.getBoilerTelemetrySince(t0 - 1000).length, 1, "Cycling normal service codes within 30s must not bypass DB throttle");
+
+      const realFault = svc._ingest({ curflowtemp: 35, burngas: "off", curburnpow: 0, servicecode: "EA" }, t0 + 20000);
+      assert.equal(realFault.faultCode, "EA");
+      assert.equal(db.getBoilerTelemetrySince(t0 - 1000).length, 2, "Genuine EA fault transition must persist immediately");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("prevents HA binary window contacts from polluting thermal_samples cooldown physics and syncs eMPC/modulation/watchdog state (UH-AUD-30)", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const t0 = Date.now();
+      const st = { nodeId: 1, connected: true, available: true, temperatureC: 21.0, targetC: 21.0, humidityPct: 50, mode: "heat", lastTempReportAt: t0 };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter: Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st], getAllSensors: () => [] }),
+        weather: Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 2.0, windKmh: 10 }, upcoming: [] }), refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({ bridges: { ha: { enabled: true, windowContactEntities: ["binary_sensor.win"] } } });
+
+      // Start an in-flight cooldown tracker BEFORE window opens, then open HA window contact during rapid -1.4°C draught
+      engine.updateThermalLearning({ temperatureC: 21.2, targetC: 19.0, mode: "off" }, t0 - 10 * 60000);
+      assert.ok(engine.thermalTracker, "Pre-window passive cooldown tracker should be armed");
+
+      engine.haBridge.ingestEntityState({ entity_id: "binary_sensor.win", state: "on" }, t0);
+      engine.updateThermalLearning({ temperatureC: 21.0, targetC: 21.0, mode: "off" }, t0);
+      engine.updateThermalLearning({ temperatureC: 19.6, targetC: 21.0, mode: "off" }, t0 + 40 * 60000);
+
+      assert.equal(engine.thermalTracker, null, "HA open window must clear in-flight thermalTracker");
+      assert.equal(
+        db.getThermalSamplesSince(t0 - 3600000, "cooldown").length,
+        0,
+        "HA binary window draught must record ZERO polluted cooldown samples"
+      );
+
+      const dec = engine.computeDecision(1, t0, { dryRun: true });
+      assert.equal(dec.reasonCode, "open_window");
+      const plan = engine.computeEmpcPlan(1, { now: t0, mutateCache: false });
+      assert.equal(plan.forecastMode, "open_window");
+      const steps = engine.buildEmpcHorizonSteps(1, { now: t0, horizonHours: 12 });
+      assert.equal(steps[0].maxU, 0, "First eMPC horizon step must enforce maxU=0 during HA open window");
+
+      const mod = engine.getBoilerModulationState({ ...st, targetC: 22.0 }, 1);
+      assert.equal(mod.regime, "off");
+      assert.equal(mod.regimeLabel, "Paused");
+
+      // Boiler fault watchdog must also remain silent while HA window contact is open
+      st.temperatureC = 19.0;
+      st.targetC = 22.0;
+      engine.evaluateWatchdogs(t0);
+      engine.evaluateWatchdogs(t0 + 60 * 60000);
+      assert.equal(engine.getWatchdogStatus(t0 + 60 * 60000).boilerFaults.length, 0);
+    } finally {
+      db.close();
+    }
   });
 });

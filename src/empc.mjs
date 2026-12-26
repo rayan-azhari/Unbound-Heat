@@ -259,9 +259,12 @@ function buildLinearHorizonModel(params, steps, {
         : gasEffFull;
 
     // Effective unit price (pence/kWh fuel) + optional carbon shadow cost for electric/heat-pump only
-    const rawRate = Number(s.unitRatePence);
+    // Supports genuine negative Octopus Agile plunge rates down to -40.0p/kWh on electric/heat-pump homes
+    const hasRawRate = s.unitRatePence !== null && s.unitRatePence !== undefined && s.unitRatePence !== "";
+    const rawRate = hasRawRate ? Number(s.unitRatePence) : NaN;
     const fallbackRate = Number.isFinite(Number(energyCfg?.unitRatePence)) ? Number(energyCfg.unitRatePence) : 6.24;
-    const unitPence = Math.max(0.5, Number.isFinite(rawRate) ? rawRate : fallbackRate);
+    const minRateP = isGas ? 0.5 : -40.0;
+    const unitPence = Math.max(minRateP, Number.isFinite(rawRate) ? rawRate : fallbackRate);
     const gco2 = Number.isFinite(Number(s.gridGco2)) ? Math.max(0, Number(s.gridGco2)) : 0;
     const rawTarget = Number(s.targetC);
     const safeTargetC = Number.isFinite(rawTarget) ? clamp(rawTarget, 5, 28) : 20.0;
@@ -304,19 +307,20 @@ function buildLinearHorizonModel(params, steps, {
  */
 function attachComfortBounds(model, x0, presetCfg) {
   const H = model.length;
-  let xFreeAir = null;
-  if (model.some((m) => m.noPreheat)) {
-    xFreeAir = new Float64Array(H + 1);
-    xFreeAir[0] = x0[0];
-    let fEnv = x0[1];
-    for (let k = 0; k < H; k++) {
-      const m = model[k];
-      const nextAir = m.phi[0][0] * xFreeAir[k] + m.phi[0][1] * fEnv + m.g0[0];
-      fEnv = m.phi[1][0] * xFreeAir[k] + m.phi[1][1] * fEnv + m.g0[1];
-      xFreeAir[k + 1] = nextAir;
-    }
+  const xFreeAir = new Float64Array(H + 1);
+  xFreeAir[0] = Number.isFinite(x0[0]) ? x0[0] : 20.0;
+  let fEnv = Number.isFinite(x0[1]) ? x0[1] : xFreeAir[0];
+  for (let k = 0; k < H; k++) {
+    const m = model[k];
+    const nextAir = m.phi[0][0] * xFreeAir[k] + m.phi[0][1] * fEnv + m.g0[0];
+    fEnv = m.phi[1][0] * xFreeAir[k] + m.phi[1][1] * fEnv + m.g0[1];
+    xFreeAir[k + 1] = nextAir;
   }
+  const hasNegativeRates = model.some((m) => m.unitPence < 0);
   const strictHighWeight = Math.max(400, presetCfg.comfortLowWeight * 5);
+  const normalHighWeight = hasNegativeRates
+    ? Math.max(presetCfg.comfortHighWeight, 250)
+    : presetCfg.comfortHighWeight;
   for (let k = 0; k < H; k++) {
     model[k].tMin = model[k].targetC - presetCfg.lowerTolC;
     if (model[k].noPreheat) {
@@ -330,11 +334,10 @@ function attachComfortBounds(model, x0, presetCfg) {
     for (let j = backStart; j <= fwdEnd; j++) {
       if (model[j].targetC > upperTarget) upperTarget = model[j].targetC;
     }
-    if (k < 48 && Number.isFinite(x0[0]) && x0[0] > upperTarget) {
-      upperTarget = x0[0];
-    }
-    model[k].tMax = upperTarget + presetCfg.upperTolC;
-    model[k].highWeight = presetCfg.comfortHighWeight;
+    // Allow passive zero-heat cooldown from warm initial x0 without penalty while preventing
+    // closed-loop receding-horizon tMax ratcheting above schedule target + upperTolC!
+    model[k].tMax = Math.max(upperTarget + presetCfg.upperTolC, xFreeAir[k + 1] + 0.05);
+    model[k].highWeight = normalHighWeight;
   }
 }
 
@@ -837,6 +840,7 @@ export function solveRecedingHorizonEmpc({
   // Translate optimal immediate action bestU[0] into a safe quantized Matter thermostat target
   const u0 = bestU[0];
   const curTarget = model[0].targetC;
+  const tMax0 = model[0].tMax ?? (curTarget + presetCfg.upperTolC);
   const curAir = x0[0];
   const nextAir2 = bestSim.xAir[Math.min(2, H)];
   const peakUpcoming = Math.max(
@@ -854,16 +858,33 @@ export function solveRecedingHorizonEmpc({
     // Optimal stop / coast: lower setpoint gracefully below current air to avoid firing without shutting Matter off
     desiredTargetC = Math.max(frostMinC, Math.min(curTarget, roundHalf(Math.min(curAir - 0.5, curTarget - presetCfg.lowerTolC))));
   } else if (u0 >= 0.65) {
-    // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory
-    const peakPlanned = Math.max(bestSim.xAir[1], bestSim.xAir[Math.min(4, H)], curTarget);
-    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(Math.max(peakPlanned, curAir + 0.5))));
+    // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory within tMax0
+    const peakPlanned = Math.min(
+      Math.max(curTarget, tMax0),
+      Math.max(bestSim.xAir[1], bestSim.xAir[Math.min(4, H)], curTarget)
+    );
+    const activeTarget = Math.min(Math.max(curTarget, tMax0), Math.max(peakPlanned, curAir + 0.5));
+    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(activeTarget)));
   } else if (u0 >= 0.25 && nextAir2 > curAir + 0.08) {
-    // Rising pre-heat ramp: prevent 0.5°C relay dead-zone (roundHalf(curAir+0.2) === curAir) so relay/EMS-ESP actually fires
-    const rampTarget = Math.min(peakUpcoming, Math.max(nextAir2, curAir + 0.5));
+    // Rising pre-heat / Agile pre-charge ramp: allow planned pre-charging up to tMax0 while preventing 0.5°C relay dead-zone
+    const maxPlanned = Math.max(
+      peakUpcoming,
+      Math.min(tMax0, Math.max(bestSim.xAir[1], nextAir2, bestSim.xAir[Math.min(4, H)]))
+    );
+    const minCallStep = Math.floor(curAir * 2) / 2 + 0.5;
+    const rampTarget = Math.min(
+      Math.max(peakUpcoming, roundHalf(tMax0)),
+      Math.max(Math.min(maxPlanned, Math.max(nextAir2, curAir + 0.5)), Math.min(roundHalf(maxPlanned + 0.2), minCallStep))
+    );
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(rampTarget)));
   } else {
-    // Steady modulation / gentle coast: track planned trajectory temperature
-    desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(nextAir2)));
+    // Steady modulation / gentle coast: track planned trajectory temperature without rounding active duty strictly below curAir
+    let maintTarget = roundHalf(nextAir2);
+    if (u0 >= 0.08) {
+      const minMaintStep = Math.min(Math.max(curTarget, roundHalf(tMax0)), Math.ceil(curAir * 2) / 2);
+      maintTarget = Math.max(maintTarget, minMaintStep);
+    }
+    desiredTargetC = Math.max(frostMinC, Math.min(26.0, maintTarget));
   }
 
   if (!Number.isFinite(desiredTargetC) || !Number.isFinite(bestSim.totalObj)) {

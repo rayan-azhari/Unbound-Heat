@@ -33,6 +33,33 @@ function numOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function isTruthyFlag(v) {
+  if (v === true || v === 1 || v === "1") return true;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    return s === "on" || s === "true" || s === "yes" || s === "active";
+  }
+  return false;
+}
+
+function isTruthyFaultField(v) {
+  if (v == null || v === "" || v === false || v === 0) return false;
+  if (isTruthyFlag(v)) return true;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0;
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    return !["off", "0", "false", "no", "none", "ok", "normal", ""].includes(s);
+  }
+  return false;
+}
+
+// Normal operating Worcester Bosch / Buderus / Junkers EMS & EMS-plus status codes (not faults)
+const EMS_NORMAL_SERVICE_CODES = new Set([
+  "0H", "=H", "-H", "~H", "0A", "0C", "0E", "0L", "0P", "0U", "0Y",
+  "200", "201", "202", "203", "204", "205", "208", "265", "270", "283", "284", "305",
+  "---", "",
+]);
+
 /**
  * Closed-loop Inverse-EN442 Optimal Boiler Flow Temperature Calculator.
  *
@@ -93,12 +120,18 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
   if (!raw || typeof raw !== "object") return null;
   if (protocol === "opentherm") {
     const modulationPct = numOrNull(raw.modulationPct ?? raw.rel_mod_level ?? raw.modulation);
-    const burnerOn = Boolean(raw.burnerOn ?? raw.flame ?? raw.flame_on ?? (Number(modulationPct ?? 0) > 0));
-    const dhwActive = Boolean(raw.dhwActive ?? raw.dhw_active ?? raw.dhw_mode);
+    const rawBurner = raw.burnerOn ?? raw.flame ?? raw.flame_on;
+    const burnerOn = rawBurner != null ? isTruthyFlag(rawBurner) : (Number(modulationPct ?? 0) > 0);
+    const rawDhw = raw.dhwActive ?? raw.dhw_active ?? raw.dhw_mode;
+    const dhwActive = isTruthyFlag(rawDhw);
     const rawHeat = raw.heatingActive ?? raw.ch_active ?? raw.ch_mode;
     const heatingActive = rawHeat != null
-      ? Boolean(rawHeat === true || rawHeat === "on" || rawHeat === 1)
+      ? isTruthyFlag(rawHeat)
       : Boolean(burnerOn && !dhwActive);
+    const rawFaultCode = raw.faultCode ?? raw.oem_fault;
+    const cleanFaultCode = rawFaultCode != null && isTruthyFaultField(rawFaultCode)
+      ? String(rawFaultCode).trim()
+      : (isTruthyFaultField(raw.fault) ? "OT_FAULT" : null);
     return {
       ts: now,
       protocol: "opentherm",
@@ -109,7 +142,7 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
       heatingActive,
       dhwActive,
       pressureBar: numOrNull(raw.pressureBar ?? raw.ch_pressure ?? raw.pressure),
-      faultCode: raw.faultCode ?? raw.oem_fault ?? (raw.fault ? "OT_FAULT" : null),
+      faultCode: cleanFaultCode,
     };
   }
   // EMS-ESP (Worcester Bosch / Buderus / Junkers)
@@ -118,11 +151,18 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
   const burnerRaw = raw.burngas ?? raw.burner ?? raw.flame;
   const dhwRaw = raw.wwactive ?? raw.dhwactive ?? raw.tapwateractive ?? raw.dhw?.active;
   const heatRaw = raw.heatingactive ?? raw.heatingActive;
-  const dhwActive = dhwRaw === true || dhwRaw === "on" || dhwRaw === 1;
-  const burnerOn = burnerRaw === true || burnerRaw === "on" || burnerRaw === 1 || Number(modulationPct ?? 0) > 0;
+  const dhwActive = isTruthyFlag(dhwRaw);
+  const burnerOn = burnerRaw != null
+    ? (isTruthyFlag(burnerRaw) || Number(modulationPct ?? 0) > 0)
+    : (Number(modulationPct ?? 0) > 0);
   const heatingActive = heatRaw != null
-    ? (heatRaw === true || heatRaw === "on" || heatRaw === 1)
+    ? isTruthyFlag(heatRaw)
     : Boolean(burnerOn && !dhwActive);
+  const svcCode = raw.servicecode != null ? String(raw.servicecode).trim() : "";
+  const isNormalServiceCode = EMS_NORMAL_SERVICE_CODES.has(svcCode.toUpperCase());
+  const explicitFault = raw.faultCode != null && isTruthyFaultField(raw.faultCode)
+    ? String(raw.faultCode).trim()
+    : null;
   return {
     ts: now,
     protocol: "ems_esp",
@@ -133,7 +173,7 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
     heatingActive,
     dhwActive,
     pressureBar: numOrNull(raw.syspress ?? raw.pressure ?? raw.pressureBar),
-    faultCode: raw.servicecode && raw.servicecode !== "0H" && raw.servicecode !== "200" ? String(raw.servicecode) : (raw.faultCode || null),
+    faultCode: !isNormalServiceCode ? svcCode : explicitFault,
   };
 }
 

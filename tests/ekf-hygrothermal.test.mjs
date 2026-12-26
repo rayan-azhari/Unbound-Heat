@@ -15,6 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_CONFIG, deepMerge, validateConfigPatch } from "../src/config.mjs";
 import { ThermostatDB, createEncryptedNdjsonStream, decryptNdjsonStreamBuffer } from "../src/db.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
+import { MatterThermostatClient } from "../src/matter-client.mjs";
 import {
   warmStartEkfParams,
   sanitizeEkfParams,
@@ -744,5 +745,173 @@ describe("v3.0.0 Milestone 3A Integration: SQLite v3 Migration, Engine Wiring & 
     } finally {
       db.close();
     }
+  });
+
+  it("keeps live EKF & VTT fresh across 45-minute steady unchanged LocalTemperature & sensor heartbeats (UH-AUD-11)", () => {
+    const db = new ThermostatDB(":memory:");
+    const origNow = Date.now;
+    try {
+      const t0 = Date.UTC(2026, 0, 15, 5, 30, 0);
+      Date.now = () => t0;
+      const matter = new MatterThermostatClient({ nodeId: 1 });
+      matter.connected = true;
+      matter.applyNodeSnapshot({
+        node_id: 1,
+        available: true,
+        attributes: { "1/513/0": 1790, "1/513/18": 1750, "1/513/28": 4, "2/1029/0": 8200 },
+      });
+      matter.applyNodeSnapshot({
+        node_id: 2,
+        available: true,
+        attributes: { "1/1026/0": 1820, "2/1029/0": 7500 },
+      });
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: Object.assign(new EventEmitter(), {
+          getData: () => ({
+            current: { tempC: 2.0, windKmh: 12 },
+            exposure: { windHeatLossMultiplier: 1.1, currentTiltedWm2: 0 },
+            upcoming: [],
+          }),
+          refresh() {},
+        }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({ location: { timezone: "UTC" }, control: { strategy: "empc_active", empcPreset: "balanced" } });
+
+      let sensorHeartbeatCount = 0;
+      matter.on("sensor_state", () => { sensorHeartbeatCount++; });
+
+      matter.handleAttributeUpdate(1, "1/513/0", 1790);
+      for (let m = 5; m <= 45; m += 5) {
+        Date.now = () => t0 + m * 60000;
+        matter.handleAttributeUpdate(1, "1/513/0", 1790);
+        matter.handleAttributeUpdate(1, "2/1029/0", 8200);
+        matter.handleSensorAttributeUpdate(2, "1/1026/0", 1820);
+        engine.logTelemetrySnapshot(t0 + m * 60000);
+      }
+      const now45 = t0 + 45 * 60000;
+      Date.now = () => now45;
+      const dec = engine.computeDecision(1, now45, { dryRun: true });
+      const plan = engine.computeEmpcPlan(1, { now: now45 });
+      const ekfSt = engine.ensureEkfState(1);
+
+      assert.equal(matter.getState(1).stale, false);
+      assert.equal(plan.ok, true, `Expected fresh eMPC plan after 45m steady heartbeats, got ${plan.reason}`);
+      assert.equal(dec.reasonCode, "empc_active", "empc_active must not fall back during active steady-temperature heartbeats");
+      assert.ok((now45 - ekfSt.ts) <= 5 * 60000, `Expected ekfSt.ts within 5m of now, got ${(now45 - ekfSt.ts) / 60000}m`);
+      assert.ok(ekfSt.vttMouldIndex > 0, `Expected VTT mould index > 0 after 45m at 17.9°C / 82% RH / 2°C out, got ${ekfSt.vttMouldIndex}`);
+      assert.ok(sensorHeartbeatCount >= 8, `Expected standalone 1026/0 sensor steady heartbeats, got ${sensorHeartbeatCount}`);
+    } finally {
+      Date.now = origNow;
+      db.close();
+    }
+  });
+
+  it("identifies unbiased HTC within +/-8% on 2-minute 0.1°C-quantized noisy telemetry via telescoping slot energy balance (UH-AUD-15)", () => {
+    const trueP = { rIe: 2.0, rEa: 5.142857, cI: 1.1, cE: 3.5, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 }; // True HTC = 140.0 W/K
+    const fp = { floorAreaM2: 60, wallConstruction: "solid_brick", boilerFlowTempC: 55 };
+    const startMs = Date.UTC(2026, 0, 15, 0, 0, 0);
+    let tI = 20.9;
+    let tE = 16.5;
+    const readings = [];
+    const gasMap = new Map();
+    for (let k = 0; k < 5 * 720; k++) {
+      const ts = startMs + k * 120000;
+      const hr = ((k * 2) / 60) % 24;
+      const targetC = hr >= 7 && hr < 23 ? 21.0 : 17.5;
+      const pHeat = targetC - tI > -0.2 ? Math.max(0, Math.min(4.97, 2.03 + (targetC - tI) * 3.0)) : 0;
+      const { phi, g } = discretize2R2CExact(trueP, { dtHours: 2 / 60, outdoorC: 5.0, pHeatNetKw: pHeat, windMult: 1.0 });
+      [tI, tE] = [phi[0][0] * tI + phi[0][1] * tE + g[0], phi[1][0] * tI + phi[1][1] * tE + g[1]];
+      const slot = Math.floor(ts / 1800000) * 1800000;
+      gasMap.set(slot, (gasMap.get(slot) || 0) + (pHeat / 0.9036) * (2 / 60));
+      const raw = tI + Math.sin(k * 2.39996) * 0.08;
+      const obs = Math.round(raw / 0.10) * 0.10;
+      readings.push({
+        ts,
+        indoor_c: Number(obs.toFixed(2)),
+        target_c: targetC,
+        outdoor_c: 5.0,
+        wind_kmh: 0,
+        wind_dir: 270,
+        solar_wm2: 0,
+        mode: "heat",
+        reason: "schedule",
+        heating_inferred: pHeat > 0.1 ? 1 : 0,
+      });
+    }
+    const gas = [...gasMap.entries()].map(([ts, kwh]) => ({ ts, kwh }));
+    const res = identifyEkf2R2C({
+      readings,
+      gasMeterReadings: gas,
+      flatProfile: fp,
+      priorEkfState: createEkfState({ tAirC: 20.9, outdoorC: 5.0, ts: startMs, params: trueP }),
+      now: startMs + 6 * 86400000,
+      force: true,
+    });
+    assert.equal(res.ok, true);
+    assert.ok(
+      res.metrics.htcWPerK >= 129.0 && res.metrics.htcWPerK <= 151.0,
+      `Expected identified HTC within +/-8% of 140.0 W/K ([129, 151]), got ${res.metrics.htcWPerK} W/K`
+    );
+    assert.ok(
+      res.prequentialEnergyAccuracyPct >= 90.0,
+      `Expected prequential energy accuracy >= 90%, got ${res.prequentialEnergyAccuracyPct}%`
+    );
+  });
+
+  it("eliminates boundary-projection Fisher/cross-Hessian kinks when rFrac sits on wall-class constraint (UH-AUD-16)", () => {
+    const fp = { floorAreaM2: 60, wallConstruction: "uninsulated_concrete", boilerFlowTempC: 55 };
+    const trueP = { rIe: 3.15, rEa: 3.85, cI: 0.45, cE: 4.5, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 };
+    const startMs = Date.UTC(2026, 0, 15, 0, 0, 0);
+    let tI = 19.0;
+    let tE = 16.5;
+    const readings = [];
+    const gasMap = new Map();
+    for (let k = 0; k < 6 * 288; k++) {
+      const ts = startMs + k * 300000;
+      const hr = ((k * 5) / 60) % 24;
+      const outC = 2.0 + 2.5 * Math.sin((hr / 24) * 2 * Math.PI);
+      const on = hr >= 7 && hr < 22 && tI < 21.0;
+      const pHeat = on ? 4.97 : 0;
+      const { phi, g } = discretize2R2CExact(trueP, { dtHours: 5 / 60, outdoorC: outC, pHeatNetKw: pHeat, windMult: 1.0 });
+      [tI, tE] = [phi[0][0] * tI + phi[0][1] * tE + g[0], phi[1][0] * tI + phi[1][1] * tE + g[1]];
+      readings.push({
+        ts,
+        indoor_c: Number(tI.toFixed(2)),
+        target_c: hr >= 7 && hr < 22 ? 21 : 17,
+        outdoor_c: outC,
+        wind_kmh: 0,
+        wind_dir: 270,
+        solar_wm2: 0,
+        mode: "heat",
+        reason: "schedule",
+        pi_heating_demand: on ? 100 : 0,
+        heating_inferred: on ? 1 : 0,
+      });
+      const slot = Math.floor(ts / 1800000) * 1800000;
+      gasMap.set(slot, (gasMap.get(slot) || 0) + (pHeat / 0.9036) * (5 / 60));
+    }
+    const res = identifyEkf2R2C({
+      readings,
+      gasMeterReadings: [...gasMap.entries()].map(([ts, kwh]) => ({ ts, kwh })),
+      flatProfile: fp,
+      priorEkfState: createEkfState({
+        tAirC: 19.0,
+        outdoorC: 2.0,
+        ts: startMs,
+        params: { rIe: 2.31, rEa: 4.69, cI: 0.5, cE: 3.5, aSol: 1.2, kWind: 0.14, qIntKw: 0.21 },
+      }),
+      now: startMs + 7 * 86400000,
+    });
+    assert.equal(res.ok, true);
+    const rFrac = Number((res.params.rIe / (res.params.rIe + res.params.rEa)).toFixed(4));
+    assert.equal(rFrac, 0.33, "rFrac must remain strictly inside uninsulated_concrete feasible cone (<= 0.33)");
+    assert.ok(res.uncertainty.htcCi95 <= 25.0, `Expected htcCi95 <= 25.0 W/K without boundary kink inflation, got ${res.uncertainty.htcCi95}`);
+    assert.ok(
+      Math.abs(res.endState.lastCrossHessian) <= 250,
+      `Expected |lastCrossHessian| <= 250 without O(1/h) projection crease kink, got ${res.endState.lastCrossHessian}`
+    );
   });
 });

@@ -387,6 +387,9 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour, { l
   }
 
   const next2hVals = futureHourly.map((h) => {
+    const hTs = h?.dni_is_instant === false && Number.isFinite(Number(h?.ts))
+      ? Number(h.ts) - 1800000
+      : h?.ts;
     const mf = computeMultiFacadeVerticalIrradiance({
       dni: h?.dni,
       dhi: h?.dhi,
@@ -394,7 +397,7 @@ export function computeFlatExposure(current, hourly, flatProfile, localHour, { l
       directHoriz: h?.direct_radiation,
       latitude: lat,
       longitude: lon,
-      utcMs: h?.ts,
+      utcMs: hTs,
       walls,
     });
     if (mf !== null) return mf;
@@ -527,11 +530,37 @@ export class WeatherService extends EventEmitter {
       }
       if (startIdx < 0) startIdx = 0;
 
+      const effFp = resolveEffectiveFlatProfile(cfg);
+      const walls = parseExposedWalls(effFp?.exposedWalls);
       const upcoming = [];
       for (let i = startIdx; i < Math.min(startIdx + 26, times.length); i++) {
         const rawTime = times[i];
         const isNum = typeof rawTime === "number" && Number.isFinite(rawTime);
         const tsMs = isNum ? rawTime * 1000 : Date.parse(String(rawTime).endsWith("Z") ? String(rawTime) : `${rawTime}Z`);
+        const hasInstantDni = finiteOrNull(h.direct_normal_irradiance_instant?.[i]) !== null;
+        const hasInstantDirect = finiteOrNull(h.direct_radiation_instant?.[i]) !== null;
+        const dniVal = hasInstantDni
+          ? finiteOrNull(h.direct_normal_irradiance_instant?.[i])
+          : finiteOrNull(h.direct_normal_irradiance?.[i]);
+        const dhiVal = finiteOrNull(h.diffuse_radiation_instant?.[i] ?? h.diffuse_radiation?.[i]);
+        const rawDirVal = finiteOrNull(h.direct_radiation_instant?.[i] ?? h.direct_radiation?.[i]);
+        const swVal = finiteOrNull(h.shortwave_radiation_instant?.[i] ?? h.shortwave_radiation?.[i]) ?? 0;
+        const dirVal = rawDirVal ?? 0;
+        const isInstantSolar = hasInstantDni || (dniVal === null && hasInstantDirect);
+        const solarEvalTs = Number.isFinite(tsMs) ? (isInstantSolar ? tsMs : tsMs - 1800000) : null;
+        const canEvalMultiFacade = dniVal !== null || (walls.length > 1 && rawDirVal !== null);
+        const multiFacadeTilted = walls.length > 0 && solarEvalTs !== null && canEvalMultiFacade
+          ? computeMultiFacadeVerticalIrradiance({
+              dni: dniVal,
+              dhi: dhiVal,
+              ghi: swVal,
+              directHoriz: rawDirVal,
+              latitude,
+              longitude,
+              utcMs: solarEvalTs,
+              walls,
+            })
+          : null;
         upcoming.push({
           time: isNum ? new Date(rawTime * 1000).toISOString() : String(rawTime),
           ts: Number.isFinite(tsMs) ? tsMs : null,
@@ -539,18 +568,19 @@ export class WeatherService extends EventEmitter {
           humidity_pct: finiteOrNull(h.relative_humidity_2m?.[i]),
           wind_kmh: finiteOrNull(h.wind_speed_10m?.[i]),
           wind_dir: finiteOrNull(h.wind_direction_10m?.[i]),
-          shortwave_radiation: finiteOrNull(h.shortwave_radiation?.[i]) ?? 0,
-          direct_radiation: finiteOrNull(h.direct_radiation?.[i]) ?? 0,
-          tilted_irradiance: finiteOrNull(h.global_tilted_irradiance?.[i]),
-          dni: finiteOrNull(h.direct_normal_irradiance_instant?.[i]),
-          dhi: finiteOrNull(h.diffuse_radiation_instant?.[i]),
+          shortwave_radiation: swVal,
+          direct_radiation: dirVal,
+          tilted_irradiance: multiFacadeTilted !== null ? multiFacadeTilted : finiteOrNull(h.global_tilted_irradiance?.[i]),
+          dni: dniVal,
+          dhi: dhiVal,
+          dni_is_instant: isInstantSolar,
           cloud_cover: finiteOrNull(h.cloud_cover?.[i]),
         });
       }
 
       const nowMs = Date.now();
       const localHour = this.getLocalHour(timezone);
-      const exposure = computeFlatExposure(cur, upcoming, resolveEffectiveFlatProfile(cfg), localHour, {
+      const exposure = computeFlatExposure(cur, upcoming, effFp, localHour, {
         location: { latitude, longitude },
         nowMs,
       });
