@@ -522,7 +522,7 @@ If you have a Time-of-Use electricity tariff (like Green Off-Peak / Amber Standa
 #### What it does
 • Learned Home Thermal Physics: Automatically measures how fast your home warms up when the boiler fires and how slowly it cools down at night. These real measurements power accurate pre-heating and Quick Boost timers.
 
-• Boiler Flow Temp Simulator (Thermal Lab): Slide the boiler dial preview between 45°C and 75°C to see the expected return-water temperature, condensing efficiency %, warm-up speed, and estimated monthly gas savings—plus an automatic warning if a setting would be too weak on a freezing winter day.
+• Boiler Flow Temp Simulator (Thermal Lab): Slide the boiler dial preview between 40°C and 75°C to see the expected return-water temperature, condensing efficiency %, warm-up speed, and estimated monthly gas savings—plus an automatic warning if a setting would be too weak on a freezing winter day.
 
 #### When to use it
 - You do not need to touch 'Recalibrate' normally—Unbound Heat updates automatically whenever new cooldowns or smart-meter readings arrive. Tap Recalibrate if you just connected a smart meter or changed your boiler dial and want a fresh pass immediately.
@@ -550,7 +550,7 @@ If you have a Time-of-Use electricity tariff (like Green Off-Peak / Amber Standa
 
 #### How it works day-to-day
 - Grid Carbon information is shown for awareness on gas boilers, and automatically shifts heating ONLY on heat pumps or electric tariffs (never wasting gas).
-- Every event in the Decision Log stays stored locally in SQLite with unlimited history.
+- Recent events stay stored locally in SQLite for up to 12 months while your temperature and smart-meter readings are kept with unlimited history.
 
 > **Good to know:** Bleeding trapped air out of radiators once a winter keeps tops warm and helps your boiler condense better.
 

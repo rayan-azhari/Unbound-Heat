@@ -25,7 +25,7 @@ On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node
 
 ### Commissioning, Write Queue & External Override Detection
 - **In-App Commissioning:** `commissionWithCode(code, { networkOnly: true })` invokes `commission_with_code` on `python-matter-server` directly over IPv6/Thread (supporting 11/21-digit pairing codes and `MT:...` QR payloads) and immediately registers the new room. `removeNode(nodeId)` cleanly unpairs a node from the local fabric and clears room overrides.
-- **Connection Resilience:** Guarded socket listeners (`this.ws !== ws`), exponential reconnect backoff (`5s` to `30s`), 15s handshake/`start_listening` wedge timeout, 45s `server_info` heartbeat, ghost node pruning on `start_listening`, and `lastReportAt` / `stale` (`> 60m`) tracking.
+- **Connection Resilience:** Guarded socket listeners (`this.ws !== ws`), exponential reconnect backoff (`5s` to `30s`), 15s handshake/`start_listening` wedge timeout, 45s `server_info` heartbeat, Matter `0x8000` (`-32768`) sensor fault clearing, 60s steady-temperature heartbeat stepping (`lastTempReportAt`), controller write-echo freshness isolation, ghost node pruning on `start_listening`, and `lastReportAt` / `stale` (`> 60m`) tracking.
 - **Serialised Write Queue:** All Matter attribute writes pass through `enqueueWrite()` and are skipped if the target is already within `0.05 °C` (or mode matches), protecting battery-powered Thread thermostats from redundant radio traffic.
 - **Per-Node Override Detection:** Every controller write is recorded in a 35-second per-node echo buffer (`recentControllerWrites`). When an `attribute_updated` event arrives outside that buffer with a different value, `MatterThermostatClient` emits `external_override` for that specific `nodeId`. The automation engine activates a timed **Manual Hold** for that room so physical button presses or vendor-app changes are respected rather than overwritten.
 
@@ -80,17 +80,17 @@ flowchart LR
 
 ## 3. SQLite Schema (`src/db.mjs`)
 
-Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`) with **unlimited data retention** (daily passive WAL checkpoints with no automatic deletion of readings, events, or thermal samples):
+Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `synchronous = NORMAL`) with **unlimited telemetry retention** for `readings`, `meter_readings`, and `thermal_samples` (daily passive WAL checkpoints), alongside bounded daily retention pruning for operational/cache tables (`tariff_rates > 400d`, `events > 365d`, resolved `fdd_incidents > 365d`, `boiler_telemetry > 60d`, and `mpc_shadow_runs > 30d`):
 
 - **`config`**: Key-value JSON persistence:
   - `key = 'main'`: Full user configuration including `mode` (`activeMode`, `modeUntil`, `holidayReturnAt`, `wfhToday`/`wfhDate`, `tomorrowSchedule`/`tomorrowDate`, `manualHoldMinutes`), `rooms` names/offsets, `watchdog`, `energy` tariff & `energy.boiler` specs, `energy.learned` adaptive physics parameters & convergence diagnostics (`rampMultiplier`, `tpiBandwidthC`, `windSensitivity`, `nonHeating*KwhPerDay`, `residualGain`, `accuracyPct`, `maeKwhPerSlot`, `biasPct`, `confidence`), and `notifications` channels/event toggles (merged safely on partial `PUT /api/config`).
-  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`), `snoozedAdvice` (14-day Optimal Settings Advisor snoozes with config-keyed fingerprints), and `lastDigestWeek` restored automatically across restarts or reboots.
+  - `key = 'runtime'`: Active per-room timed overrides (`rooms[nodeId].boost`, `manualHold`, `openWindow`, `openWindowClearedAt`), `preArrival`, `valveExercise`, `boilerBusLastCommandedFlowC`, `snoozedAdvice` (14-day Optimal Settings Advisor snoozes with config-keyed fingerprints), and `lastDigestWeek` restored automatically across restarts or reboots.
 - **`readings`**: Logged every 2 minutes per paired room: `ts`, `node_id`, `indoor_c`, `target_c`, `humidity_pct`, `mode`, `heating_inferred`, `outdoor_c`, `apparent_c`, `wind_kmh`, `wind_dir`, `solar_wm2`, `presence_home`, `reason`.
-- **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`).
+- **`events`**: Timestamped decision and system audit trail (`category`, `title`, `detail`; pruned after 365 days).
 - **`thermal_samples`**: Measured clean heating/cooling/overshoot episodes (`kind`, `rate_c_per_hr`, `delta_t_c`, `wind_kmh`, `solar_wm2`, `boiler_flow_c`), queried in chronological order via `getThermalSamplesSince()` for 2-node cooldown episode grouping.
 - **`heating_totals`**: Running `O(1)` per-node heating runtime totals maintained on insert and rebuilt during migrations/restores.
-- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (with auto-healing 3–7 day gap/lag routine lookback) or Glow CAD local MQTT, bounded per-fuel by `resolveFuelWatermarkBounds()` (`Math.max(firstPublishedTs, getFirstNonZeroMeterTs())` .. `lastPublishedTs`) so pre-enrolment and trailing unpublished zero slots are excluded while genuine post-enrolment idle/holiday zeros are preserved, and included in streaming NDJSON backups (`UHBK3`).
-- **`ekf_state`** *(v3.0.0, `user_version = 3`)*: Persisted per-node 2R2C EKF-MLE state (`t_air`, `t_env`, covariance `p_json`, parameters `params_json`, Fisher information matrix `info_matrix_json`, `vtt_mould_index`, `vtt_updated_ts`).
+- **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (with auto-healing 3–7 day gap/lag routine lookback) or Glow CAD local MQTT, bounded per-fuel by `resolveFuelWatermarkBounds()` (which unions persisted Bright watermarks with live `glow_cad_mqtt` timestamps and clamps stale `/first-time` dates up to `getFirstNonZeroMeterTs()`) so pre-enrolment and trailing unpublished zero slots are excluded while genuine post-enrolment idle/holiday zeros are preserved, and included in streaming NDJSON backups (`UHBK3`).
+- **`ekf_state`** *(v3.0.0+, `user_version = 3`)*: Persisted per-node 2R2C EKF-MLE state (`t_air`, `t_env`, covariance `p_json`, parameters `params_json`, Fisher information matrix `info_matrix_json`, `vtt_mould_index`, `vtt_updated_ts`, plus additive columns `vtt_dry_hours`, `last_innovation_c`, `last_innovation_z`, `last_obs_ts`).
 - **`mpc_shadow_runs`** *(v3.0.0)*: Counterfactual eMPC vs. Priority Rules audit trail (`ts`, `horizon_json`, `shadow_cost_p`, `actual_cost_p`, `shadow_comfort_err`, `actual_comfort_err`).
 - **`boiler_telemetry`** *(v3.0.0)*: Real-time EMS-ESP / OpenTherm boiler telemetry (`ts`, `flow_c`, `return_c`, `mod_pct` from `curburnpow`, `pressure_bar`, separate `dhw_active` and `heating_active`, `fault_code`), feeding ground-truth CH power into the live 2R2C EKF and deterministic CH/DHW separation into FDD.
 - **`fdd_incidents`** *(v3.0.0)*: CUSUM fault diagnostic incident log (`id`, `kind`, `node_id`, `severity`, `score`, `first_seen_ts`, `last_seen_ts`, `resolved_ts`, `detail`).
@@ -105,7 +105,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 - Static PWA assets support both `GET` and `HEAD` requests with `Content-Length` headers and strict `path.relative` traversal containment.
 - Live SSE streams (`/api/events`) send 25-second keep-alive comments, paired with client-side `AbortController` fetch timeouts, `online` / `navigator.connection` listeners, and a stale-socket watchdog in `public/app.js` so mobile PWAs recover automatically across Wi-Fi to 5G/4G handoffs.
-- All mutating endpoints (`POST`, `PUT`, `DELETE`) enforce same-origin checks (`Sec-Fetch-Site` and `Origin` vs `Host`) to block cross-site CSRF requests.
+- All mutating endpoints (`POST`, `PUT`, `DELETE`) enforce strict same-origin CSRF checks (`Sec-Fetch-Site` strictly `same-origin` or `none`, `Origin`, and `http:`/`https:` `Referer` fallback verified against `Host` and trusted proxy / Home Assistant Ingress `X-Forwarded-Host`), and malformed `Host` headers are rejected with HTTP `400`.
 - Setting `UNBOUND_HEAT_TOKEN` (or Home Assistant add-on option `api_token`) enables `HttpOnly; SameSite=Strict` HMAC session-cookie login (`POST /api/auth/login`) and constant-time Bearer token auth across `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated).
 - Destructive node unpairing (`DELETE /api/matter/nodes/:id`) requires `X-Confirm-Unpair: true`; backups support optional AES-256-GCM passphrase encryption (`POST /api/backup`, `POST /api/backup/restore`).
 - Relative asset and API paths (`./...`) support Home Assistant Ingress sub-paths natively.
@@ -131,7 +131,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `GET` | `/api/activity` | `?limit=40` | Recent activity log entries |
 | `GET` | `/api/export/readings.csv` | `?nodeId=1` (optional) | Stream complete telemetry history as RFC 4180 CSV (formula-injection neutralised) |
 | `GET` / `POST` | `/api/backup` | `{ passphrase? }` (POST) | Download full JSON backup (optionally AES-256-GCM encrypted with `scryptSync` when passphrase supplied via POST) |
-| `POST` | `/api/backup/restore` | Backup JSON or `{ encrypted, passphrase }` | Atomically restore full database (`X-Confirm-Restore: true`) |
+| `POST` | `/api/backup/restore` | Streaming `UHBK3`, gzipped/plain NDJSON, or JSON | Atomically restores full database via SQLite `ATTACH DATABASE '' AS restore_stage` staged cutover (`X-Confirm-Restore: true`) |
 | `POST` | `/api/notifications/test` | `{}` | Dispatch a test alert to all enabled notification channels |
 | `POST` | `/api/target` | `{ targetC, holdMinutes?, nodeId? }` | Manual target adjustment for the selected room |
 | `POST` | `/api/boost` | `{ deltaC?, targetC?, minutes, nodeId? }` | Timed heating boost for the selected room |
@@ -141,7 +141,8 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `POST` | `/api/presence/override` | `{ forceState }` | `home`, `away`, or `null` (Auto Wi-Fi) |
 | `POST` | `/api/presence/poll` | None | Trigger immediate Wi-Fi presence poll |
 | `POST` | `/api/presence/scan` | None | Scan LAN (ARP and mDNS) for device assignment |
-| `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | Pre-Arrival GPS geofence webhook (`X-Webhook-Secret` header or master auth) |
+| `POST` | `/api/presence/heading-home` | `{ minutesAway?, holdMinutes?, person? }` | In-app dashboard / HA-Ingress **Heading Home** trigger (standard session/Ingress auth + same-origin CSRF; no webhook secret required) |
+| `POST` | `/api/presence/arriving` | `{ minutesAway?, holdMinutes?, person? }` | External Pre-Arrival GPS geofence webhook (`X-Webhook-Secret` header or master auth) |
 | `POST` | `/api/presence/geofence` | `{ action: "enter"\|"exit", person?, minutesAway? }` | Explicit arrival/departure geofence webhook (`"exit"` bypasses Overnight Sleep Lock) |
 | `GET` / `POST` | `/api/simulate/flow` | `{ flowTempC, outdoorC? }` | Authoritative EN 442 radiator gross-output & condensing efficiency flow-temp simulator |
 | `GET` / `POST` | `/api/simulate/what-if` | `{ deltaTargetC, flowTempC?, awaySetbackC? }` | 30-day historical What-If Replay Coach returning projected monthly £/kWh delta |

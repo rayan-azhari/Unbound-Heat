@@ -19,10 +19,10 @@ All contributions should preserve the project's core architecture:
 git clone https://github.com/rayan-azhari/Unbound-Heat.git
 cd Unbound-Heat
 git config core.hooksPath .githooks  # Optional: run fast (< 1s) npm run lint pre-commit hook
-npm run lint                         # Syntax, JSON, SW precache, help-topic parity, secret & architectural lint checks
-npm test                             # Fast native node:test suite (159 tests)
+npm run lint                         # Syntax, JSON, SW precache, help/DOM/API/guide/tz parity, secret & 7 architectural lint checks
+npm test                             # Fast native node:test suite (212 tests)
 npm run test:coverage                # Full suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
-npm run audit:live                   # Optional: read-only 12-check live runtime audit against http://127.0.0.1:8080
+npm run audit:live                   # Optional: read-only 13-check live runtime audit against http://127.0.0.1:8080
 ```
 
 ## Submitting a Pull Request

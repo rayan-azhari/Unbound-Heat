@@ -1,4 +1,4 @@
-const CACHE_NAME = "unbound-heat-v45";
+const CACHE_NAME = "unbound-heat-v46";
 const ASSETS = [
   "./",
   "./index.html",

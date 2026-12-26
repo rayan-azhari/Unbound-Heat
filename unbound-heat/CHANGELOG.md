@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- **2-Node Settled Nightly `fdd:envelope_leak` CUSUM & Documentation Sync:**
+  - Replaced ungrouped raw-sample `envelope_leak` CUSUM in `src/fdd.mjs` with 2-node settled (`>= 120m` post-shutoff) nightly episode aggregation, directional wind normalization (matching `learnEnvelopeDynamics()`), unpolluted historical-split baseline anchor, and 60-day lookback wiring in `src/automation.mjs`, eliminating false draught alerts caused by post-boost room-air flushes, mild `ΔT` nights, and high-rise windward gusts.
+  - Synchronized all project documentation (`README.md`, `docs/*.md`, `SECURITY.md`, `CONTRIBUTING.md`, `unbound-heat/DOCS.md`) and the single-source dual-edition User Guide (`public/js/user-guide.mjs`, `docs/USER_GUIDE.md`, `docs/THERMAL_LAB_GUIDE.md`; `public/sw.js` `unbound-heat-v46`).
+
 ## 3.3.1
 - **5-Seam Logic, Physics, Persistence & Security Audit Hardening (`UH-AUD-01` – `UH-AUD-44`):**
   - **Safety, Persistence & Bridges (Phase 1):** Enforced unconditional Priority 0 `frost_guard` bypass across dwell-time guards and multi-room `open_window` master relay suppression; hardened destination-bound secret clearing across all 6 bridge/notification credentials and redacted backup restores; made streaming `UHBK3`/NDJSON restores atomic via SQLite `ATTACH DATABASE '' AS restore_stage` staged cutover; persisted `vtt_dry_hours`, `last_innovation_c`, `last_innovation_z`, `last_obs_ts`, `preArrival`, `valveExercise`, `openWindowClearedAt`, and `boilerBusLastCommandedFlowC` across restarts; hardened Matter `0x8000` sensor faults and thermostat `lastTempReportAt` freshness; added retryable `BoilerBusService` fail-safe flow reset and `minFlowC <= maxFlowC` validation; added 60-minute HA outage stale-state auto-expiry, per-entity `404` tolerance, and WebSocket `auth_ok` resync; added DNS-pinned `isLocalLanIp()` verification to `MqttClient` and `HomeAssistantBridge` WebSockets; preserved daytime restart `PresenceService` grace and mDNS `lastIp` wake probes.

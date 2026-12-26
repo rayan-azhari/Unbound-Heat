@@ -1,5 +1,5 @@
 /**
- * Unbound Heat v3.3.0 — Dual-Edition User Manual & Help Engine
+ * Unbound Heat v3.3.1 — Dual-Edition User Manual & Help Engine
  *
  * Single source of truth for:
  *  1. Plain-English Everyday Homeowner Manual (zero unexplained jargon or equations)
@@ -120,7 +120,7 @@ export const PLAIN_GLOSSARY = [
   {
     term: "Operative Temperature",
     plain: "What a room actually feels like to your skin, combining both the air temperature and how warm or cold the surrounding walls feel.",
-    lab: "T_op = 0.5·T_air + 0.5·MRT, where MRT = (1 − vf)·T_air + vf·T_env with exterior view factor vf = 0.35.",
+    lab: "T_op = 0.5·T_air + 0.5·MRT, where MRT = (1 − vf)·T_air + vf·T_wall,planar with exterior view factor vf = 0.35.",
   },
   {
     term: "Smart Heating Planner (eMPC)",
@@ -189,7 +189,7 @@ export const GUIDE_CHAPTERS = [
           summary: "Zero-build vanilla ES-module PWA with body.ui-everyday / body.ui-lab class gating, landscape Kiosk mode (?kiosk=1), and stale-while-revalidate offline Service Worker.",
           mechanism: [
             "UI experience state is resolved from URL query parameters (?mode=lab|everyday, ?kiosk=1|0) falling back to localStorage via public/js/kiosk.mjs.",
-            "Kiosk mode activates a 2-column grid at viewport width >= 900px and applies .kiosk-night-dim between 23:00 and 06:00 local time.",
+            "Kiosk mode activates a 2-column grid at viewport width >= 900px and applies .kiosk-night-dim between 23:00 and 06:00 in your configured home timezone (getHomeTz()).",
             "Static assets and all public/js/*.mjs modules are precached in public/sw.js with a 1500ms network timeout to avoid blank screens on Wi-Fi handoffs."
           ],
           thresholds: [
@@ -686,7 +686,7 @@ export const GUIDE_CHAPTERS = [
           summary: "12–24h convex Receding-Horizon Economic MPC solved via exact analytical adjoint backpropagation + Barzilai-Borwein Spectral Projected Gradient (SPG) with causal-rewind deadbeat warm-start.",
           mechanism: [
             "Optimises burner modulation sequence u[0..N-1] over the learned 2R2C discrete state-space model [T_air, T_env] against forecasted outdoor T_out, solar gain, schedule targets, and dynamic tariffs.",
-            "Includes load-dependent condensing & relay-TPI short-cycling efficiency curves (automatically adapting when direct EMS-ESP modulation is active), heating-only transition-envelope tMax, and convex maxU=0 pause / noPreheat strict-hold mode constraints.",
+            "Includes load-dependent condensing & relay-TPI short-cycling efficiency curves (automatically adapting to maxFlowC when direct EMS-ESP modulation is active, plus outdoor-dependent computeHeatPumpCop(T_out, T_flow) and negative Octopus Agile plunge pricing down to −40p/kWh on non-gas homes), anti-ratchet xFreeAir transition-envelope tMax, Follow-Me + boilerBus demand coupling, and convex maxU=0 pause / noPreheat strict-hold mode constraints.",
             "Propagates EKF state covariance forward to render the 95% forecast confidence ribbon; Shadow Mode logs counterfactual savings to mpc_shadow_runs."
           ],
           equations: [
@@ -694,7 +694,7 @@ export const GUIDE_CHAPTERS = [
             "Preset comfort dip tolerances: Eco Saver = 0.6°C · Balanced = 0.2°C · Comfort First = 0.0°C"
           ],
           thresholds: [
-            "Automatic fail-safe reversion to priority_rules if EKF innovation |z| >= 4.0 or solver fails.",
+            "Automatic fail-safe reversion to priority_rules if EKF innovation |z| >= 4.0 (including post-restart live zPrior checks) or solver fails.",
             "Gas boilers force gco2 = 0 so electricity grid carbonWeight never causes pointless gas pre-heating.",
             "Multi-zone TRV mode batches small zone loads toward boiler minChKw to prevent short-cycling."
           ],
@@ -729,12 +729,12 @@ export const GUIDE_CHAPTERS = [
         ],
         tip: "Cold-Wall Comfort Boost is strictly capped at +0.5°C—it will never overheat your room or run up a surprise bill.",
         lab: {
-          summary: "Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio & rIe/rTotal resistance-split bounds, exact 2-node storage balance, overlap-weighted anti-ratchet updates, autocorrelation-scaled Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-corner Ojanen (2010) VTT Mould Index and planar-surface Operative Temperature T_op compensation.",
+          summary: "Continuous-discrete 2R2C TiTeRia EKF-MLE (exact 2×2 matrix exponential, wall-class cE >= k·cI mass ratio & rIe/rTotal resistance-split bounds, telescoping 2-node storage balance, overlap-weighted anti-ratchet updates, unconstrained Laplace Fisher 95% CI capped at 250, Kulhavý directional forgetting) driving dynamic cold-corner Ojanen (2010) VTT Mould Index and planar-surface Operative Temperature T_op compensation.",
           mechanism: [
-            "EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), exact 2-node energy conservation Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt, Joseph-form covariance updates, and span-scaled effective-sample-size weighting (nEffScale) so high-frequency 2-minute Matter ticks never overwhelm half-hourly smart-meter likelihood or saturate Fisher information.",
-            "Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; cE ∈ [0.6, 18.0] kWh/K) and wall-class resistance-split bounds rIe/(rIe+rEa) (preserving rTotal so HTC stays 100% unconstrained), plus overlap-weighted Bayesian updates (dataWeight = freshFraction, skipping < 1.5% static reruns for 0.00% drift) and fixed physical anchors on ln(rIe/rEa), ln(cE/cI), ln(aSol), and ln(kWind). Evaluates boundary-safe Laplace Fisher 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250) and auto-heals legacy locked/inverted/drifted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.",
+            "EKF tracks state vector [T_air, T_env] with direct wind-coupled conductance G_ia(v_wind), slot-level telescoping 2-node energy conservation Q_loss(T_air, T_env, v_wind) + (cI·ΔT_air + cE·ΔT_env)/Δt (strictly gating gas smart-meter likelihood off for non-gas heat_pump / electric_direct homes), Joseph-form covariance updates with 60s steady-temperature heartbeats, and span-scaled effective-sample-size weighting (nEffScale) so high-frequency 2-minute Matter ticks never overwhelm half-hourly smart-meter likelihood or saturate Fisher information.",
+            "Enforces physical envelope-to-air mass separation (cE >= k·cI with k = 2.2 uninsulated concrete, 2.0 solid brick, 1.8 insulated; widened large-home PARAM_BOUNDS up to 500 m² / 2000 W/K with cE ∈ [0.6, 30.0] kWh/K) and wall-class resistance-split bounds rIe/(rIe+rEa) (preserving rTotal so HTC stays 100% unconstrained), plus overlap-weighted Bayesian updates (dataWeight = freshFraction, skipping < 1.5% static reruns for 0.00% drift) and fixed physical anchors on ln(rIe/rEa), ln(cE/cI), ln(aSol), and ln(kWind). Evaluates unconstrained box-only Laplace Fisher / cross-Hessian 95% CIs at the converged MAP optimum (capped at MAX_FISHER_INFO = 250), persists innovation telemetry for live post-restart zPrior fail-safes, and auto-heals legacy locked/inverted/drifted states on Recalibrate (force: true). Note: EKF calm HTC can still differ slightly from 7-stage gas-calibrated HTC and raw all-weather Metered Heat Loss because each uses a distinct estimator.",
             "Operative Temperature blends room air with room MRT assuming 65% adiabatic interior surfaces at T_air and 35% exposed exterior interior wall/ceiling surface T_wall,planar (anchored to planar ISO 6946 f_Rsi,planar plus 0.75 × dynamic EKF wall-lag anomaly, with steady-state anomaly identically 0°C at rEa/(rIe+rEa)).",
-            "VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision on the conservative 3D cold-corner surface T_surf (f_Rsi = 0.62–0.78) with a 6.0-hour dry-period delay before decay."
+            "VTT Mould Index M(t) ∈ [0, 6] integrates Ojanen et al. (2010) / ASHRAE 160 Table 6-2 two-stage growth ODE at full IEEE-754 precision on the conservative 3D cold-corner surface T_surf (f_Rsi = 0.62–0.78) with a 6.0-hour persisted dry-period delay (vtt_dry_hours) before decay."
           ],
           equations: [
             "MRT = 0.65 · T_air + 0.35 · T_wall,planar   (T_wall,planar = T_out + f_Rsi,planar·(T_air − T_out) + 0.75·(T_env − T_env,steady))",
@@ -842,7 +842,7 @@ export const GUIDE_CHAPTERS = [
         lab: {
           summary: "Counterfactual replay engine (computeWhatIfReplay) integrating up to 30 days of stored SQLite indoor/outdoor telemetry with learned HTC and condensing efficiency curves.",
           mechanism: [
-            "Re-evaluates hourly heat loss Q = HTC · max(0, T_sim − T_out) across recorded weather and scales gas input by the ratio of condensing gross efficiency η(T_flow,sim) vs. current η(T_flow,cur).",
+            "Re-evaluates hourly heat loss Q = HTC · max(0, T_sim − T_out) across recorded weather and scales energy input by condensing gross efficiency η(T_flow,sim) vs. η(T_flow,cur) for gas boilers or outdoor-dependent computeHeatPumpCop(T_out, T_flow) for heat pumps (properly preserving off-mode intervals).",
             "Strictly side-effect-free POST /api/simulate/what-if endpoint."
           ],
           thresholds: [
@@ -956,11 +956,11 @@ export const GUIDE_CHAPTERS = [
         lab: {
           summary: "7-day thermostat-aligned gas disaggregator + 5 statistical CUSUM fault detectors (short-cycling, passing/stuck-open TRV, radiator sludge/airlock, efficiency scale drift, envelope draught leak).",
           mechanism: [
-            "Disaggregation aligns half-hourly metered gas intervals with thermostat heating duty, electricity co-occurrence (detecting hob/oven + extractor/kettle cooking spikes), and baseline standby consumption; overrides cleanly with live boilerBus heatingActive vs. dhwActive when available.",
-            "Acute hardware faults (short-cycling, passing valve) emit immediate push alerts with cooldown deduplication; slow drift detectors log to fdd_incidents and roll into the Weekly Digest."
+            "Disaggregation aligns half-hourly metered gas intervals with multi-room thermostat heating duty, electricity co-occurrence (detecting hob/oven + extractor/kettle cooking spikes), and baseline standby consumption; overrides cleanly with burner-energy-weighted boiler_telemetry (curburnpow, heatingActive vs. dhwActive) when a boiler bus is connected.",
+            "Acute hardware faults (short-cycling, passing valve with 5-minute post-setback thermal-inertia grace) emit immediate push alerts with cooldown deduplication; slow drift detectors (including 2-node settled >= 120m post-shutoff directional-wind-normalized nightly envelope_leak CUSUM over 60-day history) log to fdd_incidents and roll into the Weekly Digest."
           ],
           thresholds: [
-            "Disaggregation window: rolling 7 days; persisted incident history in SQLite fdd_incidents."
+            "Disaggregation window: rolling 7 days; envelope_leak lookback: 60 days (>= 120m post-shutoff settled nighttime episodes); resolved fdd_incidents pruned after 365 days."
           ],
           sourceFiles: [srcMod("fdd"), srcMod("boiler-bus")]
         },
@@ -976,7 +976,7 @@ export const GUIDE_CHAPTERS = [
         summary: "Shows how fast your home warms up and cools down—and lets you preview what happens to your gas bills and warm-up speed before turning your boiler's radiator dial.",
         whatItDoes: [
           "• Learned Home Thermal Physics: Automatically measures how fast your home warms up when the boiler fires and how slowly it cools down at night. These real measurements power accurate pre-heating and Quick Boost timers.",
-          "• Boiler Flow Temp Simulator (Thermal Lab): Slide the boiler dial preview between 45°C and 75°C to see the expected return-water temperature, condensing efficiency %, warm-up speed, and estimated monthly gas savings—plus an automatic warning if a setting would be too weak on a freezing winter day."
+          "• Boiler Flow Temp Simulator (Thermal Lab): Slide the boiler dial preview between 40°C and 75°C to see the expected return-water temperature, condensing efficiency %, warm-up speed, and estimated monthly gas savings—plus an automatic warning if a setting would be too weak on a freezing winter day."
         ],
         whenToUse: [
           "You do not need to touch 'Recalibrate' normally—Unbound Heat updates automatically whenever new cooldowns or smart-meter readings arrive. Tap Recalibrate if you just connected a smart meter or changed your boiler dial and want a fresh pass immediately.",
@@ -991,14 +991,14 @@ export const GUIDE_CHAPTERS = [
           summary: "2-node cooldown 8-iteration MAD-Huber IRLS MAP wind regression + 7-stage orthogonal recursive calibrator (watermark-gated, prequential out-of-sample scoring) + BS EN 442 LMTD/ΔT_w radiator simulator.",
           mechanism: [
             "Cooldown regression strips directional wind infiltration and internal gains to isolate calm HTC and thermal capacitance without drifting on static data (event-driven watermark gate).",
-            "simulateFlowTemperature() derives radiatorRatedKwAtDt50 via deriveRadiatorRatedKwAtDt50(), solves coupled radiator ΔT_w / LMTD output Φ = Φ_50 · (ΔT_w / 50)^1.3, computes return temp T_ret, evaluates the smooth Nesta/Salford HHV condensing curve, and flags underpowered radiators at cold design conditions."
+            "simulateFlowTemperature() derives radiatorRatedKwAtDt50 via deriveRadiatorRatedKwAtDt50(), solves coupled radiator ΔT_w / LMTD output Φ = Φ_50 · (ΔT_w / 50)^1.3 via 24-step monotone bisection with Second-Law T_ret <= T_flow guard, evaluates the smooth Nesta/Salford HHV condensing curve, and flags underpowered radiators at cold design conditions."
           ],
           equations: [
             "Φ(T_flow) = Φ_50 · (ΔT_w / 50)^1.3   (BS EN 442 standard radiator exponent n = 1.3)",
             "Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at 58°C flow)"
           ],
           thresholds: [
-            "Simulator range: 45°C–75°C; hydraulic balance advisor also monitors radiator return performance.",
+            "Simulator range: 40°C–75°C; hydraulic balance advisor also monitors radiator return performance.",
             "POST /api/physics/calibrate with { force: true } refreshes both the 7-stage recursive calibrator and the 2R2C EKF-MLE twin (resetting legacy Fisher lock-in) and immediately invalidates the cached 24h eMPC plan."
           ],
           sourceFiles: ["src/physics-learner.mjs", "src/energy.mjs", "src/insights.mjs"]
@@ -1024,7 +1024,7 @@ export const GUIDE_CHAPTERS = [
         ],
         howItBehaves: [
           "Grid Carbon information is shown for awareness on gas boilers, and automatically shifts heating ONLY on heat pumps or electric tariffs (never wasting gas).",
-          "Every event in the Decision Log stays stored locally in SQLite with unlimited history."
+          "Recent events stay stored locally in SQLite for up to 12 months while your temperature and smart-meter readings are kept with unlimited history."
         ],
         tip: "Bleeding trapped air out of radiators once a winter keeps tops warm and helps your boiler condense better.",
         lab: {
@@ -1151,7 +1151,7 @@ export const GUIDE_CHAPTERS = [
             "Paused room automatically releases early when indoor temperature shows sustained recovery before pauseMin expires."
           ],
           thresholds: [
-            "Drop threshold: 0.2–3.0°C; lookback: 2–20 min; pause duration: 5–60 min; manual hold: 15–480 min."
+            "Drop threshold: 0.2–3.0°C; lookback: 2–30 min; pause duration: 5–120 min; manual hold: 15–480 min."
           ],
           sourceFiles: ["src/weather.mjs", "src/automation.mjs", "src/energy.mjs"]
         },
@@ -1192,7 +1192,7 @@ export const GUIDE_CHAPTERS = [
             "Optimal Stop computes coast lead time before downward schedule transitions using learned coolDownRateCPerHr."
           ],
           thresholds: [
-            "Floor area: 20–300 m²; Boiler flow: 40–80°C; Max pre-heat: 15–150 min; Solar trim: 0.5–2.0°C."
+            "Floor area: 15–500 m²; Boiler flow: 30–80°C; Max pre-heat: 15–240 min; Solar trim: 0.0–3.0°C."
           ],
           sourceFiles: ["src/config.mjs", "src/automation.mjs", "src/energy.mjs", "src/hygrothermal.mjs"]
         },
@@ -1231,7 +1231,7 @@ export const GUIDE_CHAPTERS = [
             "Valve Exercise commands a 3-minute full stroke on idle TRVs after 30 days of zero summer firing."
           ],
           thresholds: [
-            "Fault watchdog: 15–180 min; Offline alert: 5–120 min; Radiator check: 100–2000h; Valve exercise trigger: 30d idle → 3m stroke."
+            "Fault watchdog: 10–240 min; Offline alert: 5–240 min; Radiator check: 100–2000h; Valve exercise trigger: 30d idle → 3m stroke."
           ],
           sourceFiles: ["src/config.mjs", "src/energy.mjs", "src/automation.mjs"]
         },
@@ -1342,9 +1342,9 @@ export const GUIDE_CHAPTERS = [
         lab: {
           summary: "Zero-dependency local bridge suite: pure-JS MQTT 3.1.1 (node:net/node:tls), EMS-ESP/OpenTherm Inverse-EN442 flow controller, Glow CAD 10s parser, Octopus GraphQL sync, Solar PV mass-dump, and HA WebSocket bridge.",
           mechanism: [
-            "Boiler Bus (src/boiler-bus.mjs) ingests live curburnpow, heatingActive, dhwActive, and flow/return temps into EKF & FDD, writes optimal condensing flow temperature via Inverse-EN442 (using derived radiatorRatedKwAtDt50 and 60s steady-state keep-alive), throttles DB telemetry writes to 30s, and executes an active fail-safe flow reset if telemetry goes stale (> staleAfterSec).",
-            "Home Assistant Bridge (src/ha-bridge.mjs) authenticates via SUPERVISOR_TOKEN (in HA Add-on) or LLAT over /api/websocket for 0s binary_sensor window shutoff and person.* OR-fused presence.",
-            "All local bridges enforce RFC 1918 / loopback / .local / supervisor allowlist via DNS-pinned pinnedLocalHttpRequest (allowRemote: false by default)."
+            "Boiler Bus (src/boiler-bus.mjs) ingests live curburnpow, heatingActive, dhwActive, and flow/return temps into EKF & FDD, writes optimal condensing flow temperature via Inverse-EN442 (using derived radiatorRatedKwAtDt50 and 60s steady-state keep-alive), throttles DB telemetry writes to 30s, and executes a retryable active fail-safe flow reset if telemetry goes stale (> staleAfterSec).",
+            "Home Assistant Bridge (src/ha-bridge.mjs) authenticates via SUPERVISOR_TOKEN (in HA Add-on) or LLAT over /api/websocket for 0s binary_sensor window shutoff and person.* OR-fused presence, with auth_ok state resync, per-entity 404 tolerance, and 60-minute continuous-outage stale-state auto-expiry.",
+            "All local bridges enforce RFC 1918 / loopback / .local / supervisor allowlist via DNS-pinned resolvePinnedLocalHost() and pinnedLocalHttpRequest across HTTP, MQTT TCP/TLS, and HA WebSockets (allowRemote: false by default)."
           ],
           thresholds: [
             "Boiler bus DB throttle: 30s; steady-state flow keep-alive: 60s; Solar PV dump skipped strictly when heatingSource === 'gas_boiler'."
@@ -1380,10 +1380,10 @@ export const GUIDE_CHAPTERS = [
           summary: "Streaming gzipped NDJSON backup/restore with UHBK3 AES-256-GCM authenticated encryption (scrypt key derivation + GCM header AAD) and full SQLite table coverage.",
           mechanism: [
             "Preserves settings, schedules, readings, events, thermal_samples, heating_totals, meter_readings, ekf_state, mpc_shadow_runs, boiler_telemetry, fdd_incidents, occupancy_histograms, and tariff_rates.",
-            "Import supports legacy JSON, encrypted JSON, and streaming gzipped UHBK3 NDJSON seamlessly."
+            "Import supports legacy JSON, encrypted JSON, and streaming gzipped UHBK3 NDJSON seamlessly with atomic SQLite ATTACH DATABASE '' AS restore_stage cutover and destination-bound secret clearing on redacted restores."
           ],
           thresholds: [
-            "SQLite WAL mode (user_version = 3) with startup PRAGMA quick_check surfaced at GET /healthz (503 on DB failure)."
+            "SQLite WAL mode (user_version = 3) with startup PRAGMA quick_check surfaced at GET /healthz (503 on DB failure); unlimited retention for readings/meter_readings/thermal_samples with bounded daily pruning for tariff_rates (> 400d), events & resolved fdd_incidents (> 365d), boiler_telemetry (> 60d), and mpc_shadow_runs (> 30d)."
           ],
           sourceFiles: ["src/db.mjs", "public/js/backup-io.mjs", "src/server.mjs"]
         },
