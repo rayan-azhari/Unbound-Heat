@@ -204,9 +204,9 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
       trajectory,
     }, "£");
     assert.equal(sum.ready, true);
-    assert.match(sum.headline, /£2\.15/);
+    assert.match(sum.headline, /Forecast £2\.15/);
     assert.match(sum.headline, /42p peak/);
-    assert.match(sum.savingsText, /18p/);
+    assert.match(sum.savingsText, /18p.*forecast weather/);
 
     // Mock 2D canvas context
     let strokes = 0;

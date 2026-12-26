@@ -3156,11 +3156,11 @@ const HELP_TOPICS = {
     labTip: "Away, Holiday, Off, and deliberate downward setback cooldowns are excluded from the denominator.",
   },
   heating24h: {
-    title: "24-Hour Heating & Cost",
-    body: "Shows how long your heating ran over the last 24 hours and estimates what that cost based on your boiler and energy prices.",
-    tip: "Connect your UK Smart Meter in Settings to make these cost estimates even sharper using real half-hourly gas readings.",
-    labTitle: "24h Boiler Runtime & 3-Regime Cost Estimate",
-    labBody: "Integrates 3-regime boiler modulation (cold-start loop ramp, active warm-up, steady-state TPI maintenance) from Matter telemetry, outdoor weather, and your configured fuel tariff.",
+    title: "Past 24h Heating & Cost (Already Used)",
+    body: "Looks backward over the last 24 hours: shows how long your heating ran and estimates what that cost using actual recorded temperatures, weather, and your tariff. Because it measures the past 24 hours, it will naturally differ from the forward-looking Next 24h Forecast on Insights whenever tomorrow is colder or milder than yesterday.",
+    tip: "Connect your UK Smart Meter in Settings to sharpen these past cost estimates with real half-hourly gas readings.",
+    labTitle: "Past 24h Boiler Runtime & 3-Regime Cost (Backward-Looking)",
+    labBody: "Integrates backward 24h 3-regime boiler modulation (cold-start loop ramp, active warm-up, steady-state TPI maintenance) from recorded Matter telemetry, historical outdoor weather, and your fuel tariff. Compare against the forward-looking Next 24h Forecast in Insights only after accounting for outdoor ΔT changes.",
     labTip: "UK Bright / DCC smart-meter sync auto-calibrates calm HTC and warm-up boiler output (kW) from half-hourly gas intervals.",
   },
   quickBoost: {
@@ -3364,19 +3364,19 @@ const HELP_TOPICS = {
     labTip: "Leaves today's active schedule and permanent templates untouched.",
   },
   empcPlan: {
-    title: "24-Hour Smart Heating Plan",
-    body: "Shows your last 12 hours of room temperature alongside a 24-hour forecast of how your home will warm and cool. You can test the automatic Smart Planner risk-free in Shadow Mode before letting it smoothly manage heating for lower bills.",
-    tip: "Frost Protection, Open Window pauses, Auto-Away, and Manual dial turns always stay in charge even when Active Smart Planning is on.",
-    labTitle: "Past 12h → Next 24h Predictive Plan (Receding-Horizon eMPC)",
-    labBody: "Solves a 12–24h convex optimal control trajectory over the 2R2C twin [T_air, T_env] using exact analytical adjoint backprop + Barzilai-Borwein SPG, load-dependent condensing/TPI curves, and mode-aware maxU/noPreheat constraints. Shaded ribbon is the propagated 95% EKF confidence band.",
+    title: "Next 24h Smart Heating Forecast (Upcoming Weather)",
+    body: "The left side shows your past 12 hours; the right side forecasts the next 24 hours ahead using upcoming outdoor temperatures, wind, and your schedule. Because tomorrow's weather can be colder or milder than yesterday, the Next 24h Forecast cost is separate from Past 24h Cost on the Control tab—and any saving shown compares against standard rules in the same upcoming weather.",
+    tip: "Test risk-free in Shadow Mode first. Frost Protection, Open Window pauses, Auto-Away, and Manual dial turns always stay in charge even when Active Smart Planning is on.",
+    labTitle: "Past 12h → Next 24h Predictive Forecast (Receding-Horizon eMPC)",
+    labBody: "Forward-looking 24h convex optimal control trajectory over the 2R2C twin [T_air, T_env] using Open-Meteo's upcoming 24h weather/wind/solar forecast, exact adjoint backprop + Barzilai-Borwein SPG, and mode-aware maxU/noPreheat constraints. Forecast cost reflects upcoming outdoor ΔT (separate from Control's backward Past 24h Cost); counterfactual savings compare eMPC against reactive rules on the same future horizon.",
     labTip: "Shadow Mode logs counterfactual savings without touching setpoints; Active eMPC automatically reverts to priority_rules if EKF innovation |z| >= 4.0 or solver fails.",
   },
   empcPresets: {
     title: "Smart Plan Presets & Carbon Weight",
-    body: "Pick how strictly the Smart Planner hugs your timetable: Eco Saver prioritises lower bills (allowing up to 0.6°C gentle coasting), Balanced stays within 0.2°C while smoothing heating, and Comfort First hits targets right on time (0.0°C dip).",
+    body: "Pick how strictly the Smart Planner hugs your normal schedule: Eco Saver still follows your regular timetable (not Operating Mode Eco) while allowing up to 0.6°C gentle coasting to trim bills; Balanced stays within 0.2°C while smoothing heating; Comfort First hits targets right on time (0.0°C dip).",
     tip: "Carbon Weight shifts electric / heat-pump heating into greener electricity windows—it is safely ignored for gas boilers.",
     labTitle: "eMPC Comfort Presets & Grid Carbon Weight",
-    labBody: "Sets asymmetric hinge dip tolerance: Eco Saver (0.6°C), Balanced (0.2°C), Comfort First (0.0°C) alongside smoothness regularization to eliminate burner sawtoothing.",
+    labBody: "Sets asymmetric hinge dip tolerance around your active schedule (Eco Saver is a schedule preset, distinct from Operating Mode Eco): Eco Saver (0.6°C), Balanced (0.2°C), Comfort First (0.0°C) alongside smoothness regularization to eliminate burner sawtoothing.",
     labTip: "Gas boilers enforce gco2 = 0 in the eMPC solver so carbonWeight never wastes gas chasing electricity grid intensity.",
   },
   ekfLab: {
@@ -3872,7 +3872,7 @@ function getEffectiveNodeId() {
 }
 
 const EMPC_PRESET_HINTS = {
-  eco: "Eco Saver: allows up to 0.6°C dip/coast below target to cut fuel use and coast early into setbacks.",
+  eco: "Eco Saver: follows your schedule while allowing up to 0.6°C dip/coast to cut fuel use (distinct from Eco operating mode).",
   balanced: "Balanced: keeps within 0.2°C of schedule while smoothing burner cycles and trimming overshoot.",
   comfort: "Comfort First: strict 0.0°C dip floor — pre-heats earlier and holds tightly at target.",
 };

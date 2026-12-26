@@ -173,7 +173,7 @@
         <!-- Calm Everyday Smart Status Card (compact summary in Everyday mode) -->
         <div class="card everyday-only" id="everydaySummaryCard">
           <div class="card-head">
-            <span>Home At a Glance</span>
+            <span class="head-with-help">Home At a Glance <button type="button" class="help-btn" data-help="heating24h" aria-label="About Past 24h Heating and Cost">i</button></span>
             <span class="pill pill-home" id="evMouldBadge">Air Safe</span>
           </div>
           <div class="metrics-grid">
@@ -183,7 +183,7 @@
               <div class="metric-sub" id="evOutCond">-</div>
             </div>
             <div class="metric">
-              <div class="metric-label">24h Est. Cost</div>
+              <div class="metric-label">Past 24h Cost</div>
               <div class="metric-val accent-amber" id="evCost24h">£0.00</div>
               <div class="metric-sub" id="evEffSub">Condensing</div>
             </div>
@@ -221,12 +221,12 @@
               <button type="button" class="help-btn sm" data-help="comfortScore" aria-label="About Comfort Score">i</button>
             </div>
             <div class="score-val" id="heroComfort">--</div>
-            <div class="score-sub">24h stability</div>
+            <div class="score-sub">Past 24h stability</div>
           </div>
           <div class="score-tile">
             <div class="score-head">
-              <div class="score-label">24h Heating</div>
-              <button type="button" class="help-btn sm" data-help="heating24h" aria-label="About 24h Heating">i</button>
+              <div class="score-label">Past 24h Heating</div>
+              <button type="button" class="help-btn sm" data-help="heating24h" aria-label="About Past 24h Heating">i</button>
             </div>
             <div class="score-val accent-amber" id="heroRuntime">0m</div>
             <div class="score-sub" id="heroCostSub">Est. £0.00</div>
@@ -531,7 +531,7 @@
           </div>
           <div class="metrics-grid">
             <div class="metric">
-              <div class="metric-label" id="energyRangeLabel">24h Est. Cost</div>
+              <div class="metric-label" id="energyRangeLabel">Past 24h Space Heat</div>
               <div class="metric-val accent-amber" id="kpiEstCost">£0.00</div>
               <div class="metric-sub" id="kpiEstKwh">0.0 kWh</div>
             </div>

@@ -170,20 +170,20 @@ Every evaluation pass in `HeatingAutomationEngine.computeDecision()` resolves co
 
 **Source Modules:** `public/js/room-grid.mjs` · `src/automation.mjs` · `src/empc.mjs`
 
-### Everyday Summary vs. Condensing Efficiency, Comfort Score & 24h Cost
+### Everyday Summary vs. Condensing Efficiency, Comfort Score & Past 24h Cost
 
-**Level:** `Everyday` — Everyday view-model (extractEverydaySummary) vs. Lab tiles: Nesta/Salford HHV condensing efficiency, occupied-hour comfort stability score, and 3-regime modulated runtime cost.
+**Level:** `Everyday` — Everyday view-model (extractEverydaySummary) vs. Lab tiles: Nesta/Salford HHV condensing efficiency, backward 24h occupied-hour comfort stability score, and backward 24h 3-regime modulated runtime cost.
 
 #### Model, Control & Architecture
 - Boiler Efficiency uses BS EN 442 ΔT_w return-temp estimation mapped onto the gross HHV condensing curve (~84% at 70°C flow → ~91% at 58°C flow).
-- Comfort Score penalises |T_air − T_target| strictly during occupied heating windows plus gentle penalty outside 35–65% RH; setback/away/off/holiday hours are excluded.
-- 24h Heating integrates 3-regime boiler modulation (cold-start loop ramp, active warm-up, steady-state TPI maintenance) weighted by your configured gas/elec/ToU tariff.
+- Comfort Score penalises |T_air − T_target| strictly during occupied heating windows over the past 24h plus gentle penalty outside 35–65% RH; setback/away/off/holiday hours are excluded.
+- Past 24h Heating integrates backward 3-regime boiler modulation (cold-start loop ramp, active warm-up, steady-state TPI maintenance) weighted by your configured gas/elec/ToU tariff (independent of Insights' forward Next 24h Forecast).
 
 #### Exact Thresholds & Guardrails
 - Condensing threshold: return water T_ret < ~54°C; healthy humidity band for comfort score: 35%–65% RH.
 
 #### Operational Guidance
-- Glance at this card once a day to check today's running cost and confirm everything is healthy.
+- Glance at this card once a day to check what the past 24 hours cost and confirm everything is healthy.
 - Check Comfort Score if you are tweaking settings—a high score (85+) means your home stays steady and comfortable without wild swings.
 
 **Source Modules:** `public/js/status-adapter.mjs` · `src/energy.mjs` · `src/insights.mjs`

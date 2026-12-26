@@ -209,20 +209,21 @@ Tapping a room card (or the room tabs above the dial) switches the dial and cont
 
 ### Home at a Glance & Thermal Lab Hero Scores
 
-**Level:** `Everyday` — A quick snapshot of today's outdoor weather, estimated 24-hour heating cost, next schedule change, and (in Thermal Lab) efficiency and comfort scores.
+**Level:** `Everyday` — A quick snapshot of today's outdoor weather, what heating cost over the past 24 hours, next schedule change, and (in Thermal Lab) efficiency and comfort scores.
 
 #### What it does
-In Everyday Mode, 'Home at a Glance' gives you three calm numbers: outdoor weather, your estimated 24-hour heating cost, and the next upcoming schedule change—plus an Air Safe badge.
+In Everyday Mode, 'Home At a Glance' gives you three calm numbers: outdoor weather, your Past 24h Cost (what you already spent over the last 24 hours), and the next upcoming schedule change—plus an Air Safe badge.
 
-In Thermal Lab mode, this expands into three score tiles at the top: Boiler Efficiency (how effectively your boiler is turning gas into heat), Comfort Score (0–100 on how steadily your room stayed near its target while you were home), and 24h Heating (runtime and estimated spend).
+In Thermal Lab mode, this expands into three score tiles at the top: Boiler Efficiency (how effectively your boiler is turning gas into heat), Comfort Score (0–100 on how steadily your room stayed near its target over the past 24 hours), and Past 24h Heating (runtime and estimated spend).
 
 #### When to use it
-- Glance at this card once a day to check today's running cost and confirm everything is healthy.
+- Glance at this card once a day to check what the past 24 hours cost and confirm everything is healthy.
 - Check Comfort Score if you are tweaking settings—a high score (85+) means your home stays steady and comfortable without wild swings.
 
 #### How it works day-to-day
+- Past 24h Cost looks backward at actual recorded weather and heating—so it will naturally differ from the forward-looking Next 24h Forecast on Insights whenever tomorrow is colder or milder than yesterday.
 - Saving energy never lowers your Comfort Score: Away periods, Holiday mode, Off mode, and deliberate night cooldowns are automatically ignored when scoring comfort.
-- Estimated 24h cost becomes even more accurate once you connect your UK Smart Meter in Settings.
+- Past 24h cost becomes even more accurate once you connect your UK Smart Meter in Settings.
 
 > **Good to know:** If Boiler Efficiency shows 'Not condensing', check the Optimal Settings Advisor on the Insights tab—lowering your boiler's radiator dial slightly often saves 6–9% on gas.
 
@@ -353,7 +354,7 @@ By default, your thermostat runs on standard Rules. In Thermal Lab, you can turn
 
 • Active Smart Plan (Promote Active eMPC): Hands smooth 24-hour planning to the Smart Planner so it avoids wasteful boiler on/off cycling, coasts naturally into bedtime setbacks, and pre-warms efficiently.
 
-Three plain presets let you pick your priority: Eco Saver (maximum bill savings, lets room drift up to 0.6°C cooler near transitions), Balanced (stays within 0.2°C of your schedule while smoothing heating), and Comfort First (strictly hits your target right on time with 0.0°C dip).
+Three plain presets let you pick your priority around your normal schedule: Eco Saver (maximum bill savings—still follows your daily schedule rather than Operating Mode Eco, letting room drift up to 0.6°C cooler near transitions), Balanced (stays within 0.2°C of your schedule while smoothing heating), and Comfort First (strictly hits your target right on time with 0.0°C dip).
 
 #### When to use it
 - Start in Shadow Mode for a few days so you can watch the predicted curve and see if the savings look worthwhile.
@@ -361,6 +362,7 @@ Three plain presets let you pick your priority: Eco Saver (maximum bill savings,
 - Carbon Weight only matters if you have a heat pump or electric heating—it shifts heating into greener UK electricity periods. If you have a gas boiler, Carbon Weight is safely ignored so you never waste gas.
 
 #### How it works day-to-day
+- The Forecast £ cost and savings beneath the chart look forward across the next 24 hours of forecasted weather and wind—so on a colder night coming up, the Next 24h Forecast can be higher than Past 24h Cost on the Control tab even while saving money compared with standard rules in that same upcoming weather.
 - Safety always stays in charge: Frost Protection, Open Window shutoff, Auto-Away, Eco/Off/Holiday modes, and Manual Overrides still wrap the Smart Planner unconditionally.
 - If a room sensor ever acts strangely or the forecast disagrees sharply with reality, Unbound Heat automatically switches back to normal Priority Rules on its own.
 

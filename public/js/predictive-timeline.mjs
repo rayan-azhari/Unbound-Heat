@@ -83,9 +83,9 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
     modePrefix = untilLabel ? `Manual hold until ${untilLabel} · ` : "Manual hold · ";
     savingsText = untilLabel ? `Holding manual target until ${untilLabel}` : "Manual hold active";
   } else if (savP >= 2) {
-    savingsText = `Est. ${savP.toFixed(0)}p (${savPct.toFixed(0)}%) cheaper than reactive rules`;
+    savingsText = `${savP.toFixed(0)}p (${savPct.toFixed(0)}%) cheaper vs. rules (forecast weather)`;
   } else if (savP <= -2) {
-    savingsText = `Est. +${Math.abs(savP).toFixed(0)}p (+${Math.abs(savPct).toFixed(0)}%) for tighter comfort`;
+    savingsText = `+${Math.abs(savP).toFixed(0)}p (+${Math.abs(savPct).toFixed(0)}%) vs. rules for tighter comfort`;
   }
 
   const touNote = (maxPrice - minPrice) >= 4
@@ -94,7 +94,7 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
 
   return {
     ready: true,
-    headline: `${modePrefix}Next 24h: ${minAir.toFixed(1)}–${maxAir.toFixed(1)}°C · Est. ${currency}${costGbp}${touNote}`,
+    headline: `${modePrefix}Next 24h: ${minAir.toFixed(1)}–${maxAir.toFixed(1)}°C · Forecast ${currency}${costGbp}${touNote}`,
     minAirC: Number(minAir.toFixed(1)),
     maxAirC: Number(maxAir.toFixed(1)),
     projectedCostText: `${currency}${costGbp}`,
