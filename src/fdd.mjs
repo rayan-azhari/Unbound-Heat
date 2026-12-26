@@ -14,7 +14,15 @@
  *     - short_cycling (acute boiler wear -> Insights + immediate push alert)
  */
 
+import { computeWindHeatLossMultiplier } from "./weather.mjs";
+
 const SLOT_MS = 30 * 60 * 1000;
+
+function finiteOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -195,6 +203,9 @@ export function evaluateCusumFdd({
   gasRatioSamples = [], // Array of actual/expected heating gas ratios over clean heating hours
   baselineHeatUpRate = 1.5,
   baselineCoolRate = 0.45,
+  baselineEnvelopeCoolRate = null,
+  flatProfile = null,
+  learnedWindSensitivity = null,
   now = Date.now(),
 } = {}) {
   const incidents = [];
@@ -317,13 +328,112 @@ export function evaluateCusumFdd({
   }
 
   // 5. Envelope / Draught Degradation (slow -> Weekly Digest / Insights)
-  const coolSamples = (Array.isArray(thermalSamples) ? thermalSamples : [])
-    .filter((s) => s && s.kind === "cooldown" && Number.isFinite(s.rate_c_per_hr) && Number.isFinite(s.delta_t_c) && s.delta_t_c >= 5)
-    .sort((a, b) => a.ts - b.ts);
-  if (coolSamples.length >= 8 && baselineCoolRate > 0.15) {
-    const normRates = coolSamples.slice(-12).map((s) => (s.rate_c_per_hr * (13 / s.delta_t_c) - baselineCoolRate) / Math.max(0.1, baselineCoolRate * 0.25));
-    const cusum = computeCusumUpper(normRates, { target: 0, slack: 0.65 });
-    if (cusum.current >= 5.5) {
+  // Evaluates nocturnal settled (>= 2h post-shutoff) directional-wind-normalized nightly medians
+  // so post-boost 2-node air-flush transients, mild nights, brief dark-evening Away trips, and high-rise gales never false-alarm.
+  const learnedWind = finiteOrNull(learnedWindSensitivity);
+  let effFlatProfile = null;
+  if (flatProfile && typeof flatProfile === "object") {
+    if (learnedWind !== null && learnedWind >= 0.02 && learnedWind <= 0.35) {
+      effFlatProfile = { ...flatProfile, windLossSensitivity: learnedWind };
+    } else if (finiteOrNull(flatProfile.windLossSensitivity) === null) {
+      effFlatProfile = { ...flatProfile, windLossSensitivity: 0.14 };
+    } else {
+      effFlatProfile = flatProfile;
+    }
+  }
+
+  const coolSamples = [];
+  for (const s of (Array.isArray(thermalSamples) ? thermalSamples : [])) {
+    if (!s || s.kind !== "cooldown") continue;
+    const ts = finiteOrNull(s.ts);
+    const rate = finiteOrNull(s.rate_c_per_hr);
+    const deltaT = finiteOrNull(s.delta_t_c);
+    if (ts === null || rate === null || rate <= 0.04 || rate > 2.5) continue;
+    if (deltaT === null || deltaT < 5) continue;
+    const solar = finiteOrNull(s.solar_wm2);
+    if (solar !== null && solar > 25) continue;
+    const windKmh = finiteOrNull(s.wind_kmh);
+    const windDir = finiteOrNull(s.wind_dir);
+    coolSamples.push({
+      ts,
+      rate,
+      deltaT,
+      windKmh: windKmh !== null ? Math.max(0, windKmh) : null,
+      windDir,
+    });
+  }
+  coolSamples.sort((a, b) => a.ts - b.ts);
+
+  // Group into continuous nightly episodes using the same 4.0h gap as learnEnvelopeDynamics()
+  const episodes = [];
+  if (coolSamples.length > 0) {
+    let curEp = [coolSamples[0]];
+    for (let i = 1; i < coolSamples.length; i++) {
+      if (coolSamples[i].ts - coolSamples[i - 1].ts <= 4.0 * 3600000) {
+        curEp.push(coolSamples[i]);
+      } else {
+        episodes.push(curEp);
+        curEp = [coolSamples[i]];
+      }
+    }
+    episodes.push(curEp);
+  }
+
+  // Classify each episode by 2-node settling depth (preserving chronological order):
+  //  - "settled": has samples >= 120m post-shutoff (works for both dense nights and slow 2-sample flats)
+  //  - "shortMulti": span < 120m but >= 3 samples (or 2 samples spanning >= 90m) -> second-half fallback
+  //  - "sparse": 1–2 samples spanning < 90m (pure Phase-1 air-flush; excluded whenever settled/multi episodes exist,
+  //    kept intact only for sparse legacy fixtures or homes with exclusively brief setbacks)
+  const classified = episodes.map((ep) => {
+    const epStartTs = ep[0].ts;
+    const afterTransient = ep.filter((s) => s.ts - epStartTs >= 120 * 60000);
+    if (afterTransient.length > 0) {
+      return { tier: "settled", samples: afterTransient };
+    }
+    if (ep.length >= 3 || (ep.length === 2 && ep[1].ts - epStartTs >= 90 * 60000)) {
+      return { tier: "shortMulti", samples: ep.slice(Math.floor(ep.length / 2)) };
+    }
+    return { tier: "sparse", samples: ep };
+  });
+
+  const settledCount = classified.filter((c) => c.tier === "settled").length;
+  const shortMultiCount = classified.filter((c) => c.tier === "shortMulti").length;
+  const useSettledOnly = settledCount >= 3 || (settledCount > 0 && settledCount * 2 >= classified.length);
+  const useMultiOnly = !useSettledOnly && (settledCount + shortMultiCount > 0);
+  const activeEpisodes = useSettledOnly
+    ? classified.filter((c) => c.tier === "settled")
+    : (useMultiOnly
+      ? classified.filter((c) => c.tier !== "sparse")
+      : classified);
+
+  const nightly = activeEpisodes.map(({ samples: settledEp }) => {
+    const normVals = settledEp.map((s) => {
+      const wMult = effFlatProfile && s.windKmh !== null
+        ? Math.max(1.0, computeWindHeatLossMultiplier(s.windKmh, s.windDir, effFlatProfile).windHeatLossMultiplier)
+        : 1.0;
+      return (s.rate * (13 / s.deltaT)) / wMult;
+    });
+    return median(normVals);
+  });
+
+  const envRef = finiteOrNull(baselineEnvelopeCoolRate);
+  const coolRef = finiteOrNull(baselineCoolRate);
+  const extRef = (envRef !== null && envRef > 0.10) ? envRef : coolRef;
+
+  if (nightly.length >= 6 && extRef !== null && extRef > 0.12) {
+    let refRate = extRef;
+    if (nightly.length >= 10) {
+      const recentCount = Math.min(10, Math.max(5, Math.floor(nightly.length / 2)));
+      const older = nightly.slice(0, nightly.length - recentCount);
+      refRate = Math.min(extRef, Math.max(0.10, median(older)));
+    }
+    const evalNights = nightly.slice(-24);
+    const sigma = Math.max(0.065, refRate * 0.22);
+    const normRates = evalNights.map((r) => (r - refRate) / sigma);
+    const cusum = computeCusumUpper(normRates, { target: 0, slack: 0.85 });
+    const recentSlice = nightly.slice(-4);
+    const recentAvg = recentSlice.reduce((sum, v) => sum + v, 0) / recentSlice.length;
+    if (cusum.current >= 4.5 && recentAvg >= refRate * 1.25) {
       incidents.push({
         id: "fdd:envelope_leak:1",
         kind: "envelope_leak",
@@ -332,7 +442,7 @@ export function evaluateCusumFdd({
         immediatePush: false,
         score: cusum.current,
         title: "Faster passive heat loss detected (possible draught/seal leak)",
-        detail: `Nighttime cooling drifted consistently faster than baseline (${baselineCoolRate.toFixed(2)}°C/h at ΔT=13°C, CUSUM=${cusum.current}). Check trickle vents and window seals.`,
+        detail: `Settled nighttime cooling (${recentAvg.toFixed(2)}°C/h calm-equiv at ΔT=13°C) drifted above baseline (${refRate.toFixed(2)}°C/h, CUSUM=${cusum.current}). Check trickle vents and window seals.`,
       });
     }
   }

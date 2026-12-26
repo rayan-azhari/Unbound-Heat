@@ -23,6 +23,8 @@ import {
   disaggregateMultiFuelUsage,
   evaluateCusumFdd,
 } from "../src/fdd.mjs";
+import { learnEnvelopeDynamics } from "../src/physics-learner.mjs";
+import { computeWindHeatLossMultiplier } from "../src/weather.mjs";
 import {
   buildOccupancyHistograms,
   evaluatePredictiveArrival,
@@ -388,6 +390,402 @@ describe("v3.0.0 Pillar 5: Cross-Fuel Disaggregation & CUSUM Fault Diagnostics (
       } else {
         assert.equal(inc.immediatePush, false);
       }
+    }
+  });
+
+  it("uses 2-node settled directional-wind-normalized nightly CUSUM for envelope_leak (post-boost, gale, solar, drift, recovery & 60d engine wiring)", () => {
+    const highRiseFlat = {
+      floor: 12,
+      isTopFloor: true,
+      floorAreaM2: 60,
+      wallConstruction: "uninsulated_concrete",
+      exposedWalls: ["West (long)", "North (narrow)"],
+      coolDownRateCPerHour: 0.48,
+      windLossSensitivity: 0.16,
+    };
+    const baseNight0 = Date.UTC(2026, 10, 1, 23, 0, 0);
+    const makeNightEpisode = (dayIdx, {
+      baseCalmRate = 0.25,
+      deltaT = 12.5,
+      windKmh = 12,
+      windDir = 250,
+      postBoost = false,
+      solarWm2 = 0,
+      offsetsMin = [0, 36, 72, 138, 200, 265, 330],
+    } = {}) => {
+      const start = baseNight0 + dayIdx * 86400000;
+      const wMult = computeWindHeatLossMultiplier(windKmh, windDir, highRiseFlat).windHeatLossMultiplier;
+      const settledRate = Number(((baseCalmRate * wMult) * (deltaT / 13)).toFixed(3));
+      const rates = postBoost
+        ? [0.62, 0.55, 0.43, Number((settledRate * 1.04).toFixed(3)), settledRate, settledRate, Number((settledRate * 0.96).toFixed(3))]
+        : [
+            Number((settledRate * 1.9).toFixed(3)),
+            Number((settledRate * 1.6).toFixed(3)),
+            Number((settledRate * 1.3).toFixed(3)),
+            Number((settledRate * 1.04).toFixed(3)),
+            settledRate,
+            settledRate,
+            Number((settledRate * 0.96).toFixed(3)),
+          ];
+      return offsetsMin.map((m, idx) => ({
+        ts: start + m * 60000,
+        kind: "cooldown",
+        rate_c_per_hr: rates[Math.min(idx, rates.length - 1)],
+        delta_t_c: deltaT,
+        wind_kmh: windKmh,
+        wind_dir: windDir,
+        solar_wm2: solarWm2,
+      }));
+    };
+
+    // 1. Post-boost 2-node air-flush immunity on mild windy night (8 nights of 7-sample cooldowns)
+    const postBoostSamples = [];
+    for (let d = 0; d < 8; d++) {
+      const isBoostNight = d === 7;
+      postBoostSamples.push(...makeNightEpisode(d, {
+        baseCalmRate: 0.24,
+        deltaT: isBoostNight ? 8.5 : 12.5,
+        windKmh: isBoostNight ? 20 : 12,
+        windDir: isBoostNight ? 220 : 250,
+        postBoost: isBoostNight,
+      }));
+    }
+    const envBoost = learnEnvelopeDynamics({ thermalSamples: postBoostSamples, flatProfile: highRiseFlat });
+    const boostReport = evaluateCusumFdd({
+      thermalSamples: postBoostSamples,
+      baselineCoolRate: 0.38,
+      baselineEnvelopeCoolRate: envBoost.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      learnedWindSensitivity: envBoost.learnedWindSensitivity,
+      now: baseNight0 + 8 * 86400000,
+    });
+    assert.equal(
+      boostReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "Post-boost 2-node air-flush on a mild windy night must not trigger envelope_leak"
+    );
+
+    // Sub-check: < 6 distinct nights never alerts (new-install guard), < 120m span falls back to second half,
+    // and malformed / out-of-range cooldown rows are cleanly ignored
+    const shortSpanSamples = [
+      { ts: null, kind: "cooldown", rate_c_per_hr: 0.9, delta_t_c: 13 },
+      { ts: baseNight0, kind: "cooldown", rate_c_per_hr: 0.03, delta_t_c: 13 },
+      { ts: baseNight0 + 60000, kind: "cooldown", rate_c_per_hr: 3.2, delta_t_c: 13 },
+      { ts: baseNight0 + 120000, kind: "cooldown", rate_c_per_hr: 0.5, delta_t_c: 4.5 },
+    ];
+    for (let d = 0; d < 5; d++) {
+      shortSpanSamples.push(...makeNightEpisode(d, {
+        baseCalmRate: 0.65,
+        deltaT: 13,
+        windKmh: 0,
+        offsetsMin: [0, 30, 60, 90],
+      }));
+    }
+    const tooFewNights = evaluateCusumFdd({
+      thermalSamples: shortSpanSamples,
+      baselineCoolRate: 0.30,
+      baselineEnvelopeCoolRate: 0.08, // <= 0.10 -> falls back to baselineCoolRate
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 6 * 86400000,
+    });
+    assert.equal(tooFewNights.incidents.filter((i) => i.kind === "envelope_leak").length, 0);
+
+    // 2. 5-night 45 km/h high-rise gale immunity (wMult >= 1.6x, no physical leak)
+    const galeMult = computeWindHeatLossMultiplier(45, 270, highRiseFlat).windHeatLossMultiplier;
+    assert.ok(galeMult >= 1.6, `Expected 45 km/h West gale wMult >= 1.6x on 12F flat, got ${galeMult}`);
+    const galeSamples = [];
+    for (let d = 0; d < 8; d++) {
+      galeSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28, deltaT: 12, windKmh: 10, windDir: 260 }));
+    }
+    for (let d = 8; d < 13; d++) {
+      galeSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28, deltaT: 12, windKmh: 45, windDir: 270 }));
+    }
+    const envGale = learnEnvelopeDynamics({ thermalSamples: galeSamples, flatProfile: highRiseFlat });
+    const galeReport = evaluateCusumFdd({
+      thermalSamples: galeSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envGale.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      learnedWindSensitivity: 0.16,
+      now: baseNight0 + 14 * 86400000,
+    });
+    assert.equal(
+      galeReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "5 consecutive 45 km/h stormy nights without a real leak must produce 0 envelope_leak incidents"
+    );
+
+    // 3. Daytime sunlit cooldown exclusion (solar_wm2 > 25 ignored completely)
+    const solarSamples = [...postBoostSamples];
+    for (let d = 8; d < 15; d++) {
+      solarSamples.push({
+        ts: baseNight0 + d * 86400000 + 14 * 3600000,
+        kind: "cooldown",
+        rate_c_per_hr: 0.95,
+        delta_t_c: 10,
+        wind_kmh: 5,
+        wind_dir: 180,
+        solar_wm2: 180,
+      });
+    }
+    const solarReport = evaluateCusumFdd({
+      thermalSamples: solarSamples,
+      baselineCoolRate: 0.38,
+      baselineEnvelopeCoolRate: envBoost.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 16 * 86400000,
+    });
+    assert.equal(
+      solarReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "Daytime sunlit cooldown rows (solar_wm2 > 25) must be excluded"
+    );
+
+    // 4a. Genuine +65% draught/seal leak triggers within 3-4 nights even as learnEnvelopeDynamics adapts upward
+    const severeLeakSamples = [];
+    for (let d = 0; d < 8; d++) {
+      severeLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    for (let d = 8; d < 12; d++) {
+      severeLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28 * 1.65, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    const envSevere = learnEnvelopeDynamics({ thermalSamples: severeLeakSamples, flatProfile: highRiseFlat });
+    assert.ok(envSevere.envelopeCoolRateCPerHr > 0.30, `Expected learnEnvelopeDynamics to drift upward, got ${envSevere.envelopeCoolRateCPerHr}`);
+    const severeReport = evaluateCusumFdd({
+      thermalSamples: severeLeakSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envSevere.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 13 * 86400000,
+    });
+    const severeInc = severeReport.incidents.find((i) => i.kind === "envelope_leak");
+    assert.ok(severeInc, "Genuine +65% leak must trigger envelope_leak within 4 nights despite baseline drift");
+    assert.equal(severeInc.immediatePush, false);
+    assert.match(severeInc.detail, /Settled nighttime cooling \(0\.46°C\/h calm-equiv at ΔT=13°C\) drifted above baseline \(0\.28°C\/h, CUSUM=/);
+
+    // 4b. Moderate +45% leak triggers within 6 nights even as learnEnvelopeDynamics adapts upward
+    const modLeakSamples = [];
+    for (let d = 0; d < 8; d++) {
+      modLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    for (let d = 8; d < 14; d++) {
+      modLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28 * 1.45, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    const envMod = learnEnvelopeDynamics({ thermalSamples: modLeakSamples, flatProfile: highRiseFlat });
+    const modReport = evaluateCusumFdd({
+      thermalSamples: modLeakSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envMod.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 15 * 86400000,
+    });
+    assert.ok(
+      modReport.incidents.some((i) => i.kind === "envelope_leak"),
+      "Moderate +45% leak must trigger envelope_leak within 6 nights even as learnEnvelopeDynamics adapts"
+    );
+
+    // 5. Auto-recovery after repair: 5 clean nights following a detected leak clear the incident cleanly
+    const recoveredSamples = [...severeLeakSamples];
+    for (let d = 12; d < 17; d++) {
+      recoveredSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.28, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    const envRec = learnEnvelopeDynamics({ thermalSamples: recoveredSamples, flatProfile: highRiseFlat });
+    const recReport = evaluateCusumFdd({
+      thermalSamples: recoveredSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envRec.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 18 * 86400000,
+    });
+    assert.equal(
+      recReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "5 clean nights after repair must clear envelope_leak"
+    );
+
+    // 5b. Brief dark-evening Away air-flush episodes (1-sample & 3-sample < 120m) must not contaminate settled nights
+    const mixedAwaySamples = [];
+    for (let d = 0; d < 8; d++) {
+      mixedAwaySamples.push(...makeNightEpisode(d, { baseCalmRate: 0.26, deltaT: 13, windKmh: 10, windDir: 250 }));
+    }
+    for (let d = 8; d < 12; d++) {
+      if (d % 2 === 0) {
+        mixedAwaySamples.push({
+          ts: baseNight0 + d * 86400000 - 5 * 3600000,
+          kind: "cooldown",
+          rate_c_per_hr: 0.68,
+          delta_t_c: 13,
+          wind_kmh: 10,
+          wind_dir: 250,
+          solar_wm2: 0,
+        });
+      } else {
+        for (const [m, rate] of [[0, 0.72], [36, 0.62], [72, 0.52]]) {
+          mixedAwaySamples.push({
+            ts: baseNight0 + d * 86400000 - 6 * 3600000 + m * 60000,
+            kind: "cooldown",
+            rate_c_per_hr: rate,
+            delta_t_c: 13,
+            wind_kmh: 10,
+            wind_dir: 250,
+            solar_wm2: 0,
+          });
+        }
+      }
+      mixedAwaySamples.push(...makeNightEpisode(d, { baseCalmRate: 0.26, deltaT: 13, windKmh: 10, windDir: 250 }));
+    }
+    const envMixed = learnEnvelopeDynamics({ thermalSamples: mixedAwaySamples, flatProfile: highRiseFlat });
+    const mixedReport = evaluateCusumFdd({
+      thermalSamples: mixedAwaySamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envMixed.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 13 * 86400000,
+    });
+    assert.equal(
+      mixedReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "Brief dark-evening Away air-flush episodes (< 120m) must not trigger envelope_leak alongside settled nights"
+    );
+
+    // 5c. Slow-cooling 2-sample/night well-insulated flat ([0, 150m] and [0, 100m]) must drop initial air-flush sample
+    for (const secondOffsetMin of [150, 100]) {
+      const twoSampleSamples = [];
+      for (let d = 0; d < 10; d++) {
+        twoSampleSamples.push(
+          { ts: baseNight0 + d * 86400000, kind: "cooldown", rate_c_per_hr: 0.70, delta_t_c: 13, wind_kmh: 5, wind_dir: 250, solar_wm2: 0 },
+          { ts: baseNight0 + d * 86400000 + secondOffsetMin * 60000, kind: "cooldown", rate_c_per_hr: 0.20, delta_t_c: 13, wind_kmh: 5, wind_dir: 250, solar_wm2: 0 }
+        );
+      }
+      const envTwo = learnEnvelopeDynamics({ thermalSamples: twoSampleSamples, flatProfile: highRiseFlat });
+      const twoReport = evaluateCusumFdd({
+        thermalSamples: twoSampleSamples,
+        baselineCoolRate: 0.45,
+        baselineEnvelopeCoolRate: envTwo.envelopeCoolRateCPerHr,
+        flatProfile: highRiseFlat,
+        now: baseNight0 + 11 * 86400000,
+      });
+      assert.equal(
+        twoReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+        0,
+        `2-sample/night slow flat ([0, ${secondOffsetMin}m]) must drop Phase-1 air-flush and avoid false alarm`
+      );
+    }
+
+    // 5d. Slow sustained +30% leak over 15 nights on a 0.25°C/h flat must still accumulate across the 24-night CUSUM window
+    const slowLeakSamples = [];
+    for (let d = 0; d < 10; d++) {
+      slowLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.25, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    for (let d = 10; d < 25; d++) {
+      slowLeakSamples.push(...makeNightEpisode(d, { baseCalmRate: 0.25 * 1.30, deltaT: 13, windKmh: 10, windDir: 260 }));
+    }
+    const envSlow = learnEnvelopeDynamics({ thermalSamples: slowLeakSamples, flatProfile: highRiseFlat });
+    const slowReport = evaluateCusumFdd({
+      thermalSamples: slowLeakSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: envSlow.envelopeCoolRateCPerHr,
+      flatProfile: highRiseFlat,
+      now: baseNight0 + 26 * 86400000,
+    });
+    assert.ok(
+      slowReport.incidents.some((i) => i.kind === "envelope_leak"),
+      "Sustained +30% leak over 15 nights must trigger envelope_leak within the 24-night CUSUM window"
+    );
+
+    // 5e. Partial flatProfile with windLossSensitivity: null falls back cleanly to default 0.14 on stormy nights
+    const nullWindReport = evaluateCusumFdd({
+      thermalSamples: galeSamples,
+      baselineCoolRate: 0.45,
+      baselineEnvelopeCoolRate: 0.28,
+      flatProfile: { ...highRiseFlat, windLossSensitivity: null },
+      learnedWindSensitivity: null,
+      now: baseNight0 + 14 * 86400000,
+    });
+    assert.equal(
+      nullWindReport.incidents.filter((i) => i.kind === "envelope_leak").length,
+      0,
+      "flatProfile.windLossSensitivity === null must fall back to default 0.14 rather than zeroing wind normalization"
+    );
+
+    // 6. HeatingAutomationEngine 60-day window & physics context wiring (isolated :memory: DB)
+    const db = new ThermostatDB(":memory:");
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, { flatProfile: highRiseFlat });
+      db.saveConfig(cfg);
+      const nowMs = Date.now();
+      const insertSample = db.db.prepare(
+        "INSERT INTO thermal_samples (ts, kind, rate_c_per_hr, delta_t_c, wind_kmh, wind_dir, solar_wm2) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      );
+      // Seed 6 clean baseline nights 40–45 days ago (> 30d, proving 60d window is queried) + 4 post-boost clean nights recently
+      const dayShiftMs = nowMs - 46 * 86400000;
+      const seedNight = (daysAgo, opts, anchorMs = nowMs) => {
+        const ep = makeNightEpisode(0, opts);
+        const offset = (anchorMs - daysAgo * 86400000) - ep[0].ts;
+        for (const s of ep) {
+          insertSample.run(s.ts + offset, s.kind, s.rate_c_per_hr, s.delta_t_c, s.wind_kmh, s.wind_dir, s.solar_wm2);
+        }
+      };
+      for (let ago = 45; ago >= 40; ago--) {
+        seedNight(ago, { baseCalmRate: 0.26, deltaT: 13, windKmh: 10, windDir: 250 });
+      }
+      for (let ago = 4; ago >= 1; ago--) {
+        seedNight(ago, { baseCalmRate: 0.26, deltaT: 8.5, windKmh: 20, windDir: 220, postBoost: true });
+      }
+      // Pre-seed a stale active envelope_leak incident and confirm re-evaluation auto-resolves it
+      db.upsertFddIncident({
+        id: "fdd:envelope_leak:1",
+        kind: "envelope_leak",
+        nodeId: 1,
+        severity: "info",
+        score: 6.36,
+        ts: dayShiftMs,
+        detail: "Stale pre-fix alert",
+      });
+      const st = { nodeId: 1, available: true, temperatureC: 20.5, targetC: 20.5, mode: "heat" };
+      const matter = Object.assign(new EventEmitter(), { connected: true, getState: () => st, getAllNodes: () => [st] });
+      const weather = Object.assign(new EventEmitter(), { getData: () => ({ current: { tempC: 8.0 } }), refresh() {} });
+      const presence = Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} });
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+
+      const cleanEngReport = engine.evaluateFddDiagnostics(nowMs, { force: true, notifyAcute: false });
+      assert.equal(cleanEngReport.incidents.filter((i) => i.kind === "envelope_leak").length, 0);
+      assert.equal(db.getActiveFddIncidents().length, 0, "Engine must auto-resolve stale envelope_leak incident");
+
+      // Now add 4 nights of +65% leak and verify the 40-45d historical anchor catches it via engine wiring
+      db.db.prepare("DELETE FROM thermal_samples WHERE ts >= ?").run(nowMs - 6 * 86400000);
+      for (let ago = 4; ago >= 1; ago--) {
+        seedNight(ago, { baseCalmRate: 0.26 * 1.65, deltaT: 13, windKmh: 10, windDir: 250 });
+      }
+      db._statsCache = null;
+      const leakEngReport = engine.evaluateFddDiagnostics(nowMs + 1000, { force: true, notifyAcute: false });
+      assert.ok(
+        leakEngReport.incidents.some((i) => i.kind === "envelope_leak"),
+        "Engine 60d window must anchor against 40-45d-old baseline nights and detect a genuine leak"
+      );
+
+      // Historical replay: getEffectiveThermalRates(pastNow) & evaluateFddDiagnostics(pastNow) use pastNow's 60d window
+      const pastNow = nowMs - 120 * 86400000;
+      db.db.prepare("DELETE FROM thermal_samples").run();
+      for (let ago = 20; ago >= 15; ago--) {
+        seedNight(ago, { baseCalmRate: 0.26, deltaT: 13, windKmh: 10, windDir: 250 }, pastNow);
+      }
+      for (let ago = 4; ago >= 1; ago--) {
+        seedNight(ago, { baseCalmRate: 0.26 * 1.65, deltaT: 13, windKmh: 10, windDir: 250 }, pastNow);
+      }
+      db._statsCache = null;
+      const pastThermal = engine.getEffectiveThermalRates(pastNow);
+      assert.ok(
+        Number.isFinite(pastThermal.envelopeCoolRateCPerHr) && pastThermal.envelopeCoolRateCPerHr > 0.20,
+        `Expected historical getEffectiveThermalRates(pastNow) to learn envelopeCoolRateCPerHr, got ${pastThermal.envelopeCoolRateCPerHr}`
+      );
+      const pastReport = engine.evaluateFddDiagnostics(pastNow, { force: true, notifyAcute: false });
+      assert.ok(
+        pastReport.incidents.some((i) => i.kind === "envelope_leak"),
+        "Historical evaluateFddDiagnostics(pastNow) must anchor on pastNow's 60d window"
+      );
+    } finally {
+      db.close();
     }
   });
 });

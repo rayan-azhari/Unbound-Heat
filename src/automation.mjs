@@ -1844,11 +1844,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       return this.lastFddReport;
     }
     const primaryId = this.getPrimaryNodeId();
-    const thermal = this.getEffectiveThermalRates();
+    const thermal = this.getEffectiveThermalRates(now);
     const since6h = now - 6 * 3600000;
     const since30d = now - 30 * 86400000;
+    const since60d = now - 60 * 86400000;
     const recentReadings = this.db.getReadingsSince?.(since6h, 600, primaryId) || [];
-    const thermalSamples = this.db.getThermalSamplesSince?.(since30d) || [];
+    const thermalSamples = (this.db.getThermalSamplesSince?.(since60d) || [])
+      .filter((s) => s && Number(s.ts) <= now);
     const wData = this.weather?.getData?.();
     const solarGainActive = Boolean(wData?.exposure?.solarGainActive);
     const matterNodes = typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : [];
@@ -1946,6 +1948,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       gasRatioSamples,
       baselineHeatUpRate: thermal.heatUpRateCPerHour,
       baselineCoolRate: thermal.coolDownRateCPerHour,
+      baselineEnvelopeCoolRate: thermal.envelopeCoolRateCPerHr ?? null,
+      flatProfile: this.getEffectiveFlatProfile(),
+      learnedWindSensitivity: thermal.learnedWindSensitivity ?? null,
       now,
     });
 
@@ -3335,7 +3340,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
   }
 
-  getEffectiveThermalRates() {
+  getEffectiveThermalRates(now = Date.now()) {
+    const refNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
     const fp = this.config.flatProfile || {};
     const flowC = fp.boilerFlowTempC ?? 58;
     const areaM2 = fp.floorAreaM2 ?? 60;
@@ -3366,7 +3372,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       ? priorCool * (1 - coolWeight) + stats.cooldownAvgRate * coolWeight
       : priorCool;
 
-    const coolSamples = this.db.getThermalSamplesSince?.(Date.now() - 60 * 86400 * 1000, "cooldown") || [];
+    const coolSamples = (this.db.getThermalSamplesSince?.(refNow - 60 * 86400 * 1000, "cooldown") || [])
+      .filter((s) => s && Number(s.ts) <= refNow);
     const envDyn = learnEnvelopeDynamics({ thermalSamples: coolSamples, flatProfile: fp });
     const learnedCfg = this.config.energy?.learned || {};
     const learnedDeltaT = stats.heatupAvgDeltaT != null ? Math.max(6, Math.min(22, stats.heatupAvgDeltaT)) : 13;
