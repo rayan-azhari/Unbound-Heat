@@ -7,22 +7,14 @@
  * and planned burner modulation bars.
  */
 
+import { formatHomeTime } from "./time.mjs";
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
 function fmtHour(ts, tz = "Europe/London") {
-  try {
-    return new Intl.DateTimeFormat("en-GB", {
-      timeZone: tz,
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(new Date(ts));
-  } catch {
-    const d = new Date(ts);
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  }
+  return formatHomeTime(ts, tz);
 }
 
 /**

@@ -344,11 +344,14 @@ export async function createEncryptedNdjsonStream(ndjsonReadable, passphrase) {
 export async function decryptNdjsonStreamBuffer(buf, passphrase) {
   const pw = String(passphrase || "");
   if (!pw) throw new Error("Passphrase required to decrypt backup");
-  if (!Buffer.isBuffer(buf) || buf.length < 36 + 16 + 1 || !buf.subarray(0, 4).equals(STREAM_MAGIC)) {
+  if (!Buffer.isBuffer(buf) || buf.length < 5 || !buf.subarray(0, 4).equals(STREAM_MAGIC)) {
     throw new Error("Invalid encrypted backup stream");
   }
   const ver = buf[4];
   if (ver !== 2 && ver !== 3) throw new Error("Unsupported encrypted backup stream version");
+  if (buf.length < 36 + 16 + 1) {
+    throw new Error("Invalid encrypted backup stream");
+  }
   const header = buf.subarray(0, 36);
   const salt = buf.subarray(5, 21);
   const iv = buf.subarray(21, 33);

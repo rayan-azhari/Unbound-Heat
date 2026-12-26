@@ -57,6 +57,7 @@ import {
 import {
   createAppServer,
   isHostAllowed,
+  isSameOriginAllowed,
   getLocalDayBoundsMs,
 } from "../src/server.mjs";
 
@@ -1161,5 +1162,400 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       lowCap.pMaxNetKw < highCap.pMaxNetKw * 0.65,
       `Expected 45°C maxFlowC pMaxNetKw (${lowCap.pMaxNetKw} kW) << 65°C pMaxNetKw (${highCap.pMaxNetKw} kW)`
     );
+  });
+
+  it("allows trusted HA Ingress Host & X-Forwarded-Host mutations while blocking spoofs, same-site & cross-origin Referer (UH-AUD-08)", async () => {
+    const reqHttp = (port, method, urlPath, headers, body) =>
+      new Promise((resolve, reject) => {
+        const payload = body !== undefined ? JSON.stringify(body) : null;
+        const r = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method,
+            path: urlPath,
+            headers: {
+              ...(payload ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } : {}),
+              ...headers,
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => { data += c; });
+            res.on("end", () => {
+              let json = null;
+              try { json = JSON.parse(data); } catch {}
+              resolve({ status: res.statusCode, body: json });
+            });
+          }
+        );
+        r.on("error", reject);
+        if (payload) r.write(payload);
+        r.end();
+      });
+
+    // Direct unit checks on isSameOriginAllowed for untrusted peer & edge headers
+    assert.equal(
+      isSameOriginAllowed(
+        {
+          headers: {
+            host: "192.168.1.50:8080",
+            "x-forwarded-host": "homeassistant.local:8123",
+            origin: "http://homeassistant.local:8123",
+          },
+        },
+        { allowForwardedHost: false }
+      ),
+      false,
+      "Untrusted LAN peer spoofing X-Forwarded-Host must be rejected"
+    );
+    assert.equal(
+      isSameOriginAllowed(
+        {
+          headers: {
+            host: "127.0.0.1:8080",
+            "x-forwarded-host": "myhome.ui.nabu.casa:443",
+            origin: "https://myhome.ui.nabu.casa",
+          },
+        },
+        { allowForwardedHost: true, allowAnyValidForwardedHost: true }
+      ),
+      true,
+      "Trusted HA Ingress X-Forwarded-Host with default :443 port must match https Origin"
+    );
+    assert.equal(
+      isSameOriginAllowed({ headers: { host: "127.0.0.1:8080", origin: "null" } }),
+      false,
+      "Opaque 'null' Origin must be rejected"
+    );
+    assert.equal(
+      isSameOriginAllowed({ headers: { host: "127.0.0.1:8080", origin: "ftp://127.0.0.1:8080" } }),
+      false,
+      "Non-HTTP(S) Origin scheme must be rejected"
+    );
+    assert.equal(
+      isSameOriginAllowed({ headers: { host: "127.0.0.1:8080", referer: "file://127.0.0.1:8080/index.html" } }),
+      false,
+      "Non-HTTP(S) Referer scheme must be rejected"
+    );
+
+    const makeStubEngine = () =>
+      Object.assign(new EventEmitter(), {
+        dbIntegrity: { ok: true },
+        getConfig: () => ({ presence: {} }),
+        getPublicConfig: () => ({}),
+        getFullStatus: () => ({ ok: true }),
+        setManualTarget: async () => {},
+      });
+
+    // 1. Trusted HA Ingress server (127.0.0.1 is in trustedHaIps)
+    const trustedApp = createAppServer({
+      db: { getSessionEpoch: () => 1, bumpSessionEpoch: () => {} },
+      matter: { connected: true, getAllNodes: () => [] },
+      weather: new EventEmitter(),
+      presence: new EventEmitter(),
+      engine: makeStubEngine(),
+      apiToken: "",
+      haAddonMode: true,
+      trustedHaIps: ["127.0.0.1"],
+    });
+    await new Promise((r) => trustedApp.server.listen(0, "127.0.0.1", r));
+    const { port } = trustedApp.server.address();
+
+    try {
+      const ingressHeaders = {
+        Host: `127.0.0.1:${port}`,
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+        "X-Forwarded-Host": "homeassistant.local:8123",
+        Origin: "http://homeassistant.local:8123",
+        "Sec-Fetch-Site": "same-origin",
+      };
+      const ingressGet = await reqHttp(port, "GET", "/api/status", ingressHeaders);
+      assert.equal(ingressGet.status, 200);
+      const ingressPost = await reqHttp(port, "POST", "/api/target", ingressHeaders, { targetC: 20.5 });
+      assert.equal(ingressPost.status, 200, "HA Ingress mutation with X-Forwarded-Host must succeed");
+
+      // Nabu Casa external Host under trusted HA Ingress
+      const nabuGet = await reqHttp(port, "GET", "/api/status", {
+        Host: "myhome.ui.nabu.casa",
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+      });
+      assert.equal(nabuGet.status, 200, "Trusted HA Ingress Nabu Casa Host must succeed");
+      const nabuPost = await reqHttp(port, "POST", "/api/target", {
+        Host: "myhome.ui.nabu.casa",
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+        Origin: "https://myhome.ui.nabu.casa",
+      }, { targetC: 21.0 });
+      assert.equal(nabuPost.status, 200);
+
+      // Same-origin Referer without Origin succeeds under trusted X-Forwarded-Host
+      const sameRefererPost = await reqHttp(port, "POST", "/api/target", {
+        Host: `127.0.0.1:${port}`,
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+        "X-Forwarded-Host": "homeassistant.local:8123",
+        Referer: "http://homeassistant.local:8123/api/hassio_ingress/tok/",
+      }, { targetC: 20.0 });
+      assert.equal(sameRefererPost.status, 200);
+
+      // Sec-Fetch-Site: same-site must be rejected (403)
+      const sameSitePost = await reqHttp(port, "POST", "/api/target", {
+        Host: `127.0.0.1:${port}`,
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+        "Sec-Fetch-Site": "same-site",
+      }, { targetC: 21.0 });
+      assert.equal(sameSitePost.status, 403, "Sec-Fetch-Site: same-site must be blocked");
+
+      // Cross-origin Referer without Origin must be rejected (403)
+      const crossRefPost = await reqHttp(port, "POST", "/api/target", {
+        Host: `127.0.0.1:${port}`,
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+        Referer: "http://other.home.local:9000/",
+      }, { targetC: 21.0 });
+      assert.equal(crossRefPost.status, 403, "Cross-origin Referer without Origin must be blocked");
+
+      // Invalid Host syntax (including URL-invalid IPv4/IPv6/ports/dots) still returns 400 (never 500) even under HA Ingress
+      for (const malformedHost of ["bad host!", "999.999.999.999", "[bad]:8080", "[::1]:99999", "foo..bar"]) {
+        const badHost = await reqHttp(port, "GET", "/api/status", {
+          Host: malformedHost,
+          "X-Ingress-Path": "/api/hassio_ingress/tok",
+        });
+        assert.equal(badHost.status, 400, `Malformed Host "${malformedHost}" must return 400, got ${badHost.status}`);
+      }
+    } finally {
+      trustedApp.closeAll();
+      await new Promise((r) => trustedApp.server.close(r));
+    }
+
+    // 2. Untrusted HA Ingress spoof (127.0.0.1 is NOT in default HA_SUPERVISOR_IPS 172.30.32.2)
+    const untrustedApp = createAppServer({
+      db: { getSessionEpoch: () => 1 },
+      matter: { connected: true, getAllNodes: () => [] },
+      weather: new EventEmitter(),
+      presence: new EventEmitter(),
+      engine: makeStubEngine(),
+      apiToken: "",
+      haAddonMode: true,
+    });
+    await new Promise((r) => untrustedApp.server.listen(0, "127.0.0.1", r));
+    const uPort = untrustedApp.server.address().port;
+
+    try {
+      const spoofedNabu = await reqHttp(uPort, "GET", "/api/status", {
+        Host: "myhome.ui.nabu.casa",
+        "X-Ingress-Path": "/api/hassio_ingress/spoof",
+      });
+      assert.equal(spoofedNabu.status, 403, "Untrusted peer spoofing X-Ingress-Path must not bypass Host allowlist");
+
+      const spoofedXfh = await reqHttp(uPort, "POST", "/api/target", {
+        Host: `127.0.0.1:${uPort}`,
+        "X-Forwarded-Host": "evil.attacker.example",
+        Origin: "https://evil.attacker.example",
+      }, { targetC: 22 });
+      assert.equal(spoofedXfh.status, 403, "Disallowed X-Forwarded-Host outside HA Ingress must be blocked");
+    } finally {
+      untrustedApp.closeAll();
+      await new Promise((r) => untrustedApp.server.close(r));
+    }
+  });
+
+  it("authorizes dashboard POST /api/presence/heading-home cleanly while locking /api/presence/arriving behind X-Webhook-Secret (UH-AUD-09)", async () => {
+    const reqHttp = (port, method, urlPath, headers, body) =>
+      new Promise((resolve, reject) => {
+        const payload = body !== undefined ? JSON.stringify(body) : null;
+        const r = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            method,
+            path: urlPath,
+            headers: {
+              ...(payload ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) } : {}),
+              ...headers,
+            },
+          },
+          (res) => {
+            let data = "";
+            res.on("data", (c) => { data += c; });
+            res.on("end", () => {
+              let json = null;
+              try { json = JSON.parse(data); } catch {}
+              resolve({ status: res.statusCode, body: json });
+            });
+          }
+        );
+        r.on("error", reject);
+        if (payload) r.write(payload);
+        r.end();
+      });
+
+    const makeEngine = () =>
+      Object.assign(new EventEmitter(), {
+        dbIntegrity: { ok: true },
+        getConfig: () => ({ presence: { arrivalWebhookSecret: "shortcut-secret-42" } }),
+        getPublicConfig: () => ({ presence: { arrivalWebhookSecret: "" } }),
+        getFullStatus: () => ({ ok: true, preArrival: { active: true } }),
+        triggerPreArrival: async ({ minutesAway, person }) => ({ active: true, minutesAway, person }),
+      });
+
+    // 1. Tokenless HA Ingress mode with arrivalWebhookSecret set
+    const ingressApp = createAppServer({
+      db: { getSessionEpoch: () => 1 },
+      matter: { connected: true, getAllNodes: () => [] },
+      weather: new EventEmitter(),
+      presence: new EventEmitter(),
+      engine: makeEngine(),
+      apiToken: "",
+      haAddonMode: true,
+      trustedHaIps: ["127.0.0.1"],
+    });
+    await new Promise((r) => ingressApp.server.listen(0, "127.0.0.1", r));
+    const { port } = ingressApp.server.address();
+
+    try {
+      const hdrs = {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        "Sec-Fetch-Site": "same-origin",
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+      };
+      const authStatus = await reqHttp(port, "GET", "/api/auth/status", hdrs);
+      assert.equal(authStatus.status, 200);
+      assert.equal(authStatus.body.authRequired, false);
+      assert.equal(authStatus.body.haIngress, true);
+
+      // Dashboard #btnHeadingHome route succeeds with 200 + status (no 401 modal lockout!)
+      const dashHeading = await reqHttp(port, "POST", "/api/presence/heading-home", hdrs, {
+        minutesAway: 20,
+        person: "Dashboard",
+      });
+      assert.equal(dashHeading.status, 200);
+      assert.equal(dashHeading.body.ok, true);
+      assert.equal(dashHeading.body.preArrival.active, true);
+      assert.ok(dashHeading.body.status?.ok, "Dashboard heading-home response should include updated status");
+
+      // Cross-origin call to heading-home is blocked by CSRF
+      const crossHeading = await reqHttp(port, "POST", "/api/presence/heading-home", {
+        Host: `127.0.0.1:${port}`,
+        Origin: "https://evil.example",
+        "X-Ingress-Path": "/api/hassio_ingress/tok",
+      }, { minutesAway: 20 });
+      assert.equal(crossHeading.status, 403);
+
+      // External webhook /api/presence/arriving STILL strictly requires X-Webhook-Secret
+      const unauthedWebhook = await reqHttp(port, "POST", "/api/presence/arriving", hdrs, { minutesAway: 20 });
+      assert.equal(unauthedWebhook.status, 401, "External /api/presence/arriving must stay locked behind X-Webhook-Secret");
+
+      const validWebhook = await reqHttp(port, "POST", "/api/presence/arriving", {
+        Host: `127.0.0.1:${port}`,
+        "X-Webhook-Secret": "shortcut-secret-42",
+      }, { minutesAway: 15, person: "Shortcut" });
+      assert.equal(validWebhook.status, 200);
+      assert.equal(validWebhook.body.status, undefined, "Webhook-only response must not leak full dashboard status");
+    } finally {
+      ingressApp.closeAll();
+      await new Promise((r) => ingressApp.server.close(r));
+    }
+
+    // 2. Token-protected mode: heading-home requires master auth (webhook secret alone is rejected!)
+    const tokenApp = createAppServer({
+      db: { getSessionEpoch: () => 1 },
+      matter: { connected: true, getAllNodes: () => [] },
+      weather: new EventEmitter(),
+      presence: new EventEmitter(),
+      engine: makeEngine(),
+      apiToken: "master-token-99",
+    });
+    await new Promise((r) => tokenApp.server.listen(0, "127.0.0.1", r));
+    const tPort = tokenApp.server.address().port;
+
+    try {
+      const unauthDash = await reqHttp(tPort, "POST", "/api/presence/heading-home", {
+        Host: `127.0.0.1:${tPort}`,
+        Origin: `http://127.0.0.1:${tPort}`,
+      }, { minutesAway: 20 });
+      assert.equal(unauthDash.status, 401);
+
+      const webhookOnDash = await reqHttp(tPort, "POST", "/api/presence/heading-home", {
+        Host: `127.0.0.1:${tPort}`,
+        Origin: `http://127.0.0.1:${tPort}`,
+        "X-Webhook-Secret": "shortcut-secret-42",
+      }, { minutesAway: 20 });
+      assert.equal(webhookOnDash.status, 401, "Webhook secret alone must not authenticate dashboard /api/presence/heading-home");
+
+      const authedDash = await reqHttp(tPort, "POST", "/api/presence/heading-home", {
+        Host: `127.0.0.1:${tPort}`,
+        Origin: `http://127.0.0.1:${tPort}`,
+        Authorization: "Bearer master-token-99",
+      }, { minutesAway: 20 });
+      assert.equal(authedDash.status, 200);
+    } finally {
+      tokenApp.closeAll();
+      await new Promise((r) => tokenApp.server.close(r));
+    }
+
+    // 2b. HA Add-on direct LAN guard (haAddonLanBlocked): non-loopback, non-Ingress client blocked on /api/presence/heading-home (401)
+    const lanGuardApp = createAppServer({
+      db: { getSessionEpoch: () => 1 },
+      matter: { connected: true, getAllNodes: () => [] },
+      weather: new EventEmitter(),
+      presence: new EventEmitter(),
+      engine: makeEngine(),
+      apiToken: "",
+      haAddonMode: true,
+    });
+    const dispatchDirectLan = (method, urlPath, headers, bodyObj) =>
+      new Promise((resolve) => {
+        const payload = JSON.stringify(bodyObj);
+        const req = Readable.from([Buffer.from(payload, "utf8")]);
+        req.method = method;
+        req.url = urlPath;
+        req.headers = {
+          host: "192.168.1.20:8080",
+          origin: "http://192.168.1.20:8080",
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(payload)),
+          ...headers,
+        };
+        req.socket = { remoteAddress: "192.168.1.50" };
+        let statusCode = 0;
+        let out = "";
+        const res = {
+          headersSent: false,
+          writableEnded: false,
+          writeHead(code) { statusCode = code; this.headersSent = true; },
+          end(chunk) {
+            if (chunk) out += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+            this.writableEnded = true;
+            resolve({ status: statusCode, body: out ? JSON.parse(out) : null });
+          },
+        };
+        lanGuardApp.server.emit("request", req, res);
+      });
+    try {
+      const lanHeading = await dispatchDirectLan("POST", "/api/presence/heading-home", {}, { minutesAway: 20 });
+      assert.equal(lanHeading.status, 401, "Direct LAN non-Ingress peer must be blocked (401) on /api/presence/heading-home in HA Add-on mode");
+      const lanHeadingWithWebhook = await dispatchDirectLan(
+        "POST",
+        "/api/presence/heading-home",
+        { "x-webhook-secret": "shortcut-secret-42" },
+        { minutesAway: 20 }
+      );
+      assert.equal(lanHeadingWithWebhook.status, 401, "Webhook secret must not bypass haAddonLanBlocked on /api/presence/heading-home");
+      const lanWebhookOk = await dispatchDirectLan(
+        "POST",
+        "/api/presence/arriving",
+        { "x-webhook-secret": "shortcut-secret-42" },
+        { minutesAway: 15, person: "Shortcut" }
+      );
+      assert.equal(lanWebhookOk.status, 200, "Valid X-Webhook-Secret on /api/presence/arriving remains permitted in HA Add-on mode");
+    } finally {
+      lanGuardApp.closeAll();
+    }
+
+    // 3. Frontend contract: #btnHeadingHome calls /api/presence/heading-home & all 401 handlers check serverAuthRequired !== false
+    const appJs = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+    assert.match(appJs, /\$\("btnHeadingHome"\)\?\.addEventListener\("click",[\s\S]{0,220}\/api\/presence\/heading-home/);
+    const authGuards = [...appJs.matchAll(/if\s*\(\s*serverAuthRequired\s*!==\s*false\s*\)\s*\{\s*handleAuthRequired\(\);/g)];
+    assert.equal(authGuards.length, 3, "All 3 HTTP 401 handlers (api, downloadFileFromApi, backup restore) must guard on serverAuthRequired !== false");
   });
 });

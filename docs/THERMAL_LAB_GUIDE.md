@@ -212,7 +212,7 @@ Every evaluation pass in `HeatingAutomationEngine.computeDecision()` resolves co
 
 #### Model, Control & Architecture
 - Evaluates per-phone lastSeen timestamp against awayGraceMin; optional Home Assistant person.* entities OR-fuse with local Wi-Fi detection.
-- Overnight Sleep Lock suppresses home→away transitions during the configured night window (default 22:30–07:00) unless an explicit geofence exit webhook arrives.
+- Overnight Sleep Lock suppresses home→away transitions during the configured night window (default 23:00–07:00) unless an explicit geofence exit webhook arrives.
 - Non-strict MAC binding tolerates iOS 18 rotating Private Wi-Fi addresses via IP/hostname/mDNS continuity.
 
 #### Exact Thresholds & Guardrails
@@ -381,10 +381,10 @@ T_surf,corner = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,
 
 #### Model, Control & Architecture
 - Re-evaluates hourly heat loss Q = HTC · max(0, T_sim − T_out) across recorded weather and scales gas input by the ratio of condensing gross efficiency η(T_flow,sim) vs. current η(T_flow,cur).
-- Strictly side-effect-free POST /api/what-if endpoint.
+- Strictly side-effect-free POST /api/simulate/what-if endpoint.
 
 #### Exact Thresholds & Guardrails
-- Slider bounds: Schedule offset −2.0 to +1.0°C (0.5°C step), Flow Temp 45–75°C (1°C step), Away Setback 12–19°C (0.5°C step).
+- Slider bounds: Schedule offset −2.0 to +1.0°C (0.5°C step), Flow Temp 40–75°C (1°C step), Away Setback 12–19°C (0.5°C step).
 
 #### Operational Guidance
 - Play with the sliders whenever you wonder 'Is turning the schedule down by 0.5°C actually worth it?' or 'How much does lowering my boiler dial to 55°C save per month?'.
@@ -512,11 +512,11 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 ### LAN Phone Discovery, Overnight Sleep Lock, iOS 18 MAC Handling & Webhook Auth
 
-**Level:** `Everyday` — Multi-layer LAN presence configuration with sleep-lock guard window, rotating-MAC tolerance, and authenticated POST /api/presence/arriving & /api/presence/geofence endpoints.
+**Level:** `Everyday` — Multi-layer LAN presence configuration with sleep-lock guard window, rotating-MAC tolerance, dashboard POST /api/presence/heading-home, and external POST /api/presence/arriving & /api/presence/geofence webhooks.
 
 #### Model, Control & Architecture
 - Discovery scans ARP/NDP neighbour tables and mDNS; runtime polling layers multicast mDNS, TCP/62078 wake probes, ping, and neighbour tables.
-- Webhook authentication requires X-Webhook-Secret header (never query-string ?secret=) verified with constant-time comparison.
+- In-app 'Heading Home' triggers POST /api/presence/heading-home using normal dashboard/HA-Ingress session auth and strict same-origin CSRF checks, while external Shortcuts/geofence calls to POST /api/presence/arriving and /api/presence/geofence require X-Webhook-Secret header (never query-string ?secret=) verified with constant-time comparison.
 
 #### Exact Thresholds & Guardrails
 - awayGraceMin: 2–60 min; arrivalHoldMin: 10–180 min.

@@ -526,7 +526,7 @@ export const GUIDE_CHAPTERS = [
           summary: "Zero-cloud local presence combining pure-JS multicast mDNS, TCP/62078 iOS wake probes, ICMP ping, and kernel ARP/NDP neighbour table inspection.",
           mechanism: [
             "Evaluates per-phone lastSeen timestamp against awayGraceMin; optional Home Assistant person.* entities OR-fuse with local Wi-Fi detection.",
-            "Overnight Sleep Lock suppresses home→away transitions during the configured night window (default 22:30–07:00) unless an explicit geofence exit webhook arrives.",
+            "Overnight Sleep Lock suppresses home→away transitions during the configured night window (default 23:00–07:00) unless an explicit geofence exit webhook arrives.",
             "Non-strict MAC binding tolerates iOS 18 rotating Private Wi-Fi addresses via IP/hostname/mDNS continuity."
           ],
           thresholds: [
@@ -843,10 +843,10 @@ export const GUIDE_CHAPTERS = [
           summary: "Counterfactual replay engine (computeWhatIfReplay) integrating up to 30 days of stored SQLite indoor/outdoor telemetry with learned HTC and condensing efficiency curves.",
           mechanism: [
             "Re-evaluates hourly heat loss Q = HTC · max(0, T_sim − T_out) across recorded weather and scales gas input by the ratio of condensing gross efficiency η(T_flow,sim) vs. current η(T_flow,cur).",
-            "Strictly side-effect-free POST /api/what-if endpoint."
+            "Strictly side-effect-free POST /api/simulate/what-if endpoint."
           ],
           thresholds: [
-            "Slider bounds: Schedule offset −2.0 to +1.0°C (0.5°C step), Flow Temp 45–75°C (1°C step), Away Setback 12–19°C (0.5°C step)."
+            "Slider bounds: Schedule offset −2.0 to +1.0°C (0.5°C step), Flow Temp 40–75°C (1°C step), Away Setback 12–19°C (0.5°C step)."
           ],
           sourceFiles: ["src/insights.mjs", "src/server.mjs"]
         },
@@ -1095,7 +1095,7 @@ export const GUIDE_CHAPTERS = [
         whatItDoes: [
           "• Scan Wi-Fi Devices & Add Phone: Finds devices currently on your home Wi-Fi so you can pick the phones belonging to people who live in your home.",
           "• Away Grace Period (min): How many minutes all phones must stay disconnected before heating drops to Away (10–15 minutes is a great sweet spot).",
-          "• Overnight Sleep Lock: Keeps you marked as Home during your sleeping hours (e.g., 22:30–07:00) so a phone putting its Wi-Fi to sleep at 3 AM never falsely puts the flat into Away mode.",
+          "• Overnight Sleep Lock: Keeps you marked as Home during your sleeping hours (default 23:00–07:00) so a phone putting its Wi-Fi to sleep at 3 AM never falsely puts the flat into Away mode.",
           "• Strict MAC Binding: Leave this OFF for modern iPhones (iOS 18+) and Android phones that rotate their private Wi-Fi hardware address.",
           "• Pre-Arrival & Geofence Webhooks (Optional): Gives you a private link you can trigger from Apple Shortcuts or Home Assistant when you head home to start warming before you arrive."
         ],
@@ -1109,10 +1109,10 @@ export const GUIDE_CHAPTERS = [
         ],
         tip: "Never share your Webhook Secret publicly—if you set one, your Shortcut sends it in the 'X-Webhook-Secret' header.",
         lab: {
-          summary: "Multi-layer LAN presence configuration with sleep-lock guard window, rotating-MAC tolerance, and authenticated POST /api/presence/arriving & /api/presence/geofence endpoints.",
+          summary: "Multi-layer LAN presence configuration with sleep-lock guard window, rotating-MAC tolerance, dashboard POST /api/presence/heading-home, and external POST /api/presence/arriving & /api/presence/geofence webhooks.",
           mechanism: [
             "Discovery scans ARP/NDP neighbour tables and mDNS; runtime polling layers multicast mDNS, TCP/62078 wake probes, ping, and neighbour tables.",
-            "Webhook authentication requires X-Webhook-Secret header (never query-string ?secret=) verified with constant-time comparison."
+            "In-app 'Heading Home' triggers POST /api/presence/heading-home using normal dashboard/HA-Ingress session auth and strict same-origin CSRF checks, while external Shortcuts/geofence calls to POST /api/presence/arriving and /api/presence/geofence require X-Webhook-Secret header (never query-string ?secret=) verified with constant-time comparison."
           ],
           thresholds: [
             "awayGraceMin: 2–60 min; arrivalHoldMin: 10–180 min."

@@ -73,6 +73,8 @@ let editConfig = null;
 const dirtySections = new Set();
 let selectedNodeId = null;
 let lastHistoryNodeId = null;
+let lastHistoryFetchedAt = 0;
+let historyFetchSeq = 0;
 let activeSchedKey = "weekday";
 let historyRange = "today";
 let selectedDayDate = null;
@@ -87,6 +89,7 @@ let serverReachable = true;
 let offlineSnapshotAgeLabel = null;
 let sseRetryAttempt = 0;
 let authBlocked = false;
+let serverAuthRequired = null;
 let flowSimDebounce = null;
 let whatIfInitialized = false;
 
@@ -221,7 +224,9 @@ async function api(method, url, body, extraHeaders = {}, timeoutMs = 15000) {
       }
     }
     if (res.status === 401 && !url.startsWith("/api/auth/")) {
-      handleAuthRequired();
+      if (serverAuthRequired !== false) {
+        handleAuthRequired();
+      }
       throw new Error(data.error || "Authentication required");
     }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -249,7 +254,9 @@ async function downloadFileFromApi(url, fallbackName, { method = "GET", body = n
       body: body ? JSON.stringify(body) : undefined,
     });
     if (res.status === 401) {
-      handleAuthRequired();
+      if (serverAuthRequired !== false) {
+        handleAuthRequired();
+      }
       throw new Error("Authentication required");
     }
     if (!res.ok) {
@@ -477,8 +484,14 @@ function renderRoomTabs(s) {
       const btn = e.target.closest?.("[data-room-id]");
       if (!btn) return;
       if (targetDebounce) { clearTimeout(targetDebounce); targetDebounce = null; }
-      selectedNodeId = Number(btn.dataset.roomId);
+      const nextNodeId = Number(btn.dataset.roomId);
+      const roomChanged = nextNodeId !== selectedNodeId;
+      selectedNodeId = nextNodeId;
       pendingTarget = null;
+      if (roomChanged) {
+        lastHistoryFetchedAt = 0;
+        invalidateEmpcForecastCache({ clearHistory: true });
+      }
       if (state) renderStatus(state);
       if (document.querySelector(".nav-btn[data-tab='history']")?.classList.contains("active")) {
         loadHistory();
@@ -928,15 +941,20 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     }
   }
 
+  updateSmartMeterSettingsBadge(sm);
+}
+
+function updateSmartMeterSettingsBadge(sm) {
   const setStrip = $("smSettingsStatus");
-  if (setStrip) {
-    if (sm.lastError) {
-      setStrip.textContent = `Last error: ${sm.lastError}`;
-    } else if (sm.lastSyncAt) {
-      setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${sm.gas.intervals} gas / ${sm.electricity.intervals} elec published slots in view).`;
-    } else if (sm.configured) {
-      setStrip.textContent = "Credentials saved locally. Tap Save Smart Meter & Sync Now once Bright verification finishes.";
-    }
+  if (!setStrip || !sm) return;
+  if (sm.lastError) {
+    setStrip.textContent = `Last error: ${sm.lastError}`;
+  } else if (sm.lastSyncAt) {
+    const gasSlots = sm.gas?.intervals ?? 0;
+    const elecSlots = sm.electricity?.intervals ?? 0;
+    setStrip.textContent = `Connected via Glowmarkt DCC · last synced ${timeAgo(sm.lastSyncAt)} (${gasSlots} gas / ${elecSlots} elec published slots in view).`;
+  } else if (sm.configured) {
+    setStrip.textContent = "Credentials saved locally. Tap Save Smart Meter & Sync Now once Bright verification finishes.";
   }
 }
 
@@ -1340,6 +1358,10 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   } else if (s.smartMeter24h && historyRange === "24") {
     renderSmartMeterCard(s.smartMeter24h, "24h");
   }
+  if (s.smartMeter24h) {
+    updateSmartMeterSettingsBadge(s.smartMeter24h);
+  }
+  syncExperienceUi();
 
   const trStrip = $("tariffReplayStrip");
   if (trStrip) {
@@ -1706,9 +1728,15 @@ if (dialEl) {
   });
 }
 
-function invalidateEmpcForecastCache() {
+function invalidateEmpcForecastCache({ clearHistory = false } = {}) {
   lastEmpcPlanData = null;
-  if ($("tab-history")?.classList.contains("active")) {
+  lastEmpcPlanNodeId = null;
+  if (clearHistory) {
+    last12hReadings = [];
+    last12hNodeId = null;
+    last12hFetchedAt = 0;
+  }
+  if ($("tab-history")?.classList.contains("active") || uiExperience.kiosk) {
     fetchEmpcPlanIfNeeded(true);
   }
 }
@@ -1845,7 +1873,7 @@ $("btnPollPresence")?.addEventListener("click", async () => {
 
 $("btnHeadingHome")?.addEventListener("click", async () => {
   try {
-    const res = await api("POST", "/api/presence/arriving", { minutesAway: 20, person: "Dashboard" });
+    const res = await api("POST", "/api/presence/heading-home", { minutesAway: 20, person: "Dashboard" });
     if (res.status) renderStatus(res.status);
     showToast("Pre-arrival warm-up started");
   } catch (e) { showToast(e.message); }
@@ -1909,8 +1937,10 @@ $("btnCopyWebhook")?.addEventListener("click", async () => {
 // --- Charts, History & Tooltips ---
 async function loadHistory() {
   if (authBlocked) return;
+  const reqNodeId = getEffectiveNodeId();
+  const seq = ++historyFetchSeq;
   try {
-    const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
+    const qNode = reqNodeId != null ? `&nodeId=${reqNodeId}` : "";
     const today = getLocalTodayDateStr();
     let qRange;
     let lbl;
@@ -1923,9 +1953,11 @@ async function loadHistory() {
       qRange = `hours=${Number(historyRange) || 24}`;
       lbl = historyRange === "168" ? "7d" : `${historyRange}h`;
     }
-    lastHistoryNodeId = selectedNodeId;
     const data = await api("GET", `/api/history?${qRange}${qNode}`);
+    if (seq !== historyFetchSeq || reqNodeId !== getEffectiveNodeId()) return;
+    lastHistoryNodeId = reqNodeId;
     lastReadings = data.readings || [];
+    lastHistoryFetchedAt = Date.now();
     if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
     } else if ($("humToggleLabel")) {
@@ -2130,7 +2162,9 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
         body: classified.body,
       });
       if (res.status === 401) {
-        handleAuthRequired();
+        if (serverAuthRequired !== false) {
+          handleAuthRequired();
+        }
         throw new Error("Authentication required");
       }
       resData = await res.json();
@@ -2946,7 +2980,8 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     });
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
     if (tab === "history") {
-      if (lastHistoryNodeId !== selectedNodeId || lastReadings.length === 0) {
+      const historyStale = !lastHistoryFetchedAt || (Date.now() - lastHistoryFetchedAt >= 60000);
+      if (lastHistoryNodeId !== getEffectiveNodeId() || lastReadings.length === 0 || historyStale) {
         loadHistory();
       } else {
         drawTempChart(lastReadings);
@@ -3084,11 +3119,14 @@ setInterval(() => {
   }
 }, 10000);
 
-// Auto-refresh Insights chart every 60s while viewing Insights tab
+// Auto-refresh Insights chart & 36h Predictive Timeline every 60s while viewing Insights or Kiosk
 setInterval(() => {
   if (document.hidden || authBlocked) return;
   if ($("tab-history")?.classList.contains("active")) {
     loadHistory();
+    fetchEmpcPlanIfNeeded(false);
+  } else if (uiExperience.kiosk) {
+    fetchEmpcPlanIfNeeded(false);
   }
 }, 60000);
 
@@ -3820,10 +3858,18 @@ $("btnDismissLanNotice")?.addEventListener("click", () => {
 // --- v3.0.0 Pillar 8: Everyday vs Thermal Lab, Kiosk, Predictive Timeline, Room Grid, FDD, What-If & QR ---
 let uiExperience = resolveUiExperienceState({ search: window.location.search });
 let lastEmpcPlanData = null;
+let lastEmpcPlanNodeId = null;
 let last12hReadings = [];
+let last12hNodeId = null;
+let last12hFetchedAt = 0;
+let empcFetchSeq = 0;
 let whatIfDebounce = null;
 let activeQrScanner = null;
 let activeQrTargetId = null;
+
+function getEffectiveNodeId() {
+  return selectedNodeId ?? state?.primaryNodeId ?? null;
+}
 
 const EMPC_PRESET_HINTS = {
   eco: "Eco Saver: allows up to 0.6°C dip/coast below target to cut fuel use and coast early into setbacks.",
@@ -3832,7 +3878,7 @@ const EMPC_PRESET_HINTS = {
 };
 
 function syncExperienceUi() {
-  const hr = new Date().getHours();
+  const hr = Math.floor(getHomeMinutesOfDay(getHomeTz()) / 60);
   applyExperienceClasses(document.body, {
     mode: uiExperience.mode,
     kiosk: uiExperience.kiosk,
@@ -3851,26 +3897,65 @@ function syncExperienceUi() {
 
 async function fetchEmpcPlanIfNeeded(force = false) {
   if (authBlocked) return;
-  const qNode = selectedNodeId ? `&nodeId=${selectedNodeId}` : "";
-  const needPlan = force || !lastEmpcPlanData || (Date.now() - (lastEmpcPlanData._fetchedAt || 0) >= 60000);
-  const needHist = force || last12hReadings.length === 0;
+  const reqNodeId = getEffectiveNodeId();
+  const qNode = reqNodeId != null ? `&nodeId=${reqNodeId}` : "";
+  const now = Date.now();
+  const planStale = !lastEmpcPlanData || lastEmpcPlanNodeId !== reqNodeId || (now - (lastEmpcPlanData._fetchedAt || 0) >= 60000);
+  const histStale = last12hReadings.length === 0 || last12hNodeId !== reqNodeId || (now - last12hFetchedAt >= 60000);
+  const needPlan = force || planStale;
+  const needHist = force || histStale;
+  if (!needPlan && !needHist) {
+    drawPredictiveTimeline();
+    return;
+  }
+  const seq = ++empcFetchSeq;
   try {
     const [plan, hist] = await Promise.all([
       needPlan ? api("GET", `/api/empc/plan?hours=24${qNode}`) : Promise.resolve(null),
       needHist ? api("GET", `/api/history?hours=12${qNode}`) : Promise.resolve(null),
     ]);
-    if (plan) lastEmpcPlanData = { ...plan, _fetchedAt: Date.now() };
-    if (hist?.readings) last12hReadings = hist.readings;
+    if (seq !== empcFetchSeq || reqNodeId !== getEffectiveNodeId()) return;
+    const fetchedAt = Date.now();
+    if (plan) {
+      lastEmpcPlanData = { ...plan, _fetchedAt: fetchedAt };
+      lastEmpcPlanNodeId = reqNodeId;
+    }
+    if (hist?.readings) {
+      last12hReadings = hist.readings;
+      last12hNodeId = reqNodeId;
+      last12hFetchedAt = fetchedAt;
+    }
     drawPredictiveTimeline();
   } catch {}
+}
+
+function applyEmpcStrategyResponse(res) {
+  const activeNodeId = getEffectiveNodeId();
+  const primaryId = res?.status?.primaryNodeId ?? state?.primaryNodeId ?? null;
+  const viewingPrimary = activeNodeId == null || primaryId == null || Number(activeNodeId) === Number(primaryId);
+  if (res?.status) renderStatus(res.status);
+  if (viewingPrimary) {
+    if (res?.plan) {
+      lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
+      lastEmpcPlanNodeId = activeNodeId;
+    }
+    drawPredictiveTimeline();
+  } else {
+    invalidateEmpcForecastCache();
+  }
 }
 
 function drawPredictiveTimeline() {
   const canvas = $("predictiveCanvas");
   if (!canvas) return;
-  const plan = lastEmpcPlanData || state?.empc?.latestPlan;
+  const reqNodeId = getEffectiveNodeId();
+  const isPrimary = reqNodeId == null || state?.primaryNodeId == null || Number(reqNodeId) === Number(state.primaryNodeId);
+  const cachedPlan = lastEmpcPlanData && lastEmpcPlanNodeId === reqNodeId ? lastEmpcPlanData : null;
+  const plan = cachedPlan || (isPrimary ? state?.empc?.latestPlan : null);
   const isDark = document.documentElement.dataset.theme !== "light";
-  const histSource = last12hReadings.length >= 2 ? last12hReadings : lastReadings;
+  const cached12h = last12hNodeId === reqNodeId && last12hReadings.length >= 2 ? last12hReadings : null;
+  const fallbackHist = lastHistoryNodeId === reqNodeId ? lastReadings : [];
+  const histSource = cached12h || fallbackHist;
   renderPredictiveTimelineCanvas(canvas, {
     historyReadings: histSource,
     trajectory: plan?.trajectory || [],
@@ -3915,14 +4000,18 @@ function renderV3Panels(s) {
     const flow = Number(s.config.flatProfile?.boilerFlowTempC);
     const away = Number(s.config.temperatures?.awayC);
     if ($("whatIfFlowSlider") && Number.isFinite(flow)) {
+      const flowSlider = $("whatIfFlowSlider");
       const clampedFlow = Math.max(40, Math.min(75, Math.round(flow)));
-      $("whatIfFlowSlider").value = String(clampedFlow);
-      if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${clampedFlow}°C`;
+      flowSlider.value = String(clampedFlow);
+      const effectiveFlow = Number(flowSlider.value);
+      if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${effectiveFlow}°C`;
     }
     if ($("whatIfAwaySlider") && Number.isFinite(away)) {
+      const awaySlider = $("whatIfAwaySlider");
       const clampedAway = Math.max(12, Math.min(19, Math.round(away * 2) / 2));
-      $("whatIfAwaySlider").value = String(clampedAway);
-      if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${clampedAway.toFixed(1)}°C`;
+      awaySlider.value = String(clampedAway);
+      const effectiveAway = Number(awaySlider.value);
+      if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${effectiveAway.toFixed(1)}°C`;
     }
   }
 
@@ -3953,8 +4042,13 @@ function renderV3Panels(s) {
         const nid = Number(btn.dataset.roomSelect);
         if (Number.isFinite(nid)) {
           if (targetDebounce) { clearTimeout(targetDebounce); targetDebounce = null; }
+          const roomChanged = nid !== selectedNodeId;
           selectedNodeId = nid;
           pendingTarget = null;
+          if (roomChanged) {
+            lastHistoryFetchedAt = 0;
+            invalidateEmpcForecastCache({ clearHistory: true });
+          }
           if (state) renderStatus(state);
           if ($("tab-history")?.classList.contains("active")) loadHistory();
         }
@@ -4020,8 +4114,15 @@ function renderV3Panels(s) {
     if ($("btnEmpcPromote")) {
       $("btnEmpcPromote").textContent = strat === "empc_active" ? "Revert to Rules" : "Promote Active eMPC";
     }
-    if (empc.latestPlan && !lastEmpcPlanData) {
-      lastEmpcPlanData = { ...empc.latestPlan, _fetchedAt: Date.now() };
+    const activeNodeId = getEffectiveNodeId();
+    const viewingPrimary = activeNodeId == null || s.primaryNodeId == null || Number(activeNodeId) === Number(s.primaryNodeId);
+    if (empc.latestPlan && viewingPrimary) {
+      const prevComputed = Number(lastEmpcPlanData?.computedAt || 0);
+      const nextComputed = Number(empc.latestPlan.computedAt || 0);
+      if (!lastEmpcPlanData || lastEmpcPlanNodeId !== activeNodeId || nextComputed > prevComputed) {
+        lastEmpcPlanData = { ...empc.latestPlan, _fetchedAt: Date.now() };
+        lastEmpcPlanNodeId = activeNodeId;
+      }
     }
   }
 
@@ -4176,9 +4277,7 @@ function initV3Experience() {
     btn.addEventListener("click", async () => {
       try {
         const res = await api("POST", "/api/empc/strategy", { empcPreset: btn.dataset.empcPreset });
-        if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
-        if (res.status) renderStatus(res.status);
-        drawPredictiveTimeline();
+        applyEmpcStrategyResponse(res);
         showToast(`eMPC preset: ${btn.textContent}`);
       } catch (e) { showToast(e.message); }
     });
@@ -4191,18 +4290,14 @@ function initV3Experience() {
     try {
       const w = Number($("empcCarbonSlider").value) / 100;
       const res = await api("POST", "/api/empc/strategy", { empcCarbonWeight: w });
-      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
-      if (res.status) renderStatus(res.status);
-      drawPredictiveTimeline();
+      applyEmpcStrategyResponse(res);
     } catch (e) { showToast(e.message); }
   });
 
   $("btnEmpcShadow")?.addEventListener("click", async () => {
     try {
       const res = await api("POST", "/api/empc/strategy", { strategy: "empc_shadow" });
-      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
-      if (res.status) renderStatus(res.status);
-      drawPredictiveTimeline();
+      applyEmpcStrategyResponse(res);
       showToast("eMPC running in Shadow Mode");
     } catch (e) { showToast(e.message); }
   });
@@ -4212,9 +4307,7 @@ function initV3Experience() {
     const next = cur === "empc_active" ? "priority_rules" : "empc_active";
     try {
       const res = await api("POST", "/api/empc/strategy", { strategy: next });
-      if (res.plan) lastEmpcPlanData = { ...res.plan, _fetchedAt: Date.now() };
-      if (res.status) renderStatus(res.status);
-      drawPredictiveTimeline();
+      applyEmpcStrategyResponse(res);
       showToast(next === "empc_active" ? "eMPC Active optimization enabled" : "Reverted to Priority Rules");
     } catch (e) { showToast(e.message); }
   });
@@ -4263,6 +4356,7 @@ function initV3Experience() {
           editConfig = structuredClone(res.status.config);
           lastServerConfig = structuredClone(res.status.config);
           populateForms();
+          invalidateEmpcForecastCache();
         }
         showToast(`Applied: ${res.applied?.title || id}`);
       } catch (err) {
@@ -4360,6 +4454,7 @@ if ("serviceWorker" in navigator && !isHaIngressPath) {
 async function bootstrapApp() {
   try {
     const authStatus = await api("GET", "/api/auth/status", undefined, {}, 8000);
+    serverAuthRequired = Boolean(authStatus.authRequired);
     if (authStatus.lanUnprotected && !safeGetStorage("unbound-heat-lan-notice-dismissed")) {
       $("lanNoticeBanner")?.classList.remove("hidden");
     }

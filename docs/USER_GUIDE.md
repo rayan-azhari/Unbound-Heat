@@ -590,7 +590,7 @@ If you have a Time-of-Use electricity tariff (like Green Off-Peak / Amber Standa
 
 • Away Grace Period (min): How many minutes all phones must stay disconnected before heating drops to Away (10–15 minutes is a great sweet spot).
 
-• Overnight Sleep Lock: Keeps you marked as Home during your sleeping hours (e.g., 22:30–07:00) so a phone putting its Wi-Fi to sleep at 3 AM never falsely puts the flat into Away mode.
+• Overnight Sleep Lock: Keeps you marked as Home during your sleeping hours (default 23:00–07:00) so a phone putting its Wi-Fi to sleep at 3 AM never falsely puts the flat into Away mode.
 
 • Strict MAC Binding: Leave this OFF for modern iPhones (iOS 18+) and Android phones that rotate their private Wi-Fi hardware address.
 

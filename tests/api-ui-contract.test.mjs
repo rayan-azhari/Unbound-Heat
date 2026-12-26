@@ -12,15 +12,22 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { EventEmitter } from "node:events";
 
-import { ThermostatDB } from "../src/db.mjs";
+import { ThermostatDB, encryptBackupPayload } from "../src/db.mjs";
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { createAppServer } from "../src/server.mjs";
+import { classifyBackupUpload } from "../public/js/backup-io.mjs";
+import { getHomeMinutesOfDay } from "../public/js/time.mjs";
+import { isNightDimHour } from "../public/js/kiosk.mjs";
+import { renderPredictiveTimelineCanvas } from "../public/js/predictive-timeline.mjs";
+import { GUIDE_CHAPTERS } from "../public/js/user-guide.mjs";
 import {
   extractEverydaySummary,
   extractLabPanelsViewModel,
@@ -324,5 +331,297 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
     } finally {
       cleanup();
     }
+  });
+
+  it("maintains per-room & 24h+ Kiosk #predictiveCanvas freshness and cache invalidation (UH-AUD-26)", async () => {
+    const appJs = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+    // 1. Static lifecycle invariants on public/app.js
+    assert.ok(!appJs.includes("if (empc.latestPlan && !lastEmpcPlanData)"), "SSE empc.latestPlan must not latch forever on first load");
+    assert.match(appJs, /lastEmpcPlanNodeId/, "eMPC plan cache must be keyed by nodeId");
+    assert.match(appJs, /last12hNodeId/, "12h history cache must be keyed by nodeId");
+    assert.match(appJs, /last12hFetchedAt/, "12h history cache must track fetchedAt TTL");
+    assert.match(appJs, /nextComputed\s*>\s*prevComputed/, "SSE updates must overwrite cached plan when computedAt advances");
+    assert.match(appJs, /invalidateEmpcForecastCache\(\{\s*clearHistory:\s*true\s*\}\)/, "Room switches must clear both plan and 12h history caches");
+    assert.match(appJs, /if\s*\(\s*seq !== empcFetchSeq \|\| reqNodeId !== getEffectiveNodeId\(\)\s*\)\s*return;/, "fetchEmpcPlanIfNeeded must discard out-of-order and stale-room responses");
+    assert.match(appJs, /function applyEmpcStrategyResponse\(res\)[\s\S]{0,600}invalidateEmpcForecastCache\(\);/, "Secondary-room strategy switches must invalidate & refetch Room 2 plan instead of blanking canvas");
+    assert.match(
+      appJs,
+      /setInterval\(\(\) => \{[\s\S]{0,240}fetchEmpcPlanIfNeeded\(false\)[\s\S]{0,160}\}, 60000\)/,
+      "60s refresh timer must refresh #predictiveCanvas plan & 12h history on Insights and Kiosk views"
+    );
+
+    // 2. Real multi-room server check: Room 1 & Room 2 return distinct 12h histories and 24h eMPC plans
+    const { db, cleanup } = makeTempDb();
+    try {
+      const nowMs = Date.now();
+      for (let i = 0; i < 16; i++) {
+        const ts = nowMs - (15 - i) * 30 * 60_000;
+        db.insertReading({ ts, node_id: 1, indoor_c: 20.4, target_c: 21.0, humidity_pct: 48, mode: "heat", outdoor_c: 6, presence_home: 1 });
+        db.insertReading({ ts, node_id: 2, indoor_c: 17.4, target_c: 18.0, humidity_pct: 54, mode: "heat", outdoor_c: 6, presence_home: 1 });
+      }
+      const matter = new ContractStubMatter();
+      matter.nodes.push({
+        ...matter.nodes[0],
+        nodeId: 2,
+        physicalNodeId: 2,
+        temperatureC: 17.4,
+        targetC: 18.0,
+      });
+      const weather = new EventEmitter();
+      weather.getData = () => ({
+        fetchedAt: nowMs,
+        stale: false,
+        current: { tempC: 6, windKmh: 10 },
+        exposure: { windHeatLossMultiplier: 1.0 },
+        upcoming: Array.from({ length: 26 }, (_, h) => ({
+          ts: nowMs + h * 3600_000,
+          temp_c: 6,
+          wind_kmh: 10,
+          shortwave_radiation: 40,
+          tilted_irradiance: 30,
+        })),
+      });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, effectiveState: "home" });
+      presence.poll = () => {};
+
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      await engine.evaluateAndApply("multi_room_contract");
+      const app = createAppServer({ engine, presence, weather, db, matter, host: "127.0.0.1", port: 0, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const base = `http://127.0.0.1:${port}`;
+      try {
+        const [hist1, hist2, plan1, plan2] = await Promise.all([
+          fetch(`${base}/api/history?hours=12&nodeId=1`).then((r) => r.json()),
+          fetch(`${base}/api/history?hours=12&nodeId=2`).then((r) => r.json()),
+          fetch(`${base}/api/empc/plan?hours=24&nodeId=1`).then((r) => r.json()),
+          fetch(`${base}/api/empc/plan?hours=24&nodeId=2`).then((r) => r.json()),
+        ]);
+        assert.ok(hist1.readings.length >= 10 && hist2.readings.length >= 10);
+        assert.ok(hist1.readings.every((r) => Number(r.node_id) === 1));
+        assert.ok(hist2.readings.every((r) => Number(r.node_id) === 2));
+        assert.ok(plan1.trajectory.length > 0 && plan2.trajectory.length > 0);
+        assert.notEqual(
+          Number(plan1.trajectory[0].tAirC).toFixed(1),
+          Number(plan2.trajectory[0].tAirC).toFixed(1),
+          "Room 2 eMPC plan must reflect Room 2 temperature instead of leaking Room 1"
+        );
+
+        // Canvas stays populated after 25h Kiosk advance once refreshed with current-window history & plan
+        const noop = () => {};
+        const ctx = new Proxy(
+          { measureText: (t) => ({ width: String(t).length * 6 }), createLinearGradient: () => ({ addColorStop: noop }) },
+          { get: (t, p) => (p in t ? t[p] : noop), set: () => true }
+        );
+        const cv = { width: 640, height: 220, getBoundingClientRect: () => ({ width: 640, height: 220 }), getContext: () => ctx };
+        const t25 = nowMs + 25 * 3600_000;
+        const freshHist = hist2.readings.map((r) => ({ ...r, ts: r.ts + 25 * 3600_000 }));
+        const freshTraj = plan2.trajectory.map((p) => ({ ...p, ts: p.ts + 25 * 3600_000 }));
+        const rendered = renderPredictiveTimelineCanvas(cv, { historyReadings: freshHist, trajectory: freshTraj, nowMs: t25 });
+        assert.ok(rendered.histCount > 0 && rendered.trajCount > 0);
+      } finally {
+        app.closeAll();
+        await new Promise((resolve) => app.server.close(resolve));
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("enforces HTML slider [min, max] parity with app.js clamping & post-assignment badge sync (UH-AUD-40)", () => {
+    const html = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+    const appJs = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+    const getInputBounds = (id) => {
+      const m = html.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`));
+      assert.ok(m, `Missing <input id="${id}"> in public/index.html`);
+      const tag = m[0];
+      return {
+        min: Number(tag.match(/min="([^"]+)"/)?.[1]),
+        max: Number(tag.match(/max="([^"]+)"/)?.[1]),
+      };
+    };
+
+    const cfgBoiler = getInputBounds("cfgBoilerFlow");
+    const whatIfFlow = getInputBounds("whatIfFlowSlider");
+    const flowSim = getInputBounds("flowSimSlider");
+    const whatIfAway = getInputBounds("whatIfAwaySlider");
+    const whatIfTemp = getInputBounds("whatIfTempSlider");
+    const empcCarbon = getInputBounds("empcCarbonSlider");
+
+    assert.equal(cfgBoiler.min, 40);
+    assert.equal(whatIfFlow.min, 40, "#whatIfFlowSlider min must match 40°C config & app.js clamp");
+    assert.equal(whatIfFlow.max, 75);
+    assert.equal(flowSim.min, 40, "#flowSimSlider min must match 40°C config floor");
+    assert.equal(flowSim.max, 75);
+    assert.equal(whatIfAway.min, 12);
+    assert.equal(whatIfAway.max, 19);
+    assert.equal(whatIfTemp.min, -2);
+    assert.equal(whatIfTemp.max, 1);
+    assert.equal(empcCarbon.min, 0);
+    assert.equal(empcCarbon.max, 100);
+
+    // Verify app.js clamping bounds match HTML and badge reads post-assignment slider.value
+    assert.match(appJs, /Math\.max\(40,\s*Math\.min\(75,\s*Math\.round\(flow\)\)\)/);
+    assert.match(appJs, /Math\.max\(12,\s*Math\.min\(19,\s*Math\.round\(away \* 2\) \/ 2\)\)/);
+    assert.match(appJs, /const effectiveFlow = Number\(flowSlider\.value\);\s*if \(\$\("whatIfFlowVal"\)\) \$\("whatIfFlowVal"\)\.textContent = `\$\{effectiveFlow\}°C`;/);
+  });
+
+  it("populates #smSettingsStatus directly in renderStatus and enforces 60s TTL on Tab 2 activation (UH-AUD-41)", () => {
+    const appJs = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+    assert.match(appJs, /function updateSmartMeterSettingsBadge\(sm\)/);
+    // Called unconditionally in renderStatus(s) regardless of historyRange === "today" vs "24"
+    assert.match(
+      appJs,
+      /if \(s\.smartMeter24h\) \{\s*updateSmartMeterSettingsBadge\(s\.smartMeter24h\);\s*\}/
+    );
+    // Tab 2 click handler tracks lastHistoryFetchedAt with >= 60000ms TTL and guards out-of-order room responses
+    assert.match(appJs, /if\s*\(\s*seq !== historyFetchSeq \|\| reqNodeId !== getEffectiveNodeId\(\)\s*\)\s*return;\s*lastHistoryNodeId = reqNodeId;/);
+    assert.match(appJs, /lastHistoryFetchedAt = Date\.now\(\);/);
+    assert.match(
+      appJs,
+      /const historyStale = !lastHistoryFetchedAt \|\| \(Date\.now\(\) - lastHistoryFetchedAt >= 60000\);\s*if \(lastHistoryNodeId !== getEffectiveNodeId\(\) \|\| lastReadings\.length === 0 \|\| historyStale\) \{\s*loadHistory\(\);/
+    );
+  });
+
+  it("aligns classifyBackupUpload() formats with explicit POST /api/backup/restore responses (zero 'Invalid JSON' contract drift, UH-AUD-42)", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const matter = new ContractStubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 8 }, upcoming: [] });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true });
+      presence.poll = () => {};
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      await engine.evaluateAndApply("multi_room_contract");
+      const app = createAppServer({ engine, presence, weather, db, matter, host: "127.0.0.1", port: 0, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+
+      let restoreSeq = 0;
+      const postRestore = (contentType, body, extraHeaders = {}) =>
+        new Promise((resolve, reject) => {
+          const buf = Buffer.isBuffer(body)
+            ? body
+            : (body instanceof ArrayBuffer ? Buffer.from(new Uint8Array(body)) : Buffer.from(body));
+          restoreSeq++;
+          const req = http.request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              method: "POST",
+              path: "/api/backup/restore",
+              headers: {
+                Host: `127.0.0.1:${port}`,
+                Origin: `http://127.0.0.1:${port}`,
+                "X-Forwarded-For": `192.168.50.${restoreSeq}`,
+                "X-Confirm-Restore": "true",
+                "Content-Type": contentType,
+                "Content-Length": buf.length,
+                ...extraHeaders,
+              },
+            },
+            (res) => {
+              let data = "";
+              res.on("data", (c) => { data += c; });
+              res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+            }
+          );
+          req.on("error", reject);
+          req.end(buf);
+        });
+
+      try {
+        const enc = new TextEncoder();
+
+        // 1. UHBK v1 (0x01) & ASCII '1' (0x31) -> explicit unsupported version error (never Invalid JSON)
+        for (const ver of [1, 0x31]) {
+          const cls = classifyBackupUpload(new Uint8Array([0x55, 0x48, 0x42, 0x4b, ver, 0, 0, 0]));
+          assert.equal(cls.kind, "uhbk_binary");
+          const resp = await postRestore(cls.contentType, cls.body, { "X-Backup-Passphrase": "test-passphrase-123" });
+          assert.equal(resp.status, 400);
+          assert.match(resp.body.error, /Unsupported encrypted backup stream version/i);
+        }
+
+        // 2. Truncated UHBK v2/v3 -> explicit invalid encrypted backup stream error (never Invalid JSON)
+        const truncCls = classifyBackupUpload(new Uint8Array([0x55, 0x48, 0x42, 0x4b, 3, 0, 0, 0]));
+        const truncResp = await postRestore(truncCls.contentType, truncCls.body, { "X-Backup-Passphrase": "test-passphrase-123" });
+        assert.equal(truncResp.status, 400);
+        assert.match(truncResp.body.error, /Invalid encrypted backup stream/i);
+
+        // 3. Unsupported NDJSON {"type":"header"} -> explicit Invalid NDJSON backup metadata (never Invalid JSON)
+        const hdrCls = classifyBackupUpload(enc.encode('{"type":"header","version":1}\n'));
+        assert.equal(hdrCls.kind, "ndjson");
+        const hdrResp = await postRestore(hdrCls.contentType, hdrCls.body);
+        assert.equal(hdrResp.status, 400);
+        assert.match(hdrResp.body.error, /Invalid NDJSON backup metadata/i);
+
+        // 4. Valid plain NDJSON & gzipped NDJSON round-trip -> 200 OK
+        const validNdjson = `${JSON.stringify({ type: "meta", format: "unbound-heat-backup-ndjson", version: 2, config: DEFAULT_CONFIG })}\n`;
+        const plainNdjsonCls = classifyBackupUpload(enc.encode(validNdjson));
+        assert.equal(plainNdjsonCls.kind, "ndjson");
+        const plainNdjsonResp = await postRestore(plainNdjsonCls.contentType, plainNdjsonCls.body);
+        assert.equal(plainNdjsonResp.status, 200);
+
+        const gzCls = classifyBackupUpload(zlib.gzipSync(Buffer.from(validNdjson, "utf8")));
+        assert.equal(gzCls.kind, "gzip");
+        const gzResp = await postRestore(gzCls.contentType, gzCls.body);
+        assert.equal(gzResp.status, 200);
+
+        // 5. Valid encrypted JSON backup round-trip -> 200 OK
+        const encJson = JSON.stringify(encryptBackupPayload(db.exportBackup(), "json-pass-2026"));
+        const encJsonCls = classifyBackupUpload(enc.encode(encJson));
+        assert.equal(encJsonCls.kind, "json_encrypted");
+        const encJsonResp = await postRestore(encJsonCls.contentType, encJsonCls.body, { "X-Backup-Passphrase": "json-pass-2026" });
+        assert.equal(encJsonResp.status, 200);
+
+        // 6. Valid UHBK v3 streaming binary export -> restore round-trip -> 200 OK
+        const expRes = await fetch(`http://127.0.0.1:${port}/api/backup`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: `http://127.0.0.1:${port}`,
+          },
+          body: JSON.stringify({ format: "ndjson", includeSecrets: true, passphrase: "stream-pass-2026" }),
+        });
+        assert.equal(expRes.status, 200);
+        const uhbkBytes = new Uint8Array(await expRes.arrayBuffer());
+        const uhbkCls = classifyBackupUpload(uhbkBytes);
+        assert.equal(uhbkCls.kind, "uhbk_binary");
+        const uhbkResp = await postRestore(uhbkCls.contentType, uhbkCls.body, { "X-Backup-Passphrase": "stream-pass-2026" });
+        assert.equal(uhbkResp.status, 200);
+      } finally {
+        app.closeAll();
+        await new Promise((resolve) => app.server.close(resolve));
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("uses home timezone for Kiosk overnight auto-dim and keeps user-guide.mjs accurate to live defaults & routes (UH-AUD-44)", () => {
+    const appJs = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+    const utc2230InSummer = Date.UTC(2026, 6, 15, 22, 30, 0); // 23:30 BST in Europe/London
+    assert.equal(isNightDimHour(Math.floor(getHomeMinutesOfDay("Europe/London", utc2230InSummer) / 60)), true);
+    assert.match(appJs, /function syncExperienceUi\(\) \{\s*const hr = Math\.floor\(getHomeMinutesOfDay\(getHomeTz\(\)\) \/ 60\);/);
+    assert.match(appJs, /updateSmartMeterSettingsBadge\(s\.smartMeter24h\);\s*\}\s*syncExperienceUi\(\);/);
+
+    const articles = GUIDE_CHAPTERS.flatMap((c) => c.articles);
+    const whatIfArt = articles.find((a) => a.id === "what-if-savings-coach");
+    assert.ok(whatIfArt?.lab?.mechanism?.some((m) => m.includes("POST /api/simulate/what-if")));
+    assert.ok(whatIfArt?.lab?.thresholds?.some((t) => t.includes("40–75°C")));
+
+    const presenceArt = articles.find((a) => a.id === "wifi-presence");
+    const defaultSleepRange = `${DEFAULT_CONFIG.presence.sleepLockStart}–${DEFAULT_CONFIG.presence.sleepLockEnd}`;
+    assert.ok(
+      presenceArt?.lab?.mechanism?.some((m) => m.includes(defaultSleepRange)),
+      `user-guide.mjs must match DEFAULT_CONFIG sleep lock (${defaultSleepRange})`
+    );
+    const settingsPresenceArt = articles.find((a) => a.id === "settings-presence-geofence");
+    assert.ok(settingsPresenceArt?.lab?.summary?.includes("POST /api/presence/heading-home"));
   });
 });

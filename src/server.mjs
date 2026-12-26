@@ -80,12 +80,28 @@ function parseHostnameFromHostHeader(hostHeader) {
     const end = raw.indexOf("]");
     if (end === -1) return null;
     const after = raw.slice(end + 1);
-    if (after && !/^:\d{1,5}$/.test(after)) return null;
-    return raw.slice(0, end + 1);
+    if (after) {
+      if (!/^:\d{1,5}$/.test(after)) return null;
+      const portNum = Number(after.slice(1));
+      if (portNum < 1 || portNum > 65535) return null;
+    }
+    const bracketHost = raw.slice(0, end + 1);
+    try {
+      new URL(`http://${bracketHost}`);
+    } catch {
+      return null;
+    }
+    return bracketHost;
   }
   const m = raw.match(/^([a-z0-9.-]+)(?::(\d{1,5}))?$/);
   if (!m) return null;
   if (m[2] && (Number(m[2]) < 1 || Number(m[2]) > 65535)) return null;
+  if (m[1].startsWith(".") || m[1].endsWith(".") || m[1].includes("..")) return null;
+  try {
+    new URL(`http://${m[1]}`);
+  } catch {
+    return null;
+  }
   return m[1];
 }
 
@@ -101,13 +117,14 @@ function isPrivateOrTailscaleIpv4(host) {
   return false;
 }
 
-export function isHostAllowed(hostHeader, extraAllowedHosts = new Set()) {
+export function isHostAllowed(hostHeader, extraAllowedHosts = new Set(), { allowAnyValidHost = false } = {}) {
   if (!hostHeader || !String(hostHeader).trim()) {
     return { ok: false, status: 400, reason: "Missing Host header" };
   }
   const hostname = parseHostnameFromHostHeader(hostHeader);
   if (hostname === null) return { ok: false, status: 400, reason: "Invalid Host header" };
   if (
+    allowAnyValidHost ||
     hostname === "localhost" ||
     hostname === "[::1]" ||
     hostname === "::1" ||
@@ -294,19 +311,58 @@ function isTrustedHaIngressRequest(req, trustedHaIps = HA_SUPERVISOR_IPS) {
   return { active: true, path: ingressPath };
 }
 
-function isSameOriginAllowed(req) {
-  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-  if (fetchSite === "cross-site") return false;
+function hostMatchesUrl(allowedHosts, protocol, targetHost) {
+  if (!targetHost || allowedHosts.size === 0) return false;
+  for (const h of allowedHosts) {
+    if (h === targetHost) return true;
+    try {
+      if (new URL(`${protocol}//${h}`).host.toLowerCase() === targetHost) return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function isSameOriginAllowed(
+  req,
+  { allowForwardedHost = false, allowAnyValidForwardedHost = false, extraAllowedHosts = new Set() } = {}
+) {
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+
+  const allowedHosts = new Set();
+  const reqHost = String(req.headers.host || "").trim().toLowerCase();
+  if (reqHost) allowedHosts.add(reqHost);
+  if (allowForwardedHost) {
+    const rawXfh = String(req.headers["x-forwarded-host"] || "");
+    const firstXfh = rawXfh.split(",")[0]?.trim().toLowerCase();
+    if (firstXfh && isHostAllowed(firstXfh, extraAllowedHosts, { allowAnyValidHost: allowAnyValidForwardedHost }).ok) {
+      allowedHosts.add(firstXfh);
+    }
+  }
 
   const origin = req.headers.origin;
-  if (!origin) return true;
-  try {
-    const originHost = new URL(origin).host.toLowerCase();
-    const reqHost = String(req.headers.host || "").toLowerCase();
-    return Boolean(reqHost && originHost === reqHost);
-  } catch {
-    return false;
+  if (origin) {
+    try {
+      const originUrl = new URL(origin);
+      if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") return false;
+      return hostMatchesUrl(allowedHosts, originUrl.protocol, originUrl.host.toLowerCase());
+    } catch {
+      return false;
+    }
   }
+
+  const referer = req.headers.referer;
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      if (refUrl.protocol !== "http:" && refUrl.protocol !== "https:") return false;
+      return hostMatchesUrl(allowedHosts, refUrl.protocol, refUrl.host.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function hasAcceptableJsonContentType(req) {
@@ -743,7 +799,17 @@ export function createAppServer({
     // Strip query string immediately so secrets never hit logs even if early parsing throws
     let pathname = String(req.url || "/").split("?")[0];
     try {
-      const hostCheck = isHostAllowed(req.headers.host, extraHosts);
+      const remoteRaw = req.socket?.remoteAddress || "";
+      const remoteNorm = normalizeIp(remoteRaw);
+      const haIngress = isTrustedHaIngressRequest(req, haIpSet);
+      const fromTrustedProxy = trustedProxySet.has(remoteRaw) || trustedProxySet.has(remoteNorm) || haIngress.active;
+      const sameOriginOpts = {
+        allowForwardedHost: fromTrustedProxy,
+        allowAnyValidForwardedHost: haIngress.active,
+        extraAllowedHosts: extraHosts,
+      };
+
+      const hostCheck = isHostAllowed(req.headers.host, extraHosts, { allowAnyValidHost: haIngress.active });
       if (!hostCheck.ok) {
         return sendJson(res, hostCheck.status, { error: hostCheck.reason });
       }
@@ -753,7 +819,6 @@ export function createAppServer({
       const isApi = pathname.startsWith("/api/");
       const isMutating = ["POST", "PUT", "DELETE", "PATCH"].includes(req.method);
       const clientIp = getClientIp(req, trustedProxySet);
-      const haIngress = isTrustedHaIngressRequest(req, haIpSet);
       const cookiePath = haIngress.active ? haIngress.path : "/";
 
       // Unauthenticated liveness probe (zero DB scan; returns 503 if SQLite integrity check failed)
@@ -769,8 +834,6 @@ export function createAppServer({
 
       // Home Assistant Add-on LAN guard: host_network: true binds :8080 on all interfaces, so when
       // running as an HA Add-on without api_token, block direct non-Ingress LAN access!
-      const remoteRaw = req.socket?.remoteAddress || "";
-      const remoteNorm = normalizeIp(remoteRaw);
       const isLoopbackPeer = LOOPBACK_IPS.has(remoteRaw) || LOOPBACK_IPS.has(remoteNorm);
       const haAddonLanBlocked = isHaAddon && !apiToken && !haIngress.active && !isLoopbackPeer;
 
@@ -786,7 +849,7 @@ export function createAppServer({
       }
 
       if (req.method === "POST" && pathname === "/api/auth/login") {
-        if (!isSameOriginAllowed(req)) {
+        if (!isSameOriginAllowed(req, sameOriginOpts)) {
           return sendJson(res, 403, { error: "Cross-origin request blocked" });
         }
         if (!loginLimiter(clientIp)) {
@@ -809,7 +872,7 @@ export function createAppServer({
       }
 
       if (req.method === "POST" && pathname === "/api/auth/logout") {
-        if (!isSameOriginAllowed(req)) {
+        if (!isSameOriginAllowed(req, sameOriginOpts)) {
           return sendJson(res, 403, { error: "Cross-origin request blocked" });
         }
         if (!apiToken || isRequestMasterAuth(req)) {
@@ -852,7 +915,7 @@ export function createAppServer({
       }
 
       // Same-origin / CSRF guard for all mutating API endpoints
-      if (isApi && isMutating && !hasValidWebhookSecret && !isSameOriginAllowed(req)) {
+      if (isApi && isMutating && !hasValidWebhookSecret && !isSameOriginAllowed(req, sameOriginOpts)) {
         return sendJson(res, 403, { error: "Cross-origin request blocked" });
       }
 
@@ -1378,8 +1441,8 @@ export function createAppServer({
         const hdrPassphrase = String(req.headers["x-backup-passphrase"] || "");
         let payload;
 
-        // 1. Streaming binary encrypted NDJSON format (magic "UHBK" + version byte 2 or 3)
-        if (rawBuf.length >= 5 && rawBuf.subarray(0, 4).toString("ascii") === "UHBK" && (rawBuf[4] === 2 || rawBuf[4] === 3)) {
+        // 1. Streaming binary encrypted NDJSON format (any "UHBK" magic routes through decryptNdjsonStreamBuffer for explicit version errors)
+        if (rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString("ascii") === "UHBK") {
           payload = await decryptNdjsonStreamBuffer(rawBuf, hdrPassphrase);
         } else {
           // 2. Gzipped plain NDJSON or JSON
@@ -1394,7 +1457,10 @@ export function createAppServer({
             }
           }
           const text = workingBuf.toString("utf8").trim();
-          if (text.startsWith('{"type":"meta","format":"unbound-heat-backup-ndjson"')) {
+          if (
+            text.startsWith('{"type":"meta","format":"unbound-heat-backup-ndjson"') ||
+            text.startsWith('{"type":"header"')
+          ) {
             payload = text;
           } else {
             let parsed;
@@ -1503,6 +1569,25 @@ export function createAppServer({
       if (req.method === "POST" && pathname === "/api/presence/scan") {
         const devices = await presence.scanLanDevices();
         return sendJson(res, 200, { devices });
+      }
+
+      // Dashboard Pre-Arrival button (authenticated dashboard / HA-Ingress session + strict same-origin CSRF; no webhook secret required)
+      if (req.method === "POST" && pathname === "/api/presence/heading-home") {
+        if (!arrivalLimiter(clientIp)) {
+          return sendJson(res, 429, { error: "Too many arrival requests. Try again later." });
+        }
+        const body = await readJsonBody(req);
+        const minutesAway = finiteNumberOrNull(body.minutesAway);
+        const holdMinutes = finiteNumberOrNull(body.holdMinutes);
+        if (Number.isNaN(minutesAway) || Number.isNaN(holdMinutes)) {
+          return sendJson(res, 400, { error: "Invalid numeric parameter" });
+        }
+        const preArrival = await engine.triggerPreArrival({
+          minutesAway: minutesAway ?? 20,
+          holdMinutes,
+          person: body.person || "Dashboard",
+        });
+        return sendJson(res, 200, { ok: true, preArrival, status: engine.getFullStatus() });
       }
 
       // Pre-Arrival GPS webhook (strictly requires X-Webhook-Secret or master auth when secret configured; no X-Dashboard-Request bypass!)
@@ -1636,7 +1721,7 @@ export function createAppServer({
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
-      const isBadInput = /Invalid JSON|Payload too large|JSON object required|Invalid mode|Invalid config|Invalid room|Invalid holiday|Passphrase|encrypted backup|Incorrect backup|Unsupported Content-Encoding|Invalid gzip|Invalid Unbound Heat|Invalid NDJSON|Unsupported encrypted/i.test(err.message || "");
+      const isBadInput = /Invalid JSON|Payload too large|JSON object required|Invalid mode|Invalid config|Invalid room|Invalid holiday|Passphrase|encrypted backup|Incorrect backup|Unsupported Content-Encoding|Invalid gzip|Invalid Unbound Heat|Invalid NDJSON|Empty or invalid NDJSON|NDJSON backup line|Unsupported encrypted|Unsupported backup KDF/i.test(err.message || "");
       const status = err.status || (isBadInput ? 400 : 500);
       console.error(`[http] ${req.method} ${pathname} error:`, err.message);
       if (!res.headersSent && !res.writableEnded) {

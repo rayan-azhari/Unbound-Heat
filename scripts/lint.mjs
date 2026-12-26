@@ -150,6 +150,14 @@ for (const file of files) {
         errors.push(`[arch] ${rel}:${ln}: computeOptimalFlowTempC() must pass derived radiatorRatedKwAtDt50 (do not fall back to hardcoded 6.5 kW)`);
       }
     }
+    // Forbid EnergyCostService options-wrapper calls (must pass positional (getConfig, db))
+    if (rel.startsWith("src/") && /new\s+EnergyCostService\s*\([^,]+,\s*\{/.test(line)) {
+      errors.push(`[arch] ${rel}:${ln}: Pass positional (getConfig, db) to EnergyCostService instead of an options wrapper`);
+    }
+    // Forbid nonexistent this.setControlStrategy() calls (use this.setEmpcStrategy())
+    if (rel.startsWith("src/") && /\bthis\.setControlStrategy\s*\(/.test(line)) {
+      errors.push(`[arch] ${rel}:${ln}: Nonexistent this.setControlStrategy() — use this.setEmpcStrategy()`);
+    }
   });
 }
 
@@ -243,6 +251,34 @@ if (fs.existsSync(indexHtmlPath) && fs.existsSync(appJsPath)) {
         if (!serverApiPaths.has(route)) {
           errors.push(`[api] public/app.js:${idx + 1}: Frontend calls "${route}" which is not registered in src/server.mjs`);
         }
+      }
+    });
+
+    // Verify every /api/... endpoint cited in public/js/user-guide.mjs is registered in src/server.mjs
+    const guidePath = path.join(ROOT, "public", "js", "user-guide.mjs");
+    if (fs.existsSync(guidePath)) {
+      const guideLines = fs.readFileSync(guidePath, "utf8").split("\n");
+      const GUIDE_EXTERNAL_API_ALLOWLIST = new Set(["/api/websocket", "/api/hassio_ingress"]);
+      guideLines.forEach((line, idx) => {
+        for (const m of line.matchAll(/(\/api\/[a-z0-9/_-]+)/gi)) {
+          const route = m[1];
+          if (GUIDE_EXTERNAL_API_ALLOWLIST.has(route) || route.startsWith("/api/hassio_ingress/")) continue;
+          if (!serverApiPaths.has(route)) {
+            errors.push(`[guide] public/js/user-guide.mjs:${idx + 1}: Cited endpoint "${route}" is not registered in src/server.mjs`);
+          }
+        }
+      });
+    }
+  }
+
+  // Forbid raw browser-local .getHours() in frontend JS outside public/js/time.mjs so wall-clock uses getHomeTz()
+  for (const ff of frontendFiles) {
+    if (ff.rel === "public/js/time.mjs") continue;
+    const lines = ff.src.split("\n");
+    lines.forEach((line, idx) => {
+      const code = line.replace(/\/\/.*$/, "");
+      if (/\.getHours\s*\(/.test(code)) {
+        errors.push(`[tz] ${ff.rel}:${idx + 1}: Avoid browser-local .getHours() — use getHomeMinutesOfDay(getHomeTz()) / formatHomeTime()`);
       }
     });
   }
