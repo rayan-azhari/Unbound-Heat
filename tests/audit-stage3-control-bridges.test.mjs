@@ -535,11 +535,20 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
       engine.lastEmpcPlan = { ok: true, u0: 0.25, pMaxNetKw: 5.5, desiredTargetC: 20.5, projectedCostPence: 200, preset: "balanced", presetLabel: "Balanced", computedAt: nowDay };
       engine.ekfStates.set(1, { tAir: 20.5, tEnv: 16.0, ts: nowDay, P: [[0.09, 0], [0, 0.8]], lastInnovationZ: 0.1, params: { rIe: 1.6, rEa: 6.1, cI: 2.5, cE: 2.3, aSol: 1.5, kWind: 0.03, qIntKw: 0.21 } });
       matter.nodes.get(1).temperatureC = 20.5;
-      // 5a. Operative Cold-Wall Boost (+0.5°C when tEnv=16.0°C is cold) is preserved on top of empc_active target!
+      // 5a. Operative Cold-Wall Boost (+0.5°C when tEnv=16.0°C is cold) is integrated directly into eMPC horizon
+      // (invalidating stale cached plans without operativeBoostEnabled) so Day 21.0°C becomes 21.5°C cleanly!
       engine.updateConfig({ comfort: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 } });
       const opDec = engine.computeDecision(1, nowDay, { dryRun: true });
       assert.equal(opDec.reasonCode, "empc_active");
-      assert.equal(opDec.desiredTargetC, 21.0, "Operative cold-wall boost (+0.5°C) must be preserved under empc_active");
+      assert.equal(opDec.desiredTargetC, 21.5, "Operative cold-wall boost (+0.5°C) must integrate into eMPC horizon target (21.0 -> 21.5°C)");
+      assert.match(opDec.reasonText, /Operative cold-wall boost \+0\.5°C/);
+
+      // Turning Operative Cold-Wall Boost back off must invalidate the cached plan immediately
+      engine.updateConfig({ comfort: { operativeBoostEnabled: false, operativeBoostMaxC: 0.5 } });
+      const noOpDec = engine.computeDecision(1, nowDay, { dryRun: true });
+      assert.equal(noOpDec.reasonCode, "empc_active");
+      assert.ok(noOpDec.desiredTargetC <= 21.0, `Disabling operative boost must drop target <= 21.0°C, got ${noOpDec.desiredTargetC}°C`);
+      assert.doesNotMatch(noOpDec.reasonText, /Operative cold-wall boost/);
 
       // 5b. Explicit pre_arrival is NOT overwritten by empc_active
       engine.preArrival = { person: "Alex", startedAt: nowDay - 60000, expiresAt: nowDay + 20 * 60000 };

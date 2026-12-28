@@ -1373,4 +1373,84 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
     assert.equal(patch.energy.boiler.calibratedHtcWPerK, 1850);
     assert.equal(patch.energy.learned.ekfHtcWPerK, 1850);
   });
+
+  it("enforces strict relay-TPI coast-down shutoff margin, prevents post-solve operative boost override/stacking, and preserves deep setbacks", () => {
+    const baseTs = Date.UTC(2026, 11, 28, 9, 45, 0);
+    const params = { rIe: 1.77, rEa: 5.62, cI: 2.5, cE: 5.5, aSol: 1.68, kWind: 0.085, qIntKw: 0.21 };
+    const mkSteps = (targetC, qIntKw = 0.21) => Array.from({ length: 48 }, (_, k) => ({
+      ts: baseTs + k * 15 * 60000,
+      targetC,
+      outdoorC: 10.0,
+      windKmh: 14,
+      solarWm2: 50,
+      unitRatePence: 8.65,
+      gridGco2: 0,
+      qIntKw,
+    }));
+
+    // 1. Exact 28 Dec 09:47 regression sweep: curTarget = 20.5°C (Balanced, relay_tpi), curAir in [20.60..21.50°C]
+    // Whenever u0 <= 0.04, desiredTargetC MUST sit at least 0.6°C below curAir and never jump upward to fire TPI!
+    for (const curAir of [20.6, 20.74, 20.8, 20.95, 21.1, 21.3, 21.5]) {
+      const plan = solveRecedingHorizonEmpc({
+        ekfState: { tAir: curAir, tEnv: 18.2, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.05, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params },
+        horizonSteps: mkSteps(20.5),
+        preset: "balanced",
+        carbonWeight: 0,
+        flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 },
+        energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } },
+      });
+      assert.equal(plan.ok, true);
+      assert.ok(plan.u0 <= 0.04, `Expected u0 <= 0.04 at curAir=${curAir}°C vs 20.5°C target, got ${plan.u0}`);
+      assert.ok(
+        curAir - plan.desiredTargetC >= 0.6 - 1e-9,
+        `relay_tpi coast-down at curAir=${curAir}°C gave desiredTargetC=${plan.desiredTargetC}°C (margin ${(curAir - plan.desiredTargetC).toFixed(2)}°C < 0.60°C)`
+      );
+      assert.ok(plan.desiredTargetC <= 20.5, `Coast target ${plan.desiredTargetC}°C must never exceed curTarget 20.5°C`);
+    }
+
+    // 2. Deep setback preservation: Night 17.5°C & Holiday 14.0°C when curAir = 20.5°C must NOT droop -0.5°C
+    for (const setbackC of [17.5, 14.0]) {
+      const sbPlan = solveRecedingHorizonEmpc({
+        ekfState: { tAir: 20.5, tEnv: 18.0, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.05, P: [[0.04, 0], [0, 0.5]], params },
+        horizonSteps: mkSteps(setbackC),
+        preset: "balanced",
+        carbonWeight: 0,
+        flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 },
+        energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } },
+      });
+      assert.equal(sbPlan.ok, true);
+      assert.equal(sbPlan.desiredTargetC, setbackC, `Deep setback ${setbackC}°C must stay exact at curAir=20.5°C`);
+    }
+
+    // 3. Dynamic per-step qIntKw: exact finite-difference adjoint gradient parity + positive live gain cuts immediate u0
+    const stepsLowGain = mkSteps(20.5, 0.18);
+    const stepsHighGain = stepsLowGain.map((s, k) => ({
+      ...s,
+      qIntKw: Number((0.35 + 0.90 * Math.exp(-((k + 0.5) * 0.25) / 2.5)).toFixed(3)),
+    }));
+    const ekfWarm = { tAir: 20.25, tEnv: 18.0, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.05, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params };
+    const uTest = new Float64Array(48).fill(0.25);
+    const baseEval = evaluateEmpcObjectiveAndGradient({
+      ekfState: ekfWarm,
+      horizonSteps: stepsHighGain,
+      u: uTest,
+      preset: "balanced",
+      carbonWeight: 0,
+      flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 },
+      energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } },
+    });
+    const eps = 1e-5;
+    for (const idx of [0, 5, 20]) {
+      const uPlus = Float64Array.from(uTest); uPlus[idx] += eps;
+      const uMinus = Float64Array.from(uTest); uMinus[idx] -= eps;
+      const jPlus = evaluateEmpcObjectiveAndGradient({ ekfState: ekfWarm, horizonSteps: stepsHighGain, u: uPlus, preset: "balanced", carbonWeight: 0, flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 }, energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } } }).totalObj;
+      const jMinus = evaluateEmpcObjectiveAndGradient({ ekfState: ekfWarm, horizonSteps: stepsHighGain, u: uMinus, preset: "balanced", carbonWeight: 0, flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 }, energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } } }).totalObj;
+      const fd = (jPlus - jMinus) / (2 * eps);
+      assert.ok(Math.abs(baseEval.grad[idx] - fd) <= 1e-3, `Adjoint grad mismatch at k=${idx} with dynamic qIntKw: analytic=${baseEval.grad[idx]}, fd=${fd}`);
+    }
+    const pLow = solveRecedingHorizonEmpc({ ekfState: ekfWarm, horizonSteps: stepsLowGain, preset: "balanced", carbonWeight: 0, flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 }, energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } } });
+    const pHigh = solveRecedingHorizonEmpc({ ekfState: ekfWarm, horizonSteps: stepsHighGain, preset: "balanced", carbonWeight: 0, flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 }, energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } } });
+    assert.ok(pHigh.u0 < pLow.u0, `Higher dynamic internal gain must cut immediate duty u0 (${pHigh.u0} >= ${pLow.u0})`);
+    assert.ok(pHigh.projectedCostPence < pLow.projectedCostPence, "Higher internal gains must reduce projected 24h fuel cost");
+  });
 });

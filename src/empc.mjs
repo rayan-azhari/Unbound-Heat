@@ -70,6 +70,10 @@ function roundHalf(c) {
   return Math.round(c * 2) / 2;
 }
 
+function floorHalf(c) {
+  return Math.floor(c * 2 + 1e-9) / 2;
+}
+
 function roundTo(v, d = 2) {
   const f = Math.pow(10, d);
   return Math.round(v * f) / f;
@@ -246,8 +250,9 @@ function buildLinearHorizonModel(params, steps, {
           windLossSensitivity: params.kWind,
         }).windHeatLossMultiplier;
 
-    const zeroHeat = discretize2R2CExact(params, { dtHours: STEP_HR, outdoorC: outC, pHeatNetKw: 0, solarWm2, windMult });
-    const fullHeat = discretize2R2CExact(params, { dtHours: STEP_HR, outdoorC: outC, pHeatNetKw: pMaxNetKw, solarWm2, windMult });
+    const stepQIntKw = s.qIntKw != null && Number.isFinite(Number(s.qIntKw)) ? Number(s.qIntKw) : null;
+    const zeroHeat = discretize2R2CExact(params, { dtHours: STEP_HR, outdoorC: outC, pHeatNetKw: 0, solarWm2, windMult, qIntKw: stepQIntKw });
+    const fullHeat = discretize2R2CExact(params, { dtHours: STEP_HR, outdoorC: outC, pHeatNetKw: pMaxNetKw, solarWm2, windMult, qIntKw: stepQIntKw });
 
     const bU0 = fullHeat.g[0] - zeroHeat.g[0];
     const bU1 = fullHeat.g[1] - zeroHeat.g[1];
@@ -855,8 +860,13 @@ export function solveRecedingHorizonEmpc({
     desiredMode = "off";
     desiredTargetC = frostMinC;
   } else if (u0 <= 0.04) {
-    // Optimal stop / coast: lower setpoint gracefully below current air to avoid firing without shutting Matter off
-    desiredTargetC = Math.max(frostMinC, Math.min(curTarget, roundHalf(Math.min(curAir - 0.5, curTarget - presetCfg.lowerTolC))));
+    // Optimal stop / coast: lower setpoint strictly below current air by the TPI shutoff margin
+    // so relay-TPI thermostats (which maintain duty up to +0.35..0.40°C above target) stop firing,
+    // while keeping deep setback targets (e.g. 17.5°C Night / 14.0°C Holiday) exact when curAir >> curTarget.
+    const coastMarginC = effControlType === "relay_tpi" ? 0.6 : 0.5;
+    const offTargetC = floorHalf(curAir - coastMarginC);
+    const tolTargetC = roundHalf(curTarget - presetCfg.lowerTolC);
+    desiredTargetC = Math.max(frostMinC, Math.min(curTarget, offTargetC, tolTargetC));
   } else if (u0 >= 0.65) {
     // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory within tMax0
     const peakPlanned = Math.min(
@@ -902,10 +912,14 @@ export function solveRecedingHorizonEmpc({
     ? Number(((savingsPence / baseline.energyCostP) * 100).toFixed(1))
     : 0;
 
-  // Propagate real 2x2 EKF covariance P along the horizon for genuine 95% confidence bands
+  // Propagate real EKF covariance P along the horizon (including decaying qDist uncertainty when 3x3) for honest 95% bands
   let p00 = Number(ekfState?.P?.[0]?.[0]) || 0.08;
   let p01 = Number(ekfState?.P?.[0]?.[1]) || 0.02;
   let p11 = Number(ekfState?.P?.[1]?.[1]) || 0.8;
+  const has3x3 = Array.isArray(ekfState?.P) && ekfState.P.length >= 3 && Array.isArray(ekfState.P[2]);
+  let p02 = has3x3 && Number.isFinite(Number(ekfState.P[0]?.[2])) ? Number(ekfState.P[0][2]) : 0;
+  let p22 = has3x3 && Number.isFinite(Number(ekfState.P[2]?.[2])) ? Math.max(0, Number(ekfState.P[2][2])) : 0;
+  const distDecay = Math.exp(-STEP_HR / 2.5);
   const qStepAir = 0.06 * 2.5 * (1 - Math.exp(-STEP_HR / 2.5));
   const qStepEnv = 0.015 * 12.0 * (1 - Math.exp(-STEP_HR / 12.0));
 
@@ -917,9 +931,15 @@ export function solveRecedingHorizonEmpc({
     const fp01 = phi[0][0] * p01 + phi[0][1] * p11;
     const fp10 = phi[1][0] * p00 + phi[1][1] * p01;
     const fp11 = phi[1][0] * p01 + phi[1][1] * p11;
-    p00 = Math.max(1e-4, fp00 * phi[0][0] + fp01 * phi[0][1] + qStepAir);
+    const cAirPerKw = model[k].bU[0] / Math.max(0.5, pMaxNetKw);
+    const distAirVar = p22 > 0 ? Math.max(0, 2 * phi[0][0] * cAirPerKw * p02 + cAirPerKw * cAirPerKw * p22) : 0;
+    p00 = Math.max(1e-4, fp00 * phi[0][0] + fp01 * phi[0][1] + distAirVar + qStepAir);
     p01 = fp00 * phi[1][0] + fp01 * phi[1][1];
     p11 = Math.max(1e-4, fp10 * phi[1][0] + fp11 * phi[1][1] + qStepEnv);
+    if (p22 > 0) {
+      p02 = (phi[0][0] * p02 + cAirPerKw * p22) * distDecay;
+      p22 = p22 * distDecay * distDecay;
+    }
 
     if (k % 2 === 0) {
       const ci95 = 1.96 * Math.sqrt(p00);

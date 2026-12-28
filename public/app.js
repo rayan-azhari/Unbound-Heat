@@ -51,6 +51,7 @@ import {
   extractEverydaySummary,
   extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
+  buildAppVersionDisplay,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
 } from "./js/status-adapter.mjs";
@@ -67,7 +68,13 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
+const CLIENT_PWA_CACHE = "unbound-heat-v49";
+
 let state = null;
+let activeSwCacheName = null;
+let swUpdateReady = false;
+let swUpdateCheckRequested = false;
+let lastVersionStatusMeta = { serverVersion: null, serverPwaCache: null, fromOfflineCache: false };
 let lastServerConfig = null;
 let editConfig = null;
 const dirtySections = new Set();
@@ -1216,6 +1223,12 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   const cur = s.config?.energy?.currencySymbol || s.energy24h?.currency || "£";
 
   $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
+  lastVersionStatusMeta = {
+    serverVersion: s.appVersion || lastVersionStatusMeta.serverVersion,
+    serverPwaCache: s.pwaCache || lastVersionStatusMeta.serverPwaCache,
+    fromOfflineCache: Boolean(fromOfflineCache),
+  };
+  updateSettingsVersionLine();
   renderWatchdogBanner(s);
   renderRoomTabs(s);
   updateConnectionBanner(th, Boolean(s.needsSetup));
@@ -3365,10 +3378,10 @@ const HELP_TOPICS = {
   },
   empcPlan: {
     title: "Next 24h Smart Heating Forecast (Upcoming Weather)",
-    body: "The left side shows your past 12 hours; the right side forecasts the next 24 hours ahead using upcoming outdoor temperatures, wind, and your schedule. Because tomorrow's weather can be colder or milder than yesterday, the Next 24h Forecast cost is separate from Past 24h Cost on the Control tab—and any saving shown compares against standard rules in the same upcoming weather.",
+    body: "The left side shows your past 12 hours; the right side forecasts the next 24 hours ahead using upcoming outdoor temperatures, wind, sunlight, internal household heat gains, and your schedule (including Cold-Wall Boost when enabled). Because tomorrow's weather can be colder or milder than yesterday, the Next 24h Forecast cost is separate from Past 24h Cost on the Control tab—and any saving shown compares against standard rules in the same upcoming weather.",
     tip: "Test risk-free in Shadow Mode first. Frost Protection, Open Window pauses, Auto-Away, and Manual dial turns always stay in charge even when Active Smart Planning is on.",
     labTitle: "Past 12h → Next 24h Predictive Forecast (Receding-Horizon eMPC)",
-    labBody: "Forward-looking 24h convex optimal control trajectory over the 2R2C twin [T_air, T_env] using Open-Meteo's upcoming 24h weather/wind/solar forecast, exact adjoint backprop + Barzilai-Borwein SPG, and mode-aware maxU/noPreheat constraints. Forecast cost reflects upcoming outdoor ΔT (separate from Control's backward Past 24h Cost); counterfactual savings compare eMPC against reactive rules on the same future horizon.",
+    labBody: "Forward-looking 24h convex optimal control trajectory over the 2R2C twin [T_air, T_env] using Open-Meteo's upcoming 24h weather/wind/solar forecast, dynamic scheduled + decaying live internal gains (qInt_k = Q_sched + qDist·e^(-t/τ_d)), integrated Operative Cold-Wall Boost on daytime blocks, exact adjoint backprop + Barzilai-Borwein SPG, strict relay-TPI coast-down shutoff margin, and mode-aware maxU/noPreheat constraints.",
     labTip: "Shadow Mode logs counterfactual savings without touching setpoints; Active eMPC automatically reverts to priority_rules if EKF innovation |z| >= 4.0 or solver fails.",
   },
   empcPresets: {
@@ -3381,10 +3394,10 @@ const HELP_TOPICS = {
   },
   ekfLab: {
     title: "Cold-Wall Comfort, Damp Risk & Occupancy",
-    body: "Estimates how warm your outside walls are (not just room air) and tracks real mould risk without false alarms from brief showers. Turn on 'Operative Cold-Wall Comfort Boost' to gently add +0.5°C while walls are chilly, or 'Predictive Occupancy' to pre-warm before you usually get home.",
-    tip: "Cold-Wall Comfort Boost turns off automatically once your walls warm up—and never adds more than +0.5°C.",
-    labTitle: "2R2C Thermal Twin (EKF-MLE), VTT Mould Index & Occupancy",
-    labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE tracking [T_air, T_env] with wall-class mass separation (cE >= k·cI), exact 2-node storage balance, Kulhavý directional forgetting, and autocorrelation-scaled Laplace Fisher 95% CI (capped <= 250). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] (6h dry delay) and Operative T_op boost (+0.5°C cap when radiantChillC >= 0.45°C on schedule >= 18°C).",
+    body: "Estimates how warm your outside walls are (not just room air), adapts dynamically to household warmth from people, cooking, and appliances, and tracks real mould risk without false alarms from brief showers. Turn on 'Operative Cold-Wall Comfort Boost' to gently add +0.5°C while walls are chilly, or 'Predictive Occupancy' to pre-warm before you usually get home.",
+    tip: "Cold-Wall Comfort Boost integrates directly into Smart Planning and turns off automatically once your walls warm up—never adding more than +0.5°C.",
+    labTitle: "2R2C Thermal Twin (EKF-MLE), Dynamic Gains, VTT Mould & Occupancy",
+    labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE with two-layer dynamic internal gains: learned SMETS2 electricity/occupancy diurnal schedule Q_sched(t) (gas homes only, preventing HP/electric double-counting) plus an online-only exact 3-state augmented EKF disturbance observer [T_air, T_env, qDistKw] (τ_d = 2.5h, disabled during offline 14d MAP identification to protect HTC/cE/kWind/aSol identifiability). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] and Operative T_op boost (+0.5°C cap, integrated directly into eMPC).",
     labTip: "Predictive Occupancy builds 96-slot weekday/weekend histograms and only engages pre-heat after >= 14 days at >= 75% confidence (30m auto-cancel).",
   },
   fddCard: {
@@ -4131,6 +4144,7 @@ function renderV3Panels(s) {
     $("ekfTwinTemps").textContent = labVm.ekfTwinTempsText;
     if ($("ekfHtcVal")) $("ekfHtcVal").textContent = labVm.ekfHtcValText;
     if ($("ekfHtcCi")) $("ekfHtcCi").textContent = labVm.ekfHtcCiText;
+    if ($("ekfIntGainSub")) $("ekfIntGainSub").textContent = labVm.ekfIntGainText;
   }
   if (labVm.hasHygro && $("vttIndexVal")) {
     $("vttIndexVal").textContent = labVm.vttIndexText;
@@ -4439,15 +4453,69 @@ initV3Experience();
 
 // Register Service Worker ONLY outside Home Assistant Supervisor Ingress paths
 const isHaIngressPath = window.location.pathname.includes("/api/hassio_ingress/");
+
+function updateSettingsVersionLine() {
+  const textEl = $("appVersionText");
+  const reloadBtn = $("btnReloadPwaVersion");
+  if (!textEl) return;
+  const isStandalone = window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
+  const vm = buildAppVersionDisplay({
+    serverVersion: lastVersionStatusMeta.serverVersion,
+    serverPwaCache: lastVersionStatusMeta.serverPwaCache,
+    clientPwaCache: CLIENT_PWA_CACHE,
+    activeCacheName: activeSwCacheName,
+    isStandalone,
+    isHaIngress: isHaIngressPath,
+    isSecureContext: Boolean(window.isSecureContext),
+    swControlled: Boolean("serviceWorker" in navigator && navigator.serviceWorker.controller),
+    updateReady: swUpdateReady,
+    fromOfflineCache: lastVersionStatusMeta.fromOfflineCache,
+  });
+  textEl.textContent = vm.text;
+  reloadBtn?.classList.toggle("hidden", !vm.showReload);
+  if (vm.showReload && !swUpdateCheckRequested && "serviceWorker" in navigator && !isHaIngressPath) {
+    swUpdateCheckRequested = true;
+    navigator.serviceWorker.getRegistration?.().then((reg) => reg?.update?.()).catch(() => {});
+  }
+}
+
+async function refreshActiveSwCacheName() {
+  if (isHaIngressPath || typeof window.caches?.keys !== "function") {
+    updateSettingsVersionLine();
+    return;
+  }
+  try {
+    const keys = await window.caches.keys();
+    const matched = keys.filter((k) => /^unbound-heat-v\d+/i.test(k));
+    matched.sort((a, b) => {
+      const na = Number(a.match(/v(\d+)/i)?.[1] || 0);
+      const nb = Number(b.match(/v(\d+)/i)?.[1] || 0);
+      return nb - na;
+    });
+    activeSwCacheName = matched[0] || null;
+  } catch {
+    activeSwCacheName = null;
+  }
+  updateSettingsVersionLine();
+}
+
+$("btnReloadPwaVersion")?.addEventListener("click", () => {
+  window.location.reload();
+});
+
 if ("serviceWorker" in navigator && !isHaIngressPath) {
   let swHadController = Boolean(navigator.serviceWorker.controller);
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     if (swHadController) {
+      swUpdateReady = true;
       $("swUpdateBanner")?.classList.remove("hidden");
     }
     swHadController = true;
+    refreshActiveSwCacheName();
   });
-  navigator.serviceWorker.register("./sw.js").catch(() => {});
+  navigator.serviceWorker.register("./sw.js").then(() => refreshActiveSwCacheName()).catch(() => updateSettingsVersionLine());
+} else {
+  updateSettingsVersionLine();
 }
 
 // Check auth status BEFORE opening SSE or polling /api/status (eliminates 401 storms!)

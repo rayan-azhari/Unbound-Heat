@@ -1,5 +1,28 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
+
+const __automationDir = path.dirname(fileURLToPath(import.meta.url));
+const AUTOMATION_ROOT_DIR = path.resolve(__automationDir, "..");
+
+function readAppVersionMetadata() {
+  let appVersion = null;
+  let pwaCache = null;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(AUTOMATION_ROOT_DIR, "package.json"), "utf8"));
+    if (pkg?.version) appVersion = String(pkg.version);
+  } catch {}
+  try {
+    const sw = fs.readFileSync(path.join(AUTOMATION_ROOT_DIR, "public", "sw.js"), "utf8");
+    const m = sw.match(/const\s+CACHE_NAME\s*=\s*"([^"]+)"/);
+    if (m?.[1]) pwaCache = m[1];
+  } catch {}
+  return { appVersion, pwaCache };
+}
+
+const APP_VERSION_META = readAppVersionMetadata();
 import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
 import {
   INTERNAL_GAIN_W_PER_M2,
@@ -37,6 +60,7 @@ import {
 } from "./smart-meter.mjs";
 import { learnEnvelopeDynamics, runRecursiveCalibration } from "./physics-learner.mjs";
 import {
+  DEFAULT_DISTURBANCE_TAU_HOURS,
   warmStartEkfParams,
   ekfParamsToPhysicalMetrics,
   createEkfState,
@@ -45,6 +69,9 @@ import {
   replayHistoryIntoEkf,
   identifyEkf2R2C,
   predictTrajectory2R2C,
+  learnDiurnalElecHeatProfile,
+  computeScheduledInternalGainKw,
+  resolveDisturbanceBounds,
 } from "./ekf-2r2c.mjs";
 import {
   computeDynamicWallSurfaceTemp,
@@ -358,6 +385,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.predictiveCancelledUntil = 0;
     this._restoringBackup = false;
     this._glowCadLastCum = new Map();
+    this._latestGlowCadElecPower = null; // { watts, ts } from Glow CAD live electricity MQTT
     this._lastAutoFlowCommandAt = 0;
     this._lastAutoFlowC = null;
     this._lastOctopusSyncAt = 0;
@@ -782,6 +810,9 @@ export class HeatingAutomationEngine extends EventEmitter {
   _ingestGlowCadReading(reading) {
     if (!reading || !reading.fuel || !Number.isFinite(reading.ts) || this._restoringBackup) return;
     const fuel = reading.fuel;
+    if (fuel === "electricity" && reading.powerWatts != null && Number.isFinite(Number(reading.powerWatts)) && Number(reading.powerWatts) >= 0) {
+      this._latestGlowCadElecPower = { watts: Number(reading.powerWatts), ts: Number(reading.ts) };
+    }
     const slot = Math.floor(reading.ts / (30 * 60 * 1000)) * (30 * 60 * 1000);
     const hasCum = reading.cumulativeKwh != null && reading.cumulativeKwh !== "" && Number.isFinite(Number(reading.cumulativeKwh)) && Number(reading.cumulativeKwh) >= 0;
     const hasDay = reading.dayKwh != null && reading.dayKwh !== "" && Number.isFinite(Number(reading.dayKwh)) && Number(reading.dayKwh) >= 0;
@@ -942,13 +973,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       const empcU0 = plan?.ok && Number.isFinite(plan.u0) ? plan.u0 : 0;
       const empcKw = empcU0 > 0.04 ? empcU0 * (plan?.pMaxNetKw || 5.0) : 0;
       const det = primaryDecision.details || {};
-      const opBoostC = Number.isFinite(Number(det.operativeBoostC)) ? Number(det.operativeBoostC) : 0;
       const hasExplicitFmField = "followMeAppliedC" in det;
       const externalDemandElevated =
         Boolean((det.followMeAppliedC ?? 0) > 0.2) ||
         Boolean(det.loadBatched) ||
         Boolean(det.dwellGuardActive) ||
-        (!hasExplicitFmField && Number.isFinite(plan?.desiredTargetC) && primaryDecision.desiredTargetC > plan.desiredTargetC + opBoostC + 0.2);
+        (!hasExplicitFmField && Number.isFinite(plan?.desiredTargetC) && primaryDecision.desiredTargetC > plan.desiredTargetC + 0.2);
 
       // When primary-twin eMPC has u0 <= 0.04 (or plan missing) while post-plan target calls for heat above indoorNow
       // (Follow-Me remote room, load batching, dwell hold, or operative boost), never starve radiators at 38°C!
@@ -1228,6 +1258,33 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   // --- v3.0.0 Pillar 1 (2R2C EKF-MLE) & Pillar 6 (VTT Mould / Operative Comfort) ---
 
+  _resolveScheduledInternalGainKw({
+    ts = Date.now(),
+    isHome = true,
+    occupancyProb = null,
+    includeLiveCad = false,
+    params = null,
+  } = {}) {
+    const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
+    const diurnalElecKw = this.config.energy?.learned?.diurnalElecKw || null;
+    const timezone = this.config.location?.timezone || "Europe/London";
+    const liveCad = includeLiveCad && this._latestGlowCadElecPower
+      && Math.abs(ts - this._latestGlowCadElecPower.ts) <= 10 * 60 * 1000
+      ? this._latestGlowCadElecPower.watts
+      : null;
+    return computeScheduledInternalGainKw({
+      ts,
+      timezone,
+      flatProfile: this.getEffectiveFlatProfile(),
+      params,
+      isHome,
+      occupancyProb,
+      diurnalElecKw,
+      liveElecWatts: liveCad,
+      heatingSource,
+    });
+  }
+
   ensureEkfState(nodeId = null, { allowReplay = true } = {}) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     if (this.ekfStates.has(id)) return this.ekfStates.get(id);
@@ -1255,6 +1312,10 @@ export class HeatingAutomationEngine extends EventEmitter {
           flatProfile: this.getEffectiveFlatProfile(),
           energyCfg: this.config.energy,
           thermal,
+          diurnalElecKw: this.config.energy?.learned?.diurnalElecKw || null,
+          timezone: this.config.location?.timezone || "Europe/London",
+          dynamicInternalGains: true,
+          enableDisturbance: true,
         });
         this.ekfStates.set(id, replayed.state);
         try { this.db.saveEkfState?.(id, replayed.state); } catch {}
@@ -1270,6 +1331,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       outdoorC: wData?.current?.tempC ?? 7.0,
       ts: Date.now(),
       params: warmParams,
+      enableDisturbance: true,
     });
     this.ekfStates.set(id, init);
     return init;
@@ -1285,6 +1347,14 @@ export class HeatingAutomationEngine extends EventEmitter {
     const windDir = wData?.current?.windDir ?? null;
     const solarWm2 = wData?.exposure?.currentTiltedWm2 ?? wData?.current?.directWm2 ?? 0;
     const fp = this.getEffectiveFlatProfile();
+    const isWinOpen = this.isWindowOpenForRoom(id, now);
+    const isHomeNow = this.presence?.getState ? this.getEffectivePresenceState(now)?.isHome !== false : true;
+    const qIntKw = this._resolveScheduledInternalGainKw({
+      ts: now,
+      isHome: isHomeNow,
+      includeLiveCad: true,
+      params: prev.params,
+    });
 
     const bbHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
     const pHeatNetKw = estimateNetHeatingPowerKw({
@@ -1295,7 +1365,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       wind_dir: windDir,
       solar_wm2: solarWm2,
       mode: state.mode,
-      reason: this.isWindowOpenForRoom(id, now) ? "open_window" : null,
+      reason: isWinOpen ? "open_window" : null,
       pi_heating_demand: state.piHeatingDemand,
       heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
     }, {
@@ -1303,6 +1373,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       energyCfg: this.config.energy,
       params: prev.params,
       boilerTelemetry: bbHealthy ? this.boilerBus.latest : null,
+      qIntKw,
     });
 
     // Gate EKF measurement update strictly on fresh temperature reports (predict-only on non-temp events)
@@ -1317,7 +1388,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       windDir,
       solarWm2,
       pHeatNetKw,
-    }, prev.params, { flatProfile: fp });
+      qIntKw,
+      reason: isWinOpen ? "open_window" : null,
+      hasMeasuredHeat: bbHealthy,
+    }, prev.params, { flatProfile: fp, enableDisturbance: true });
 
     const nextState = {
       ...step.state,
@@ -1365,13 +1439,23 @@ export class HeatingAutomationEngine extends EventEmitter {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const since14d = now - 14 * 86400 * 1000;
     const readings = this.db.getReadingsSince?.(since14d, 12000, id) || [];
-    const isGasHeating = (this.config.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+    const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
+    const isGasHeating = heatingSource === "gas_boiler";
+    const timezone = this.config.location?.timezone || "Europe/London";
     let gas = [];
+    let learnedDiurnalElecKw = null;
     if (isGasHeating) {
       const gasBounds = resolveFuelWatermarkBounds(this.db, this.config.smartMeter || {}, "gas");
       const rawGas = this.db.getMeterReadingsSince?.("gas", since14d) || [];
       gas = filterPublishedMeterRows(rawGas, gasBounds);
+      const elecBounds = resolveFuelWatermarkBounds(this.db, this.config.smartMeter || {}, "electricity");
+      const rawElec = this.db.getMeterReadingsSince?.("electricity", since14d) || [];
+      const elec = filterPublishedMeterRows(rawElec, elecBounds);
+      learnedDiurnalElecKw = learnDiurnalElecHeatProfile(elec, { timezone, heatingSource });
     }
+    const diurnalElecKw = isGasHeating
+      ? (learnedDiurnalElecKw || this.config.energy?.learned?.diurnalElecKw || null)
+      : null;
     const prior = this.ensureEkfState(id, { allowReplay: false });
     const thermal = this.getEffectiveThermalRates();
 
@@ -1382,6 +1466,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       energyCfg: this.config.energy,
       thermal,
       priorEkfState: prior,
+      diurnalElecKw,
+      timezone,
+      dynamicInternalGains: true,
       now,
       force,
     });
@@ -1389,6 +1476,9 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.ekfStates.set(id, res.endState);
     if (res.skippedStaticBatch) {
+      if (learnedDiurnalElecKw && !this.config.energy?.learned?.diurnalElecKw) {
+        this.saveSmartMeterPatch({ energy: { learned: { diurnalElecKw: learnedDiurnalElecKw } } });
+      }
       return res;
     }
     this.lastEmpcPlan = null;
@@ -1403,6 +1493,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           ekfUncertainty: res.uncertainty,
           ekfRmseC: res.prequentialRmseC,
           ekfLastIdentifiedAt: now,
+          ...(isGasHeating && diurnalElecKw ? { diurnalElecKw } : (!isGasHeating ? { diurnalElecKw: null } : {})),
         },
       },
     });
@@ -1415,6 +1506,23 @@ export class HeatingAutomationEngine extends EventEmitter {
     const mState = this.getRoomState(id);
     const metrics = ekfParamsToPhysicalMetrics(st.params);
     const unc = this.config.energy?.learned?.ekfUncertainty || null;
+    const now = Date.now();
+    const isHomeNow = this.presence?.getState ? this.getEffectivePresenceState(now)?.isHome !== false : true;
+    const qIntSchedKw = this._resolveScheduledInternalGainKw({
+      ts: now,
+      isHome: isHomeNow,
+      includeLiveCad: true,
+      params: st.params,
+    });
+    const { minQDistKw, maxQDistKw } = resolveDisturbanceBounds(this.getEffectiveFlatProfile());
+    const qDistKw = Number(Math.max(minQDistKw, Math.min(maxQDistKw, Number(st.qDistKw) || 0)).toFixed(3));
+    const qIntEffectiveKw = Number(Math.max(0.05, qIntSchedKw + qDistKw).toFixed(3));
+    const isGasHeating = (this.config.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+    const elecHeatProfileLearned = Boolean(
+      isGasHeating &&
+      Array.isArray(this.config.energy?.learned?.diurnalElecKw) &&
+      this.config.energy.learned.diurnalElecKw.length === 24
+    );
     let innC = st.lastInnovationC != null && Number.isFinite(Number(st.lastInnovationC)) ? Number(st.lastInnovationC) : null;
     let z = st.lastInnovationZ != null && Number.isFinite(Number(st.lastInnovationZ)) ? Number(st.lastInnovationZ) : null;
     if (z === null) {
@@ -1435,6 +1543,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       tAirC: Number((st.tAir ?? 0).toFixed(2)),
       tEnvC: Number((st.tEnv ?? 0).toFixed(2)),
       ...metrics,
+      qIntSchedKw,
+      qDistKw,
+      qIntEffectiveKw,
+      elecHeatProfileLearned,
       htcCi95: unc?.htcCi95 ?? null,
       cEnvCi95: unc?.cEnvCi95 ?? null,
       aSolCi95: unc?.aSolCi95 ?? null,
@@ -1549,7 +1661,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const holidayC = Number(this.config.temperatures?.holidayC ?? 14.0);
     const awayC = Number(this.config.temperatures?.awayC ?? 16.0);
     const dayC = Number(this.config.temperatures?.dayC ?? 21.0);
-    const curAirC = Number(this.ekfStates.get(id)?.tAir ?? this.getRoomState(id)?.temperatureC ?? 20.0);
+    const ekfSt = this.ensureEkfState(id);
+    const mState = this.getRoomState(id);
+    const curAirC = Number(mState?.temperatureC ?? ekfSt?.tAir ?? 20.0);
     const safeToBlockHeat = !Number.isFinite(curAirC) || curAirC > frostC + 1.5;
 
     const wData = this.weather?.getData?.();
@@ -1562,12 +1676,23 @@ export class HeatingAutomationEngine extends EventEmitter {
     const loc = wData?.location || this.config.location || {};
     const lat = loc.latitude != null && Number.isFinite(Number(loc.latitude)) ? Number(loc.latitude) : 51.5014;
     const lon = loc.longitude != null && Number.isFinite(Number(loc.longitude)) ? Number(loc.longitude) : -0.1419;
+    const timezone = this.config.location?.timezone || "Europe/London";
     const gridSlots = Array.isArray(this.grid?.getData?.()?.upcomingSlots) ? this.grid.getData().upcomingSlots : [];
     const fallbackOut = wData?.current?.tempC ?? 7.0;
     const fallbackWind = wData?.current?.windKmh ?? 10;
     const fallbackWindDir = wData?.current?.windDir ?? null;
     const fallbackGco2 = this.grid?.getData?.()?.currentGco2 ?? 150;
     const isGas = (this.config.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+    const opBoostEnabled = Boolean(this.config.comfort?.operativeBoostEnabled);
+    const opBoostMaxC = this.config.comfort?.operativeBoostMaxC ?? 0.5;
+    const pStateNow = this.presence?.getState ? this.getEffectivePresenceState(now) : { isHome: true };
+    const occHist = this.occupancyHistogram && (this.occupancyHistogram.distinctDays || 0) >= 7
+      ? this.occupancyHistogram
+      : null;
+    const { minQDistKw, maxQDistKw } = resolveDisturbanceBounds(fp);
+    const qDist0 = Math.max(minQDistKw, Math.min(maxQDistKw, Number(ekfSt?.qDistKw) || 0));
+    const areaM2 = Math.max(20, Number(fp?.floorAreaM2 ?? 60));
+    const maxTotalIntKw = Math.min(3.5, Math.max(1.2, areaM2 * 0.04));
 
     const stepCount = Math.max(8, Math.min(96, Math.round(horizonHours * 4)));
     const steps = [];
@@ -1591,6 +1716,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       let targetC = schedTargetC;
       let maxU = 1.0;
       let noPreheat = false;
+      let isScheduleBlock = false;
       if (stepMode === "off") {
         targetC = frostC;
         if (Number.isFinite(modeUntilMs) && safeToBlockHeat) maxU = 0;
@@ -1615,6 +1741,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       } else if (stepMode === "eco") {
         targetC = Math.max(frostC, Math.min(26, roundHalf(ecoC + room.offsetC)));
         if (Number.isFinite(modeUntilMs)) noPreheat = true;
+      } else {
+        isScheduleBlock = true;
       }
 
       // Match nearest hourly weather slot by timestamp
@@ -1662,6 +1790,52 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
 
+      // Integrate opt-in Pillar 6 Operative Cold-Wall Comfort Boost directly inside eMPC's horizon target
+      // (matching Priority Rules' exact schedule >= 18.0°C gate) so chart, cost, and u0=0 shutoff stay 100% unified!
+      let stepOpBoostC = 0;
+      if (opBoostEnabled && isScheduleBlock && targetC >= 18.0) {
+        const tAirForOp = k === 0 && Number.isFinite(curAirC) ? curAirC : targetC;
+        const tWallSurfaceC = computeDynamicPlanarWallSurfaceTemp({
+          tAirC: tAirForOp,
+          tEnvC: ekfSt?.tEnv ?? null,
+          tOutC: outC,
+          flatProfile: fp,
+          ekfParams: ekfSt?.params ?? null,
+        });
+        const op = computeOperativeComfort({
+          tAirC: tAirForOp,
+          tEnvC: ekfSt?.tEnv ?? null,
+          tWallSurfaceC,
+          operativeBoostEnabled: true,
+          maxBoostC: opBoostMaxC,
+        });
+        if (op.operativeBoostC > 0) {
+          stepOpBoostC = op.operativeBoostC;
+          targetC = Math.max(frostC, Math.min(26, roundHalf(targetC + stepOpBoostC)));
+        }
+      }
+
+      // Dynamic internal gains: Layer 1 scheduled diurnal/elec/occupancy + Layer 2 exponentially decaying live qDistKw
+      const isAwayStep = Boolean(stepMode === "holiday" || forceAway || (k === 0 && pStateNow.isHome === false));
+      let stepOccProb = null;
+      if (!isAwayStep && k > 0 && occHist) {
+        const locStep = getLocalNow(timezone, dObj);
+        const slotIdx = Math.max(0, Math.min(95, Math.floor((locStep.hour * 60 + locStep.minute) / 15)));
+        const probArr = locStep.isWeekend ? occHist.weekendProb : occHist.weekdayProb;
+        if (Array.isArray(probArr) && Number.isFinite(probArr[slotIdx])) {
+          stepOccProb = probArr[slotIdx];
+        }
+      }
+      const qSchedKw = this._resolveScheduledInternalGainKw({
+        ts,
+        isHome: !isAwayStep,
+        occupancyProb: stepOccProb,
+        includeLiveCad: k === 0,
+        params: ekfSt?.params || null,
+      });
+      const qDistStep = qDist0 * Math.exp(-((k + 0.5) * 0.25) / DEFAULT_DISTURBANCE_TAU_HOURS);
+      const qIntKw = Number(Math.max(0.05, Math.min(maxTotalIntKw, qSchedKw + qDistStep)).toFixed(3));
+
       // Match tariff rate & regional carbon intensity for step ts
       const rateInfo = isGas
         ? this.energy?.getActiveGasUnitRatePence?.(dObj)
@@ -1678,7 +1852,21 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
 
-      steps.push({ ts, targetC, maxU, noPreheat, outdoorC: outC, windKmh, windDir, solarWm2, unitRatePence, gridGco2 });
+      steps.push({
+        ts,
+        targetC,
+        maxU,
+        noPreheat,
+        isAway: isAwayStep,
+        operativeBoostC: stepOpBoostC,
+        qIntKw,
+        outdoorC: outC,
+        windKmh,
+        windDir,
+        solarWm2,
+        unitRatePence,
+        gridGco2,
+      });
     }
     return steps;
   }
@@ -1712,6 +1900,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       forecastMode: forecastCtx.forecastMode,
       forecastModeUntil: forecastCtx.forecastModeUntil,
       forecastTargetC: steps[0]?.targetC ?? null,
+      step0OperativeBoostC: steps[0]?.operativeBoostC ?? 0,
+      operativeBoostEnabled: Boolean(this.config.comfort?.operativeBoostEnabled),
     };
 
     if (mutateCache) {
@@ -4448,18 +4638,29 @@ export class HeatingAutomationEngine extends EventEmitter {
       const fbGuard = shouldFallbackToPriorityRules({ ekfState: ekfSt, mState, now });
       if (!fbGuard.fallback) {
         const curForecastMode = this.resolveEmpcForecastContext(id, now).forecastMode;
+        const opBoostEnabledNow = Boolean(this.config.comfort?.operativeBoostEnabled);
+        const opBoostChanged =
+          this.lastEmpcPlan && (
+            Boolean(this.lastEmpcPlan.operativeBoostEnabled) !== opBoostEnabledNow ||
+            (reasonCode === "schedule" && Math.abs((this.lastEmpcPlan.step0OperativeBoostC ?? 0) - operativeBoostC) >= 0.05)
+          );
         const cacheStale =
           !this.lastEmpcPlan ||
           (Math.abs(now - this.lastEmpcPlan.computedAt) > 5 * 60 * 1000) ||
-          (Boolean(this.lastEmpcPlan.forecastMode) && this.lastEmpcPlan.forecastMode !== curForecastMode);
+          (Boolean(this.lastEmpcPlan.forecastMode) && this.lastEmpcPlan.forecastMode !== curForecastMode) ||
+          Boolean(opBoostChanged);
         const plan = cacheStale
           ? this.computeEmpcPlan(id, { now, persistShadow: !dryRun, mutateCache: !dryRun })
           : this.lastEmpcPlan;
         const explicitOverrideActive = Boolean(preArrivalActive || predictiveArrivalActive || solarPvDump?.active);
         if (plan?.ok && Number.isFinite(plan.desiredTargetC) && strategy === "empc_active" && !explicitOverrideActive) {
-          targetC = Math.max(frostC, Math.min(26.0, roundHalf(plan.desiredTargetC + operativeBoostC)));
+          // Operative Cold-Wall Boost is integrated directly inside buildEmpcHorizonSteps(), so never add it
+          // post-solve on top of plan.desiredTargetC (which would override u0=0 coast shutoff or stack ramps).
+          const planOpBoostC = Number(plan.step0OperativeBoostC ?? 0);
+          operativeBoostC = planOpBoostC;
+          targetC = Math.max(frostC, Math.min(26.0, roundHalf(plan.desiredTargetC)));
           reasonCode = "empc_active";
-          const opTag = operativeBoostC > 0 ? ` · Operative cold-wall boost +${operativeBoostC.toFixed(1)}°C` : "";
+          const opTag = planOpBoostC > 0 ? ` · Operative cold-wall boost +${planOpBoostC.toFixed(1)}°C` : "";
           reasonText = `eMPC (${plan.presetLabel}) · optimal target ${targetC.toFixed(1)}°C (est. 24h ${plan.projectedCostPence.toFixed(0)}p)${opTag}`;
           empcApplied = { active: true, fallback: false, preset: plan.preset, u0: plan.u0, solveMs: plan.solveMs };
         } else {
@@ -5732,6 +5933,8 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     return {
       now,
+      appVersion: APP_VERSION_META.appVersion,
+      pwaCache: APP_VERSION_META.pwaCache,
       needsSetup: matterNodes.length === 0,
       primaryNodeId: primaryId,
       thermostat: {

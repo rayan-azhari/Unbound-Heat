@@ -27,6 +27,7 @@ import {
   identifyEkf2R2C,
   createEkfState,
   discretize2R2CExact,
+  discretize3State2R2C,
 } from "../src/ekf-2r2c.mjs";
 import {
   WeatherService,
@@ -697,6 +698,66 @@ describe("v2.6.0 Physics, 2R2C ODE Validation & Flow/Heat-Pump Models", () => {
           }
         }
       }
+    }
+  });
+
+  it("matches fine-step RK4 integration for exact 3-state block-triangular discretize3State2R2C (normal and near-resonant)", () => {
+    const params = { rIe: 1.8, rEa: 5.6, cI: 2.5, cE: 5.5, aSol: 1.5, kWind: 0.1, qIntKw: 0.21 };
+    const x0 = [20.4, 18.1, 0.75];
+    const dtHours = 0.5;
+    const outdoorC = 8.0;
+    const pHeatNetKw = 1.2;
+    const qSchedKw = 0.34;
+    const solarWm2 = 120;
+    const windMult = 1.25;
+
+    // Choose both normal tauDist=2.5h and exact resonant tauDist matching -1/lam_fast
+    const rTot = params.rIe + params.rEa;
+    const gIa = (windMult - 1.0) / rTot;
+    const a12 = 1 / (params.cI * params.rIe);
+    const a11 = a12 + gIa / params.cI;
+    const a21 = 1 / (params.cE * params.rIe);
+    const a22 = a21 + 1 / (params.cE * params.rEa);
+    const tr = -(a11 + a22);
+    const det = a11 * a22 - a12 * a21;
+    const lamFast = (tr - Math.sqrt(Math.max(0, tr * tr - 4 * det))) / 2;
+    const resonantTau = -1 / lamFast;
+
+    for (const [label, tauDistHr] of [["normal", 2.5], ["resonant", resonantTau]]) {
+      const { phi, g } = discretize3State2R2C(params, {
+        dtHours, outdoorC, pHeatNetKw, qSchedKw, solarWm2, windMult, tauDistHr,
+      });
+      const exact = [
+        phi[0][0] * x0[0] + phi[0][1] * x0[1] + phi[0][2] * x0[2] + g[0],
+        phi[1][0] * x0[0] + phi[1][1] * x0[1] + phi[1][2] * x0[2] + g[1],
+        phi[2][2] * x0[2] + g[2],
+      ];
+
+      // Independent 500-step RK4 integration of the 3-state continuous ODE
+      const nSteps = 500;
+      const h = dtHours / nSteps;
+      const solKw = (solarWm2 * params.aSol) / 1000;
+      const rhs = ([ti, te, qd]) => [
+        ((te - ti) / params.rIe + gIa * (outdoorC - ti) + pHeatNetKw + qSchedKw + qd + 0.55 * solKw) / params.cI,
+        ((ti - te) / params.rIe + (outdoorC - te) / params.rEa + 0.45 * solKw) / params.cE,
+        -qd / tauDistHr,
+      ];
+      let y = [...x0];
+      for (let s = 0; s < nSteps; s++) {
+        const k1 = rhs(y);
+        const k2 = rhs([y[0] + 0.5 * h * k1[0], y[1] + 0.5 * h * k1[1], y[2] + 0.5 * h * k1[2]]);
+        const k3 = rhs([y[0] + 0.5 * h * k2[0], y[1] + 0.5 * h * k2[1], y[2] + 0.5 * h * k2[2]]);
+        const k4 = rhs([y[0] + h * k3[0], y[1] + h * k3[1], y[2] + h * k3[2]]);
+        y = [
+          y[0] + (h / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]),
+          y[1] + (h / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]),
+          y[2] + (h / 6) * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]),
+        ];
+      }
+
+      assert.ok(Math.abs(exact[0] - y[0]) < 1e-5, `${label}: T_air mismatch exact=${exact[0]} vs RK4=${y[0]}`);
+      assert.ok(Math.abs(exact[1] - y[1]) < 1e-5, `${label}: T_env mismatch exact=${exact[1]} vs RK4=${y[1]}`);
+      assert.ok(Math.abs(exact[2] - y[2]) < 1e-7, `${label}: qDist mismatch exact=${exact[2]} vs RK4=${y[2]}`);
     }
   });
 });

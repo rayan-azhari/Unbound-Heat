@@ -536,6 +536,7 @@ export class ThermostatDB {
     this.ensureColumn("ekf_state", "last_innovation_c", "REAL");
     this.ensureColumn("ekf_state", "last_innovation_z", "REAL");
     this.ensureColumn("ekf_state", "last_obs_ts", "INTEGER");
+    this.ensureColumn("ekf_state", "q_dist_kw", "REAL NOT NULL DEFAULT 0");
 
     // Targeted scale indexes (eliminates summer full-scans, meter full-scans, and thermal scans)
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);");
@@ -1409,7 +1410,7 @@ export class ThermostatDB {
     const row = this.db.prepare(`
       SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
              vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-             last_innovation_c, last_innovation_z, last_obs_ts
+             last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
       FROM ekf_state WHERE node_id = ?
     `).get(safeNodeId(nodeId));
     if (!row) return null;
@@ -1419,6 +1420,7 @@ export class ThermostatDB {
         ts: row.ts,
         tAir: row.t_air,
         tEnv: row.t_env,
+        qDistKw: Number.isFinite(Number(row.q_dist_kw)) ? Number(row.q_dist_kw) : 0,
         P: JSON.parse(row.p_json),
         params: JSON.parse(row.params_json),
         infoMatrix: row.info_matrix_json ? JSON.parse(row.info_matrix_json) : null,
@@ -1446,6 +1448,7 @@ export class ThermostatDB {
     const ts = Math.round(Number(state.ts || Date.now()));
     const tAir = finiteNumOrNull(state.tAir);
     const tEnv = finiteNumOrNull(state.tEnv);
+    const qDistKw = Number.isFinite(Number(state.qDistKw)) ? Number(state.qDistKw) : 0;
     const pJson = JSON.stringify(state.P || [[0.25, 0], [0, 1.0]]);
     const paramsJson = JSON.stringify(state.params || {});
     const infoJson = state.infoMatrix ? JSON.stringify(state.infoMatrix) : null;
@@ -1461,9 +1464,9 @@ export class ThermostatDB {
       INSERT INTO ekf_state (
         node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
         vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-        last_innovation_c, last_innovation_z, last_obs_ts
+        last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(node_id) DO UPDATE SET
         ts = excluded.ts,
         t_air = excluded.t_air,
@@ -1476,8 +1479,9 @@ export class ThermostatDB {
         vtt_dry_hours = excluded.vtt_dry_hours,
         last_innovation_c = excluded.last_innovation_c,
         last_innovation_z = excluded.last_innovation_z,
-        last_obs_ts = excluded.last_obs_ts
-    `).run(nid, ts, tAir, tEnv, pJson, paramsJson, infoJson, vttIdx, vttTs, vttDry, lastInnC, lastInnZ, lastObsTs);
+        last_obs_ts = excluded.last_obs_ts,
+        q_dist_kw = excluded.q_dist_kw
+    `).run(nid, ts, tAir, tEnv, pJson, paramsJson, infoJson, vttIdx, vttTs, vttDry, lastInnC, lastInnZ, lastObsTs, qDistKw);
   }
 
   getAllEkfStates() {
@@ -1630,7 +1634,7 @@ export class ThermostatDB {
         "SELECT product, fuel, valid_from, valid_to, rate_pence FROM tariff_rates ORDER BY product ASC, fuel ASC, valid_from ASC"
       ).all(),
       ekf_state: this.db.prepare(
-        "SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts FROM ekf_state ORDER BY node_id ASC"
+        "SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw FROM ekf_state ORDER BY node_id ASC"
       ).all(),
       fdd_incidents: this.db.prepare(
         "SELECT id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail FROM fdd_incidents ORDER BY first_seen_ts ASC"
@@ -1687,7 +1691,7 @@ export class ThermostatDB {
       for (const tr of db.db.prepare("SELECT product, fuel, valid_from, valid_to, rate_pence FROM tariff_rates ORDER BY product ASC, fuel ASC, valid_from ASC").iterate()) {
         yield JSON.stringify({ type: "tariff_rate", data: tr }) + "\n";
       }
-      for (const ekf of db.db.prepare("SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts FROM ekf_state ORDER BY node_id ASC").iterate()) {
+      for (const ekf of db.db.prepare("SELECT node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json, vtt_mould_index, vtt_updated_ts, vtt_dry_hours, last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw FROM ekf_state ORDER BY node_id ASC").iterate()) {
         yield JSON.stringify({ type: "ekf_state", data: ekf }) + "\n";
       }
       for (const fdd of db.db.prepare("SELECT id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail FROM fdd_incidents ORDER BY first_seen_ts ASC").iterate()) {
@@ -1927,9 +1931,9 @@ export class ThermostatDB {
         INSERT INTO ekf_state (
           node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
           vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-          last_innovation_c, last_innovation_z, last_obs_ts
+          last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
           ts = excluded.ts, t_air = excluded.t_air, t_env = excluded.t_env,
           p_json = excluded.p_json, params_json = excluded.params_json,
@@ -1938,7 +1942,8 @@ export class ThermostatDB {
           vtt_dry_hours = excluded.vtt_dry_hours,
           last_innovation_c = excluded.last_innovation_c,
           last_innovation_z = excluded.last_innovation_z,
-          last_obs_ts = excluded.last_obs_ts
+          last_obs_ts = excluded.last_obs_ts,
+          q_dist_kw = excluded.q_dist_kw
       `);
       for (const e of ekfStates) {
         const ts = saneEpochOrNull(e?.ts, maxTs);
@@ -1949,7 +1954,8 @@ export class ThermostatDB {
           Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs),
           Math.max(0, Number.isFinite(Number(e.vtt_dry_hours)) ? Number(e.vtt_dry_hours) : 0),
           finiteNumOrNull(e.last_innovation_c), finiteNumOrNull(e.last_innovation_z),
-          saneEpochOrNull(e.last_obs_ts, maxTs)
+          saneEpochOrNull(e.last_obs_ts, maxTs),
+          Number.isFinite(Number(e.q_dist_kw)) ? Number(e.q_dist_kw) : 0
         );
       }
 
@@ -2123,7 +2129,8 @@ export class ThermostatDB {
         vtt_dry_hours REAL NOT NULL DEFAULT 0,
         last_innovation_c REAL,
         last_innovation_z REAL,
-        last_obs_ts INTEGER
+        last_obs_ts INTEGER,
+        q_dist_kw REAL NOT NULL DEFAULT 0
       );
       CREATE TABLE restore_stage.fdd_incidents (
         id TEXT PRIMARY KEY,
@@ -2187,9 +2194,9 @@ export class ThermostatDB {
       INSERT INTO restore_stage.ekf_state (
         node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
         vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-        last_innovation_c, last_innovation_z, last_obs_ts
+        last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(node_id) DO UPDATE SET
         ts = excluded.ts, t_air = excluded.t_air, t_env = excluded.t_env,
         p_json = excluded.p_json, params_json = excluded.params_json,
@@ -2198,7 +2205,8 @@ export class ThermostatDB {
         vtt_dry_hours = excluded.vtt_dry_hours,
         last_innovation_c = excluded.last_innovation_c,
         last_innovation_z = excluded.last_innovation_z,
-        last_obs_ts = excluded.last_obs_ts
+        last_obs_ts = excluded.last_obs_ts,
+        q_dist_kw = excluded.q_dist_kw
     `);
     const insFdd = this.db.prepare(`
       INSERT INTO restore_stage.fdd_incidents (id, kind, node_id, severity, score, first_seen_ts, last_seen_ts, resolved_ts, detail)
@@ -2287,7 +2295,8 @@ export class ThermostatDB {
               Math.max(0, Math.min(6, Number(e.vtt_mould_index || 0))), saneEpochOrNull(e.vtt_updated_ts, maxTs),
               Math.max(0, Number.isFinite(Number(e.vtt_dry_hours)) ? Number(e.vtt_dry_hours) : 0),
               finiteNumOrNull(e.last_innovation_c), finiteNumOrNull(e.last_innovation_z),
-              saneEpochOrNull(e.last_obs_ts, maxTs)
+              saneEpochOrNull(e.last_obs_ts, maxTs),
+              Number.isFinite(Number(e.q_dist_kw)) ? Number(e.q_dist_kw) : 0
             );
           } else if (rec.type === "fdd_incident") {
             const f = rec.data;
@@ -2402,12 +2411,12 @@ export class ThermostatDB {
           INSERT INTO main.ekf_state (
             node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
             vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-            last_innovation_c, last_innovation_z, last_obs_ts
+            last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
           )
           SELECT
             node_id, ts, t_air, t_env, p_json, params_json, info_matrix_json,
             vtt_mould_index, vtt_updated_ts, vtt_dry_hours,
-            last_innovation_c, last_innovation_z, last_obs_ts
+            last_innovation_c, last_innovation_z, last_obs_ts, q_dist_kw
           FROM restore_stage.ekf_state;
 
           DELETE FROM main.fdd_incidents;

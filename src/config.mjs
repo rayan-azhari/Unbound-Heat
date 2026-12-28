@@ -158,6 +158,7 @@ export const DEFAULT_LEARNED_PHYSICS = {
   ekfUncertainty: null,                  // v3.0 95% credible intervals & Fisher diagonal
   ekfRmseC: null,                        // v3.0 prequential 1-step temperature innovation RMSE (°C)
   ekfLastIdentifiedAt: null,             // Epoch ms of last EKF-MLE identification pass
+  diurnalElecKw: null,                   // v3.4 24-hour median SMETS2 electricity profile (kW, gas_boiler homes only)
 };
 
 export const DEFAULT_CONFIG = {
@@ -967,6 +968,17 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       }
       if ("ekfUncertainty" in l && l.ekfUncertainty !== null && !isPlainObject(l.ekfUncertainty)) {
         throw new Error("Invalid config: energy.learned.ekfUncertainty must be an object or null");
+      }
+      if ("diurnalElecKw" in l) {
+        if (l.diurnalElecKw === null) {
+          l.diurnalElecKw = null;
+        } else if (Array.isArray(l.diurnalElecKw) && l.diurnalElecKw.length === 24) {
+          l.diurnalElecKw = l.diurnalElecKw.map((v, idx) =>
+            Number(clampFinite(v, 0, 5, `energy.learned.diurnalElecKw[${idx}]`).toFixed(3))
+          );
+        } else {
+          throw new Error("Invalid config: energy.learned.diurnalElecKw must be an array of 24 numbers or null");
+        }
       }
     }
 

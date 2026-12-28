@@ -17,16 +17,21 @@ import { ThermostatDB, createEncryptedNdjsonStream, decryptNdjsonStreamBuffer } 
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { MatterThermostatClient } from "../src/matter-client.mjs";
 import {
+  DEFAULT_DISTURBANCE_TAU_HOURS,
   warmStartEkfParams,
   sanitizeEkfParams,
   resolveMinEnvelopeMassRatio,
   resolveResistanceSplitBounds,
+  resolveDisturbanceBounds,
   ekfParamsToPhysicalMetrics,
   discretize2R2CExact,
+  discretize3State2R2C,
   createEkfState,
   stepEkf2R2C,
   identifyEkf2R2C,
   predictTrajectory2R2C,
+  learnDiurnalElecHeatProfile,
+  computeScheduledInternalGainKw,
 } from "../src/ekf-2r2c.mjs";
 import {
   computeDynamicWallSurfaceTemp,
@@ -913,5 +918,92 @@ describe("v3.0.0 Milestone 3A Integration: SQLite v3 Migration, Engine Wiring & 
       Math.abs(res.endState.lastCrossHessian) <= 250,
       `Expected |lastCrossHessian| <= 250 without O(1/h) projection crease kink, got ${res.endState.lastCrossHessian}`
     );
+  });
+
+  it("learns gas-only SMETS2 diurnal electricity profiles, tracks live unmodelled gains in 3-state EKF, and preserves offline HTC identifiability", () => {
+    const startMs = Date.UTC(2026, 0, 10, 0, 0, 0);
+    // 1. Build 3 days of half-hourly electricity meter readings with an EV charger outlier spike at 03:00
+    const elecRows = [];
+    for (let i = 0; i < 144; i++) {
+      const ts = startMs + i * 30 * 60000;
+      const hr = new Date(ts).getUTCHours();
+      let kw = hr >= 18 && hr < 23 ? 0.36 : (hr >= 9 && hr < 18 ? 0.28 : 0.14);
+      if (i === 6) kw = 7.2; // single EV charger outlier must not blow up median or cap
+      elecRows.push({ ts, kwh: kw / 2 });
+    }
+    const profileGas = learnDiurnalElecHeatProfile(elecRows, { timezone: "UTC", heatingSource: "gas_boiler" });
+    assert.ok(Array.isArray(profileGas) && profileGas.length === 24);
+    assert.ok(profileGas[20] > profileGas[4] + 0.15, `Evening elec ${profileGas[20]} must exceed night ${profileGas[4]}`);
+    assert.ok(profileGas[3] <= 0.25, `Single 7.2 kW outlier must not inflate 03:00 median (${profileGas[3]})`);
+
+    // Must return null for heat_pump & electric_direct to prevent double-counting space heat!
+    assert.equal(learnDiurnalElecHeatProfile(elecRows, { timezone: "UTC", heatingSource: "heat_pump" }), null);
+    assert.equal(learnDiurnalElecHeatProfile(elecRows, { timezone: "UTC", heatingSource: "electric_direct" }), null);
+
+    // 2. Scheduled internal gain ordering: Away < Night < Day < Evening (and non-gas diurnal fallback)
+    const fp = { floorAreaM2: 60, wallConstruction: "uninsulated_concrete" };
+    const qAway = computeScheduledInternalGainKw({ ts: Date.UTC(2026, 0, 10, 14, 0), timezone: "UTC", flatProfile: fp, isHome: false, diurnalElecKw: profileGas });
+    const qNight = computeScheduledInternalGainKw({ ts: Date.UTC(2026, 0, 10, 4, 0), timezone: "UTC", flatProfile: fp, isHome: true, diurnalElecKw: profileGas });
+    const qEve = computeScheduledInternalGainKw({ ts: Date.UTC(2026, 0, 10, 20, 0), timezone: "UTC", flatProfile: fp, isHome: true, diurnalElecKw: profileGas });
+    assert.ok(qAway < qNight && qNight < qEve, `Expected Away(${qAway}) < Night(${qNight}) < Evening(${qEve})`);
+
+    const qHpAway = computeScheduledInternalGainKw({ ts: Date.UTC(2026, 0, 10, 14, 0), timezone: "UTC", flatProfile: fp, isHome: false, heatingSource: "heat_pump" });
+    const qHpEve = computeScheduledInternalGainKw({ ts: Date.UTC(2026, 0, 10, 20, 0), timezone: "UTC", flatProfile: fp, isHome: true, heatingSource: "heat_pump" });
+    assert.ok(qHpAway < qHpEve, "Heat-pump diurnal fallback must separate Away vs Evening");
+
+    // 3. Online 3-state augmented EKF tracks sustained +0.9 kW unmodelled cooking/solar gain, freezes during open_window,
+    //    decays smoothly afterward, upgrades legacy 2x2 P to symmetric PSD 3x3, and still trips |z|>=4 on sudden shock!
+    const p = { rIe: 1.8, rEa: 5.6, cI: 1.2, cE: 4.0, aSol: 1.2, kWind: 0.1, qIntKw: 0.21 };
+    let st = createEkfState({ tAirC: 20.5, outdoorC: 8.0, ts: startMs, params: p, enableDisturbance: false }); // Legacy 2x2 P!
+    assert.equal(st.P.length, 2);
+
+    let trueAir = 20.5;
+    let trueEnv = st.tEnv;
+    const dtMin = 5;
+    const dtHr = dtMin / 60;
+    let curTs = startMs;
+    // Phase A (2h): sustained +0.9 kW unmodelled internal gain (e.g. cooking + guests)
+    for (let k = 0; k < 24; k++) {
+      curTs += dtMin * 60000;
+      const d = discretize2R2CExact(p, { dtHours: dtHr, outdoorC: 8.0, pHeatNetKw: 0, qIntKw: 0.25 + 0.9, windMult: 1.0 });
+      [trueAir, trueEnv] = [d.phi[0][0] * trueAir + d.phi[0][1] * trueEnv + d.g[0], d.phi[1][0] * trueAir + d.phi[1][1] * trueEnv + d.g[1]];
+      const step = stepEkf2R2C(st, { ts: curTs, tAirObs: trueAir, outdoorC: 8.0, windMult: 1.0, pHeatNetKw: 0, qIntKw: 0.25 }, p, { flatProfile: fp, enableDisturbance: true });
+      st = step.state;
+    }
+    assert.equal(st.P.length, 3, "Legacy 2x2 P must seamlessly upgrade to 3x3");
+    assert.ok(st.P[0][0] > 0 && st.P[1][1] > 0 && st.P[2][2] > 0, "3x3 P diagonal must remain strictly positive");
+    assert.ok(Math.abs(st.P[0][2] - st.P[2][0]) < 1e-12, "3x3 P must stay symmetric");
+    assert.ok(st.qDistKw > 0.25 && st.qDistKw <= resolveDisturbanceBounds(fp).maxQDistKw, `Expected qDistKw to converge upward on +0.9 kW gain, got ${st.qDistKw}`);
+    const peakQDist = st.qDistKw;
+
+    // Phase B: open_window draught freezes K[2] (must NOT drive qDist wildly negative)
+    curTs += dtMin * 60000;
+    const owStep = stepEkf2R2C(st, { ts: curTs, tAirObs: trueAir - 1.2, outdoorC: 8.0, windMult: 1.0, pHeatNetKw: 0, qIntKw: 0.25, reason: "open_window" }, p, { flatProfile: fp, enableDisturbance: true });
+    assert.ok(owStep.state.qDistKw >= peakQDist * 0.90, `open_window must freeze K[2] instead of driving qDist negative (${owStep.state.qDistKw} vs ${peakQDist})`);
+
+    // Phase C (6h): unmodelled gain ends -> both T_env lag and qDist settle cleanly back toward 0
+    for (let k = 0; k < 72; k++) {
+      curTs += dtMin * 60000;
+      const d = discretize2R2CExact(p, { dtHours: dtHr, outdoorC: 8.0, pHeatNetKw: 0, qIntKw: 0.25, windMult: 1.0 });
+      [trueAir, trueEnv] = [d.phi[0][0] * trueAir + d.phi[0][1] * trueEnv + d.g[0], d.phi[1][0] * trueAir + d.phi[1][1] * trueEnv + d.g[1]];
+      st = stepEkf2R2C(st, { ts: curTs, tAirObs: trueAir, outdoorC: 8.0, windMult: 1.0, pHeatNetKw: 0, qIntKw: 0.25 }, p, { flatProfile: fp, enableDisturbance: true }).state;
+    }
+    assert.ok(Math.abs(st.qDistKw) < 0.10, `qDistKw should settle back near 0 after gain stops (got ${st.qDistKw} vs peak ${peakQDist})`);
+
+    // Phase D: Sudden +3.5°C sensor shock still trips |z| >= 4.0 fail-safe!
+    const shock = stepEkf2R2C(st, { ts: curTs + dtMin * 60000, tAirObs: trueAir + 3.5, outdoorC: 8.0, windMult: 1.0, pHeatNetKw: 0, qIntKw: 0.25 }, p, { flatProfile: fp, enableDisturbance: true });
+    assert.ok(Math.abs(shock.innovationZ) >= 4.0, `Sudden +3.5°C shock must still trip |z|>=4 fail-safe, got |z|=${Math.abs(shock.innovationZ)}`);
+
+    // 4. predictTrajectory2R2C decays live qDistKw smoothly across future open-loop steps
+    const predStart = { ...st, qDistKw: 0.8 };
+    const traj = predictTrajectory2R2C({
+      startState: predStart,
+      params: p,
+      flatProfile: fp,
+      forecastSteps: [1, 2, 3, 4].map((h) => ({ ts: curTs + h * 3600000, outdoorC: 8.0, pHeatNetKw: 0, qIntKw: 0.25 })),
+    });
+    assert.equal(traj.length, 4);
+    assert.ok(traj[0].qDistKw < 0.8 && traj[3].qDistKw < traj[0].qDistKw, `Expected decaying qDistKw along trajectory, got ${traj.map((t) => t.qDistKw)}`);
+    assert.ok(Math.abs(traj[3].qDistKw - 0.8 * Math.exp(-4 / DEFAULT_DISTURBANCE_TAU_HOURS)) < 0.01);
   });
 });

@@ -32,6 +32,8 @@ import {
 
 const SOLAR_ENV_FRACTION = 0.45;
 const MAX_FISHER_INFO = 250; // Realistic log-precision cap (min ~6.3% log-std) so fresh winter/gas/EMS data is never frozen out
+export const DEFAULT_DISTURBANCE_TAU_HOURS = 2.5; // Ornstein-Uhlenbeck mean-reversion time constant for unmeasured gains
+export const ELEC_TO_HEAT_FRAC = 0.85; // Conservative fraction of indoor electricity load converted to space heat
 const PARAM_BOUNDS = {
   rIe: [0.08, 16.0],      // K/kW air-to-envelope thermal resistance (interior across 500 m² / 2000 W/K & all rFrac splits)
   rEa: [0.28, 28.0],      // K/kW envelope-to-ambient thermal resistance
@@ -41,6 +43,118 @@ const PARAM_BOUNDS = {
   kWind: [0.02, 0.35],    // directional wind sensitivity per 10 km/h
   qIntKw: [0.05, 2.0],    // kW internal heat gains (occupants + appliances)
 };
+
+const HOUR_FORMATTER_CACHE = new Map();
+function getLocalHourInTimezone(tsMs, timezone = "Europe/London") {
+  const tz = timezone || "Europe/London";
+  let fmt = HOUR_FORMATTER_CACHE.get(tz);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", hour12: false });
+    } catch {
+      fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit", hour12: false });
+    }
+    HOUR_FORMATTER_CACHE.set(tz, fmt);
+  }
+  const h = Number(fmt.format(new Date(tsMs)));
+  if (!Number.isFinite(h)) return new Date(tsMs).getUTCHours();
+  return h === 24 ? 0 : clamp(Math.floor(h), 0, 23);
+}
+
+function medianValue(values) {
+  if (!Array.isArray(values) || values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+/**
+ * Physical floor-area-scaled clamp bounds for the real-time unmeasured internal-gain disturbance state qDistKw.
+ */
+export function resolveDisturbanceBounds(flatProfile = {}) {
+  const areaM2 = Math.max(20, finiteOr(flatProfile?.floorAreaM2, 60));
+  return {
+    minQDistKw: -Math.min(1.2, Math.max(0.4, areaM2 * 0.012)),
+    maxQDistKw: Math.min(3.0, Math.max(1.0, areaM2 * 0.025)),
+  };
+}
+
+/**
+ * Learn a 24-hour home-timezone median electricity power profile (kW) from half-hourly SMETS2 meter readings.
+ * Strictly disabled on electric / heat-pump homes so space-heating electricity is NEVER double-counted as internal gain!
+ */
+export function learnDiurnalElecHeatProfile(elecMeterReadings = [], {
+  timezone = "Europe/London",
+  heatingSource = "gas_boiler",
+} = {}) {
+  if ((heatingSource || "gas_boiler") !== "gas_boiler") return null;
+  if (!Array.isArray(elecMeterReadings) || elecMeterReadings.length < 48) return null;
+
+  const bins = Array.from({ length: 24 }, () => []);
+  const allKw = [];
+  for (const r of elecMeterReadings) {
+    if (!r || !Number.isFinite(Number(r.ts)) || !Number.isFinite(Number(r.kwh))) continue;
+    const kwh = Number(r.kwh);
+    if (kwh <= 0) continue;
+    // Cap per-slot power at 1.5 kW so EV chargers or electric showers cannot distort indoor thermal gains
+    const kw = clamp(kwh * 2, 0.03, 1.5);
+    const hr = getLocalHourInTimezone(Number(r.ts), timezone);
+    bins[hr].push(kw);
+    allKw.push(kw);
+  }
+  if (allKw.length < 48) return null;
+
+  const overallMed = medianValue(allKw) ?? 0.2;
+  return bins.map((vals) => roundTo(vals.length > 0 ? (medianValue(vals) ?? overallMed) : overallMed, 3));
+}
+
+/**
+ * Layer 1 Scheduled Exogenous Internal Gain Q_sched(t) [kW]:
+ * Combines learned SMETS2 electricity profile (gas_boiler homes only) or live Glow CAD watts + presence/sleep-weighted
+ * metabolic gains, falling back cleanly to a diurnal occupancy curve around params.qIntKw on non-gas or unmetered homes.
+ */
+export function computeScheduledInternalGainKw({
+  ts = Date.now(),
+  timezone = "Europe/London",
+  flatProfile = {},
+  params = null,
+  isHome = true,
+  occupancyProb = null,
+  diurnalElecKw = null,
+  liveElecWatts = null,
+  heatingSource = "gas_boiler",
+} = {}) {
+  const areaM2 = Math.max(20, finiteOr(flatProfile?.floorAreaM2, 60));
+  const maxCap = Math.min(2.0, Math.max(0.6, areaM2 * 0.025));
+  const hr = getLocalHourInTimezone(Number.isFinite(Number(ts)) ? Number(ts) : Date.now(), timezone);
+  const isGas = (heatingSource || "gas_boiler") === "gas_boiler";
+  const occWeight = isHome === false
+    ? 0
+    : (occupancyProb != null && Number.isFinite(Number(occupancyProb)) ? clamp(Number(occupancyProb), 0, 1) : 1.0);
+
+  const hasLiveElec = isGas && liveElecWatts != null && Number.isFinite(Number(liveElecWatts)) && Number(liveElecWatts) > 0;
+  const hasProfile = isGas && Array.isArray(diurnalElecKw) && diurnalElecKw.length === 24;
+
+  if (hasLiveElec || hasProfile) {
+    const rawElecKw = hasLiveElec
+      ? clamp(Number(liveElecWatts) / 1000, 0.04, 1.5)
+      : clamp(finiteOr(diurnalElecKw[hr], 0.2), 0.04, 1.5);
+    const elecHeatKw = ELEC_TO_HEAT_FRAC * rawElecKw;
+    if (isHome === false) {
+      return roundTo(clamp(elecHeatKw * 0.7, 0.05, maxCap), 3);
+    }
+    const isNight = hr >= 23 || hr < 7;
+    const metabolicKw = ((isNight ? 1.8 : 2.8) * areaM2) / 1000;
+    const total = elecHeatKw * (0.7 + 0.3 * occWeight) + metabolicKw * occWeight;
+    return roundTo(clamp(total, 0.05, maxCap), 3);
+  }
+
+  const baseKw = finiteOr(params?.qIntKw, (INTERNAL_GAIN_W_PER_M2 * areaM2) / 1000);
+  const awayMult = 0.45;
+  const homeMult = (hr >= 23 || hr < 7) ? 0.70 : (hr >= 17 ? 1.30 : 1.05);
+  const mult = isHome === false ? awayMult : (awayMult + (homeMult - awayMult) * occWeight);
+  return roundTo(clamp(baseKw * mult, 0.05, maxCap), 3);
+}
 
 export function resolveMinEnvelopeMassRatio(wallConstruction = "insulated") {
   const wall = resolveWallConstruction(wallConstruction);
@@ -182,7 +296,15 @@ export function warmStartEkfParams({ flatProfile = {}, energyCfg = {}, thermal =
  * on the indoor air node via G_ia(wind) = max(0, wMult - 1) / (rIe + rEa) while preserving
  * exact steady-state conductance wMult / (rIe + rEa).
  */
-export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0, solarWm2 = 0, windMult = 1.0, _sanitized = false }) {
+export function discretize2R2CExact(params, {
+  dtHours,
+  outdoorC,
+  pHeatNetKw = 0,
+  solarWm2 = 0,
+  windMult = 1.0,
+  qIntKw = null,
+  _sanitized = false,
+}) {
   const p = _sanitized ? params : sanitizeEkfParams(params);
   const dt = Math.max(0, Number(dtHours) || 0);
   const wMult = Math.max(0.7, Math.min(2.6, finiteOr(windMult, 1.0)));
@@ -191,6 +313,9 @@ export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0,
   const gIaWind = wMult > 1.0 ? (wMult - 1.0) / rTotalCalm : 0;
   const rEaEff = wMult < 1.0 ? Math.max(PARAM_BOUNDS.rEa[0], p.rEa / wMult) : p.rEa;
   const outC = finiteOr(outdoorC, 7);
+  const effQIntKw = qIntKw != null && Number.isFinite(Number(qIntKw))
+    ? clamp(Number(qIntKw), -1.5, 5.0)
+    : p.qIntKw;
 
   const a12 = 1 / (p.cI * p.rIe);
   const a11 = a12 + gIaWind / p.cI;
@@ -199,7 +324,7 @@ export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0,
 
   // Continuous-time matrix A = [[-a11, a12], [a21, -a22]]
   const solKw = Math.max(0, finiteOr(solarWm2, 0)) * p.aSol / 1000;
-  const b0 = (Math.max(0, finiteOr(pHeatNetKw, 0)) + p.qIntKw + (1 - SOLAR_ENV_FRACTION) * solKw + gIaWind * outC) / p.cI;
+  const b0 = (Math.max(0, finiteOr(pHeatNetKw, 0)) + effQIntKw + (1 - SOLAR_ENV_FRACTION) * solKw + gIaWind * outC) / p.cI;
   const b1 = (outC / (p.cE * rEaEff)) + (SOLAR_ENV_FRACTION * solKw) / p.cE;
 
   if (dt <= 1e-9) {
@@ -266,9 +391,112 @@ export function discretize2R2CExact(params, { dtHours, outdoorC, pHeatNetKw = 0,
 }
 
 /**
+ * Exact closed-form block-triangular 3x3 continuous-discrete discretization for augmented state
+ * x = [T_i, T_e, q_dist]^T where unmeasured internal-gain anomaly q_dist follows an Ornstein-Uhlenbeck
+ * process dq_dist/dt = -(1/tau_d) * q_dist + w_d(t) driving the air node via (1/C_i) * q_dist.
+ */
+export function discretize3State2R2C(params, {
+  dtHours,
+  outdoorC,
+  pHeatNetKw = 0,
+  qSchedKw = null,
+  solarWm2 = 0,
+  windMult = 1.0,
+  tauDistHr = DEFAULT_DISTURBANCE_TAU_HOURS,
+  _sanitized = false,
+}) {
+  const p = _sanitized ? params : sanitizeEkfParams(params);
+  const dt = Math.max(0, Number(dtHours) || 0);
+  const d2 = discretize2R2CExact(p, {
+    dtHours: dt,
+    outdoorC,
+    pHeatNetKw,
+    solarWm2,
+    windMult,
+    qIntKw: qSchedKw,
+    _sanitized: true,
+  });
+  if (dt <= 1e-9) {
+    return {
+      phi: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+      g: [0, 0, 0],
+    };
+  }
+
+  const tauD = Math.max(0.25, finiteOr(tauDistHr, DEFAULT_DISTURBANCE_TAU_HOURS));
+  const lamD = 1 / tauD;
+  const eD = Math.exp(-lamD * dt);
+  const wMult = Math.max(0.7, Math.min(2.6, finiteOr(windMult, 1.0)));
+  const rTotalCalm = p.rIe + p.rEa;
+  const gIaWind = wMult > 1.0 ? (wMult - 1.0) / rTotalCalm : 0;
+  const rEaEff = wMult < 1.0 ? Math.max(PARAM_BOUNDS.rEa[0], p.rEa / wMult) : p.rEa;
+
+  const a12 = 1 / (p.cI * p.rIe);
+  const a11 = a12 + gIaWind / p.cI;
+  const a21 = 1 / (p.cE * p.rIe);
+  const a22 = a21 + 1 / (p.cE * rEaEff);
+
+  // Solve (A_2 + lamD * I) * c = (Phi_2(dt) - exp(-lamD*dt)*I) * [1/cI, 0]^T
+  const m00 = -a11 + lamD;
+  const m01 = a12;
+  const m10 = a21;
+  const m11 = -a22 + lamD;
+  const detM = m00 * m11 - m01 * m10;
+  const rhs0 = (d2.phi[0][0] - eD) / p.cI;
+  const rhs1 = d2.phi[1][0] / p.cI;
+
+  let c0;
+  let c1;
+  if (Math.abs(detM) > 1e-7) {
+    c0 = (m11 * rhs0 - m01 * rhs1) / detM;
+    c1 = (-m10 * rhs0 + m00 * rhs1) / detM;
+  } else {
+    // Near-resonance analytic fallback: 8-panel Simpson quadrature over [0, dt]
+    const nSub = 8;
+    const h = dt / nSub;
+    c0 = 0;
+    c1 = 0;
+    for (let j = 0; j <= nSub; j++) {
+      const s = j * h;
+      const wSimp = (j === 0 || j === nSub) ? 1 : (j % 2 === 1 ? 4 : 2);
+      const dSub = discretize2R2CExact(p, {
+        dtHours: dt - s,
+        outdoorC,
+        pHeatNetKw: 0,
+        solarWm2: 0,
+        windMult: wMult,
+        qIntKw: 0,
+        _sanitized: true,
+      });
+      const coeff = (wSimp * (h / 3) * Math.exp(-lamD * s)) / p.cI;
+      c0 += dSub.phi[0][0] * coeff;
+      c1 += dSub.phi[1][0] * coeff;
+    }
+  }
+
+  return {
+    phi: [
+      [d2.phi[0][0], d2.phi[0][1], c0],
+      [d2.phi[1][0], d2.phi[1][1], c1],
+      [0, 0, eD],
+    ],
+    g: [d2.g[0], d2.g[1], 0],
+  };
+}
+
+/**
  * Create an initial EKF filter state from a starting air temperature & outdoor temperature.
  */
-export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), params = null, infoMatrix = null, _sanitized = false } = {}) {
+export function createEkfState({
+  tAirC = 19.5,
+  outdoorC = 7.0,
+  ts = Date.now(),
+  params = null,
+  infoMatrix = null,
+  qDistKw = 0,
+  enableDisturbance = false,
+  _sanitized = false,
+} = {}) {
   const p = _sanitized && params ? params : sanitizeEkfParams(params || {});
   const rFrac = p.rEa / (p.rIe + p.rEa);
   const initTs = Math.round(Number(ts || Date.now()));
@@ -276,12 +504,17 @@ export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), 
   const airVal = hasAir ? Number(tAirC) : 19.5;
   // Steady-state initial wall temperature sits between outdoor and indoor air weighted by R_ea / (R_ie + R_ea)
   const initTEnv = outdoorC + rFrac * (airVal - outdoorC);
+  const initQDist = finiteOr(qDistKw, 0);
+  const initP = enableDisturbance
+    ? [[0.16, 0.04, 0], [0.04, 1.5, 0], [0, 0, 0.16]]
+    : [[0.16, 0.04], [0.04, 1.5]];
   return {
     ts: initTs,
     lastObsTs: hasAir ? initTs : null,
     tAir: airVal,
     tEnv: Number(initTEnv.toFixed(3)),
-    P: [[0.16, 0.04], [0.04, 1.5]],
+    qDistKw: Number(initQDist.toFixed(4)),
+    P: initP,
     params: p,
     infoMatrix: infoMatrix || null,
     lastInnovationC: 0,
@@ -294,14 +527,23 @@ export function createEkfState({ tAirC = 19.5, outdoorC = 7.0, ts = Date.now(), 
 
 /**
  * Single continuous-discrete Kalman Predict + Joseph-Form Measurement Update step.
+ * When `enableDisturbance: true`, runs the exact 3-state augmented observer [T_air, T_env, qDistKw]
+ * to track unscheduled internal heat gains/losses without polluting offline parameter identification.
  */
-export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile = {}, sensorQuantC = 0.05, _sanitized = false } = {}) {
+export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
+  flatProfile = {},
+  sensorQuantC = 0.05,
+  enableDisturbance = false,
+  tauDistHr = DEFAULT_DISTURBANCE_TAU_HOURS,
+  _sanitized = false,
+} = {}) {
   const rawP = paramsOverride || prevState?.params || {};
   const p = _sanitized ? rawP : sanitizeEkfParams(rawP);
   const obsTs = Math.round(Number(obs?.ts ?? Date.now()));
   const outdoorC = finiteOr(obs?.outdoorC, 7.0);
   const solarWm2 = Math.max(0, finiteOr(obs?.solarWm2, 0));
   const pHeatNetKw = Math.max(0, finiteOr(obs?.pHeatNetKw, 0));
+  const obsQIntKw = obs?.qIntKw != null && Number.isFinite(Number(obs.qIntKw)) ? Number(obs.qIntKw) : null;
 
   let windMult = finiteOr(obs?.windMult, null);
   if (windMult === null) {
@@ -312,10 +554,169 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
 
   const baseState = prevState && Number.isFinite(prevState.tAir) && Number.isFinite(prevState.tEnv)
     ? prevState
-    : createEkfState({ tAirC: finiteOr(obs?.tAirObs, 19.5), outdoorC, ts: obsTs, params: p });
+    : createEkfState({ tAirC: finiteOr(obs?.tAirObs, 19.5), outdoorC, ts: obsTs, params: p, enableDisturbance });
 
   const dtHours = Math.max(0, Math.min(24, (obsTs - (baseState.ts || obsTs)) / 3600000));
-  const { phi, g } = discretize2R2CExact(p, { dtHours, outdoorC, pHeatNetKw, solarWm2, windMult, _sanitized: true });
+  const qAir = dtHours > 0 ? 0.06 * 2.5 * (1 - Math.exp(-dtHours / 2.5)) : 0;
+  const qEnv = dtHours > 0 ? 0.015 * 12.0 * (1 - Math.exp(-dtHours / 12.0)) : 0;
+  const tAirObs = obs?.tAirObs != null && Number.isFinite(Number(obs.tAirObs)) ? Number(obs.tAirObs) : null;
+  const quantVar = (sensorQuantC * sensorQuantC) / 12;
+  const measR = Math.max(0.004, quantVar + 0.008); // ~0.09°C std floor
+
+  if (enableDisturbance) {
+    const { minQDistKw, maxQDistKw } = resolveDisturbanceBounds(flatProfile);
+    const tauD = Math.max(0.25, finiteOr(tauDistHr, DEFAULT_DISTURBANCE_TAU_HOURS));
+    const qDist0 = clamp(finiteOr(baseState.qDistKw, 0), minQDistKw, maxQDistKw);
+    const { phi, g } = discretize3State2R2C(p, {
+      dtHours,
+      outdoorC,
+      pHeatNetKw,
+      qSchedKw: obsQIntKw,
+      solarWm2,
+      windMult,
+      tauDistHr: tauD,
+      _sanitized: true,
+    });
+
+    // 1. State Predict: x^- = Phi_3 * x + g_3
+    const x0Pred = phi[0][0] * baseState.tAir + phi[0][1] * baseState.tEnv + phi[0][2] * qDist0 + g[0];
+    const x1Pred = phi[1][0] * baseState.tAir + phi[1][1] * baseState.tEnv + phi[1][2] * qDist0 + g[1];
+    const x2Pred = clamp(phi[2][2] * qDist0, minQDistKw, maxQDistKw);
+
+    // 2. Covariance Predict (auto-upgrades legacy 2x2 P to 3x3 seamlessly)
+    const rawCov = Array.isArray(baseState.P) ? baseState.P : [[0.16, 0.04], [0.04, 1.5]];
+    const is3x3 = rawCov.length >= 3 && Array.isArray(rawCov[2]) && rawCov[2].length >= 3;
+    const P = [
+      [Number(rawCov[0]?.[0]) || 0.16, Number(rawCov[0]?.[1]) || 0, is3x3 ? (Number(rawCov[0]?.[2]) || 0) : 0],
+      [Number(rawCov[1]?.[0]) || 0, Number(rawCov[1]?.[1]) || 1.5, is3x3 ? (Number(rawCov[1]?.[2]) || 0) : 0],
+      [is3x3 ? (Number(rawCov[2]?.[0]) || 0) : 0, is3x3 ? (Number(rawCov[2]?.[1]) || 0) : 0, is3x3 ? Math.max(1e-6, Number(rawCov[2]?.[2]) || 0.16) : 0.16],
+    ];
+
+    const fp = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        fp[r][c] = phi[r][0] * P[0][c] + phi[r][1] * P[1][c] + phi[r][2] * P[2][c];
+      }
+    }
+    const pm = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        pm[r][c] = fp[r][0] * phi[c][0] + fp[r][1] * phi[c][1] + fp[r][2] * phi[c][2];
+      }
+    }
+    const isOpenWindow = obs?.reason === "open_window";
+    // Damp disturbance process noise during unmetered relay-TPI heating so pHeatEst jitter doesn't leak into qDistKw
+    const qDistScale = isOpenWindow ? 0.10 : ((pHeatNetKw > 0.05 && !obs?.hasMeasuredHeat) ? 0.25 : 1.0);
+    const qDistVar = dtHours > 0 ? (0.20 * qDistScale) * (tauD / 2) * (1 - Math.exp((-2 * dtHours) / tauD)) : 0;
+    pm[0][0] = Math.max(1e-6, pm[0][0] + qAir);
+    pm[1][1] = Math.max(1e-6, pm[1][1] + qEnv);
+    pm[2][2] = Math.max(1e-6, pm[2][2] + qDistVar);
+    for (let r = 0; r < 3; r++) {
+      for (let c = r + 1; c < 3; c++) {
+        const sym = 0.5 * (pm[r][c] + pm[c][r]);
+        pm[r][c] = sym;
+        pm[c][r] = sym;
+      }
+    }
+
+    if (tAirObs === null) {
+      return {
+        state: {
+          ...baseState,
+          ts: obsTs,
+          lastObsTs: baseState.lastObsTs ?? null,
+          tAir: x0Pred,
+          tEnv: x1Pred,
+          qDistKw: Number(x2Pred.toFixed(4)),
+          P: pm,
+          params: p,
+        },
+        predictedAirC: x0Pred,
+        predictedEnvC: x1Pred,
+        predictedQDistKw: x2Pred,
+        innovationC: 0,
+        innovationVar: pm[0][0],
+        innovationZ: 0,
+        nll: 0,
+      };
+    }
+
+    // 3. Measurement Update (H = [1, 0, 0])
+    const innovationC = tAirObs - x0Pred;
+    const S = Math.max(1e-6, pm[0][0] + measR);
+    const innovationZ = innovationC / Math.sqrt(S);
+    const nll = 0.5 * (Math.log(2 * Math.PI * S) + (innovationC * innovationC) / S);
+
+    const huberScale = Math.abs(innovationZ) > 4.0 ? (4.0 / Math.abs(innovationZ)) : 1.0;
+    const K = [
+      (pm[0][0] / S) * huberScale,
+      (pm[1][0] / S) * huberScale,
+      isOpenWindow ? 0 : (pm[2][0] / S) * huberScale,
+    ];
+
+    const x0Post = x0Pred + K[0] * innovationC;
+    const x1Post = x1Pred + K[1] * innovationC;
+    const x2Post = clamp(x2Pred + K[2] * innovationC, minQDistKw, maxQDistKw);
+
+    // Joseph-form 3x3 covariance update: P+ = (I - K H) P- (I - K H)^T + K R K^T
+    const ikh = [
+      [1 - K[0], 0, 0],
+      [-K[1], 1, 0],
+      [-K[2], 0, 1],
+    ];
+    const tmp = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        tmp[r][c] = ikh[r][0] * pm[0][c] + ikh[r][1] * pm[1][c] + ikh[r][2] * pm[2][c];
+      }
+    }
+    const postP = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        postP[r][c] = tmp[r][0] * ikh[c][0] + tmp[r][1] * ikh[c][1] + tmp[r][2] * ikh[c][2] + K[r] * measR * K[c];
+      }
+    }
+    for (let r = 0; r < 3; r++) {
+      postP[r][r] = Math.max(1e-6, postP[r][r]);
+      for (let c = r + 1; c < 3; c++) {
+        const sym = 0.5 * (postP[r][c] + postP[c][r]);
+        postP[r][c] = sym;
+        postP[c][r] = sym;
+      }
+    }
+
+    return {
+      state: {
+        ...baseState,
+        ts: obsTs,
+        lastObsTs: obsTs,
+        tAir: x0Post,
+        tEnv: x1Post,
+        qDistKw: Number(x2Post.toFixed(4)),
+        P: postP,
+        params: p,
+        lastInnovationC: Number(innovationC.toFixed(3)),
+        lastInnovationZ: Number(innovationZ.toFixed(2)),
+      },
+      predictedAirC: x0Pred,
+      predictedEnvC: x1Pred,
+      predictedQDistKw: x2Pred,
+      innovationC,
+      innovationVar: S,
+      innovationZ,
+      nll,
+    };
+  }
+
+  const { phi, g } = discretize2R2CExact(p, {
+    dtHours,
+    outdoorC,
+    pHeatNetKw,
+    solarWm2,
+    windMult,
+    qIntKw: obsQIntKw,
+    _sanitized: true,
+  });
 
   // 1. State Predict: x^- = Phi * x + g
   const x0Pred = phi[0][0] * baseState.tAir + phi[0][1] * baseState.tEnv + g[0];
@@ -333,17 +734,12 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
   const fp10 = phi[1][0] * p00 + phi[1][1] * p10;
   const fp11 = phi[1][0] * p01 + phi[1][1] * p11;
 
-  // Exponentially bounded discrete process noise Q_d(dt) (saturates across long outages; zero when dt=0)
-  const qAir = dtHours > 0 ? 0.06 * 2.5 * (1 - Math.exp(-dtHours / 2.5)) : 0;
-  const qEnv = dtHours > 0 ? 0.015 * 12.0 * (1 - Math.exp(-dtHours / 12.0)) : 0;
-
   const pm00 = Math.max(1e-6, fp00 * phi[0][0] + fp01 * phi[0][1] + qAir);
   const pm01 = fp00 * phi[1][0] + fp01 * phi[1][1];
   const pm10 = fp10 * phi[0][0] + fp11 * phi[0][1];
   const pm11 = Math.max(1e-6, fp10 * phi[1][0] + fp11 * phi[1][1] + qEnv);
 
   // If no valid air temperature measurement (prediction-only step), return prior directly without advancing lastObsTs
-  const tAirObs = obs?.tAirObs != null && Number.isFinite(Number(obs.tAirObs)) ? Number(obs.tAirObs) : null;
   if (tAirObs === null) {
     return {
       state: {
@@ -352,6 +748,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
         lastObsTs: baseState.lastObsTs ?? null,
         tAir: x0Pred,
         tEnv: x1Pred,
+        qDistKw: finiteOr(baseState.qDistKw, 0),
         P: [[pm00, (pm01 + pm10) / 2], [(pm01 + pm10) / 2, pm11]],
         params: p,
       },
@@ -365,8 +762,6 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
   }
 
   // 3. Measurement Update (H = [1, 0])
-  const quantVar = (sensorQuantC * sensorQuantC) / 12;
-  const measR = Math.max(0.004, quantVar + 0.008); // ~0.09°C std floor
   const innovationC = tAirObs - x0Pred;
   const S = Math.max(1e-6, pm00 + measR);
   const innovationZ = innovationC / Math.sqrt(S);
@@ -393,6 +788,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
       lastObsTs: obsTs,
       tAir: x0Post,
       tEnv: x1Post,
+      qDistKw: finiteOr(baseState.qDistKw, 0),
       P: [[post00, post01], [post01, post11]],
       params: p,
       lastInnovationC: Number(innovationC.toFixed(3)),
@@ -412,7 +808,15 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, { flatProfile
  * When Matter PIHeatingDemand is absent (e.g. tado° X), blends weather-dependent steady-state maintenance load
  * at target setpoint so mild and freezing winter days are not given identical constant TPI power.
  */
-export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg = {}, thermal = null, params = null, boilerTelemetry = null, _cached = null } = {}) {
+export function estimateNetHeatingPowerKw(reading, {
+  flatProfile = {},
+  energyCfg = {},
+  thermal = null,
+  params = null,
+  boilerTelemetry = null,
+  qIntKw = null,
+  _cached = null,
+} = {}) {
   if (!reading || reading.mode === "off" || reading.reason === "open_window" || reading.reason === "system_off") {
     return 0;
   }
@@ -481,7 +885,7 @@ export function estimateNetHeatingPowerKw(reading, { flatProfile = {}, energyCfg
     if (gap < 0.35 && outdoorC !== null) {
       const p = _cached && params ? params : (params ? sanitizeEkfParams(params) : null);
       const rTotal = p ? (p.rIe + p.rEa) : (1000 / Math.max(30, finiteOr(energyCfg?.boiler?.calibratedHtcWPerK, 115)));
-      const qInt = p ? p.qIntKw : 0.21;
+      const qInt = qIntKw != null && Number.isFinite(Number(qIntKw)) ? Number(qIntKw) : (p ? p.qIntKw : 0.21);
       const solarKw = p ? (Math.max(0, finiteOr(reading.solar_wm2, 0)) * p.aSol) / 1000 : 0;
       const wMult = _cached?.windMult != null
         ? _cached.windMult
@@ -512,6 +916,10 @@ function evaluateSequenceNll(params, {
   flatProfile = {},
   energyCfg = {},
   thermal = null,
+  diurnalElecKw = null,
+  timezone = "Europe/London",
+  dynamicInternalGains = false,
+  enableDisturbance = false,
 }) {
   if (!Array.isArray(readings) || readings.length < 3) {
     return { totalNll: 0, tempNll: 0, energyNll: 0, rmseC: null, energyAccPct: null, evalPoints: 0, endState: null };
@@ -525,6 +933,8 @@ function evaluateSequenceNll(params, {
   const maxWarmupNetKw = Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
   const fpWind = { ...flatProfile, windLossSensitivity: params.kWind };
   const powerCache = { specs, flowC, nomEff, maxWarmupNetKw, windMult: 1.0 };
+  const useDynQInt = Boolean(dynamicInternalGains || (Array.isArray(diurnalElecKw) && diurnalElecKw.length === 24));
+  const heatingSource = energyCfg?.heatingSource || "gas_boiler";
   const SLOT_MS = 30 * 60 * 1000;
 
   let curState = createEkfState({
@@ -532,6 +942,7 @@ function evaluateSequenceNll(params, {
     outdoorC: finiteOr(readings[0].outdoor_c, 7.0),
     ts: readings[0].ts,
     params,
+    enableDisturbance,
     _sanitized: true,
   });
 
@@ -554,7 +965,14 @@ function evaluateSequenceNll(params, {
     if (!Number.isFinite(r?.indoor_c) || !Number.isFinite(r?.ts)) continue;
     const dtMs = r.ts - prev.ts;
     if (dtMs <= 0 || dtMs > 6 * 3600000) {
-      curState = createEkfState({ tAirC: r.indoor_c, outdoorC: finiteOr(r.outdoor_c, 7), ts: r.ts, params, _sanitized: true });
+      curState = createEkfState({
+        tAirC: r.indoor_c,
+        outdoorC: finiteOr(r.outdoor_c, 7),
+        ts: r.ts,
+        params,
+        enableDisturbance,
+        _sanitized: true,
+      });
       continue;
     }
 
@@ -563,9 +981,27 @@ function evaluateSequenceNll(params, {
     const wDir = r.wind_dir != null && Number.isFinite(Number(r.wind_dir)) ? Number(r.wind_dir) : null;
     const windMult = computeWindHeatLossMultiplier(wKmh, wDir, fpWind).windHeatLossMultiplier;
     const solarWm2 = Math.max(0, finiteOr(r.solar_wm2, 0));
+    const stepQIntKw = useDynQInt
+      ? computeScheduledInternalGainKw({
+          ts: r.ts,
+          timezone,
+          flatProfile: fpWind,
+          params,
+          isHome: r.presence_home === 0 ? false : true,
+          diurnalElecKw,
+          heatingSource,
+        })
+      : params.qIntKw;
 
     powerCache.windMult = windMult;
-    let pHeatNetKw = estimateNetHeatingPowerKw(r, { flatProfile: fpWind, energyCfg, thermal, params, _cached: powerCache });
+    let pHeatNetKw = estimateNetHeatingPowerKw(r, {
+      flatProfile: fpWind,
+      energyCfg,
+      thermal,
+      params,
+      qIntKw: stepQIntKw,
+      _cached: powerCache,
+    });
     const midTs = Number.isFinite(prev?.ts) ? 0.5 * (prev.ts + r.ts) : r.ts;
     const slot = Math.floor(midTs / SLOT_MS) * SLOT_MS;
     const dtHr = dtMs / 3600000;
@@ -581,7 +1017,9 @@ function evaluateSequenceNll(params, {
       solarWm2,
       windMult,
       pHeatNetKw,
-    }, params, { flatProfile: fpWind, _sanitized: true });
+      qIntKw: stepQIntKw,
+      reason: r.reason || null,
+    }, params, { flatProfile: fpWind, enableDisturbance, _sanitized: true });
 
     curState = step.state;
 
@@ -599,7 +1037,7 @@ function evaluateSequenceNll(params, {
       const tEnvMid = 0.5 * (prevTEnv + curState.tEnv);
       const outLossKw = gIaWind * (tAirMid - outC) + (tEnvMid - outC) / rEaEff;
       const dStorageKwh = params.cI * (curState.tAir - prevTAir) + params.cE * (curState.tEnv - prevTEnv);
-      const netFluxKwh = (outLossKw - (solarWm2 * params.aSol) / 1000 - params.qIntKw) * dtHr + dStorageKwh;
+      const netFluxKwh = (outLossKw - (solarWm2 * params.aSol) / 1000 - stepQIntKw) * dtHr + dStorageKwh;
       const eff = isHeatPump ? computeHeatPumpCop(outC, flowC) : nomEff;
       slotSignedNetKwh.set(slot, (slotSignedNetKwh.get(slot) || 0) + netFluxKwh);
       slotEffWeightedHr.set(slot, (slotEffWeightedHr.get(slot) || 0) + eff * dtHr);
@@ -696,6 +1134,10 @@ export function replayHistoryIntoEkf({
   flatProfile = {},
   energyCfg = {},
   thermal = null,
+  diurnalElecKw = null,
+  timezone = "Europe/London",
+  dynamicInternalGains = false,
+  enableDisturbance = false,
 } = {}) {
   const p = sanitizeEkfParams(params || warmStartEkfParams({ flatProfile, energyCfg, thermal }));
   const sorted = (Array.isArray(readings) ? readings : [])
@@ -703,12 +1145,27 @@ export function replayHistoryIntoEkf({
     .sort((a, b) => a.ts - b.ts);
 
   if (sorted.length === 0) {
-    return { state: createEkfState({ params: p }), rmseC: null, evalPoints: 0 };
+    return { state: createEkfState({ params: p, enableDisturbance }), rmseC: null, evalPoints: 0 };
   }
 
-  const res = evaluateSequenceNll(p, { readings: sorted, flatProfile, energyCfg, thermal });
+  const res = evaluateSequenceNll(p, {
+    readings: sorted,
+    flatProfile,
+    energyCfg,
+    thermal,
+    diurnalElecKw,
+    timezone,
+    dynamicInternalGains,
+    enableDisturbance,
+  });
   return {
-    state: res.endState || createEkfState({ tAirC: sorted[sorted.length - 1].indoor_c, outdoorC: finiteOr(sorted[sorted.length - 1].outdoor_c, 7), ts: sorted[sorted.length - 1].ts, params: p }),
+    state: res.endState || createEkfState({
+      tAirC: sorted[sorted.length - 1].indoor_c,
+      outdoorC: finiteOr(sorted[sorted.length - 1].outdoor_c, 7),
+      ts: sorted[sorted.length - 1].ts,
+      params: p,
+      enableDisturbance,
+    }),
     rmseC: res.rmseC,
     evalPoints: res.evalPoints,
   };
@@ -728,6 +1185,9 @@ export function identifyEkf2R2C({
   energyCfg = {},
   thermal = null,
   priorEkfState = null,
+  diurnalElecKw = null,
+  timezone = "Europe/London",
+  dynamicInternalGains = false,
   now = Date.now(),
   force = false,
 } = {}) {
@@ -804,13 +1264,19 @@ export function identifyEkf2R2C({
   }
 
   // 1. Strictly prequential out-of-sample evaluation BEFORE updating parameters!
-  const preEval = evaluateSequenceNll(startParams, {
+  // Offline parameter identification ALWAYS keeps enableDisturbance: false so qDistKw never masks HTC/cE/aSol/kWind.
+  const seqEvalBase = {
     readings: sorted,
     meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
     flatProfile,
     energyCfg,
     thermal,
-  });
+    diurnalElecKw,
+    timezone,
+    dynamicInternalGains,
+    enableDisturbance: false,
+  };
+  const preEval = evaluateSequenceNll(startParams, seqEvalBase);
 
   // Parameter keys in log space
   const KEYS = ["rIe", "rEa", "cI", "cE", "aSol", "kWind"];
@@ -882,11 +1348,28 @@ export function identifyEkf2R2C({
   }
 
   // Static-batch anti-ratchet gate: < 1.5% new telemetry (~< 5h on a 14d window) preserves parameters identically (0.00% drift)
+  const { minQDistKw, maxQDistKw } = resolveDisturbanceBounds(flatProfile);
+  const carryQDistKw = clamp(finiteOr(priorEkfState?.qDistKw, 0), minQDistKw, maxQDistKw);
+  const preserve3x3Cov = (baseP) => {
+    const pPrior = priorEkfState?.P;
+    if (!Array.isArray(pPrior) || pPrior.length < 3 || !Array.isArray(pPrior[2])) return baseP;
+    const b00 = Number(baseP?.[0]?.[0]) || 0.16;
+    const b01 = Number(baseP?.[0]?.[1]) || 0;
+    const b11 = Number(baseP?.[1]?.[1]) || 1.5;
+    const p02 = Number(pPrior[0]?.[2]) || 0;
+    const p12 = Number(pPrior[1]?.[2]) || 0;
+    const p22 = Math.max(1e-6, Number(pPrior[2]?.[2]) || 0.09);
+    return [[b00, b01, p02], [b01, b11, p12], [p02, p12, p22]];
+  };
+
   if (!resetPriorLock && freshFraction < 0.015) {
     const prevCross = finiteOr(priorEkfState?.lastCrossHessian, 0);
     const { metrics, uncertainty } = computeUncertainty(startParams, prevInfo, prevCross);
+    const rawEnd = preEval.endState || createEkfState({ params: startParams, ts: now });
     const endState = {
-      ...(preEval.endState || createEkfState({ params: startParams, ts: now })),
+      ...rawEnd,
+      qDistKw: Number(carryQDistKw.toFixed(4)),
+      P: preserve3x3Cov(rawEnd.P),
       params: startParams,
       infoMatrix: prevInfo,
       identifiedWindowEndTs: Math.max(priorEndTs ?? 0, winEndTs),
@@ -916,20 +1399,8 @@ export function identifyEkf2R2C({
 
   // Measure batch Fisher information diagonal around phiPrior BEFORE optimization
   // so Kulhavy directional forgetting knows which parameter directions are actually excited!
-  const evalDataNll = (vec) => evaluateSequenceNll(fromLogVec(vec), {
-    readings: sorted,
-    meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
-    flatProfile,
-    energyCfg,
-    thermal,
-  }).totalNll;
-  const evalDataNllUnconstrained = (vec) => evaluateSequenceNll(fromLogVecUnconstrained(vec), {
-    readings: sorted,
-    meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
-    flatProfile,
-    energyCfg,
-    thermal,
-  }).totalNll;
+  const evalDataNll = (vec) => evaluateSequenceNll(fromLogVec(vec), seqEvalBase).totalNll;
+  const evalDataNllUnconstrained = (vec) => evaluateSequenceNll(fromLogVecUnconstrained(vec), seqEvalBase).totalNll;
 
   // Detect non-heating summer regime BEFORE Fisher evaluation so frozen directions skip redundant NLL passes:
   // freeze thermal resistances (rIe, rEa) & wind sensitivity so unmodelled summer open windows never erode winter HTC!
@@ -1096,13 +1567,7 @@ export function identifyEkf2R2C({
 
   const nextParams = fromLogVec(bestVec);
   bestVec = toLogVec(nextParams);
-  const postEval = evaluateSequenceNll(nextParams, {
-    readings: sorted,
-    meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
-    flatProfile,
-    energyCfg,
-    thermal,
-  });
+  const postEval = evaluateSequenceNll(nextParams, seqEvalBase);
 
   // Update posterior information matrix using Laplace Fisher curvature evaluated at the converged MAP optimum `bestVec`
   // (reuses batchFisherDiag when parameters barely moved to avoid redundant passes on converged/summer windows).
@@ -1184,8 +1649,11 @@ export function identifyEkf2R2C({
   }
   const { metrics, uncertainty } = computeUncertainty(nextParams, nextInfo, effectiveCross);
 
+  const rawPostEnd = postEval.endState || createEkfState({ params: nextParams, ts: now });
   const endState = {
-    ...(postEval.endState || createEkfState({ params: nextParams, ts: now })),
+    ...rawPostEnd,
+    qDistKw: Number(carryQDistKw.toFixed(4)),
+    P: preserve3x3Cov(rawPostEnd.P),
     params: nextParams,
     infoMatrix: nextInfo,
     identifiedWindowEndTs: Math.max(priorEndTs ?? 0, winEndTs),
@@ -1219,11 +1687,18 @@ export function predictTrajectory2R2C({
   params = null,
   forecastSteps = [],
   flatProfile = {},
+  enableDisturbance = null,
 } = {}) {
   const p = sanitizeEkfParams(params || startState?.params || {});
+  const hasLiveDist = enableDisturbance != null
+    ? Boolean(enableDisturbance)
+    : (
+        (Number.isFinite(Number(startState?.qDistKw)) && Math.abs(Number(startState.qDistKw)) > 1e-6) ||
+        (Array.isArray(startState?.P) && startState.P.length >= 3)
+      );
   let cur = startState && Number.isFinite(startState.tAir)
     ? { ...startState, params: p }
-    : createEkfState({ params: p });
+    : createEkfState({ params: p, enableDisturbance: hasLiveDist });
 
   const trajectory = [];
   for (const step of (Array.isArray(forecastSteps) ? forecastSteps : [])) {
@@ -1236,7 +1711,8 @@ export function predictTrajectory2R2C({
       windDir: step.windDir ?? null,
       windMult: step.windMult,
       pHeatNetKw: step.pHeatNetKw ?? 0,
-    }, p, { flatProfile });
+      qIntKw: step.qIntKw ?? null,
+    }, p, { flatProfile, enableDisturbance: hasLiveDist });
     cur = res.state;
     const stdAir = Math.sqrt(Math.max(1e-6, cur.P?.[0]?.[0] ?? 0.04));
     trajectory.push({
@@ -1246,6 +1722,7 @@ export function predictTrajectory2R2C({
       tAirLow95C: roundTo(cur.tAir - 1.96 * stdAir, 2),
       tAirHigh95C: roundTo(cur.tAir + 1.96 * stdAir, 2),
       pHeatNetKw: roundTo(step.pHeatNetKw ?? 0, 2),
+      ...(hasLiveDist ? { qDistKw: roundTo(cur.qDistKw ?? 0, 3) } : {}),
     });
   }
   return trajectory;

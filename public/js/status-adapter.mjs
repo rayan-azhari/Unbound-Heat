@@ -308,6 +308,21 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     ? `95% CI ±${ekf.htcCi95} W/K · calm`
     : "Calibrating…";
 
+  const hasIntEff = ekf?.qIntEffectiveKw != null && Number.isFinite(Number(ekf.qIntEffectiveKw));
+  const hasIntSched = ekf?.qIntSchedKw != null && Number.isFinite(Number(ekf.qIntSchedKw));
+  const qDistNum = ekf?.qDistKw != null && Number.isFinite(Number(ekf.qDistKw)) ? Number(ekf.qDistKw) : 0;
+  let ekfIntGainText = "Internal gains: -- kW";
+  if (hasIntEff) {
+    const effStr = Number(ekf.qIntEffectiveKw).toFixed(2);
+    const schedPart = hasIntSched ? `${Number(ekf.qIntSchedKw).toFixed(2)} sched` : "";
+    const livePart = Math.abs(qDistNum) >= 0.01 ? `${qDistNum >= 0 ? "+" : ""}${qDistNum.toFixed(2)} live` : "0.00 live";
+    const srcTag = ekf.elecHeatProfileLearned ? " · elec profile" : " · diurnal";
+    const detail = [schedPart, livePart].filter(Boolean).join(" ");
+    ekfIntGainText = `Internal gains: ${effStr} kW (${detail}${srcTag})`;
+  } else if (ekf?.internalGainKw != null && Number.isFinite(Number(ekf.internalGainKw))) {
+    ekfIntGainText = `Internal gains: ${Number(ekf.internalGainKw).toFixed(2)} kW`;
+  }
+
   const vttIdx = Number(hygro?.vttMouldIndex || 0);
   const mouldLvl = hygro?.mouldRiskLevel || "safe";
   const vttRiskBadgeClass = `pill ${mouldLvl === "safe" ? "pill-home" : (mouldLvl === "high" ? "pill-danger" : "pill-warn")}`;
@@ -361,6 +376,7 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     ekfTwinTempsText: `${airStr}° / ${envStr}°`,
     ekfHtcValText,
     ekfHtcCiText,
+    ekfIntGainText,
     hasHygro: Boolean(hygro),
     vttIndexText: vttIdx.toFixed(2),
     vttRiskBadgeText: `VTT ${vttIdx.toFixed(2)} (${mouldLvl})`,
@@ -373,5 +389,73 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     bridgesActiveParts,
     bridgesStatusText: bridgesActiveParts.length > 0 ? bridgesActiveParts.join(" · ") : "No optional bridges enabled.",
     bridgesSummaryBadgeText: bridgesActiveParts.length > 0 ? `${bridgesActiveParts.length} active` : "Optional",
+  };
+}
+
+/**
+ * Extracts a short version label (e.g. "v49") from a Service Worker CACHE_NAME
+ * such as "unbound-heat-v49".
+ */
+export function formatPwaVersionTag(cacheName) {
+  if (!cacheName || typeof cacheName !== "string") return null;
+  const trimmed = cacheName.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/-(v\d+(?:\.\d+)*)$/i);
+  return m ? m[1] : trimmed;
+}
+
+/**
+ * Pure view-model builder for the compact live version line in Settings.
+ * Compares the executing client bundle + active Service Worker cache against the
+ * live server package version and sw.js CACHE_NAME.
+ */
+export function buildAppVersionDisplay({
+  serverVersion = null,
+  serverPwaCache = null,
+  clientPwaCache = null,
+  activeCacheName = null,
+  isStandalone = false,
+  isHaIngress = false,
+  isSecureContext = true,
+  swControlled = false,
+  updateReady = false,
+  fromOfflineCache = false,
+} = {}) {
+  const clientTag = formatPwaVersionTag(clientPwaCache);
+  const serverTag = formatPwaVersionTag(serverPwaCache);
+  const activeCacheTag = formatPwaVersionTag(activeCacheName);
+  const versionMismatch = Boolean(clientTag && serverTag && clientTag !== serverTag);
+  const isUpdateAvailable = Boolean(updateReady || versionMismatch);
+
+  const versionPart = serverVersion ? `Unbound Heat v${serverVersion}` : "Unbound Heat";
+  const hasSwRuntime = !isHaIngress && (swControlled || Boolean(activeCacheTag) || isStandalone || isSecureContext);
+  const pwaPrefix = hasSwRuntime ? "PWA" : "UI";
+
+  let pwaPart = null;
+  if (versionMismatch) {
+    pwaPart = `${pwaPrefix} ${clientTag} → ${serverTag} ready`;
+  } else if (updateReady && clientTag) {
+    pwaPart = `${pwaPrefix} ${clientTag} (update ready)`;
+  } else if (clientTag) {
+    pwaPart = `${pwaPrefix} ${clientTag}`;
+  } else if (serverTag) {
+    pwaPart = `${pwaPrefix} ${serverTag}`;
+  }
+
+  let modeLabel = "Live";
+  if (isHaIngress) modeLabel = "HA Ingress";
+  else if (fromOfflineCache) modeLabel = "Offline cache";
+  else if (isStandalone) modeLabel = "Standalone";
+  else if (swControlled || activeCacheTag) modeLabel = "Browser";
+  else if (!isSecureContext) modeLabel = "HTTP (no SW)";
+
+  const parts = [versionPart, pwaPart, isUpdateAvailable ? null : modeLabel].filter(Boolean);
+  return {
+    text: parts.join(" · "),
+    clientTag,
+    serverTag,
+    activeCacheTag,
+    showReload: isUpdateAvailable,
+    cacheVerified: Boolean(activeCacheTag && clientTag && activeCacheTag === clientTag),
   };
 }

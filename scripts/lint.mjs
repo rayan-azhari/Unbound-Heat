@@ -161,10 +161,19 @@ for (const file of files) {
   });
 }
 
-// 3. Service worker precache ASSETS two-way parity check
+// 3. Service worker precache ASSETS two-way parity & client version constant check
 const swPath = path.join(ROOT, "public", "sw.js");
 if (fs.existsSync(swPath)) {
   const swSrc = fs.readFileSync(swPath, "utf8");
+  const swCacheMatch = swSrc.match(/const\s+CACHE_NAME\s*=\s*"([^"]+)"/);
+  const appPathForSw = path.join(ROOT, "public", "app.js");
+  if (swCacheMatch && fs.existsSync(appPathForSw)) {
+    const appSrcForSw = fs.readFileSync(appPathForSw, "utf8");
+    const clientCacheMatch = appSrcForSw.match(/const\s+CLIENT_PWA_CACHE\s*=\s*"([^"]+)"/);
+    if (!clientCacheMatch || clientCacheMatch[1] !== swCacheMatch[1]) {
+      errors.push(`[pwa] CACHE_NAME mismatch: public/sw.js=${swCacheMatch[1]}, public/app.js CLIENT_PWA_CACHE=${clientCacheMatch ? clientCacheMatch[1] : "missing"}`);
+    }
+  }
   const match = swSrc.match(/const\s+ASSETS\s*=\s*\[([\s\S]*?)\]/);
   if (match) {
     const assetPaths = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);

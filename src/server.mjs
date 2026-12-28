@@ -983,6 +983,7 @@ export function createAppServer({
         return sendJson(res, 200, {
           generatedAt: new Date().toISOString(),
           version: pkgVersion,
+          pwaCache: status.pwaCache || null,
           nodeVersion: process.version,
           platform: process.platform,
           uptimeSec: Math.floor(process.uptime()),

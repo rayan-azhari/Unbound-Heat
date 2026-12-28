@@ -32,6 +32,8 @@ import {
   extractEverydaySummary,
   extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
+  formatPwaVersionTag,
+  buildAppVersionDisplay,
 } from "../public/js/status-adapter.mjs";
 import {
   buildRoomCardsModel,
@@ -623,5 +625,174 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
     );
     const settingsPresenceArt = articles.find((a) => a.id === "settings-presence-geofence");
     assert.ok(settingsPresenceArt?.lab?.summary?.includes("POST /api/presence/heading-home"));
+  });
+
+  it("persists ekf_state.q_dist_kw across SQLite + NDJSON backup/restore and formats live internal gains in Lab UI adapter", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const now = Date.now();
+      const params = { rIe: 1.8, rEa: 5.6, cI: 2.5, cE: 5.5, aSol: 1.6, kWind: 0.085, qIntKw: 0.21 };
+      const P3 = [[0.03, 0.005, 0.01], [0.005, 0.4, 0.002], [0.01, 0.002, 0.08]];
+      db.saveEkfState(1, {
+        ts: now,
+        lastObsTs: now,
+        tAir: 20.8,
+        tEnv: 18.2,
+        qDistKw: 0.345,
+        P: P3,
+        params,
+        lastInnovationC: 0.01,
+        lastInnovationZ: 0.08,
+      });
+      const loaded = db.getEkfState(1);
+      assert.equal(loaded.qDistKw, 0.345);
+      assert.equal(loaded.P.length, 3);
+
+      // Stream NDJSON export -> restore into fresh DB and verify q_dist_kw round-trips
+      let ndjson = "";
+      for await (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) ndjson += chunk;
+      const { db: db2, cleanup: cleanup2 } = makeTempDb();
+      try {
+        await db2.importBackupNdjsonStream(ndjson);
+        const restored = db2.getEkfState(1);
+        assert.equal(restored.qDistKw, 0.345);
+        assert.equal(restored.P.length, 3);
+
+        // Legacy backup line omitting q_dist_kw must default cleanly to 0
+        const legacyNdjson = ndjson
+          .split("\n")
+          .map((line) => {
+            if (!line.trim()) return line;
+            const rec = JSON.parse(line);
+            if (rec.type === "ekf_state" && rec.data) delete rec.data.q_dist_kw;
+            return JSON.stringify(rec);
+          })
+          .join("\n");
+        await db2.importBackupNdjsonStream(legacyNdjson);
+        assert.equal(db2.getEkfState(1).qDistKw, 0);
+      } finally {
+        cleanup2();
+      }
+
+      // Live Lab adapter formats dynamic internal gains cleanly
+      const vm = extractLabPanelsViewModel({
+        ekf: {
+          tAirC: 20.8,
+          tEnvC: 18.2,
+          htcWPerK: 135.2,
+          htcCi95: 12.9,
+          qIntSchedKw: 0.31,
+          qDistKw: 0.14,
+          qIntEffectiveKw: 0.45,
+          elecHeatProfileLearned: true,
+        },
+        hygrothermal: { vttMouldIndex: 0, mouldRiskLevel: "safe", tSurfC: 17.1, rhSurfPct: 60, tOperativeC: 20.4 },
+      });
+      assert.equal(vm.ekfIntGainText, "Internal gains: 0.45 kW (0.31 sched +0.14 live · elec profile)");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exposes live appVersion & pwaCache in /api/status and formats Settings version line across runtime modes", () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const matter = new ContractStubMatter();
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: { getData: () => null },
+        presence: { getState: () => ({ isHome: true }) },
+        notifications: { send: async () => ({ ok: true }) },
+      });
+      const status = engine.getFullStatus();
+      const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+      const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+      const swCache = swSrc.match(/const\s+CACHE_NAME\s*=\s*"([^"]+)"/)?.[1];
+
+      assert.equal(status.appVersion, pkg.version);
+      assert.equal(status.pwaCache, swCache);
+      assert.equal(formatPwaVersionTag("unbound-heat-v49"), "v49");
+      assert.equal(formatPwaVersionTag("custom-tag"), "custom-tag");
+      assert.equal(formatPwaVersionTag("   "), null);
+      assert.equal(formatPwaVersionTag(null), null);
+
+      const standalone = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v49",
+        clientPwaCache: "unbound-heat-v49",
+        activeCacheName: "unbound-heat-v49",
+        isStandalone: true,
+        swControlled: true,
+      });
+      assert.equal(standalone.text, "Unbound Heat v3.3.1 · PWA v49 · Standalone");
+      assert.equal(standalone.showReload, false);
+      assert.equal(standalone.cacheVerified, true);
+
+      const browserTab = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v49",
+        clientPwaCache: "unbound-heat-v49",
+        activeCacheName: "unbound-heat-v49",
+        isStandalone: false,
+        swControlled: true,
+      });
+      assert.equal(browserTab.text, "Unbound Heat v3.3.1 · PWA v49 · Browser");
+
+      const serverOnly = buildAppVersionDisplay({
+        serverPwaCache: "unbound-heat-v49",
+        isSecureContext: true,
+      });
+      assert.equal(serverOnly.text, "Unbound Heat · PWA v49 · Live");
+
+      const behind = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v50",
+        clientPwaCache: "unbound-heat-v49",
+        activeCacheName: "unbound-heat-v49",
+        isStandalone: true,
+        swControlled: true,
+      });
+      assert.equal(behind.text, "Unbound Heat v3.3.1 · PWA v49 → v50 ready");
+      assert.equal(behind.showReload, true);
+
+      const updateFlag = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v49",
+        clientPwaCache: "unbound-heat-v49",
+        updateReady: true,
+        swControlled: true,
+      });
+      assert.equal(updateFlag.text, "Unbound Heat v3.3.1 · PWA v49 (update ready)");
+      assert.equal(updateFlag.showReload, true);
+
+      const httpLan = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v49",
+        clientPwaCache: "unbound-heat-v49",
+        isSecureContext: false,
+      });
+      assert.equal(httpLan.text, "Unbound Heat v3.3.1 · UI v49 · HTTP (no SW)");
+      assert.equal(httpLan.showReload, false);
+
+      const haIngress = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: "unbound-heat-v49",
+        clientPwaCache: "unbound-heat-v49",
+        isHaIngress: true,
+      });
+      assert.equal(haIngress.text, "Unbound Heat v3.3.1 · UI v49 · HA Ingress");
+
+      const offline = buildAppVersionDisplay({
+        serverVersion: "3.3.1",
+        serverPwaCache: null,
+        clientPwaCache: "unbound-heat-v49",
+        activeCacheName: "unbound-heat-v49",
+        fromOfflineCache: true,
+      });
+      assert.equal(offline.text, "Unbound Heat v3.3.1 · PWA v49 · Offline cache");
+    } finally {
+      cleanup();
+    }
   });
 });
