@@ -816,4 +816,109 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
       cleanup();
     }
   });
+
+  it("preserves lastEmpcAction across weather_update, skips gas grid_update invalidation, resets on mode/override changes, and auto-bootstraps diurnalElecKw", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const now = Date.UTC(2026, 11, 29, 10, 0, 0);
+      const matter = new MultiRoomMatter([{ nodeId: 1, temperatureC: 21.52, targetC: 21.5, humidityPct: 50, mode: "heat" }]);
+      const weather = Object.assign(new EventEmitter(), {
+        getData: () => ({ current: { tempC: 8.5, windKmh: 15, windDir: 240, tiltedWm2: 50 }, upcoming: [] }),
+        refresh() {},
+      });
+      const presence = Object.assign(new EventEmitter(), {
+        getState: () => ({ isHome: true }),
+        poll() {},
+      });
+      const grid = Object.assign(new EventEmitter(), {
+        getData: () => ({ current: { gco2: 180 }, upcoming: [] }),
+        getSlots: () => [],
+      });
+
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence, grid });
+      engine.updateConfig({
+        location: { timezone: "UTC" },
+        control: { strategy: "empc_active", empcPreset: "balanced" },
+        comfort: { operativeBoostEnabled: true, operativeBoostMaxC: 0.5 },
+        energy: { heatingSource: "gas_boiler", unitRatePence: 8.65, boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi" } },
+        schedules: {
+          weekday: [{ start: "00:00", targetC: 17.5, label: "Night" }, { start: "07:45", targetC: 21.0, label: "Day" }, { start: "23:00", targetC: 17.5, label: "Night" }],
+        },
+      });
+      engine.ekfStates.set(1, {
+        tAir: 21.48,
+        tEnv: 17.65,
+        qDistKw: 0.15,
+        ts: now,
+        lastObsTs: now,
+        lastInnovationZ: 0.1,
+        P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]],
+        params: { rIe: 1.77, rEa: 5.62, cI: 2.5, cE: 5.5, aSol: 1.68, kWind: 0.085, qIntKw: 0.21 },
+      });
+
+      // 1. Initial live solve populates lastEmpcPlan AND lastEmpcAction without jumping to 22.0°C
+      const p1 = engine.computeEmpcPlan(1, { now, mutateCache: true });
+      assert.equal(p1.ok, true);
+      assert.ok(p1.desiredTargetC <= 21.5, `Initial target must not jump above 21.5°C, got ${p1.desiredTargetC}°C`);
+      assert.ok(engine.lastEmpcAction && Number.isFinite(engine.lastEmpcAction.u0), "mutateCache:true must record lastEmpcAction");
+      const savedAction = { ...engine.lastEmpcAction };
+
+      // 2. Dashboard preview (mutateCache: false) must NOT mutate lastEmpcAction
+      engine.computeEmpcPlan(1, { now: now + 60000, horizonHours: 12, mutateCache: false });
+      assert.deepEqual(engine.lastEmpcAction, savedAction, "Read-only preview must not overwrite live lastEmpcAction");
+
+      // 3. Hourly grid_update on a gas_boiler must NOT invalidate lastEmpcPlan (gco2 is always 0 for gas)
+      const cachedPlanBeforeGrid = engine.lastEmpcPlan;
+      grid.emit("update");
+      assert.strictEqual(engine.lastEmpcPlan, cachedPlanBeforeGrid, "gas_boiler must not invalidate eMPC cache on grid_update");
+
+      // 4. Soft weather_update invalidates lastEmpcPlan (forcing fresh solve) while preserving lastEmpcAction (no prevU0=0 shock!)
+      engine._invalidateEmpcPlanCache();
+      assert.equal(engine.lastEmpcPlan, null);
+      assert.deepEqual(engine.lastEmpcAction, savedAction, "Soft invalidation must preserve lastEmpcAction across weather polls");
+
+      // 5. Hard regime changes (setActiveMode / startBoost / HA window) must clear lastEmpcAction immediately
+      await engine.setActiveMode("eco");
+      assert.equal(engine.lastEmpcAction, null, "Mode switch must hard-reset lastEmpcAction");
+
+      engine.computeEmpcPlan(1, { now: now + 120000, mutateCache: true });
+      assert.ok(engine.lastEmpcAction !== null);
+      await engine.startBoost({ deltaC: 1.0, minutes: 30 });
+      assert.equal(engine.lastEmpcAction, null, "Boost start must hard-reset lastEmpcAction");
+
+      // 6. Auto-bootstrap diurnalElecKw during runPhysicsCalibration even when gas calibration returns skippedStaticBatch
+      const baseElecTs = now - 5 * 86400 * 1000;
+      const elecRows = [];
+      for (let i = 0; i < 160; i++) {
+        const ts = baseElecTs + i * 30 * 60000;
+        const hr = new Date(ts).getUTCHours();
+        elecRows.push({ ts, kwh: hr >= 17 && hr <= 21 ? 0.24 : 0.08 });
+      }
+      db.upsertMeterReadings("electricity", elecRows, "glowmarkt");
+      // Seed >= 20 readings so identifyEkf2R2C succeeds and persists diurnalElecKw
+      for (let i = 0; i < 24; i++) {
+        db.insertReading({
+          ts: now - (24 - i) * 15 * 60000,
+          node_id: 1,
+          indoor_c: 20.5,
+          target_c: 21.0,
+          humidity_pct: 50,
+          mode: "heat",
+          heating_inferred: 0,
+          outdoor_c: 8.0,
+          wind_kmh: 10,
+          solar_wm2: 0,
+          presence_home: 1,
+          reason: "schedule",
+        });
+      }
+      engine.smartMeter.runPhysicsCalibration = () => ({ ok: true, changed: false, skippedStaticBatch: true, summaryNotes: [] });
+      assert.equal(engine.getConfig().energy?.learned?.diurnalElecKw, null);
+      engine.runPhysicsCalibration({ now, force: false });
+      const learnedProf = engine.getConfig().energy?.learned?.diurnalElecKw;
+      assert.ok(Array.isArray(learnedProf) && learnedProf.length === 24, "runPhysicsCalibration must bootstrap diurnalElecKw even when gas calibration is skippedStaticBatch");
+    } finally {
+      cleanup();
+    }
+  });
 });

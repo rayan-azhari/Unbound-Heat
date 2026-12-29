@@ -375,6 +375,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.ekfStates = new Map(); // nodeId -> v3.0 2R2C EKF + VTT Mould state
     this.ekfLastSavedAt = new Map();
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this.lastEmpcShadowLoggedAt = 0;
     this.lastFddReport = null;
     this.lastFddEvalAt = 0;
@@ -424,17 +425,17 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
     this.haBridge = new HomeAssistantBridge({ getConfig: () => this.config });
     this.haBridge.on("window_contact", () => {
-      this._invalidateEmpcPlanCache();
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.thermalTracker = null;
       this.overshootTracker = null;
       this.evaluateAndApply("ha_window_contact");
     });
     this.haBridge.on("presence_change", () => {
-      this._invalidateEmpcPlanCache();
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.evaluateAndApply("ha_presence");
     });
     this.haBridge.on("stale_expired", ({ detail } = {}) => {
-      this._invalidateEmpcPlanCache();
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.db.logEvent(
         "alert",
         "Home Assistant bridge stale states released",
@@ -489,8 +490,11 @@ export class HeatingAutomationEngine extends EventEmitter {
     this._advisorCache = null;
   }
 
-  _invalidateEmpcPlanCache() {
+  _invalidateEmpcPlanCache({ resetHistory = false } = {}) {
     this.lastEmpcPlan = null;
+    if (resetHistory) {
+      this.lastEmpcAction = null;
+    }
     this._advisorCache = null;
   }
 
@@ -649,7 +653,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     this._bind(this.grid, "update", () => {
-      this._invalidateEmpcPlanCache();
+      if ((this.config.energy?.heatingSource || "gas_boiler") !== "gas_boiler") {
+        this._invalidateEmpcPlanCache();
+      }
       this.evaluateAndApply("grid_update");
     });
 
@@ -673,7 +679,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         source: "Wall thermostat / vendor app",
       };
       this.persistRuntime();
-      this._invalidateEmpcPlanCache();
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.db.logEvent(
         "override",
         `${room.name}: Manual adjustment (${mState.mode === "off" ? "Off" : `${mState.targetC}°C`})`,
@@ -710,7 +716,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
         if (cleared) this.persistRuntime();
       }
-      this._invalidateEmpcPlanCache();
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.evaluateAndApply("presence_changed");
     });
 
@@ -1135,6 +1141,14 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     this.startupTimer = setTimeout(() => {
       this.runDbIntegrityCheck();
+      if (
+        (this.config.energy?.heatingSource || "gas_boiler") === "gas_boiler" &&
+        !Array.isArray(this.config.energy?.learned?.diurnalElecKw)
+      ) {
+        try {
+          this.runEkfIdentification();
+        } catch {}
+      }
       this.evaluateAndApply("startup");
       this.logTelemetrySnapshot();
       if (this.config.bridges?.octopus?.enabled && this.config.bridges.octopus.apiKey && this.config.bridges.octopus.accountNumber) {
@@ -1194,7 +1208,8 @@ export class HeatingAutomationEngine extends EventEmitter {
         thermal,
         force,
       });
-      if (force || !res?.skippedStaticBatch || !isGasHeating) {
+      const needsDiurnalProfile = isGasHeating && !Array.isArray(this.config.energy?.learned?.diurnalElecKw);
+      if (force || !res?.skippedStaticBatch || !isGasHeating || needsDiurnalProfile) {
         res.ekf = this.runEkfIdentification({ now, force });
       }
       this._invalidateAnalyticsCache();
@@ -1224,6 +1239,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       force,
     });
     if (calRes.skippedStaticBatch && isGasHeating) {
+      let ekfRes = null;
+      if (!Array.isArray(this.config.energy?.learned?.diurnalElecKw)) {
+        ekfRes = this.runEkfIdentification({ now, force });
+      }
       return {
         ok: true,
         changed: false,
@@ -1231,6 +1250,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         calibratedKw: this.config.energy?.boilerOutputKw ?? null,
         learned: this.config.energy?.learned,
         diagnostics: calRes.diagnostics,
+        ...(ekfRes ? { ekf: ekfRes } : {}),
         summaryNotes: calRes.summaryNotes,
       };
     }
@@ -1481,7 +1501,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
       return res;
     }
-    this.lastEmpcPlan = null;
+    this._invalidateEmpcPlanCache();
     try { this.db.saveEkfState?.(id, res.endState); } catch {}
     this.ekfLastSavedAt.set(id, now);
 
@@ -1877,7 +1897,12 @@ export class HeatingAutomationEngine extends EventEmitter {
     const frostMinC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
     const forecastCtx = this.resolveEmpcForecastContext(id, now);
     const steps = this.buildEmpcHorizonSteps(id, { now, horizonHours });
-    const prevU0 = this.lastEmpcPlan?.u0 ?? 0;
+    const freshAction = this.lastEmpcAction &&
+      this.lastEmpcAction.nodeId === id &&
+      Math.abs(now - this.lastEmpcAction.updatedAt) <= 20 * 60 * 1000
+      ? this.lastEmpcAction
+      : null;
+    const prevU0 = freshAction?.u0 ?? this.lastEmpcPlan?.u0 ?? 0;
 
     const bbCfg = this.config.bridges?.boilerBus || null;
     const bbHealthy = Boolean(bbCfg?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
@@ -1892,6 +1917,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       boilerBusCfg: bbCfg,
       boilerBusHealthy: bbHealthy,
       prevU0,
+      prevTargetC: freshAction?.desiredTargetC ?? null,
+      prevCoastActive: Boolean(freshAction?.coastActive),
+      prevScheduleTargetC: freshAction?.curTargetC ?? null,
       frostMinC,
     });
 
@@ -1906,6 +1934,16 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     if (mutateCache) {
       this.lastEmpcPlan = { ...enrichedPlan, computedAt: now, nodeId: id };
+      if (plan.ok && Number.isFinite(plan.u0) && Number.isFinite(plan.desiredTargetC)) {
+        this.lastEmpcAction = {
+          nodeId: id,
+          u0: plan.u0,
+          desiredTargetC: plan.desiredTargetC,
+          coastActive: Boolean(plan.coastActive),
+          curTargetC: steps[0]?.targetC ?? null,
+          updatedAt: now,
+        };
+      }
     }
 
     if (persistShadow && plan.ok && (now - this.lastEmpcShadowLoggedAt >= 15 * 60 * 1000)) {
@@ -1964,7 +2002,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (empcPreset != null) patch.control.empcPreset = empcPreset;
     if (empcCarbonWeight != null) patch.control.empcCarbonWeight = empcCarbonWeight;
     this.updateConfig(patch);
-    this._invalidateEmpcPlanCache();
+    this._invalidateEmpcPlanCache({ resetHistory: true });
     this.db.logEvent(
       "config",
       `Control strategy set to ${this.config.control.strategy}`,
@@ -2500,7 +2538,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.followMeStallTracker.clear();
       this.ekfStates.clear();
       this.ekfLastSavedAt.clear();
-      this.lastEmpcPlan = null;
+      this._invalidateEmpcPlanCache({ resetHistory: true });
       this.lastEmpcShadowLoggedAt = 0;
       this.lastFddReport = null;
       this.lastFddEvalAt = 0;
@@ -2566,7 +2604,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
     this.configRevision++;
-    this._invalidateEmpcPlanCache();
+    this._invalidateEmpcPlanCache({ resetHistory: true });
     this._invalidateAnalyticsCache();
     this.db.logEvent("config", `Updated ${nextRoom.name}`, `Offset ${nextRoom.offsetC >= 0 ? "+" : ""}${nextRoom.offsetC}°C`);
     await this.evaluateAndApply("room_config_update");
@@ -2667,6 +2705,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
     this.persistRuntime();
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("manual", `${room.name}: Target set to ${clamped.toFixed(1)}°C`, `Holding for ${mins} min`);
     await this.evaluateAndApply("dashboard_manual");
@@ -2704,6 +2743,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     };
     this.persistRuntime();
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("boost", `${room.name}: Boost ${clamped.toFixed(1)}°C`, `Duration: ${minutes} minutes`);
     await this.evaluateAndApply("boost_start");
@@ -2721,6 +2761,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     this.persistRuntime();
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("auto", "Resumed automatic schedule", "Cleared manual hold / boost / window pause");
     await this.evaluateAndApply("cancel_overrides");
@@ -2775,6 +2816,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.config = this.db.saveConfig(deepMerge(this.config, { mode: modePatch }));
     this.configRevision++;
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     if (modeName !== "auto") {
       for (const ov of Object.values(this.roomOverrides)) {
@@ -2803,6 +2845,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     );
     this.configRevision++;
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent("schedule", enabled ? "WFH schedule enabled (today)" : "WFH schedule disabled", "");
     await this.evaluateAndApply("wfh_toggle");
@@ -2827,6 +2870,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     );
     this.configRevision++;
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent(
       "schedule",
@@ -2842,6 +2886,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.config = this.db.saveConfig(deepMerge(this.config, { presence: { forceState: val } }));
     this.configRevision++;
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     await this.presence.poll();
     this.db.logEvent("presence", val ? `Presence forced: ${val.toUpperCase()}` : "Presence returned to Auto Wi-Fi", "");
@@ -2873,6 +2918,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.config = this.db.saveConfig(deepMerge(this.config, patch));
     this.configRevision++;
     this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
     this._invalidateAnalyticsCache();
     this.db.logEvent(
       "mode",
@@ -2895,7 +2941,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       person: who,
     };
     this.persistRuntime();
-    this._invalidateEmpcPlanCache();
+    this._invalidateEmpcPlanCache({ resetHistory: true });
     this._invalidateAnalyticsCache();
     const detail = `${who} ~${awayMin}m away: pre-warming home for up to ${mins}m until Wi-Fi joins`;
     this.db.logEvent("presence", "Pre-arrival warm-up triggered", detail);
@@ -3974,7 +4020,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.db.logEvent("auto", `${room.name}: Manual hold expired`, "Returning to automatic control");
       }
       if (runtimeChanged) {
-        this._invalidateEmpcPlanCache();
+        this._invalidateEmpcPlanCache({ resetHistory: true });
         this.persistRuntime();
       }
     }
@@ -3994,7 +4040,7 @@ export class HeatingAutomationEngine extends EventEmitter {
             deepMerge(this.config, { mode: { activeMode: "auto", modeUntil: null } })
           );
           this.configRevision++;
-          this.lastEmpcPlan = null;
+          this._invalidateEmpcPlanCache({ resetHistory: true });
           this._invalidateAnalyticsCache();
           this.db.logEvent("mode", `Timed ${rawMode.toUpperCase()} ended: resumed Auto schedule`, "Returning to automatic schedule");
         }
@@ -4151,7 +4197,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (activeValveEx && now >= activeValveEx.expiresAt) {
       if (!dryRun) {
         this.valveExercise.delete(id);
-        this._invalidateEmpcPlanCache();
+        this._invalidateEmpcPlanCache({ resetHistory: true });
         this.persistRuntime();
       }
     } else if (activeValveEx && now < activeValveEx.expiresAt) {
@@ -4186,7 +4232,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.persistRuntime();
         this.config = this.db.saveConfig(deepMerge(this.config, { maintenance: { lastValveExerciseAt: now } }));
         this.configRevision++;
-        this._invalidateEmpcPlanCache();
+        this._invalidateEmpcPlanCache({ resetHistory: true });
         this.db.logEvent(
           "maintenance",
           "Summer TRV anti-seize valve exercise started",
@@ -4216,7 +4262,7 @@ export class HeatingAutomationEngine extends EventEmitter {
               deepMerge(this.config, { mode: { activeMode: "auto", holidayReturnAt: null } })
             );
             this.configRevision++;
-            this._invalidateEmpcPlanCache();
+            this._invalidateEmpcPlanCache({ resetHistory: true });
             this._invalidateAnalyticsCache();
             this.db.logEvent("mode", "Holiday ended: resumed Auto schedule", "Welcome home");
           }

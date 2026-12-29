@@ -1402,8 +1402,8 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
       assert.equal(plan.ok, true);
       assert.ok(plan.u0 <= 0.04, `Expected u0 <= 0.04 at curAir=${curAir}°C vs 20.5°C target, got ${plan.u0}`);
       assert.ok(
-        curAir - plan.desiredTargetC >= 0.6 - 1e-9,
-        `relay_tpi coast-down at curAir=${curAir}°C gave desiredTargetC=${plan.desiredTargetC}°C (margin ${(curAir - plan.desiredTargetC).toFixed(2)}°C < 0.60°C)`
+        curAir - plan.desiredTargetC >= 0.55 - 1e-9,
+        `relay_tpi coast-down at curAir=${curAir}°C gave desiredTargetC=${plan.desiredTargetC}°C (margin ${(curAir - plan.desiredTargetC).toFixed(2)}°C < 0.55°C)`
       );
       assert.ok(plan.desiredTargetC <= 20.5, `Coast target ${plan.desiredTargetC}°C must never exceed curTarget 20.5°C`);
     }
@@ -1452,5 +1452,123 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
     const pHigh = solveRecedingHorizonEmpc({ ekfState: ekfWarm, horizonSteps: stepsHighGain, preset: "balanced", carbonWeight: 0, flatProfile: { boilerFlowTempC: 55, floorAreaM2: 60 }, energyCfg: { heatingSource: "gas_boiler", boiler: { controlType: "relay_tpi" } } });
     assert.ok(pHigh.u0 < pLow.u0, `Higher dynamic internal gain must cut immediate duty u0 (${pHigh.u0} >= ${pLow.u0})`);
     assert.ok(pHigh.projectedCostPence < pLow.projectedCostPence, "Higher internal gains must reduce projected 24h fuel cost");
+  });
+
+  it("prevents steady-hold 22.0°C upward jumps, 20.5°C coast cliffs, freezing-day hold overshoot, and half-degree boundary chatter (29 Dec regression)", () => {
+    const baseTs = Date.UTC(2026, 11, 29, 9, 15, 0);
+    const params = { rIe: 1.77, rEa: 5.62, cI: 2.5, cE: 5.5, aSol: 1.68, kWind: 0.085, qIntKw: 0.21 };
+    const flatCfg = { boilerFlowTempC: 55, floorAreaM2: 60 };
+    const gasCfg = { heatingSource: "gas_boiler", boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi" } };
+    const mkSteps = (targetC, outdoorC = 8.0, qIntKw = 0.22) => Array.from({ length: 48 }, (_, k) => ({
+      ts: baseTs + k * 15 * 60000,
+      targetC,
+      outdoorC,
+      windKmh: 15,
+      solarWm2: 50,
+      unitRatePence: 8.65,
+      gridGco2: 0,
+      qIntKw,
+    }));
+
+    // 1. No positive-feedback jump to 22.0°C when air drifts slightly above curTarget = 21.5°C during steady maintenance
+    for (const curAir of [21.51, 21.52, 21.55, 21.60]) {
+      const p = solveRecedingHorizonEmpc({
+        ekfState: { tAir: curAir, tEnv: 17.65, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.1, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params },
+        mState: { temperatureC: curAir, available: true, lastTempReportAt: baseTs },
+        horizonSteps: mkSteps(21.5, 7.0, 0.22),
+        preset: "balanced",
+        carbonWeight: 0,
+        flatProfile: flatCfg,
+        energyCfg: gasCfg,
+        prevU0: 0.20,
+        prevTargetC: 21.5,
+        prevCoastActive: false,
+        prevScheduleTargetC: 21.5,
+      });
+      assert.equal(p.ok, true);
+      assert.ok(p.desiredTargetC <= 21.5, `Steady hold at curAir=${curAir}°C vs 21.5°C target must NEVER jump above 21.5°C, got ${p.desiredTargetC}°C (u0=${p.u0})`);
+    }
+
+    // 2. No freezing-day high-duty (u0 >= 0.65) hold overshoot above curTarget = 21.5°C on flat tariff
+    const pFreeze = solveRecedingHorizonEmpc({
+      ekfState: { tAir: 21.30, tEnv: 15.5, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.1, P: [[0.04, 0], [0, 0.5]], params },
+      mState: { temperatureC: 21.30, available: true, lastTempReportAt: baseTs },
+      horizonSteps: mkSteps(21.5, -6.0, 0.18),
+      preset: "balanced",
+      carbonWeight: 0,
+      flatProfile: flatCfg,
+      energyCfg: gasCfg,
+      prevU0: 0.70,
+    });
+    assert.equal(pFreeze.ok, true);
+    assert.ok(pFreeze.u0 >= 0.55, `Expected high freezing-day duty, got u0=${pFreeze.u0}`);
+    assert.ok(pFreeze.desiredTargetC <= 21.5, `Freezing-day flat-tariff hold must not overshoot curTarget=21.5°C, got ${pFreeze.desiredTargetC}°C`);
+
+    // 3. Sensor-aligned coast-down at mState=21.65°C (ekf.tAir=21.58°C) stops cleanly at 21.0°C (NOT 20.5°C)
+    //    and holds 21.0°C steadily as room cools 21.65 -> 21.55 -> 21.50°C without chasing downward or chattering!
+    let prevU0 = 0.02;
+    let prevTgt = null;
+    let prevCoast = false;
+    const coastTrace = [];
+    for (const [sensorC, ekfC] of [[21.65, 21.58], [21.61, 21.56], [21.55, 21.52], [21.50, 21.48]]) {
+      const pc = solveRecedingHorizonEmpc({
+        ekfState: { tAir: ekfC, tEnv: 17.65, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.1, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params },
+        mState: { temperatureC: sensorC, available: true, lastTempReportAt: baseTs },
+        horizonSteps: mkSteps(21.5, 9.2, 0.55),
+        preset: "balanced",
+        carbonWeight: 0,
+        flatProfile: flatCfg,
+        energyCfg: gasCfg,
+        prevU0,
+        prevTargetC: prevTgt,
+        prevCoastActive: prevCoast,
+        prevScheduleTargetC: 21.5,
+      });
+      assert.equal(pc.ok, true);
+      coastTrace.push(pc.desiredTargetC);
+      prevU0 = pc.u0;
+      prevTgt = pc.desiredTargetC;
+      prevCoast = pc.coastActive;
+    }
+    assert.deepEqual(
+      coastTrace,
+      [21.0, 21.0, 21.0, 21.0],
+      `Cooling coast trace (21.65 -> 21.50°C) must hold calmly at 21.0°C without plunging to 20.5°C or chattering, got ${JSON.stringify(coastTrace)}`
+    );
+
+    // 4. Midpoint roundHalf hysteresis holds 21.5°C smoothly during Balanced maintenance when u0 sits in (0.04, 0.08),
+    //    yet bypasses hysteresis immediately on a Night setback transition (21.5 -> 17.5°C)!
+    const pHold = solveRecedingHorizonEmpc({
+      ekfState: { tAir: 21.54, tEnv: 17.65, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.1, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params },
+      mState: { temperatureC: 21.54, available: true, lastTempReportAt: baseTs },
+      horizonSteps: mkSteps(21.5, 9.0, 0.45),
+      preset: "balanced",
+      carbonWeight: 0,
+      flatProfile: flatCfg,
+      energyCfg: gasCfg,
+      prevU0: 0.12,
+      prevTargetC: 21.5,
+      prevCoastActive: false,
+      prevScheduleTargetC: 21.5,
+    });
+    assert.equal(pHold.ok, true);
+    assert.ok(pHold.u0 > 0.04 && pHold.u0 < 0.18, `Expected gentle maintenance u0, got ${pHold.u0}`);
+    assert.equal(pHold.desiredTargetC, 21.5, `Maintenance hysteresis must hold 21.5°C instead of chattering down to 21.0°C, got ${pHold.desiredTargetC}°C`);
+
+    const pSetback = solveRecedingHorizonEmpc({
+      ekfState: { tAir: 21.54, tEnv: 17.65, ts: baseTs, lastObsTs: baseTs, lastInnovationZ: 0.1, P: [[0.04, 0, 0], [0, 0.5, 0], [0, 0, 0.09]], params },
+      mState: { temperatureC: 21.54, available: true, lastTempReportAt: baseTs },
+      horizonSteps: mkSteps(17.5, 7.0, 0.15),
+      preset: "balanced",
+      carbonWeight: 0,
+      flatProfile: flatCfg,
+      energyCfg: gasCfg,
+      prevU0: 0.12,
+      prevTargetC: 21.5,
+      prevCoastActive: false,
+      prevScheduleTargetC: 21.5,
+    });
+    assert.equal(pSetback.ok, true);
+    assert.equal(pSetback.desiredTargetC, 17.5, "Schedule block drop (21.5 -> 17.5°C) must bypass hysteresis and emit 17.5°C immediately");
   });
 });

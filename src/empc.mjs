@@ -74,6 +74,16 @@ function floorHalf(c) {
   return Math.floor(c * 2 + 1e-9) / 2;
 }
 
+function roundHalfWithHysteresis(c, prevTargetC = null, deadbandC = 0.10) {
+  if (prevTargetC != null && Number.isFinite(Number(prevTargetC))) {
+    const prev = roundHalf(Number(prevTargetC));
+    if (Math.abs(c - prev) <= 0.25 + deadbandC) {
+      return prev;
+    }
+  }
+  return roundHalf(c);
+}
+
 function roundTo(v, d = 2) {
   const f = Math.pow(10, d);
   return Math.round(v * f) / f;
@@ -680,6 +690,9 @@ export function solveRecedingHorizonEmpc({
   boilerBusCfg = null,
   boilerBusHealthy = false,
   prevU0 = 0,
+  prevTargetC = null,
+  prevCoastActive = false,
+  prevScheduleTargetC = null,
   frostMinC = 8.0,
   iterations = 180,
 } = {}) {
@@ -842,38 +855,66 @@ export function solveRecedingHorizonEmpc({
     }
   }
 
-  // Translate optimal immediate action bestU[0] into a safe quantized Matter thermostat target
+  // Translate optimal immediate action bestU[0] into a safe, chatter-free quantized Matter thermostat target
   const u0 = bestU[0];
   const curTarget = model[0].targetC;
   const tMax0 = model[0].tMax ?? (curTarget + presetCfg.upperTolC);
   const curAir = x0[0];
+  const sensorAir = Number.isFinite(Number(mState?.temperatureC)) ? Number(mState.temperatureC) : curAir;
   const nextAir2 = bestSim.xAir[Math.min(2, H)];
+  const plannedPeakAir = Math.max(bestSim.xAir[1], nextAir2, bestSim.xAir[Math.min(4, H)]);
+  const plannedCeilingC = Math.min(
+    Math.max(curTarget, roundHalf(tMax0)),
+    Math.max(curTarget, roundHalf(plannedPeakAir))
+  );
   const peakUpcoming = Math.max(
     curTarget,
     model[Math.min(4, H - 1)]?.targetC ?? curTarget,
     model[Math.min(8, H - 1)]?.targetC ?? curTarget
   );
+  const sameBlock = prevScheduleTargetC == null || Math.abs(Number(prevScheduleTargetC) - curTarget) < 0.25;
+  const hystPrevTarget = sameBlock && prevTargetC != null && Number.isFinite(Number(prevTargetC))
+    ? roundHalf(Number(prevTargetC))
+    : null;
+  const hystPrevCoast = Boolean(sameBlock && prevCoastActive);
+  const belowBand = sensorAir < (curTarget - presetCfg.lowerTolC - 0.05);
+  const enterCoast = u0 <= 0.04;
+  const stayCoast = hystPrevCoast && u0 < 0.08 && !belowBand;
+
   let desiredMode = "heat";
   let desiredTargetC;
+  let coastActive = false;
 
   if ((model[0].maxU ?? 1.0) <= 1e-4) {
     desiredMode = "off";
     desiredTargetC = frostMinC;
-  } else if (u0 <= 0.04) {
-    // Optimal stop / coast: lower setpoint strictly below current air by the TPI shutoff margin
+  } else if (enterCoast || stayCoast) {
+    // Optimal stop / coast: lower setpoint strictly below measured sensor air by the TPI shutoff margin
     // so relay-TPI thermostats (which maintain duty up to +0.35..0.40°C above target) stop firing,
-    // while keeping deep setback targets (e.g. 17.5°C Night / 14.0°C Holiday) exact when curAir >> curTarget.
-    const coastMarginC = effControlType === "relay_tpi" ? 0.6 : 0.5;
-    const offTargetC = floorHalf(curAir - coastMarginC);
+    // while holding the existing coast setpoint as air cools (no downward chasing) and keeping deep
+    // setback targets (e.g. 17.5°C Night / 14.0°C Holiday) exact when curAir >> curTarget.
+    coastActive = true;
+    const enterMarginC = effControlType === "relay_tpi" ? 0.55 : 0.45;
+    const holdMarginC = effControlType === "relay_tpi" ? 0.45 : 0.35;
+    const offTargetC = floorHalf(sensorAir - enterMarginC);
     const tolTargetC = roundHalf(curTarget - presetCfg.lowerTolC);
-    desiredTargetC = Math.max(frostMinC, Math.min(curTarget, offTargetC, tolTargetC));
+    const rawCoastC = Math.max(frostMinC, Math.min(curTarget, offTargetC, tolTargetC));
+    if (
+      hystPrevCoast &&
+      hystPrevTarget != null &&
+      hystPrevTarget <= Math.min(curTarget, tolTargetC) &&
+      (sensorAir - hystPrevTarget) >= holdMarginC &&
+      hystPrevTarget >= offTargetC - 0.5
+    ) {
+      desiredTargetC = Math.max(frostMinC, hystPrevTarget);
+    } else {
+      desiredTargetC = rawCoastC;
+    }
   } else if (u0 >= 0.65) {
-    // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory within tMax0
-    const peakPlanned = Math.min(
-      Math.max(curTarget, tMax0),
-      Math.max(bestSim.xAir[1], bestSim.xAir[Math.min(4, H)], curTarget)
-    );
-    const activeTarget = Math.min(Math.max(curTarget, tMax0), Math.max(peakPlanned, curAir + 0.5));
+    // Active pre-heat / tariff pre-charge: aim cleanly at the planned upcoming peak trajectory within plannedCeiling
+    const activeCeiling = Math.min(Math.max(curTarget, tMax0), Math.max(curTarget, peakUpcoming, plannedPeakAir));
+    const peakPlanned = Math.min(activeCeiling, Math.max(bestSim.xAir[1], bestSim.xAir[Math.min(4, H)], curTarget));
+    const activeTarget = Math.min(activeCeiling, Math.max(peakPlanned, curAir + 0.5));
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(activeTarget)));
   } else if (u0 >= 0.25 && nextAir2 > curAir + 0.08) {
     // Rising pre-heat / Agile pre-charge ramp: allow planned pre-charging up to tMax0 while preventing 0.5°C relay dead-zone
@@ -888,10 +929,12 @@ export function solveRecedingHorizonEmpc({
     );
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, roundHalf(rampTarget)));
   } else {
-    // Steady modulation / gentle coast: track planned trajectory temperature without rounding active duty strictly below curAir
-    let maintTarget = roundHalf(nextAir2);
+    // Steady modulation / gentle hold: cap maintenance strictly at plannedCeilingC (never jump above curTarget
+    // on minor air drift) and apply ±0.10°C midpoint hysteresis so Balanced holds never chatter across 0.5°C steps.
+    const maintPrevTarget = hystPrevCoast ? null : hystPrevTarget;
+    let maintTarget = Math.min(plannedCeilingC, roundHalfWithHysteresis(nextAir2, maintPrevTarget, 0.10));
     if (u0 >= 0.08) {
-      const minMaintStep = Math.min(Math.max(curTarget, roundHalf(tMax0)), Math.ceil(curAir * 2) / 2);
+      const minMaintStep = Math.min(plannedCeilingC, Math.ceil(curAir * 2) / 2);
       maintTarget = Math.max(maintTarget, minMaintStep);
     }
     desiredTargetC = Math.max(frostMinC, Math.min(26.0, maintTarget));
@@ -968,6 +1011,7 @@ export function solveRecedingHorizonEmpc({
     solveMs: Number((performance.now() - tStart).toFixed(2)),
     horizonHours: Number(((H * STEP_MIN) / 60).toFixed(1)),
     u0: roundTo(u0, 3),
+    coastActive,
     desiredMode,
     desiredTargetC,
     projectedCostPence: roundTo(bestSim.energyCostP, 2),
