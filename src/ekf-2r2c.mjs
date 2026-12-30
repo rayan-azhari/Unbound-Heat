@@ -29,6 +29,11 @@ import {
   computeBoilerCondensingEfficiency,
   computeHeatPumpCop,
 } from "./energy.mjs";
+import {
+  DEFAULT_HYDRONIC_TAU_HOURS,
+  stepHydronicEmitterKw,
+  aggregateBoilerTelemetrySlots,
+} from "./boiler-bus.mjs";
 
 const SOLAR_ENV_FRACTION = 0.45;
 const MAX_FISHER_INFO = 250; // Realistic log-precision cap (min ~6.3% log-std) so fresh winter/gas/EMS data is never frozen out
@@ -494,6 +499,7 @@ export function createEkfState({
   params = null,
   infoMatrix = null,
   qDistKw = 0,
+  qEmitKw = 0,
   enableDisturbance = false,
   _sanitized = false,
 } = {}) {
@@ -505,6 +511,7 @@ export function createEkfState({
   // Steady-state initial wall temperature sits between outdoor and indoor air weighted by R_ea / (R_ie + R_ea)
   const initTEnv = outdoorC + rFrac * (airVal - outdoorC);
   const initQDist = finiteOr(qDistKw, 0);
+  const initQEmit = Math.max(0, finiteOr(qEmitKw, 0));
   const initP = enableDisturbance
     ? [[0.16, 0.04, 0], [0.04, 1.5, 0], [0, 0, 0.16]]
     : [[0.16, 0.04], [0.04, 1.5]];
@@ -514,6 +521,7 @@ export function createEkfState({
     tAir: airVal,
     tEnv: Number(initTEnv.toFixed(3)),
     qDistKw: Number(initQDist.toFixed(4)),
+    qEmitKw: Number(initQEmit.toFixed(4)),
     P: initP,
     params: p,
     infoMatrix: infoMatrix || null,
@@ -555,6 +563,9 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
   const baseState = prevState && Number.isFinite(prevState.tAir) && Number.isFinite(prevState.tEnv)
     ? prevState
     : createEkfState({ tAirC: finiteOr(obs?.tAirObs, 19.5), outdoorC, ts: obsTs, params: p, enableDisturbance });
+  const nextQEmitKw = obs?.qEmitKw != null && Number.isFinite(Number(obs.qEmitKw))
+    ? Number(Math.max(0, Number(obs.qEmitKw)).toFixed(4))
+    : Number(Math.max(0, finiteOr(baseState.qEmitKw, 0)).toFixed(4));
 
   const dtHours = Math.max(0, Math.min(24, (obsTs - (baseState.ts || obsTs)) / 3600000));
   const qAir = dtHours > 0 ? 0.06 * 2.5 * (1 - Math.exp(-dtHours / 2.5)) : 0;
@@ -605,8 +616,12 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
       }
     }
     const isOpenWindow = obs?.reason === "open_window";
-    // Damp disturbance process noise during unmetered relay-TPI heating so pHeatEst jitter doesn't leak into qDistKw
-    const qDistScale = isOpenWindow ? 0.10 : ((pHeatNetKw > 0.05 && !obs?.hasMeasuredHeat) ? 0.25 : 1.0);
+    // Damp disturbance process noise during unmetered relay-TPI heating (or relay-TPI boiler bus with residual hydronic lag)
+    const qDistScale = isOpenWindow
+      ? 0.10
+      : ((pHeatNetKw > 0.05 && !obs?.hasMeasuredHeat)
+          ? 0.25
+          : ((pHeatNetKw > 0.4 && obs?.isRelayTpiBus) ? 0.50 : 1.0));
     const qDistVar = dtHours > 0 ? (0.20 * qDistScale) * (tauD / 2) * (1 - Math.exp((-2 * dtHours) / tauD)) : 0;
     pm[0][0] = Math.max(1e-6, pm[0][0] + qAir);
     pm[1][1] = Math.max(1e-6, pm[1][1] + qEnv);
@@ -628,6 +643,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
           tAir: x0Pred,
           tEnv: x1Pred,
           qDistKw: Number(x2Pred.toFixed(4)),
+          qEmitKw: nextQEmitKw,
           P: pm,
           params: p,
         },
@@ -693,6 +709,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
         tAir: x0Post,
         tEnv: x1Post,
         qDistKw: Number(x2Post.toFixed(4)),
+        qEmitKw: nextQEmitKw,
         P: postP,
         params: p,
         lastInnovationC: Number(innovationC.toFixed(3)),
@@ -749,6 +766,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
         tAir: x0Pred,
         tEnv: x1Pred,
         qDistKw: finiteOr(baseState.qDistKw, 0),
+        qEmitKw: nextQEmitKw,
         P: [[pm00, (pm01 + pm10) / 2], [(pm01 + pm10) / 2, pm11]],
         params: p,
       },
@@ -789,6 +807,7 @@ export function stepEkf2R2C(prevState, obs, paramsOverride = null, {
       tAir: x0Post,
       tEnv: x1Post,
       qDistKw: finiteOr(baseState.qDistKw, 0),
+      qEmitKw: nextQEmitKw,
       P: [[post00, post01], [post01, post11]],
       params: p,
       lastInnovationC: Number(innovationC.toFixed(3)),
@@ -907,12 +926,142 @@ export function estimateNetHeatingPowerKw(reading, {
 }
 
 /**
+ * Precompute exact hydronic-lagged interval-average CH emitter power (kW) for every reading interval
+ * covered by boiler_telemetry rows (O(N+M), independent of 2R2C params so run once per identification).
+ */
+function precomputeBoilerStepPowers(readings, boilerTelemetry, {
+  energyCfg = {},
+  flatProfile = {},
+  thermal = null,
+  boilerProtocol = "ems_esp",
+  tauHours = DEFAULT_HYDRONIC_TAU_HOURS,
+} = {}) {
+  const n = Array.isArray(readings) ? readings.length : 0;
+  if (n < 2 || !Array.isArray(boilerTelemetry) || boilerTelemetry.length === 0) return null;
+
+  const specs = resolveBoilerSpecs(energyCfg);
+  const defaultFlowC = finiteOr(flatProfile?.boilerFlowTempC ?? thermal?.boilerFlowTempC, 58);
+  const isOt = boilerProtocol === "opentherm";
+  const btValid = [];
+  for (const row of boilerTelemetry) {
+    if (!row || !Number.isFinite(Number(row.ts))) continue;
+    const dhwActive = Boolean(row.dhw_active ?? row.dhwActive);
+    const heatingActive = Boolean(row.heating_active ?? row.heatingActive);
+    const explicitOff = row.burnerOn === false || row.burner_on === 0;
+    const rawMod = row.mod_pct ?? row.modulationPct;
+    const hasMod = rawMod != null && rawMod !== "" && Number.isFinite(Number(rawMod));
+    const clampedPct = hasMod ? clamp(Number(rawMod), 0, 100) : null;
+    const burnerFiring = !explicitOff && (clampedPct == null || clampedPct > 0 || isOt);
+
+    let burnerNetKw = null;
+    if (!heatingActive || dhwActive || !burnerFiring) {
+      burnerNetKw = 0;
+    } else if (clampedPct != null) {
+      const grossKw = isOt
+        ? specs.minChKw + ((specs.maxChKw - specs.minChKw) * clampedPct) / 100
+        : (clampedPct <= 0 ? 0 : Math.max(specs.minChKw, (specs.maxChKw * clampedPct) / 100));
+      if (grossKw <= 0) {
+        burnerNetKw = 0;
+      } else {
+        const rawFlow = row.flow_c ?? row.flowTempC;
+        const rawRet = row.return_c ?? row.returnTempC;
+        const measFlow = (rawFlow != null && Number.isFinite(Number(rawFlow)))
+          ? Number(rawFlow)
+          : ((rawRet != null && Number.isFinite(Number(rawRet))) ? Number(rawRet) + 11 : defaultFlowC);
+        const measEff = specs.heatingSource === "gas_boiler"
+          ? computeBoilerCondensingEfficiency(measFlow, {
+              controlType: "modulating",
+              regime: clampedPct < 40 ? "tpi_maintenance" : "nominal",
+              loadRatio: Math.max(0.15, isOt ? grossKw / Math.max(1, specs.maxChKw) : clampedPct / 100),
+            }) / 100
+          : 1.0;
+        burnerNetKw = clamp(grossKw * measEff, 0, specs.maxChKw);
+      }
+    }
+    if (burnerNetKw !== null) {
+      btValid.push({ ts: Number(row.ts), burnerNetKw });
+    }
+  }
+  if (btValid.length === 0) return null;
+  btValid.sort((a, b) => a.ts - b.ts);
+
+  const stepEmitKw = new Float64Array(n);
+  const stepEndEmitKw = new Float64Array(n);
+  stepEmitKw.fill(NaN);
+  stepEndEmitKw.fill(NaN);
+
+  const MAX_HOLD_MS = 5 * 60 * 1000;
+  let bi = 0;
+  let lastSample = null;
+  let qEmitKw = 0;
+
+  for (let i = 1; i < n; i++) {
+    const prevTs = Number(readings[i - 1]?.ts);
+    const curTs = Number(readings[i]?.ts);
+    const dtMs = curTs - prevTs;
+    while (bi < btValid.length && btValid[bi].ts <= prevTs) {
+      lastSample = btValid[bi++];
+    }
+    if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 6 * 3600000) {
+      qEmitKw = 0;
+      continue;
+    }
+
+    let cursor = prevTs;
+    let energyKwh = 0;
+    let coveredMs = 0;
+    while (bi < btValid.length && btValid[bi].ts <= curTs) {
+      const ev = btValid[bi++];
+      if (ev.ts > cursor) {
+        if (lastSample && (ev.ts - lastSample.ts) <= MAX_HOLD_MS) {
+          const segMs = ev.ts - cursor;
+          const segHr = segMs / 3600000;
+          const s = stepHydronicEmitterKw(qEmitKw, lastSample.burnerNetKw, segHr, tauHours);
+          qEmitKw = s.nextEmitKw;
+          energyKwh += s.avgEmitKw * segHr;
+          coveredMs += segMs;
+        } else {
+          const s = stepHydronicEmitterKw(qEmitKw, 0, (ev.ts - cursor) / 3600000, tauHours);
+          qEmitKw = s.nextEmitKw;
+        }
+      }
+      lastSample = ev;
+      cursor = ev.ts;
+    }
+
+    if (curTs > cursor) {
+      if (lastSample && (curTs - lastSample.ts) <= MAX_HOLD_MS) {
+        const segMs = curTs - cursor;
+        const segHr = segMs / 3600000;
+        const s = stepHydronicEmitterKw(qEmitKw, lastSample.burnerNetKw, segHr, tauHours);
+        qEmitKw = s.nextEmitKw;
+        energyKwh += s.avgEmitKw * segHr;
+        coveredMs += segMs;
+      } else {
+        const s = stepHydronicEmitterKw(qEmitKw, 0, (curTs - cursor) / 3600000, tauHours);
+        qEmitKw = s.nextEmitKw;
+      }
+    }
+
+    if (coveredMs >= dtMs * 0.5) {
+      stepEmitKw[i] = energyKwh / (coveredMs / 3600000);
+      stepEndEmitKw[i] = qEmitKw;
+    }
+  }
+
+  return { stepEmitKw, stepEndEmitKw };
+}
+
+/**
  * Evaluate joint 2R2C EKF negative log-likelihood (1-step temperature innovations + 30-min space-heat energy fit)
- * over a historical sequence of thermostat readings and optional smart-meter gas slots.
+ * over a historical sequence of thermostat readings and optional smart-meter / boiler-bus gas slots.
  */
 function evaluateSequenceNll(params, {
   readings,
   meterBySlot = null,
+  boilerSlots = null,
+  boilerStepPowers = null,
+  maxDccGasSlot = -Infinity,
   flatProfile = {},
   energyCfg = {},
   thermal = null,
@@ -936,6 +1085,19 @@ function evaluateSequenceNll(params, {
   const useDynQInt = Boolean(dynamicInternalGains || (Array.isArray(diurnalElecKw) && diurnalElecKw.length === 24));
   const heatingSource = energyCfg?.heatingSource || "gas_boiler";
   const SLOT_MS = 30 * 60 * 1000;
+  const isRelayTpiControl = (specs.controlType || "relay_tpi") === "relay_tpi";
+
+  // Build unified energy reference map (DCC slots + zero-lag post-DCC boiler pure-CH slots)
+  const hasDcc = meterBySlot instanceof Map && meterBySlot.size > 0;
+  const hasBoilerSlots = boilerSlots instanceof Map && boilerSlots.size > 0;
+  const hasEnergyRef = (slot) => {
+    if (hasDcc && meterBySlot.has(slot)) return true;
+    if (hasBoilerSlots && slot > maxDccGasSlot) {
+      const bt = boilerSlots.get(slot);
+      return Boolean(bt && bt.coveredMs >= 20 * 60000);
+    }
+    return false;
+  };
 
   let curState = createEkfState({
     tAirC: finiteOr(readings[0].indoor_c, 19.5),
@@ -950,7 +1112,7 @@ function evaluateSequenceNll(params, {
   let sqErrSum = 0;
   let evalPoints = 0;
 
-  // Track implied space-heat energy per 30-min slot when gas meter is present (telescoping 2-node storage balance)
+  // Track implied space-heat energy per 30-min slot when gas meter or boiler bus is present (telescoping 2-node storage balance)
   const predSlotKwh = new Map();
   const slotSignedNetKwh = new Map();
   const slotEffWeightedHr = new Map();
@@ -994,14 +1156,23 @@ function evaluateSequenceNll(params, {
       : params.qIntKw;
 
     powerCache.windMult = windMult;
-    let pHeatNetKw = estimateNetHeatingPowerKw(r, {
-      flatProfile: fpWind,
-      energyCfg,
-      thermal,
-      params,
-      qIntKw: stepQIntKw,
-      _cached: powerCache,
-    });
+    const measuredEmitKw = boilerStepPowers && Number.isFinite(boilerStepPowers.stepEmitKw[i])
+      ? boilerStepPowers.stepEmitKw[i]
+      : null;
+    const hasMeasuredHeat = measuredEmitKw !== null;
+    const pHeatNetKw = hasMeasuredHeat
+      ? measuredEmitKw
+      : estimateNetHeatingPowerKw(r, {
+          flatProfile: fpWind,
+          energyCfg,
+          thermal,
+          params,
+          qIntKw: stepQIntKw,
+          _cached: powerCache,
+        });
+    const endEmitKw = hasMeasuredHeat && Number.isFinite(boilerStepPowers.stepEndEmitKw[i])
+      ? boilerStepPowers.stepEndEmitKw[i]
+      : pHeatNetKw;
     const midTs = Number.isFinite(prev?.ts) ? 0.5 * (prev.ts + r.ts) : r.ts;
     const slot = Math.floor(midTs / SLOT_MS) * SLOT_MS;
     const dtHr = dtMs / 3600000;
@@ -1017,15 +1188,18 @@ function evaluateSequenceNll(params, {
       solarWm2,
       windMult,
       pHeatNetKw,
+      qEmitKw: endEmitKw,
       qIntKw: stepQIntKw,
       reason: r.reason || null,
+      hasMeasuredHeat,
+      isRelayTpiBus: hasMeasuredHeat && isRelayTpiControl,
     }, params, { flatProfile: fpWind, enableDisturbance, _sanitized: true });
 
     curState = step.state;
 
     // Exact telescoping 2-node energy conservation across each 30-min slot:
     // Summing Ti + Te ODEs cancels internal R_ie and telescopes internal 2-min quantization noise without per-tick rectification bias
-    if (meterBySlot && meterBySlot.has(slot) && r.reason !== "open_window") {
+    if (hasEnergyRef(slot) && r.reason !== "open_window") {
       totalSlotMs.set(slot, (totalSlotMs.get(slot) || 0) + dtMs);
       if (pHeatNetKw > 0.05) {
         activeSlotMs.set(slot, (activeSlotMs.get(slot) || 0) + dtMs);
@@ -1038,7 +1212,10 @@ function evaluateSequenceNll(params, {
       const outLossKw = gIaWind * (tAirMid - outC) + (tEnvMid - outC) / rEaEff;
       const dStorageKwh = params.cI * (curState.tAir - prevTAir) + params.cE * (curState.tEnv - prevTEnv);
       const netFluxKwh = (outLossKw - (solarWm2 * params.aSol) / 1000 - stepQIntKw) * dtHr + dStorageKwh;
-      const eff = isHeatPump ? computeHeatPumpCop(outC, flowC) : nomEff;
+      const btSlot = hasBoilerSlots ? boilerSlots.get(slot) : null;
+      const eff = isHeatPump
+        ? computeHeatPumpCop(outC, flowC)
+        : ((btSlot && btSlot.coveredMs >= 20 * 60000 && Number.isFinite(btSlot.avgEff)) ? btSlot.avgEff : nomEff);
       slotSignedNetKwh.set(slot, (slotSignedNetKwh.get(slot) || 0) + netFluxKwh);
       slotEffWeightedHr.set(slot, (slotEffWeightedHr.get(slot) || 0) + eff * dtHr);
     }
@@ -1054,13 +1231,15 @@ function evaluateSequenceNll(params, {
   for (const [slot, signedNet] of slotSignedNetKwh.entries()) {
     const covMs = totalSlotMs.get(slot) || 0;
     const actMs = activeSlotMs.get(slot) || 0;
+    const btSlot = hasBoilerSlots ? boilerSlots.get(slot) : null;
+    const boilerActive = Boolean(btSlot && btSlot.coveredMs >= 20 * 60000 && btSlot.chKwhEst >= 0.05);
     const avgEff = covMs > 0 ? (slotEffWeightedHr.get(slot) || 0) / (covMs / 3600000) : nomEff;
-    const slotNetKwh = actMs > 0 ? Math.max(0, signedNet) : 0;
+    const slotNetKwh = (actMs > 0 || boilerActive) ? Math.max(0, signedNet) : 0;
     predSlotKwh.set(slot, slotNetKwh / Math.max(0.5, avgEff));
   }
 
   // Energy NLL over clean active heating 1-hour pairs (anti-aliased against 30m TPI boundary jitter)
-  // Subtracts learned non-heating DHW/hob baseline & applies Huber loss against unmodelled cooking/shower spikes
+  // Uses exact boiler-bus CH/DHW separation when available, otherwise subtracts learned DHW/hob baseline + Huber loss
   let energyNll = 0;
   let sumAct = 0;
   let sumAbsErr = 0;
@@ -1068,19 +1247,43 @@ function evaluateSequenceNll(params, {
   const learnedDhwWd = Math.max(0, finiteOr(energyCfg?.learned?.nonHeatingWeekdayKwhPerDay, 0)) / 48;
   const learnedDhwWe = Math.max(0, finiteOr(energyCfg?.learned?.nonHeatingWeekendKwhPerDay, learnedDhwWd * 48)) / 48;
   const standbySlotKwh = Math.max(0, finiteOr(energyCfg?.learned?.standbyTrickleKwhPerDay, 0)) / 48;
-  if (meterBySlot && predSlotKwh.size >= 4) {
+  if ((hasDcc || hasBoilerSlots) && predSlotKwh.size >= 4) {
     const hourly = new Map();
     for (const [slot, pred] of predSlotKwh.entries()) {
       const cov = totalSlotMs.get(slot) || 0;
       const actMs = activeSlotMs.get(slot) || 0;
-      if (cov < 20 * 60000 || actMs < 10 * 60000) continue;
+      const bt = hasBoilerSlots ? boilerSlots.get(slot) : null;
+      const hasFullBt = Boolean(bt && bt.coveredMs >= 20 * 60000);
+      if (cov < 20 * 60000 || (actMs < 10 * 60000 && !(hasFullBt && bt.chKwhEst >= 0.08))) continue;
+
+      let actual = null;
+      const hasDccSlot = hasDcc && meterBySlot.has(slot);
+      if (hasDccSlot) {
+        const rawActual = meterBySlot.get(slot);
+        if (!Number.isFinite(rawActual) || rawActual < 0) continue;
+        if (hasFullBt) {
+          if (bt.dhwKwhEst > 0.05) {
+            actual = Math.max(0, rawActual - bt.dhwKwhEst - standbySlotKwh);
+          } else if (rawActual > (bt.chKwhEst + bt.dhwKwhEst) * 1.35 + 0.35) {
+            // Gas-hob cooking spike on top of CH: prefer clean boiler CH measurement
+            actual = Math.max(0, bt.chKwhEst);
+          } else {
+            actual = Math.max(0, rawActual - standbySlotKwh);
+          }
+        } else {
+          const dow = new Date(slot).getUTCDay();
+          const nonHeatBaseline = Math.min(rawActual * 0.35, (dow === 0 || dow === 6 ? learnedDhwWe : learnedDhwWd) * 0.35 + standbySlotKwh);
+          actual = Math.max(0, rawActual - nonHeatBaseline);
+        }
+      } else if (hasFullBt && slot > maxDccGasSlot) {
+        // Post-DCC zero-lag pure-CH boiler slot: skip heuristic DHW subtraction!
+        actual = Math.max(0, bt.chKwhEst);
+      } else {
+        continue;
+      }
+
       activeHeatingMeterSlots++;
-      const rawActual = meterBySlot.get(slot);
-      if (!Number.isFinite(rawActual) || rawActual < 0) continue;
-      const dow = new Date(slot).getUTCDay();
-      const nonHeatBaseline = Math.min(rawActual * 0.35, (dow === 0 || dow === 6 ? learnedDhwWe : learnedDhwWd) * 0.35 + standbySlotKwh);
-      const actual = Math.max(0, rawActual - nonHeatBaseline);
-      // Ignore obvious DHW/shower outlier spikes (> 2.2x expected + 1.2 kWh)
+      // Ignore obvious unmodelled outlier spikes (> 2.2x expected + 1.2 kWh)
       if (pred > 0.1 && actual > pred * 2.2 + 1.2) continue;
       const hr = Math.floor(slot / 3600000) * 3600000;
       const cur = hourly.get(hr) || { act: 0, pred: 0, slots: 0 };
@@ -1130,6 +1333,8 @@ function evaluateSequenceNll(params, {
  */
 export function replayHistoryIntoEkf({
   readings = [],
+  boilerTelemetry = [],
+  boilerProtocol = "ems_esp",
   params = null,
   flatProfile = {},
   energyCfg = {},
@@ -1148,8 +1353,16 @@ export function replayHistoryIntoEkf({
     return { state: createEkfState({ params: p, enableDisturbance }), rmseC: null, evalPoints: 0 };
   }
 
+  const boilerStepPowers = precomputeBoilerStepPowers(sorted, boilerTelemetry, {
+    energyCfg,
+    flatProfile,
+    thermal,
+    boilerProtocol,
+  });
+
   const res = evaluateSequenceNll(p, {
     readings: sorted,
+    boilerStepPowers,
     flatProfile,
     energyCfg,
     thermal,
@@ -1181,6 +1394,8 @@ export function replayHistoryIntoEkf({
 export function identifyEkf2R2C({
   readings = [],
   gasMeterReadings = [],
+  boilerTelemetry = [],
+  boilerProtocol = "ems_esp",
   flatProfile = {},
   energyCfg = {},
   thermal = null,
@@ -1255,19 +1470,31 @@ export function identifyEkf2R2C({
   const SLOT_MS = 30 * 60 * 1000;
   const isGasHeating = (energyCfg?.heatingSource || "gas_boiler") === "gas_boiler";
   const meterBySlot = new Map();
+  let maxDccGasSlot = -Infinity;
   if (isGasHeating) {
     for (const m of (Array.isArray(gasMeterReadings) ? gasMeterReadings : [])) {
       if (!m || !Number.isFinite(m.ts) || !Number.isFinite(m.kwh) || m.kwh < 0) continue;
       const slot = Math.floor(m.ts / SLOT_MS) * SLOT_MS;
       meterBySlot.set(slot, (meterBySlot.get(slot) || 0) + m.kwh);
+      if (slot > maxDccGasSlot) maxDccGasSlot = slot;
     }
   }
+  const hasBoilerInput = isGasHeating && Array.isArray(boilerTelemetry) && boilerTelemetry.length > 0;
+  const boilerSlots = hasBoilerInput
+    ? aggregateBoilerTelemetrySlots(boilerTelemetry, { energyCfg, protocol: boilerProtocol, flatProfile })
+    : null;
+  const boilerStepPowers = hasBoilerInput
+    ? precomputeBoilerStepPowers(sorted, boilerTelemetry, { energyCfg, flatProfile, thermal, boilerProtocol })
+    : null;
 
   // 1. Strictly prequential out-of-sample evaluation BEFORE updating parameters!
   // Offline parameter identification ALWAYS keeps enableDisturbance: false so qDistKw never masks HTC/cE/aSol/kWind.
   const seqEvalBase = {
     readings: sorted,
-    meterBySlot: meterBySlot.size >= 4 ? meterBySlot : null,
+    meterBySlot: meterBySlot.size > 0 ? meterBySlot : null,
+    boilerSlots: boilerSlots && boilerSlots.size > 0 ? boilerSlots : null,
+    boilerStepPowers,
+    maxDccGasSlot,
     flatProfile,
     energyCfg,
     thermal,

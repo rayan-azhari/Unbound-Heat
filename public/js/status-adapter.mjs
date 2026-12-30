@@ -452,9 +452,9 @@ export function buildBoilerBusDisplay(bb) {
     ? "metric-val accent-green"
     : (m?.condensing === false ? "metric-val accent-amber" : "metric-val");
   const condensingSubText = m?.condensing === true
-    ? "Condensing (<54°C)"
+    ? (m.exhaustTempC != null ? `Condensing · Flue ${Number(m.exhaustTempC).toFixed(1)}°C` : "Condensing (<54°C)")
     : (m?.condensing === false
-      ? "Non-condensing"
+      ? (m.exhaustTempC != null ? `Non-condensing · Flue ${Number(m.exhaustTempC).toFixed(1)}°C` : "Non-condensing")
       : (m?.mode === "pump_purge"
         ? "Pre-purge / pump"
         : (isIdleBurner ? "Burner off" : "Waiting for data")));

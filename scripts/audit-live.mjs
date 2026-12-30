@@ -185,9 +185,9 @@ async function main() {
       }
 
       if (hasSetback && !isDynamicElec && pt.targetC <= minTarget + 0.1) {
-        // Exclude 2.5h (5 half-hour slots) pre-heat window ahead of upward step
+        // Exclude 3.0h (6 half-hour slots) pre-heat window ahead of upward step (covers cold-weather deep morning recovery)
         let nearPreheat = false;
-        for (let f = 1; f <= 5 && i + f < traj.length; f++) {
+        for (let f = 1; f <= 6 && i + f < traj.length; f++) {
           if (traj[i + f].targetC > pt.targetC + 0.5) {
             nearPreheat = true;
             break;

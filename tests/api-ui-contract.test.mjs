@@ -975,4 +975,130 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       cleanup();
     }
   });
+
+  it("round-trips all 8 additive boiler_telemetry columns through SQLite + NDJSON backup/restore and formats Flue temp in Live Boiler UI", async () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const t0 = Date.UTC(2026, 11, 30, 14, 15, 0);
+      db.insertBoilerTelemetry({
+        ts: t0,
+        flowTempC: 53.3,
+        returnTempC: null,
+        modulationPct: 34,
+        heatingActive: true,
+        dhwActive: false,
+        pressureBar: 1.1,
+        faultCode: null,
+        selFlowTempC: 54,
+        exhaustTempC: 23.7,
+        pumpModPct: 85,
+        gasMeterHeatKwh: 23825.3,
+        gasMeterDhwKwh: 3155.4,
+        nrgHeatKwh: 1.74,
+        nrgDhwKwh: 0.42,
+        heatStarts: 21638,
+      });
+
+      const rows = db.getBoilerTelemetrySince(t0 - 1000, 60000);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].sel_flow_c, 54);
+      assert.equal(rows[0].exhaust_c, 23.7);
+      assert.equal(rows[0].pump_mod_pct, 85);
+      assert.equal(rows[0].gas_heat_kwh, 23825.3);
+      assert.equal(rows[0].gas_dhw_kwh, 3155.4);
+      assert.equal(rows[0].nrg_heat_kwh, 1.74);
+      assert.equal(rows[0].nrg_dhw_kwh, 0.42);
+      assert.equal(rows[0].heat_starts, 21638);
+
+      // Streaming NDJSON export -> fresh DB import round-trips all 8 columns cleanly
+      let ndjson = "";
+      for await (const chunk of db.exportBackupNdjsonStream({ includeSecrets: false })) ndjson += chunk;
+      const { db: db2, cleanup: cleanup2 } = makeTempDb();
+      try {
+        await db2.importBackupNdjsonStream(ndjson);
+        const restored = db2.getBoilerTelemetrySince(t0 - 1000, 60000);
+        assert.equal(restored.length, 1);
+        assert.equal(restored[0].sel_flow_c, 54);
+        assert.equal(restored[0].exhaust_c, 23.7);
+        assert.equal(restored[0].pump_mod_pct, 85);
+        assert.equal(restored[0].gas_heat_kwh, 23825.3);
+        assert.equal(restored[0].gas_dhw_kwh, 3155.4);
+        assert.equal(restored[0].nrg_heat_kwh, 1.74);
+        assert.equal(restored[0].nrg_dhw_kwh, 0.42);
+        assert.equal(restored[0].heat_starts, 21638);
+
+        // Legacy NDJSON omitting the 8 additive columns imports cleanly with null defaults
+        const legacyNdjson = ndjson
+          .split("\n")
+          .map((line) => {
+            if (!line.trim()) return line;
+            const rec = JSON.parse(line);
+            if (rec.type === "boiler_telemetry" && rec.data) {
+              for (const k of ["sel_flow_c", "exhaust_c", "pump_mod_pct", "gas_heat_kwh", "gas_dhw_kwh", "nrg_heat_kwh", "nrg_dhw_kwh", "heat_starts"]) {
+                delete rec.data[k];
+              }
+            }
+            return JSON.stringify(rec);
+          })
+          .join("\n");
+        await db2.importBackupNdjsonStream(legacyNdjson);
+        const legacyRow = db2.getBoilerTelemetrySince(t0 - 1000, 60000)[0];
+        assert.equal(legacyRow.flow_c, 53.3);
+        assert.equal(legacyRow.exhaust_c, null);
+        assert.equal(legacyRow.heat_starts, null);
+      } finally {
+        cleanup2();
+      }
+
+      // Live Boiler UI card displays Flue temp when condensing and sanitizes idle exhausttemp=0 to null
+      const matter = new ContractStubMatter();
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: { getData: () => null },
+        presence: { getState: () => ({ isHome: true }) },
+        notifications: { send: async () => ({ ok: true }) },
+      });
+      engine.config.bridges.boilerBus.enabled = true;
+      engine.boilerBus._ingest({
+        curflowtemp: 53.3,
+        selflowtemp: 54,
+        exhausttemp: 23.7,
+        heatingpumpmod: 85,
+        curburnpow: 34,
+        burngas: "on",
+        heatingactive: "on",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+        gasmeterheat: 23825.3,
+        nrgheat: 1.74,
+        heatstarts: 21638,
+      });
+      const stFire = engine.getBridgesStatus().boilerBus;
+      assert.equal(stFire.liveMetrics.exhaustTempC, 23.7);
+      assert.equal(stFire.liveMetrics.selFlowTempC, 54);
+      assert.equal(stFire.liveMetrics.pumpModPct, 85);
+      assert.equal(stFire.liveMetrics.gasMeterHeatKwh, 23825.3);
+      assert.equal(stFire.liveMetrics.nrgHeatKwh, 1.74);
+      assert.equal(stFire.liveMetrics.heatStarts, 21638);
+      const vmFire = buildBoilerBusDisplay(stFire);
+      assert.equal(vmFire.condensingSubText, "Condensing · Flue 23.7°C");
+
+      engine.boilerBus._ingest({
+        curflowtemp: 34.0,
+        exhausttemp: 0,
+        curburnpow: 0,
+        burngas: "off",
+        heatingactive: "off",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      const stIdle = engine.getBridgesStatus().boilerBus;
+      assert.equal(stIdle.liveMetrics.exhaustTempC, null);
+    } finally {
+      cleanup();
+    }
+  });
 });

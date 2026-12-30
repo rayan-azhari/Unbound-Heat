@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (3.4.0+)
+- **EMS-ESP Telemetry Hardening, Hydronic-Lag EKF & Boiler-Backed Offline Learning (`public/sw.js` `v56`):**
+  - Fixed dead `passing_trv` boiler health lookup (`src/automation.mjs` now checks `boilerBus.checkFailSafe(now).healthy` and `.latest`), eliminated spurious boot disconnect/reconnect push alerts with a `15–30s` `BoilerBusService` startup grace window, and prevented `±30ms` HTTP poll latency jitter from halving 30-second SQLite `boiler_telemetry` persistence cadence (`minPersistMs = 80%` of poll interval).
+  - Extended `boiler_telemetry` with 8 additive nullable columns (`sel_flow_c`, sanitized `exhaust_c`, `pump_mod_pct`, `gas_heat_kwh`, `gas_dhw_kwh`, `nrg_heat_kwh`, `nrg_dhw_kwh`, `heat_starts`, raised 14-day query limit to `60,000` rows, and wired into JSON/`UHBK3` streaming backup/restore) and added live condensing **Flue** exhaust temperature subtext to the Live Boiler card.
+  - Added an energy-conserving 1st-order hydronic emitter lag buffer (`stepHydronicEmitterKw`, `τ_rad = 10 min`) into the live 3-state EKF (via 30s `_boilerHydronic` accumulator + `0.50×` `isRelayTpiBus` damping) and offline 14-day EKF identification/72h replay, eliminating 230V Relay-TPI burst innovation spikes.
+  - Added single-source `aggregateBoilerTelemetrySlots()` (`nrg_heat_kwh` midnight-reset-safe cross-check + modulation integration) wired into offline `identifyEkf2R2C()`, `runRecursiveCalibration()` (0h-lag post-DCC pure-CH bridging + overlapping DCC DHW/hob cleaning while keeping Stage 6 isolated to whole-flat DCC), and 7-day FDD gas disaggregation, plus hardware `heat_starts` / 30s burner short-cycling detection in `evaluateCusumFdd()`, and widened `audit-live.mjs` Check 6 morning pre-heat exclusion to `3.0h` (`225` tests, `92.65%` lines / `79.40%` branches).
+- **Live Boiler Telemetry Cards, Min/Max Flow UI & Physical EMS Bus Disconnect Alerts (`public/sw.js` `v54`):**
+  - Added Live Boiler Telemetry cards on Home & Insights (firing-only condensing efficiency & EN 442 return estimate when no return thermistor is fitted), ground-truth `isHeatingInferred()` dial/Room sync, Settings Min/Max Flow (°C) bounds, Worcester Bosch `" --"` standby service-code whitelisting, and `/api/system/info` `bus.busStatus` physical EMS bus disconnect detection with Home Watchdog alert banners & push disconnect/reconnect notifications.
+- **Active eMPC Steady-Hold Chatter Fix & `diurnalElecKw` Auto-Bootstrap:**
+  - Added `plannedCeilingC` steady-hold upward target cap, sensor-aligned relay-TPI coast-down hysteresis (`0.55 / 0.45 °C`, `u0 <= 0.04 / >= 0.08`), `±0.10 °C` steady quantization hysteresis, persistent `lastEmpcAction` history across soft weather/EKF cache refreshes, gas `grid_update` skip, and automatic startup/lagged-DCC `diurnalElecKw` bootstrap.
+
 ## 3.4.0
 - **eMPC Relay-TPI Coast-Down Fix, Integrated Operative Comfort Boost & Dynamic Internal Gains (Online 3-State Augmented EKF):**
   - **Strict Relay-TPI Coast-Down Shutoff (`src/empc.mjs`):** When eMPC commands idle/coast (`u0 <= 0.04`), floors the emitted setpoint to `Math.min(curTarget, floorHalf(curAir - coastMarginC), roundHalf(curTarget - lowerTolC))` (`0.6 °C` on `relay_tpi`, `0.5 °C` on modulating boilers) so relay-TPI thermostats stop firing cleanly during warm weather or cooking surges without distorting deep setback targets.

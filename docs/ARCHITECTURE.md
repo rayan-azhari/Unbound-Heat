@@ -66,8 +66,9 @@ All evaluations execute sequentially through `evalChain` so concurrent events (e
 flowchart LR
   MC["MatterThermostatClient\n(src/matter-client.mjs)"] -->|"readings & thermal_samples"| DB[("ThermostatDB\n(src/db.mjs)")]
   SM["SmartMeterService\n(src/smart-meter.mjs)"] -->|"PT30M gas & elec kWh"| DB
-  DB -->|"14d readings/gas + 60d samples"| PL["Physics Learner\n(src/physics-learner.mjs)"]
-  PL -->|"energy.learned + HTC + kW"| DB
+  BB["BoilerBusService\n(src/boiler-bus.mjs)"] -->|"30s boiler_telemetry &\nτ_rad=10m hydronic buffer"| DB
+  DB -->|"14d readings/gas/boiler + 60d samples"| PL["Physics Learner & EKF\n(physics-learner.mjs · ekf-2r2c.mjs)"]
+  PL -->|"energy.learned + HTC + kW + 2R2C"| DB
   PL -->|"learned windSensitivity"| WX["WeatherService\n(src/weather.mjs)"]
   PL -->|"Phase-1 air coast & τ_env"| AE["HeatingAutomationEngine\n(src/automation.mjs)"]
   PL -->|"HTC, ramp, TPI, gain, DHW"| EN["EnergyCostService\n(src/energy.mjs)"]
@@ -92,7 +93,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`meter_readings`**: Half-hourly UK smart meter readings (`fuel` `'gas'|'electricity'`, `ts`, `kwh`, `source`) synced from Hildebrand Bright / Glowmarkt DCC (with auto-healing 3–7 day gap/lag routine lookback) or Glow CAD local MQTT, bounded per-fuel by `resolveFuelWatermarkBounds()` (which unions persisted Bright watermarks with live `glow_cad_mqtt` timestamps and clamps stale `/first-time` dates up to `getFirstNonZeroMeterTs()`) so pre-enrolment and trailing unpublished zero slots are excluded while genuine post-enrolment idle/holiday zeros are preserved, and included in streaming NDJSON backups (`UHBK3`).
 - **`ekf_state`** *(v3.0.0+, `user_version = 3`)*: Persisted per-node 2R2C EKF-MLE state (`t_air`, `t_env`, covariance `p_json` — upgraded seamlessly from `2×2` to `3×3` for online disturbance tracking, parameters `params_json`, Fisher information matrix `info_matrix_json`, `vtt_mould_index`, `vtt_updated_ts`, plus additive columns `vtt_dry_hours`, `last_innovation_c`, `last_innovation_z`, `last_obs_ts`, and `q_dist_kw` for the online internal-gain disturbance observer).
 - **`mpc_shadow_runs`** *(v3.0.0)*: Counterfactual eMPC vs. Priority Rules audit trail (`ts`, `horizon_json`, `shadow_cost_p`, `actual_cost_p`, `shadow_comfort_err`, `actual_comfort_err`).
-- **`boiler_telemetry`** *(v3.0.0)*: Real-time EMS-ESP / OpenTherm boiler telemetry (`ts`, `flow_c`, `return_c`, `mod_pct` from `curburnpow`, `pressure_bar`, separate `dhw_active` and `heating_active`, `fault_code`), feeding ground-truth CH power into the live 2R2C EKF and deterministic CH/DHW separation into FDD.
+- **`boiler_telemetry`** *(v3.0.0+, extended in v3.4.0+)*: Real-time EMS-ESP / OpenTherm boiler telemetry (`ts`, `flow_c`, `return_c`, `mod_pct` from `curburnpow`, `pressure_bar`, separate `dhw_active` and `heating_active`, `fault_code`, plus 8 additive columns: `sel_flow_c`, sanitized `exhaust_c`, `pump_mod_pct`, `gas_heat_kwh`, `gas_dhw_kwh`, `nrg_heat_kwh`, `nrg_dhw_kwh`, `heat_starts`; queried up to `60,000` rows for 14-day 30s coverage and preserved across JSON/`UHBK3` backups). Feeds the online `τ_rad = 10 min` hydronic emitter lag buffer into the live 3-state EKF, single-source `aggregateBoilerTelemetrySlots()` into 0h-lag post-DCC offline EKF/physics learning & FDD disaggregation, and hardware `heat_starts` short-cycling detection into CUSUM FDD.
 - **`fdd_incidents`** *(v3.0.0)*: CUSUM fault diagnostic incident log (`id`, `kind`, `node_id`, `severity`, `score`, `first_seen_ts`, `last_seen_ts`, `resolved_ts`, `detail`).
 - **`occupancy_histograms`** *(v3.0.0)*: Exponentially weighted 96-slot weekday/weekend occupancy histograms (`key`, `json`, `updated_at`).
 - **`tariff_rates`** *(v3.1.0)*: Cached half-hourly dynamic tariff slots (`product`, `fuel`, `valid_from`, `valid_to`, `rate_pence`) synced from Octopus Account GraphQL / Agile / Cosy APIs and preserved in `UHBK3` backups.
@@ -153,7 +154,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `GET` | `/api/empc/plan` | `?hours=4..24&nodeId=1` | Computes mode- and override-aware 4–24h (default `24h`) 2R2C Receding-Horizon eMPC plan, `forecastMode`/`forecastModeUntil`, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
 | `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + thermostat-aligned 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
-| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec), Glow CAD, Solar PV, and HA Bridge |
+| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec, `busDisconnected`, and `liveMetrics` with `flowTempC`, `estReturnTempC`, `condensing`, `efficiencyPct`, `exhaustTempC`, `selFlowTempC`, `pumpModPct`, `gasMeterHeatKwh`, `nrgHeatKwh`, `heatStarts`), Glow CAD, Solar PV, and HA Bridge |
 | `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over EMS-ESP / OpenTherm (30–80 °C) |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
 | `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |

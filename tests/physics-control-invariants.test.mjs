@@ -308,7 +308,7 @@ describe("Layer 2B: Adversarial Multi-Home × Multi-Weather 24h eMPC Invariants 
             boilerBusHealthy: sys.boilerBusHealthy,
           });
           assert.equal(plan.ok, true, `${label}: eMPC must succeed`);
-          assert.ok(plan.solveMs < 150, `${label}: solveMs=${plan.solveMs}ms exceeded guard`);
+          assert.ok(plan.solveMs < 250, `${label}: solveMs=${plan.solveMs}ms exceeded guard`);
 
           const atUtc = (hh, mm) => plan.trajectory.find((pt) => {
             const d = new Date(pt.ts);

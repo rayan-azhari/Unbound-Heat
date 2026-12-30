@@ -24,6 +24,7 @@ import {
   computeBoilerCondensingEfficiency,
   simulateModulatingBoiler,
 } from "./energy.mjs";
+import { aggregateBoilerTelemetrySlots } from "./boiler-bus.mjs";
 
 const SLOT_MS = 30 * 60 * 1000;
 const COMPASS_BEARINGS = [0, 45, 90, 135, 180, 225, 270, 315];
@@ -607,6 +608,8 @@ function evaluatePrequentialMetrics(evalPaired, simPre) {
  */
 export function runRecursiveCalibration({
   gasMeterReadings = [],
+  boilerTelemetry = [],
+  boilerProtocol = "ems_esp",
   thermostatReadings = [],
   thermalSamples = [],
   flatProfile = {},
@@ -655,14 +658,16 @@ export function runRecursiveCalibration({
   const prevCalHtc = finiteOrNull(prevBoiler.calibratedHtcWPerK);
   let nextCalibratedHtc = prevCalHtc !== null ? Math.round(prevCalHtc) : null;
 
-  // Clean published gas readings (keep valid zero slots within active published span)
+  const isGasHeating = (energyCfg?.heatingSource || "gas_boiler") === "gas_boiler";
+
+  // Clean published whole-flat SMETS2 gas readings (keep valid zero slots within active published span)
   const validGasAll = (Array.isArray(gasMeterReadings) ? gasMeterReadings : [])
     .filter((r) => r && Number.isFinite(Number(r.ts)) && Number.isFinite(Number(r.kwh)) && Number(r.kwh) >= 0)
     .map((r) => ({ ts: Math.round(Number(r.ts)), kwh: Number(r.kwh) }))
     .sort((a, b) => a.ts - b.ts);
 
   let firstNonZeroTs = null;
-  let latestGasTs = validGasAll.length > 0 ? validGasAll[validGasAll.length - 1].ts : null;
+  let latestDccGasTs = validGasAll.length > 0 ? validGasAll[validGasAll.length - 1].ts : null;
   for (const g of validGasAll) {
     if (g.kwh > 0) {
       if (firstNonZeroTs === null) firstNonZeroTs = g.ts;
@@ -671,7 +676,47 @@ export function runRecursiveCalibration({
   const gas = firstNonZeroTs != null
     ? validGasAll.filter((g) => g.ts >= firstNonZeroTs)
     : validGasAll;
-  if (gas.length > 0) latestGasTs = gas[gas.length - 1].ts;
+  if (gas.length > 0) latestDccGasTs = gas[gas.length - 1].ts;
+
+  // Build CH-cleaned & zero-lag post-DCC boiler-bus space-heating series (keep whole-flat `gas` untouched for Stage 6!)
+  const boilerSlots = isGasHeating && Array.isArray(boilerTelemetry) && boilerTelemetry.length > 0
+    ? aggregateBoilerTelemetrySlots(boilerTelemetry, { energyCfg, protocol: boilerProtocol, flatProfile })
+    : null;
+  const spaceGas = [];
+  for (const g of gas) {
+    const slotKey = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
+    const bt = boilerSlots?.get(slotKey);
+    if (bt && bt.coveredMs >= 20 * 60000) {
+      let cleanKwh = g.kwh;
+      if (bt.dhwKwhEst > 0.05) {
+        cleanKwh = Math.max(0, g.kwh - bt.dhwKwhEst);
+      } else if (g.kwh > (bt.chKwhEst + bt.dhwKwhEst) * 1.35 + 0.35) {
+        cleanKwh = Math.max(0, bt.chKwhEst);
+      }
+      spaceGas.push({ ts: g.ts, kwh: Number(cleanKwh.toFixed(4)), fromDcc: true, boilerCleaned: true });
+    } else {
+      spaceGas.push({ ts: g.ts, kwh: g.kwh, fromDcc: true, boilerCleaned: false });
+    }
+  }
+  let postDccBoilerSlotsAdded = 0;
+  if (boilerSlots && boilerSlots.size > 0) {
+    const btKeys = [...boilerSlots.keys()].sort((a, b) => a - b);
+    for (const slotKey of btKeys) {
+      if (latestDccGasTs != null && slotKey <= latestDccGasTs) continue;
+      const bt = boilerSlots.get(slotKey);
+      if (!bt || bt.coveredMs < 20 * 60000) continue;
+      spaceGas.push({
+        ts: slotKey,
+        kwh: Number(Math.max(0, bt.chKwhEst).toFixed(4)),
+        fromDcc: false,
+        pureCh: true,
+        boilerCleaned: true,
+        source: "boiler_bus",
+      });
+      postDccBoilerSlotsAdded++;
+    }
+  }
+  const latestGasTs = spaceGas.length > 0 ? spaceGas[spaceGas.length - 1].ts : latestDccGasTs;
 
   const hasNewGasBatch =
     latestGasTs != null &&
@@ -716,7 +761,6 @@ export function runRecursiveCalibration({
   }
 
   // Non-gas heating sources (heat_pump, electric_direct): never fit SMETS2 gas-hob/DHW meter slots against space heating!
-  const isGasHeating = (energyCfg?.heatingSource || "gas_boiler") === "gas_boiler";
   if (!isGasHeating) {
     return {
       changed,
@@ -774,11 +818,18 @@ export function runRecursiveCalibration({
 
   const slots = buildAlignedSlotTelemetry(thermostatReadings, effectiveFlatProfile);
   const paired = [];
-  for (const g of gas) {
+  for (const g of spaceGas) {
     const slotKey = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
     const s = slots.get(slotKey);
     if (!s || s.coveredMin < 18 || s.avgIn == null) continue;
     paired.push({ g, s, slotKey });
+  }
+  const pairedDcc = [];
+  for (const g of gas) {
+    const slotKey = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
+    const s = slots.get(slotKey);
+    if (!s || s.coveredMin < 18 || s.avgIn == null) continue;
+    pairedDcc.push({ g, s, slotKey });
   }
 
   // --- Step 0: Honest Out-of-Sample Prequential Evaluation BEFORE Parameter Updates ---
@@ -1083,11 +1134,14 @@ export function runRecursiveCalibration({
     25
   );
 
-  if (simRaw.available && paired.length >= 24) {
+  // Stage 6 runs strictly on whole-flat SMETS2 DCC gas (`pairedDcc`), never on CH-only `boiler_bus` slots!
+  // If watermark was advanced by boiler telemetry while DCC lagged behind, use idempotent prior-anchored updates (0% EWMA ratchet).
+  const dccBatchIdempotent = idempotentStaticForce || (postDccBoilerSlotsAdded > 0 && prevWatermarkTs != null && (latestDccGasTs == null || latestDccGasTs <= prevWatermarkTs));
+  if (simRaw.available && pairedDcc.length >= 24) {
     // Detect continuous overnight boiler standby/keep-warm trickle (e.g. 0.02-0.05 kWh/30m during off/setback)
     const idleTrickleSlots = [];
     const byHour = new Map();
-    for (const { g, s, slotKey } of paired) {
+    for (const { g, s, slotKey } of pairedDcc) {
       const scale = s.coveredMin < 26 ? Math.min(1.6, 30 / s.coveredMin) : 1.0;
       const estSpace = (simRaw.estBySlot.get(slotKey) || 0) * scale;
       if (estSpace < 0.03 && s.heatMin < 2 && g.kwh > 0 && g.kwh <= 0.08) {
@@ -1149,7 +1203,7 @@ export function runRecursiveCalibration({
     if (allDayTotals.length >= 2) {
       const estAll = trimmedMean(allDayTotals, 0.15);
       const prevAll = nextLearned.nonHeatingKwhPerDay;
-      const updatedAll = idempotentStaticForce
+      const updatedAll = dccBatchIdempotent
         ? shrinkToPrior(nonHeatPrior, estAll, allDayTotals.length, 4, { min: 0, max: 25, decimals: 2 })
         : dampedUpdate(prevAll, estAll, {
             gain: 0.30,
@@ -1169,7 +1223,7 @@ export function runRecursiveCalibration({
     if (weekdayTotals.length >= 2) {
       const estWd = trimmedMean(weekdayTotals, 0.15);
       const prevWd = nextLearned.nonHeatingWeekdayKwhPerDay;
-      const updatedWd = idempotentStaticForce
+      const updatedWd = dccBatchIdempotent
         ? shrinkToPrior(nextLearned.nonHeatingKwhPerDay ?? nonHeatPrior, estWd, weekdayTotals.length, 4, { min: 0, max: 25, decimals: 2 })
         : dampedUpdate(prevWd, estWd, {
             gain: 0.30,
@@ -1188,7 +1242,7 @@ export function runRecursiveCalibration({
     if (weekendTotals.length >= 1) {
       const estWe = trimmedMean(weekendTotals, 0.15);
       const prevWe = nextLearned.nonHeatingWeekendKwhPerDay;
-      const updatedWe = idempotentStaticForce
+      const updatedWe = dccBatchIdempotent
         ? shrinkToPrior(nextLearned.nonHeatingKwhPerDay ?? nonHeatPrior, estWe, weekendTotals.length, 4, { min: 0, max: 25, decimals: 2 })
         : dampedUpdate(prevWe, estWe, {
             gain: weekendTotals.length >= 2 ? 0.30 : 0.20,

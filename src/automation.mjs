@@ -96,7 +96,13 @@ import {
   evaluatePredictiveArrival,
 } from "./occupancy-learner.mjs";
 import { MqttClient } from "./mqtt-client.mjs";
-import { BoilerBusService, computeOptimalFlowTempC } from "./boiler-bus.mjs";
+import {
+  BoilerBusService,
+  computeOptimalFlowTempC,
+  DEFAULT_HYDRONIC_TAU_HOURS,
+  stepHydronicEmitterKw,
+  aggregateBoilerTelemetrySlots,
+} from "./boiler-bus.mjs";
 import { LocalMeterBridgeService, evaluateSolarPvDump, planHeatPumpLegionellaCycle } from "./local-meter.mjs";
 import { HomeAssistantBridge } from "./ha-bridge.mjs";
 
@@ -390,6 +396,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     this._lastAutoFlowCommandAt = 0;
     this._lastAutoFlowC = null;
     this._lastOctopusSyncAt = 0;
+    // Online 1st-order hydronic radiator emitter accumulator (smooths 230V TPI burner bursts into room air)
+    this._boilerHydronic = { qEmitKw: 0, ts: null, lastBurnerNetKw: 0, energySumKwh: 0, durationHr: 0 };
 
     // v3.0.0+ opt-in local hardware & ecosystem bridges (disabled by default)
     this.mqttClient = null;
@@ -398,6 +406,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       db: this.db,
       onPersistCommandedFlow: () => this.persistRuntime(),
     });
+    this.boilerBus.on("telemetry", (norm) => this._onBoilerBusTelemetry(norm));
     if (Number.isFinite(savedRuntime.boilerBusLastCommandedFlowC)) {
       this.boilerBus.lastCommandedFlowC = savedRuntime.boilerBusLastCommandedFlowC;
       if (!this.config.bridges?.boilerBus?.enabled || !this.config.bridges?.boilerBus?.autoModulateFlow) {
@@ -1162,6 +1171,24 @@ export class HeatingAutomationEngine extends EventEmitter {
           ? Number(bbLatest.pressureBar)
           : null,
         faultCode: bbLatest.faultCode || null,
+        exhaustTempC: bbLatest.exhaustTempC != null && Number.isFinite(Number(bbLatest.exhaustTempC))
+          ? Number(bbLatest.exhaustTempC)
+          : null,
+        selFlowTempC: bbLatest.selFlowTempC != null && Number.isFinite(Number(bbLatest.selFlowTempC))
+          ? Number(bbLatest.selFlowTempC)
+          : null,
+        pumpModPct: bbLatest.pumpModPct != null && Number.isFinite(Number(bbLatest.pumpModPct))
+          ? Number(bbLatest.pumpModPct)
+          : null,
+        gasMeterHeatKwh: bbLatest.gasMeterHeatKwh != null && Number.isFinite(Number(bbLatest.gasMeterHeatKwh))
+          ? Number(bbLatest.gasMeterHeatKwh)
+          : null,
+        nrgHeatKwh: bbLatest.nrgHeatKwh != null && Number.isFinite(Number(bbLatest.nrgHeatKwh))
+          ? Number(bbLatest.nrgHeatKwh)
+          : null,
+        heatStarts: bbLatest.heatStarts != null && Number.isFinite(Number(bbLatest.heatStarts))
+          ? Math.round(Number(bbLatest.heatStarts))
+          : null,
         updatedAt: bbLatest.ts || null,
       };
     }
@@ -1317,9 +1344,15 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     const th14d = this.db.getReadingsSince?.(since14d, 12000, nid) || [];
     const thermalSamples = this.db.getThermalSamplesSince?.(since60d) || [];
+    const boilerTelemetry = isGasHeating
+      ? (this.db.getBoilerTelemetrySince?.(since14d, 60000) || [])
+      : [];
+    const boilerProtocol = this.config.bridges?.boilerBus?.protocol || "ems_esp";
 
     const calRes = runRecursiveCalibration({
       gasMeterReadings: gas14d,
+      boilerTelemetry,
+      boilerProtocol,
       thermostatReadings: th14d,
       thermalSamples,
       flatProfile: this.config.flatProfile,
@@ -1417,8 +1450,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       const since72h = Date.now() - 72 * 3600 * 1000;
       const hist = this.db.getReadingsSince(since72h, 2400, id);
       if (hist.length >= 4) {
+        const isGasHeating = (this.config.energy?.heatingSource || "gas_boiler") === "gas_boiler";
+        const boilerTelemetry = isGasHeating
+          ? (this.db.getBoilerTelemetrySince?.(since72h, 15000) || [])
+          : [];
         const replayed = replayHistoryIntoEkf({
           readings: hist,
+          boilerTelemetry,
+          boilerProtocol: this.config.bridges?.boilerBus?.protocol || "ems_esp",
           params: warmParams,
           flatProfile: this.getEffectiveFlatProfile(),
           energyCfg: this.config.energy,
@@ -1448,6 +1487,48 @@ export class HeatingAutomationEngine extends EventEmitter {
     return init;
   }
 
+  _onBoilerBusTelemetry(norm) {
+    if (!norm || !Number.isFinite(Number(norm.ts))) return;
+    const ts = Number(norm.ts);
+    const h = this._boilerHydronic;
+    const pState = this.getRoomState(this.getPrimaryNodeId());
+    const wData = this.weather?.getData?.();
+    const burnerNetKw = estimateNetHeatingPowerKw({
+      mode: "heat",
+      indoor_c: pState?.temperatureC ?? null,
+      target_c: pState?.targetC ?? null,
+      outdoor_c: wData?.current?.tempC ?? null,
+      heating_inferred: norm.heatingActive && norm.burnerOn && !norm.dhwActive ? 1 : 0,
+    }, {
+      flatProfile: this.getEffectiveFlatProfile(),
+      energyCfg: this.config.energy,
+      boilerTelemetry: norm,
+    });
+
+    if (h.ts != null && ts > h.ts) {
+      const dtMs = ts - h.ts;
+      if (dtMs <= 10 * 60 * 1000) {
+        const dtHr = dtMs / 3600000;
+        const s = stepHydronicEmitterKw(h.qEmitKw, h.lastBurnerNetKw, dtHr, DEFAULT_HYDRONIC_TAU_HOURS);
+        h.qEmitKw = s.nextEmitKw;
+        h.energySumKwh += s.avgEmitKw * dtHr;
+        h.durationHr += dtHr;
+      } else {
+        const s = stepHydronicEmitterKw(h.qEmitKw, 0, Math.min(2, dtMs / 3600000), DEFAULT_HYDRONIC_TAU_HOURS);
+        h.qEmitKw = s.nextEmitKw;
+        h.energySumKwh = 0;
+        h.durationHr = 0;
+      }
+    } else if (h.ts == null) {
+      const primaryEkf = this.ekfStates.get(this.getPrimaryNodeId());
+      if (primaryEkf && Number.isFinite(Number(primaryEkf.qEmitKw)) && Number(primaryEkf.qEmitKw) > 0) {
+        h.qEmitKw = Number(primaryEkf.qEmitKw);
+      }
+    }
+    h.lastBurnerNetKw = burnerNetKw;
+    h.ts = ts;
+  }
+
   updateEkfAndVtt(state, nodeId = null, now = Date.now()) {
     if (!state || !Number.isFinite(state.temperatureC)) return null;
     const id = Number(nodeId ?? state.nodeId ?? this.getPrimaryNodeId());
@@ -1468,24 +1549,81 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     const bbHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
-    const pHeatNetKw = estimateNetHeatingPowerKw({
-      indoor_c: state.temperatureC,
-      target_c: state.targetC,
-      outdoor_c: outdoorC,
-      wind_kmh: windKmh,
-      wind_dir: windDir,
-      solar_wm2: solarWm2,
-      mode: state.mode,
-      reason: isWinOpen ? "open_window" : null,
-      pi_heating_demand: state.piHeatingDemand,
-      heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
-    }, {
-      flatProfile: fp,
-      energyCfg: this.config.energy,
-      params: prev.params,
-      boilerTelemetry: bbHealthy ? this.boilerBus.latest : null,
-      qIntKw,
-    });
+    const isPrimaryRoom = id === this.getPrimaryNodeId();
+    const isRelayTpiBus = bbHealthy
+      && !this.config.bridges?.boilerBus?.autoModulateFlow
+      && (this.config.energy?.boiler?.controlType || "relay_tpi") === "relay_tpi";
+
+    let pHeatNetKw;
+    let nextQEmitKw;
+    if (bbHealthy && this.boilerBus?.latest) {
+      const h = this._boilerHydronic;
+      if (isPrimaryRoom && h.ts != null && now > h.ts && (now - h.ts) <= 5 * 60 * 1000) {
+        const tailHr = (now - h.ts) / 3600000;
+        const s = stepHydronicEmitterKw(h.qEmitKw, h.lastBurnerNetKw, tailHr, DEFAULT_HYDRONIC_TAU_HOURS);
+        h.qEmitKw = s.nextEmitKw;
+        h.energySumKwh += s.avgEmitKw * tailHr;
+        h.durationHr += tailHr;
+        h.ts = now;
+      }
+      if (h.durationHr > 1e-6) {
+        pHeatNetKw = h.energySumKwh / h.durationHr;
+        nextQEmitKw = h.qEmitKw;
+        if (isPrimaryRoom) {
+          h.energySumKwh = 0;
+          h.durationHr = 0;
+        }
+      } else {
+        const instBurnerNetKw = estimateNetHeatingPowerKw({
+          indoor_c: state.temperatureC,
+          target_c: state.targetC,
+          outdoor_c: outdoorC,
+          wind_kmh: windKmh,
+          wind_dir: windDir,
+          solar_wm2: solarWm2,
+          mode: state.mode,
+          reason: isWinOpen ? "open_window" : null,
+          pi_heating_demand: state.piHeatingDemand,
+          heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
+        }, {
+          flatProfile: fp,
+          energyCfg: this.config.energy,
+          params: prev.params,
+          boilerTelemetry: this.boilerBus.latest,
+          qIntKw,
+        });
+        const dtHr = Math.max(0, Math.min(1, (now - (prev.ts || now)) / 3600000));
+        const seedEmit = Number.isFinite(Number(prev.qEmitKw)) ? Number(prev.qEmitKw) : h.qEmitKw;
+        const s = stepHydronicEmitterKw(seedEmit, instBurnerNetKw, dtHr, DEFAULT_HYDRONIC_TAU_HOURS);
+        pHeatNetKw = s.avgEmitKw;
+        nextQEmitKw = s.nextEmitKw;
+        if (isPrimaryRoom) {
+          h.qEmitKw = s.nextEmitKw;
+          h.lastBurnerNetKw = instBurnerNetKw;
+          h.ts = now;
+        }
+      }
+    } else {
+      pHeatNetKw = estimateNetHeatingPowerKw({
+        indoor_c: state.temperatureC,
+        target_c: state.targetC,
+        outdoor_c: outdoorC,
+        wind_kmh: windKmh,
+        wind_dir: windDir,
+        solar_wm2: solarWm2,
+        mode: state.mode,
+        reason: isWinOpen ? "open_window" : null,
+        pi_heating_demand: state.piHeatingDemand,
+        heating_inferred: this.isHeatingInferred(state, id) ? 1 : 0,
+      }, {
+        flatProfile: fp,
+        energyCfg: this.config.energy,
+        params: prev.params,
+        boilerTelemetry: null,
+        qIntKw,
+      });
+      nextQEmitKw = pHeatNetKw;
+    }
 
     // Gate EKF measurement update strictly on fresh temperature reports (predict-only on non-temp events)
     const hasTempTs = Number.isFinite(state.lastTempReportAt);
@@ -1499,9 +1637,11 @@ export class HeatingAutomationEngine extends EventEmitter {
       windDir,
       solarWm2,
       pHeatNetKw,
+      qEmitKw: nextQEmitKw,
       qIntKw,
       reason: isWinOpen ? "open_window" : null,
       hasMeasuredHeat: bbHealthy,
+      isRelayTpiBus,
     }, prev.params, { flatProfile: fp, enableDisturbance: true });
 
     const nextState = {
@@ -1569,10 +1709,15 @@ export class HeatingAutomationEngine extends EventEmitter {
       : null;
     const prior = this.ensureEkfState(id, { allowReplay: false });
     const thermal = this.getEffectiveThermalRates();
+    const boilerTelemetry = isGasHeating
+      ? (this.db.getBoilerTelemetrySince?.(since14d, 60000) || [])
+      : [];
 
     const res = identifyEkf2R2C({
       readings,
       gasMeterReadings: gas,
+      boilerTelemetry,
+      boilerProtocol: this.config.bridges?.boilerBus?.protocol || "ems_esp",
       flatProfile: this.getEffectiveFlatProfile(),
       energyCfg: this.config.energy,
       thermal,
@@ -2173,8 +2318,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     const wData = this.weather?.getData?.();
     const solarGainActive = Boolean(wData?.exposure?.solarGainActive);
     const matterNodes = typeof this.matter.getAllNodes === "function" ? this.matter.getAllNodes() : [];
-    const busHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.isHealthy?.(now));
-    const busTel = busHealthy ? this.boilerBus.lastTelemetry : null;
+    const busHealthy = Boolean(this.config.bridges?.boilerBus?.enabled && this.boilerBus?.checkFailSafe?.(now)?.healthy);
+    const busTel = busHealthy ? this.boilerBus.latest : null;
     const anyRoomCalling = matterNodes.some((n) => (
       Boolean(n?.heatingActive) ||
       Boolean(n?.heatingInferred) ||
@@ -2260,8 +2405,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
+    const btRows = this.db.getBoilerTelemetrySince?.(since7d, 30000) || [];
+    const boilerProtocol = this.config.bridges?.boilerBus?.protocol || "ems_esp";
+    const boilerTelemetry6h = btRows.filter((r) => r && Number.isFinite(Number(r.ts)) && Number(r.ts) >= since6h && Number(r.ts) <= now);
+
     const report = evaluateCusumFdd({
       readings: recentReadings,
+      boilerTelemetry6h,
+      boilerProtocol,
       rooms,
       thermalSamples,
       gasRatioSamples,
@@ -2290,66 +2441,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.db.resolveClearedFddIncidents?.(report.incidents.map((inc) => inc.id), now);
     } catch {}
 
-    // Aggregate optional EMS-ESP / OpenTherm boiler_telemetry rows into burner-energy-weighted 30-min slot estimates
-    let boilerTelemetryBySlot = null;
-    const btRows = this.db.getBoilerTelemetrySince?.(since7d, 25000) || [];
-    if (btRows.length > 0) {
-      const specs = resolveBoilerSpecs(this.config.energy);
-      const isOt = this.config.bridges?.boilerBus?.protocol === "opentherm";
-      const nomEff = 0.90;
-      const slotAgg = new Map();
-      for (let i = 0; i < btRows.length; i++) {
-        const row = btRows[i];
-        const ts = Number(row.ts);
-        if (!Number.isFinite(ts)) continue;
-        const slot = Math.floor(ts / 1800000) * 1800000;
-        const nextDt = i + 1 < btRows.length ? Number(btRows[i + 1].ts) - ts : null;
-        const prevDt = i > 0 ? ts - Number(btRows[i - 1].ts) : null;
-        const rawDtMs = (nextDt != null && nextDt > 0 && nextDt <= 5 * 60 * 1000)
-          ? nextDt
-          : ((prevDt != null && prevDt > 0 && prevDt <= 5 * 60 * 1000) ? prevDt : 30000);
-        const dtHr = Math.min(5 * 60 * 1000, Math.max(1000, rawDtMs)) / 3600000;
-
-        const a = slotAgg.get(slot) || { n: 0, h: 0, d: 0, chKwhEst: 0, dhwKwhEst: 0 };
-        a.n++;
-        const hasMod = row.mod_pct != null && Number.isFinite(Number(row.mod_pct));
-        const pct = hasMod ? Math.max(0, Math.min(100, Number(row.mod_pct))) : null;
-        // On EMS-ESP, mod_pct === 0 means burner OFF (pump overrun / standby); on OpenTherm, 0% with active flame is minChKw.
-        const burnerFiring = pct == null || pct > 0 || isOt;
-        if (row.dhw_active && burnerFiring) {
-          a.d++;
-          const netKw = pct != null
-            ? (isOt
-                ? specs.minChKw + ((specs.maxDhwKw - specs.minChKw) * pct) / 100
-                : Math.max(specs.minChKw, (specs.maxDhwKw * pct) / 100))
-            : specs.maxDhwKw * 0.7;
-          a.dhwKwhEst += (netKw / nomEff) * dtHr;
-        } else if (row.heating_active && burnerFiring) {
-          a.h++;
-          const netKw = pct != null
-            ? (isOt
-                ? specs.minChKw + ((specs.maxChKw - specs.minChKw) * pct) / 100
-                : Math.max(specs.minChKw, (specs.maxChKw * pct) / 100))
-            : (specs.minChKw + specs.maxChKw) * 0.35;
-          a.chKwhEst += (netKw / nomEff) * dtHr;
-        }
-        slotAgg.set(slot, a);
-      }
-      boilerTelemetryBySlot = new Map();
-      for (const [slot, a] of slotAgg.entries()) {
-        if (a.n > 0) {
-          boilerTelemetryBySlot.set(slot, {
-            heatFrac: a.h / a.n,
-            dhwFrac: a.d / a.n,
-            hActive: a.h,
-            dActive: a.d,
-            samples: a.n,
-            chKwhEst: a.chKwhEst,
-            dhwKwhEst: a.dhwKwhEst,
-          });
-        }
-      }
-    }
+    // Single-source EMS-ESP / OpenTherm boiler_telemetry 30-min slot aggregation (shared with EKF & Physics Learner)
+    const boilerTelemetryBySlot = btRows.length > 0
+      ? aggregateBoilerTelemetrySlots(btRows, {
+          energyCfg: this.config.energy,
+          protocol: boilerProtocol,
+          flatProfile: this.getEffectiveFlatProfile(),
+        })
+      : null;
 
     const alignedGas7d = firstThSlot7d != null
       ? gas7d.filter((r) => r.ts >= firstThSlot7d)

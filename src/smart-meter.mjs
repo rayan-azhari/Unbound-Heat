@@ -987,9 +987,15 @@ export class SmartMeterService extends EventEmitter {
       : (this.db.getReadingsSince?.(since14d, null, nid) || []);
     const th14d = mergeMultiRoomTelemetry(allNodes14d, nid);
     const thermalSamples = this.db.getThermalSamplesSince?.(since365d, "cooldown", 200) || [];
+    const boilerTelemetry = isGasHeating
+      ? (this.db.getBoilerTelemetrySince?.(since14d, 60000) || [])
+      : [];
+    const boilerProtocol = fullCfg.bridges?.boilerBus?.protocol || "ems_esp";
 
     const calRes = runRecursiveCalibration({
       gasMeterReadings: gas14d,
+      boilerTelemetry,
+      boilerProtocol,
       thermostatReadings: th14d,
       thermalSamples,
       flatProfile: fullCfg.flatProfile,

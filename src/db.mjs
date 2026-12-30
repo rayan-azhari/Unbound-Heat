@@ -506,7 +506,15 @@ export class ThermostatDB {
         pressure_bar REAL,
         dhw_active INTEGER,
         heating_active INTEGER,
-        fault_code TEXT
+        fault_code TEXT,
+        sel_flow_c REAL,
+        exhaust_c REAL,
+        pump_mod_pct REAL,
+        gas_heat_kwh REAL,
+        gas_dhw_kwh REAL,
+        nrg_heat_kwh REAL,
+        nrg_dhw_kwh REAL,
+        heat_starts INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS fdd_incidents (
@@ -537,6 +545,14 @@ export class ThermostatDB {
     this.ensureColumn("ekf_state", "last_innovation_z", "REAL");
     this.ensureColumn("ekf_state", "last_obs_ts", "INTEGER");
     this.ensureColumn("ekf_state", "q_dist_kw", "REAL NOT NULL DEFAULT 0");
+    this.ensureColumn("boiler_telemetry", "sel_flow_c", "REAL");
+    this.ensureColumn("boiler_telemetry", "exhaust_c", "REAL");
+    this.ensureColumn("boiler_telemetry", "pump_mod_pct", "REAL");
+    this.ensureColumn("boiler_telemetry", "gas_heat_kwh", "REAL");
+    this.ensureColumn("boiler_telemetry", "gas_dhw_kwh", "REAL");
+    this.ensureColumn("boiler_telemetry", "nrg_heat_kwh", "REAL");
+    this.ensureColumn("boiler_telemetry", "nrg_dhw_kwh", "REAL");
+    this.ensureColumn("boiler_telemetry", "heat_starts", "INTEGER");
 
     // Targeted scale indexes (eliminates summer full-scans, meter full-scans, and thermal scans)
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node_id, ts);");
@@ -1499,11 +1515,23 @@ export class ThermostatDB {
     heatingActive = null,
     burnerOn = false,
     faultCode = null,
+    selFlowTempC = null,
+    exhaustTempC = null,
+    pumpModPct = null,
+    gasMeterHeatKwh = null,
+    gasMeterDhwKwh = null,
+    nrgHeatKwh = null,
+    nrgDhwKwh = null,
+    heatStarts = null,
   } = {}) {
     const heatFlag = heatingActive != null ? Boolean(heatingActive) : Boolean(burnerOn && !dhwActive);
+    const startsInt = heatStarts != null && Number.isFinite(Number(heatStarts)) ? Math.round(Number(heatStarts)) : null;
     this.db.prepare(`
-      INSERT OR REPLACE INTO boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO boiler_telemetry (
+        ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+        sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       Math.round(Number(ts || Date.now())),
       finiteNumOrNull(flowTempC),
@@ -1512,15 +1540,24 @@ export class ThermostatDB {
       finiteNumOrNull(pressureBar),
       dhwActive ? 1 : 0,
       heatFlag ? 1 : 0,
-      faultCode != null ? String(faultCode).slice(0, 32) : null
+      faultCode != null ? String(faultCode).slice(0, 32) : null,
+      finiteNumOrNull(selFlowTempC),
+      finiteNumOrNull(exhaustTempC),
+      finiteNumOrNull(pumpModPct),
+      finiteNumOrNull(gasMeterHeatKwh),
+      finiteNumOrNull(gasMeterDhwKwh),
+      finiteNumOrNull(nrgHeatKwh),
+      finiteNumOrNull(nrgDhwKwh),
+      startsInt
     );
   }
 
   getBoilerTelemetrySince(sinceTs, limit = 2000) {
     return this.db.prepare(`
-      SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code
+      SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+             sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
       FROM boiler_telemetry WHERE ts >= ? ORDER BY ts ASC LIMIT ?
-    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(25000, Number(limit) || 2000)));
+    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(60000, Number(limit) || 2000)));
   }
 
   insertMpcShadowRun({ ts = Date.now(), horizon = [], shadowCostP = null, actualCostP = null, shadowComfortErr = null, actualComfortErr = null } = {}) {
@@ -1643,7 +1680,7 @@ export class ThermostatDB {
         "SELECT key, json, updated_at FROM occupancy_histograms ORDER BY key ASC"
       ).all(),
       boiler_telemetry: this.db.prepare(
-        "SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code FROM boiler_telemetry ORDER BY ts ASC"
+        "SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code, sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts FROM boiler_telemetry ORDER BY ts ASC"
       ).all(),
       mpc_shadow_runs: this.db.prepare(
         "SELECT ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err FROM mpc_shadow_runs ORDER BY ts ASC"
@@ -1700,7 +1737,7 @@ export class ThermostatDB {
       for (const occ of db.db.prepare("SELECT key, json, updated_at FROM occupancy_histograms ORDER BY key ASC").iterate()) {
         yield JSON.stringify({ type: "occupancy_histogram", data: occ }) + "\n";
       }
-      for (const bt of db.db.prepare("SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code FROM boiler_telemetry ORDER BY ts ASC").iterate()) {
+      for (const bt of db.db.prepare("SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code, sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts FROM boiler_telemetry ORDER BY ts ASC").iterate()) {
         yield JSON.stringify({ type: "boiler_telemetry", data: bt }) + "\n";
       }
       for (const sr of db.db.prepare("SELECT ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err FROM mpc_shadow_runs ORDER BY ts ASC").iterate()) {
@@ -1989,20 +2026,31 @@ export class ThermostatDB {
       }
 
       const insBt = this.db.prepare(`
-        INSERT INTO boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO boiler_telemetry (
+          ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+          sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(ts) DO UPDATE SET
           flow_c = excluded.flow_c, return_c = excluded.return_c, mod_pct = excluded.mod_pct,
           pressure_bar = excluded.pressure_bar, dhw_active = excluded.dhw_active,
-          heating_active = excluded.heating_active, fault_code = excluded.fault_code
+          heating_active = excluded.heating_active, fault_code = excluded.fault_code,
+          sel_flow_c = excluded.sel_flow_c, exhaust_c = excluded.exhaust_c,
+          pump_mod_pct = excluded.pump_mod_pct, gas_heat_kwh = excluded.gas_heat_kwh,
+          gas_dhw_kwh = excluded.gas_dhw_kwh, nrg_heat_kwh = excluded.nrg_heat_kwh,
+          nrg_dhw_kwh = excluded.nrg_dhw_kwh, heat_starts = excluded.heat_starts
       `);
       for (const bt of boilerTelemetry) {
         const ts = saneEpochOrNull(bt?.ts, maxTs);
         if (ts === null) continue;
+        const startsVal = bt.heat_starts != null && Number.isFinite(Number(bt.heat_starts)) ? Math.round(Number(bt.heat_starts)) : null;
         insBt.run(
           ts, finiteNumOrNull(bt.flow_c), finiteNumOrNull(bt.return_c), finiteNumOrNull(bt.mod_pct),
           finiteNumOrNull(bt.pressure_bar), bt.dhw_active ? 1 : 0, bt.heating_active ? 1 : 0,
-          bt.fault_code != null ? String(bt.fault_code).slice(0, 32) : null
+          bt.fault_code != null ? String(bt.fault_code).slice(0, 32) : null,
+          finiteNumOrNull(bt.sel_flow_c), finiteNumOrNull(bt.exhaust_c), finiteNumOrNull(bt.pump_mod_pct),
+          finiteNumOrNull(bt.gas_heat_kwh), finiteNumOrNull(bt.gas_dhw_kwh),
+          finiteNumOrNull(bt.nrg_heat_kwh), finiteNumOrNull(bt.nrg_dhw_kwh), startsVal
         );
       }
 
@@ -2156,7 +2204,15 @@ export class ThermostatDB {
         pressure_bar REAL,
         dhw_active INTEGER,
         heating_active INTEGER,
-        fault_code TEXT
+        fault_code TEXT,
+        sel_flow_c REAL,
+        exhaust_c REAL,
+        pump_mod_pct REAL,
+        gas_heat_kwh REAL,
+        gas_dhw_kwh REAL,
+        nrg_heat_kwh REAL,
+        nrg_dhw_kwh REAL,
+        heat_starts INTEGER
       );
       CREATE TABLE restore_stage.mpc_shadow_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2221,12 +2277,19 @@ export class ThermostatDB {
       ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at
     `);
     const insBt = this.db.prepare(`
-      INSERT INTO restore_stage.boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO restore_stage.boiler_telemetry (
+        ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+        sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(ts) DO UPDATE SET
         flow_c = excluded.flow_c, return_c = excluded.return_c, mod_pct = excluded.mod_pct,
         pressure_bar = excluded.pressure_bar, dhw_active = excluded.dhw_active,
-        heating_active = excluded.heating_active, fault_code = excluded.fault_code
+        heating_active = excluded.heating_active, fault_code = excluded.fault_code,
+        sel_flow_c = excluded.sel_flow_c, exhaust_c = excluded.exhaust_c,
+        pump_mod_pct = excluded.pump_mod_pct, gas_heat_kwh = excluded.gas_heat_kwh,
+        gas_dhw_kwh = excluded.gas_dhw_kwh, nrg_heat_kwh = excluded.nrg_heat_kwh,
+        nrg_dhw_kwh = excluded.nrg_dhw_kwh, heat_starts = excluded.heat_starts
     `);
     const insSr = this.db.prepare(`
       INSERT INTO restore_stage.mpc_shadow_runs (ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err)
@@ -2317,10 +2380,14 @@ export class ThermostatDB {
             const bt = rec.data;
             const ts = saneEpochOrNull(bt?.ts, maxTs);
             if (ts === null) continue;
+            const startsVal = bt.heat_starts != null && Number.isFinite(Number(bt.heat_starts)) ? Math.round(Number(bt.heat_starts)) : null;
             insBt.run(
               ts, finiteNumOrNull(bt.flow_c), finiteNumOrNull(bt.return_c), finiteNumOrNull(bt.mod_pct),
               finiteNumOrNull(bt.pressure_bar), bt.dhw_active ? 1 : 0, bt.heating_active ? 1 : 0,
-              bt.fault_code != null ? String(bt.fault_code).slice(0, 32) : null
+              bt.fault_code != null ? String(bt.fault_code).slice(0, 32) : null,
+              finiteNumOrNull(bt.sel_flow_c), finiteNumOrNull(bt.exhaust_c), finiteNumOrNull(bt.pump_mod_pct),
+              finiteNumOrNull(bt.gas_heat_kwh), finiteNumOrNull(bt.gas_dhw_kwh),
+              finiteNumOrNull(bt.nrg_heat_kwh), finiteNumOrNull(bt.nrg_dhw_kwh), startsVal
             );
           } else if (rec.type === "mpc_shadow_run") {
             const sr = rec.data;
@@ -2429,8 +2496,12 @@ export class ThermostatDB {
           SELECT key, json, updated_at FROM restore_stage.occupancy_histograms;
 
           DELETE FROM main.boiler_telemetry;
-          INSERT INTO main.boiler_telemetry (ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code)
-          SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code
+          INSERT INTO main.boiler_telemetry (
+            ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+            sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+          )
+          SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+                 sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
           FROM restore_stage.boiler_telemetry;
 
           DELETE FROM main.mpc_shadow_runs;

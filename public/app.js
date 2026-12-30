@@ -68,7 +68,7 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v54";
+const CLIENT_PWA_CACHE = "unbound-heat-v56";
 
 let state = null;
 let activeSwCacheName = null;

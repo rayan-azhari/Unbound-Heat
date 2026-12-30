@@ -28,11 +28,13 @@ import {
   discretize3State2R2C,
   createEkfState,
   stepEkf2R2C,
+  replayHistoryIntoEkf,
   identifyEkf2R2C,
   predictTrajectory2R2C,
   learnDiurnalElecHeatProfile,
   computeScheduledInternalGainKw,
 } from "../src/ekf-2r2c.mjs";
+import { DEFAULT_HYDRONIC_TAU_HOURS, stepHydronicEmitterKw } from "../src/boiler-bus.mjs";
 import {
   computeDynamicWallSurfaceTemp,
   computeDynamicPlanarWallSurfaceTemp,
@@ -1005,5 +1007,158 @@ describe("v3.0.0 Milestone 3A Integration: SQLite v3 Migration, Engine Wiring & 
     assert.equal(traj.length, 4);
     assert.ok(traj[0].qDistKw < 0.8 && traj[3].qDistKw < traj[0].qDistKw, `Expected decaying qDistKw along trajectory, got ${traj.map((t) => t.qDistKw)}`);
     assert.ok(Math.abs(traj[3].qDistKw - 0.8 * Math.exp(-4 / DEFAULT_DISTURBANCE_TAU_HOURS)) < 0.01);
+  });
+
+  it("cuts live 230V TPI EKF innovation & qDistKw drift via hydronic lag and identifies HTC from 0h-lag post-DCC boilerTelemetry", () => {
+    const fp = { floorAreaM2: 60, wallConstruction: "uninsulated_concrete", boilerFlowTempC: 54 };
+    const trueP = { rIe: 2.0, rEa: 5.4, cI: 2.4, cE: 5.5, aSol: 1.2, kWind: 0.10, qIntKw: 0.21 }; // True HTC = 135.1 W/K
+    const startMs = Date.UTC(2026, 11, 26, 0, 0, 0);
+
+    // Part A: Online 3-state EKF during 4h of 230V Relay-TPI bursts (4.5m @ 7.36 kW / 10m @ 0 kW) through a physical τ=10m radiator loop
+    let trueAir = 20.8;
+    let trueEnv = 17.5;
+    let trueEmit = 2.0;
+    let stRaw = createEkfState({ tAirC: trueAir, outdoorC: 6.0, ts: startMs, params: trueP, enableDisturbance: true });
+    let stLag = createEkfState({ tAirC: trueAir, outdoorC: 6.0, ts: startMs, params: trueP, qEmitKw: trueEmit, enableDisturbance: true });
+    stRaw.tEnv = trueEnv;
+    stLag.tEnv = trueEnv;
+
+    let rawSqErr = 0;
+    let lagSqErr = 0;
+    let rawMaxZ = 0;
+    let lagMaxZ = 0;
+    let rawMaxQDist = 0;
+    let lagMaxQDist = 0;
+    let lagFilterQ = trueEmit;
+    const stepMs = 120000; // 2-min Matter reporting
+    const stepHr = stepMs / 3600000;
+    for (let k = 1; k <= 120; k++) {
+      const ts = startMs + k * stepMs;
+      const cycMin = ((k * 2) % 14.5);
+      const burnerNetKw = cycMin < 4.5 ? 7.36 : 0;
+      const phys = stepHydronicEmitterKw(trueEmit, burnerNetKw, stepHr, DEFAULT_HYDRONIC_TAU_HOURS);
+      trueEmit = phys.nextEmitKw;
+      const d = discretize2R2CExact(trueP, { dtHours: stepHr, outdoorC: 6.0, pHeatNetKw: phys.avgEmitKw, qIntKw: 0.21, windMult: 1.0 });
+      [trueAir, trueEnv] = [d.phi[0][0] * trueAir + d.phi[0][1] * trueEnv + d.g[0], d.phi[1][0] * trueAir + d.phi[1][1] * trueEnv + d.g[1]];
+      const obsC = Math.round(trueAir * 10) / 10;
+
+      const sRaw = stepEkf2R2C(stRaw, {
+        ts,
+        tAirObs: obsC,
+        outdoorC: 6.0,
+        windMult: 1.0,
+        pHeatNetKw: burnerNetKw,
+        qIntKw: 0.21,
+        hasMeasuredHeat: true,
+      }, trueP, { flatProfile: fp, enableDisturbance: true });
+      stRaw = sRaw.state;
+      rawSqErr += sRaw.innovationC * sRaw.innovationC;
+      rawMaxZ = Math.max(rawMaxZ, Math.abs(sRaw.innovationZ));
+      rawMaxQDist = Math.max(rawMaxQDist, Math.abs(stRaw.qDistKw));
+
+      const fStep = stepHydronicEmitterKw(lagFilterQ, burnerNetKw, stepHr, DEFAULT_HYDRONIC_TAU_HOURS);
+      lagFilterQ = fStep.nextEmitKw;
+      const sLag = stepEkf2R2C(stLag, {
+        ts,
+        tAirObs: obsC,
+        outdoorC: 6.0,
+        windMult: 1.0,
+        pHeatNetKw: fStep.avgEmitKw,
+        qEmitKw: fStep.nextEmitKw,
+        qIntKw: 0.21,
+        hasMeasuredHeat: true,
+        isRelayTpiBus: true,
+      }, trueP, { flatProfile: fp, enableDisturbance: true });
+      stLag = sLag.state;
+      lagSqErr += sLag.innovationC * sLag.innovationC;
+      lagMaxZ = Math.max(lagMaxZ, Math.abs(sLag.innovationZ));
+      lagMaxQDist = Math.max(lagMaxQDist, Math.abs(stLag.qDistKw));
+    }
+    const rawRmse = Math.sqrt(rawSqErr / 120);
+    const lagRmse = Math.sqrt(lagSqErr / 120);
+    assert.ok(lagRmse < rawRmse * 0.7, `Hydronic-lag EKF RMSE (${lagRmse.toFixed(4)}) must be >=30% lower than raw burner RMSE (${rawRmse.toFixed(4)})`);
+    assert.ok(lagMaxZ < rawMaxZ, `Hydronic-lag peak |z| (${lagMaxZ.toFixed(2)}) must be lower than raw (${rawMaxZ.toFixed(2)})`);
+    assert.ok(lagMaxQDist < rawMaxQDist, `Hydronic-lag max |qDistKw| (${lagMaxQDist.toFixed(3)}) must drift less than raw (${rawMaxQDist.toFixed(3)})`);
+
+    // Part B: Offline 14d identifyEkf2R2C() with 0h-lag post-DCC boilerTelemetry (gasMeterReadings empty / 48h lagged!)
+    let tI = 20.5;
+    let tE = 16.5;
+    let qEmit = 0;
+    const readings = [];
+    const boilerTelemetry = [];
+    const gasMap = new Map();
+    const nSteps = 4 * 288; // 4 days @ 5m readings + 60s boilerTelemetry
+    const day2Cutoff = startMs + 2 * 86400000;
+    const energyCfg = { heatingSource: "gas_boiler", boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi" } };
+    for (let k = 0; k < nSteps; k++) {
+      const ts = startMs + k * 300000;
+      const hr = ((k * 5) / 60) % 24;
+      const targetC = hr >= 7 && hr < 23 ? 21.0 : 17.5;
+      const outC = 4.0 + 2.0 * Math.sin((hr / 24) * 2 * Math.PI);
+      const needHeat = targetC - tI > -0.15;
+      const modPct = needHeat ? (targetC - tI > 0.6 ? 45 : 22) : 0;
+      const grossKw = modPct > 0 ? Math.max(2.9, (24 * modPct) / 100) : 0;
+      const netKw = grossKw * 0.9036;
+      const emitStep = stepHydronicEmitterKw(qEmit, netKw, 5 / 60, DEFAULT_HYDRONIC_TAU_HOURS);
+      qEmit = emitStep.nextEmitKw;
+      const d = discretize2R2CExact(trueP, { dtHours: 5 / 60, outdoorC: outC, pHeatNetKw: emitStep.avgEmitKw, qIntKw: 0.21, windMult: 1.0 });
+      [tI, tE] = [d.phi[0][0] * tI + d.phi[0][1] * tE + d.g[0], d.phi[1][0] * tI + d.phi[1][1] * tE + d.g[1]];
+      readings.push({
+        ts,
+        indoor_c: Number((Math.round(tI * 10) / 10).toFixed(2)),
+        target_c: targetC,
+        outdoor_c: outC,
+        wind_kmh: 0,
+        wind_dir: 270,
+        solar_wm2: 0,
+        mode: "heat",
+        reason: "schedule",
+        heating_inferred: modPct > 0 ? 1 : 0,
+      });
+      // Emit 60s boilerTelemetry covering all 4 days (including a DHW shower spike on Day 1)
+      for (let m = 0; m < 5; m++) {
+        const bts = ts + m * 60000;
+        boilerTelemetry.push({
+          ts: bts,
+          flow_c: modPct > 0 ? 52.0 : 32.0,
+          mod_pct: modPct,
+          heating_active: modPct > 0 ? 1 : 0,
+          dhw_active: 0,
+        });
+      }
+      // DCC gas stops at Day 2 (48h lag!)
+      if (ts < day2Cutoff) {
+        const slot = Math.floor(ts / 1800000) * 1800000;
+        gasMap.set(slot, (gasMap.get(slot) || 0) + grossKw * (5 / 60));
+      }
+    }
+    const priorOff = { ...trueP, rIe: 3.0, rEa: 8.1 }; // Wrong prior HTC = 90 W/K vs true 135 W/K
+    const idRes = identifyEkf2R2C({
+      readings,
+      gasMeterReadings: [], // Pure 0h-lag boilerTelemetry mode (even with zero DCC!)
+      boilerTelemetry,
+      boilerProtocol: "ems_esp",
+      flatProfile: fp,
+      energyCfg,
+      priorEkfState: createEkfState({ tAirC: 20.5, outdoorC: 4.0, ts: startMs, params: priorOff }),
+      now: startMs + 5 * 86400000,
+      force: true,
+    });
+    assert.equal(idRes.ok, true);
+    assert.ok(
+      idRes.metrics.htcWPerK >= 118 && idRes.metrics.htcWPerK <= 152,
+      `Expected boilerTelemetry-only EKF identification near 135 W/K ([118, 152]), got ${idRes.metrics.htcWPerK} W/K`
+    );
+
+    const repRes = replayHistoryIntoEkf({
+      readings: readings.slice(-72),
+      boilerTelemetry: boilerTelemetry.slice(-360),
+      boilerProtocol: "ems_esp",
+      params: trueP,
+      flatProfile: fp,
+      energyCfg,
+      enableDisturbance: true,
+    });
+    assert.ok(repRes.state && Number.isFinite(repRes.state.qEmitKw) && repRes.evalPoints > 50);
   });
 });

@@ -25,6 +25,9 @@ import {
   MqttClient,
 } from "../src/mqtt-client.mjs";
 import {
+  DEFAULT_HYDRONIC_TAU_HOURS,
+  stepHydronicEmitterKw,
+  aggregateBoilerTelemetrySlots,
   computeOptimalFlowTempC,
   normalizeBoilerTelemetry,
   BoilerBusService,
@@ -970,6 +973,177 @@ describe("v3.0.0 Pillar 3 & 4: Pure-JS MQTT 3.1.1, Boiler Bus (EMS-ESP/OpenTherm
       db.close();
       await new Promise((r) => emsServer.close(r));
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces startup grace window, jitter-tolerant 30s HTTP persist throttle, rich Greenstar 4000 parsing, hydronic conservation, and single-source slot aggregation", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      let transport = "http";
+      const svc = new BoilerBusService({
+        db,
+        getConfig: () => ({
+          bridges: {
+            boilerBus: {
+              enabled: true,
+              protocol: "ems_esp",
+              transport,
+              pollIntervalSec: 30,
+              staleAfterSec: 90,
+            },
+          },
+        }),
+      });
+      const failsafes = [];
+      svc.on("failsafe", (ev) => failsafes.push(ev));
+
+      // 1. Bug #2 regression: during initial startup grace window (< 22.5s), checkFailSafe returns warmingUp without firing failsafe!
+      const bootTs = Date.UTC(2026, 11, 30, 14, 0, 0);
+      svc.startedAt = bootTs;
+      const warm = svc.checkFailSafe(bootTs + 500);
+      assert.equal(warm.healthy, false);
+      assert.equal(warm.reverted, false);
+      assert.equal(warm.warmingUp, true);
+      assert.equal(failsafes.length, 0, "Startup grace must suppress spurious boot disconnect alerts");
+
+      // After grace expires (> 22.5s) with still no telemetry -> trips failsafe normally
+      const afterGrace = svc.checkFailSafe(bootTs + 25000);
+      assert.equal(afterGrace.healthy, false);
+      assert.equal(afterGrace.reverted, true);
+      assert.equal(failsafes.length, 1);
+
+      // 2. Bug #3 regression: 30s HTTP polls with -50ms jitter (29,950ms apart) all persist cleanly instead of dropping every 2nd row
+      const t0 = bootTs + 30000;
+      const baseRaw = {
+        curflowtemp: 53.3,
+        selflowtemp: 54,
+        exhausttemp: 23.7,
+        heatingpumpmod: 85,
+        curburnpow: 34,
+        burngas: "on",
+        heatingactive: "on",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+        gasmeterheat: 23825.3,
+        nrgheat: 1.74,
+        heatstarts: 21638,
+        dhw: { gasmeter: 3155.4, nrg: 0.42 },
+      };
+      const normFire = svc._ingest(baseRaw, t0);
+      svc._ingest(baseRaw, t0 + 29950);
+      svc._ingest(baseRaw, t0 + 59900);
+      assert.equal(db.getBoilerTelemetrySince(t0 - 1000).length, 3, "30s HTTP polls arriving at 29.95s jitter must all persist");
+
+      // Rich Greenstar 4000 fields parsed accurately, while standby exhausttemp=0 sanitizes to null
+      assert.equal(normFire.selFlowTempC, 54);
+      assert.equal(normFire.exhaustTempC, 23.7);
+      assert.equal(normFire.pumpModPct, 85);
+      assert.equal(normFire.gasMeterHeatKwh, 23825.3);
+      assert.equal(normFire.gasMeterDhwKwh, 3155.4);
+      assert.equal(normFire.nrgHeatKwh, 1.74);
+      assert.equal(normFire.nrgDhwKwh, 0.42);
+      assert.equal(normFire.heatStarts, 21638);
+
+      const normIdle = normalizeBoilerTelemetry({
+        curflowtemp: 34.0,
+        exhausttemp: 0,
+        burngas: "off",
+        curburnpow: 0,
+        heatingactive: "off",
+        tapwateractive: "off",
+        servicecode: " --",
+      }, "ems_esp");
+      assert.equal(normIdle.exhaustTempC, null, "Standby exhausttemp=0 must sanitize to null");
+
+      // MQTT transport retains strict 30s throttle on unchanged state
+      transport = "mqtt";
+      svc._ingest(baseRaw, t0 + 59900 + 25000);
+      assert.equal(db.getBoilerTelemetrySince(t0 - 1000).length, 3, "MQTT unchanged state within 30s must stay throttled");
+
+      // 3. Hydronic emitter 1st-order buffer strictly conserves cycle energy while smoothing 7.36 kW bursts
+      let qEmit = 0;
+      let peakEmit = 0;
+      let lastCycleEnergy = 0;
+      const dtHr = 30 / 3600;
+      for (let cyc = 0; cyc < 20; cyc++) {
+        let cycEnergy = 0;
+        for (let step = 0; step < 29; step++) { // 29 * 30s = 14.5m cycle (9 steps ON = 4.5m, 20 steps OFF = 10m)
+          const burnerKw = step < 9 ? 7.36 : 0;
+          const s = stepHydronicEmitterKw(qEmit, burnerKw, dtHr, DEFAULT_HYDRONIC_TAU_HOURS);
+          qEmit = s.nextEmitKw;
+          if (qEmit > peakEmit) peakEmit = qEmit;
+          cycEnergy += s.avgEmitKw * dtHr;
+        }
+        lastCycleEnergy = cycEnergy;
+      }
+      const exactBurnerCycleKwh = 7.36 * (4.5 / 60);
+      assert.ok(
+        Math.abs(lastCycleEnergy - exactBurnerCycleKwh) / exactBurnerCycleKwh < 0.005,
+        `Hydronic buffer must conserve cycle energy within 0.5% (${lastCycleEnergy.toFixed(4)} vs ${exactBurnerCycleKwh.toFixed(4)})`
+      );
+      assert.ok(peakEmit < 4.5, `Hydronic lag must attenuate 7.36 kW TPI burst peaks (got ${peakEmit.toFixed(2)} kW)`);
+
+      // 4. Single-source aggregateBoilerTelemetrySlots(): nrg_heat_kwh cross-check, midnight reset safety & OpenTherm 0% flame
+      const SLOT_MS = 30 * 60 * 1000;
+      const slot0 = Date.UTC(2026, 11, 30, 12, 0, 0);
+      const slot1 = slot0 + SLOT_MS;
+      const btRows = [];
+      // Slot 0: 9 min @ 34% (net ~1.11 kWh), nrg_heat_kwh cleanly tracks +1.10 kWh across 60 rows with 2 heat_starts
+      for (let k = 0; k < 60; k++) {
+        const on = k < 18;
+        btRows.push({
+          ts: slot0 + k * 30000,
+          flow_c: on ? 53.3 : 35.0,
+          exhaust_c: on ? 23.7 : null,
+          mod_pct: on ? 34 : 0,
+          heating_active: on ? 1 : 0,
+          dhw_active: 0,
+          nrg_heat_kwh: 1.20 + Math.min(18, k) * (1.10 / 18),
+          heat_starts: 21638 + (k >= 10 ? 2 : (k >= 1 ? 1 : 0)),
+        });
+      }
+      // Slot 1: midnight reset of nrg_heat_kwh (2.30 -> 0.00 -> 0.55) across 4.5 min burn
+      for (let k = 0; k < 60; k++) {
+        const on = k >= 20 && k < 29;
+        const nrg = k < 10 ? 2.30 : (k < 20 ? 0.00 : Math.min(9, k - 20) * (0.55 / 9));
+        btRows.push({
+          ts: slot1 + k * 30000,
+          flow_c: on ? 52.0 : 33.0,
+          mod_pct: on ? 34 : 0,
+          heating_active: on ? 1 : 0,
+          dhw_active: 0,
+          nrg_heat_kwh: nrg,
+          heat_starts: 21640 + (k >= 21 ? 1 : 0),
+        });
+      }
+      const agg = aggregateBoilerTelemetrySlots(btRows, {
+        energyCfg: { boiler: { preset: "worcester_greenstar_4000_25" } },
+        protocol: "ems_esp",
+      });
+      const s0 = agg.get(slot0);
+      const s1 = agg.get(slot1);
+      assert.equal(s0.energySource, "nrg_counter");
+      assert.ok(Math.abs(s0.chNetKwhEst - 1.10) < 0.08, `Expected nrg_counter net ~1.10 kWh, got ${s0.chNetKwhEst}`);
+      assert.ok(s0.chKwhEst > s0.chNetKwhEst, "Gross chKwhEst must exceed net chNetKwhEst");
+      assert.equal(s0.heatStartsDelta, 2);
+      assert.equal(s0.avgExhaustC, 23.7);
+      assert.equal(s1.energySource, "nrg_counter", "Midnight nrg_heat_kwh reset must ignore negative drop cleanly");
+      assert.ok(s1.chNetKwhEst >= 0.45 && s1.chNetKwhEst <= 0.65, `Expected post-midnight net ~0.55 kWh, got ${s1.chNetKwhEst}`);
+      assert.equal(s1.heatStartsDelta, 1);
+
+      // OpenTherm 0% modulation with heating_active=1 integrates minChKw (~3 kW * 0.5h = ~1.5 kWh gross)
+      const otRows = Array.from({ length: 60 }, (_, k) => ({
+        ts: slot0 + k * 30000,
+        flow_c: 44,
+        mod_pct: 0,
+        heating_active: 1,
+        dhw_active: 0,
+      }));
+      const otAgg = aggregateBoilerTelemetrySlots(otRows, { protocol: "opentherm" }).get(slot0);
+      assert.ok(otAgg.chKwhEst >= 1.3 && otAgg.chKwhEst <= 1.7, `OpenTherm 0% active flame must integrate minChKw, got ${otAgg.chKwhEst}`);
+    } finally {
+      db.close();
     }
   });
 });

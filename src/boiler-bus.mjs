@@ -14,6 +14,229 @@
 
 import { EventEmitter } from "node:events";
 import { isLocalLanHost, pinnedLocalHttpRequest } from "./mqtt-client.mjs";
+import { resolveBoilerSpecs, computeBoilerCondensingEfficiency } from "./energy.mjs";
+
+export const DEFAULT_HYDRONIC_TAU_HOURS = 10 / 60; // 10-min water/radiator loop emission lag
+
+/**
+ * Exact energy-conserving 1st-order hydronic emitter buffer:
+ *   dQ_emit/dt = (Q_burner_net - Q_emit) / tau_rad
+ * Smooths 230V Relay-TPI burner bursts (e.g. 7.4 kW for 4.5m -> 0 kW for 10m) into realistic
+ * radiator heat delivery into room air while strictly conserving total cycle energy.
+ */
+export function stepHydronicEmitterKw(prevEmitKw, burnerNetKw, dtHours, tauHours = DEFAULT_HYDRONIC_TAU_HOURS) {
+  const prev = Number.isFinite(Number(prevEmitKw)) ? Math.max(0, Number(prevEmitKw)) : 0;
+  const target = Number.isFinite(Number(burnerNetKw)) ? Math.max(0, Number(burnerNetKw)) : 0;
+  const dt = Number.isFinite(Number(dtHours)) ? Math.max(0, Number(dtHours)) : 0;
+  const tau = Number.isFinite(Number(tauHours)) && Number(tauHours) > 1e-4 ? Number(tauHours) : DEFAULT_HYDRONIC_TAU_HOURS;
+  if (dt <= 0) return { nextEmitKw: prev, avgEmitKw: prev };
+  const alpha = 1 - Math.exp(-dt / tau);
+  const nextEmitKw = prev + alpha * (target - prev);
+  // Exact integral average over [0, dt] for constant burnerNetKw: target + (prev - target) * (1 - exp(-dt/tau)) / (dt/tau)
+  const ratio = dt / tau;
+  const avgEmitKw = ratio > 1e-5
+    ? target + (prev - target) * (alpha / ratio)
+    : 0.5 * (prev + nextEmitKw);
+  return {
+    nextEmitKw: Math.max(0, nextEmitKw),
+    avgEmitKw: Math.max(0, avgEmitKw),
+  };
+}
+
+/**
+ * Single-source-of-truth 30-minute boiler_telemetry slot aggregator shared by
+ * FDD gas disaggregation, offline 14-day EKF identification, and adaptive physics calibration.
+ */
+export function aggregateBoilerTelemetrySlots(btRows = [], {
+  energyCfg = {},
+  protocol = "ems_esp",
+  flatProfile = {},
+} = {}) {
+  const result = new Map();
+  if (!Array.isArray(btRows) || btRows.length === 0) return result;
+
+  const sorted = [...btRows]
+    .filter((r) => r && Number.isFinite(Number(r.ts)))
+    .sort((a, b) => Number(a.ts) - Number(b.ts));
+  if (sorted.length === 0) return result;
+
+  const specs = resolveBoilerSpecs(energyCfg);
+  const isOt = protocol === "opentherm";
+  const defaultFlowC = Number.isFinite(Number(flatProfile?.boilerFlowTempC)) ? Number(flatProfile.boilerFlowTempC) : 55;
+  const SLOT_MS = 30 * 60 * 1000;
+  const slotAgg = new Map();
+
+  for (let i = 0; i < sorted.length; i++) {
+    const row = sorted[i];
+    const ts = Number(row.ts);
+    const slot = Math.floor(ts / SLOT_MS) * SLOT_MS;
+    const nextDt = i + 1 < sorted.length ? Number(sorted[i + 1].ts) - ts : null;
+    const prevDt = i > 0 ? ts - Number(sorted[i - 1].ts) : null;
+    const rawDtMs = (nextDt != null && nextDt > 0 && nextDt <= 5 * 60 * 1000)
+      ? nextDt
+      : ((prevDt != null && prevDt > 0 && prevDt <= 5 * 60 * 1000) ? prevDt : 30000);
+    const dtMs = Math.min(5 * 60 * 1000, Math.max(1000, rawDtMs));
+    const dtHr = dtMs / 3600000;
+
+    let a = slotAgg.get(slot);
+    if (!a) {
+      a = {
+        n: 0,
+        coveredMs: 0,
+        h: 0,
+        d: 0,
+        chGrossKwh: 0,
+        chNetKwh: 0,
+        dhwGrossKwh: 0,
+        dhwNetKwh: 0,
+        flowSum: 0,
+        flowCount: 0,
+        exhaustSum: 0,
+        exhaustCount: 0,
+        effWeightedHr: 0,
+        effHr: 0,
+        nrgHeatDelta: 0,
+        nrgHeatCount: 0,
+        prevNrgHeat: null,
+        nrgDhwDelta: 0,
+        nrgDhwCount: 0,
+        prevNrgDhw: null,
+        heatStartsFirst: null,
+        heatStartsLast: null,
+      };
+      slotAgg.set(slot, a);
+    }
+    a.n++;
+    a.coveredMs += dtMs;
+
+    const flowVal = numOrNull(row.flow_c ?? row.flowTempC);
+    if (flowVal != null) {
+      a.flowSum += flowVal;
+      a.flowCount++;
+    }
+    const exhaustVal = numOrNull(row.exhaust_c ?? row.exhaustTempC);
+    if (exhaustVal != null && exhaustVal > 5) {
+      a.exhaustSum += exhaustVal;
+      a.exhaustCount++;
+    }
+
+    const nrgHeatVal = numOrNull(row.nrg_heat_kwh ?? row.nrgHeatKwh);
+    if (nrgHeatVal != null && nrgHeatVal >= 0) {
+      if (a.prevNrgHeat != null) {
+        const dNrg = nrgHeatVal - a.prevNrgHeat;
+        // Ignore negative midnight counter resets or unrealistic single-tick jumps (> 4 kWh in <= 5m)
+        if (dNrg >= 0 && dNrg <= 4.0) {
+          a.nrgHeatDelta += dNrg;
+          a.nrgHeatCount++;
+        }
+      }
+      a.prevNrgHeat = nrgHeatVal;
+    }
+
+    const nrgDhwVal = numOrNull(row.nrg_dhw_kwh ?? row.nrgDhwKwh);
+    if (nrgDhwVal != null && nrgDhwVal >= 0) {
+      if (a.prevNrgDhw != null) {
+        const dNrg = nrgDhwVal - a.prevNrgDhw;
+        if (dNrg >= 0 && dNrg <= 4.5) {
+          a.nrgDhwDelta += dNrg;
+          a.nrgDhwCount++;
+        }
+      }
+      a.prevNrgDhw = nrgDhwVal;
+    }
+
+    const startsVal = numOrNull(row.heat_starts ?? row.heatStarts);
+    if (startsVal != null && startsVal >= 0) {
+      if (a.heatStartsFirst == null) a.heatStartsFirst = startsVal;
+      if (a.heatStartsLast == null || startsVal >= a.heatStartsLast) a.heatStartsLast = startsVal;
+    }
+
+    const pct = numOrNull(row.mod_pct ?? row.modulationPct);
+    const clampedPct = pct != null ? clamp(pct, 0, 100) : null;
+    const dhwActive = Boolean(row.dhw_active ?? row.dhwActive);
+    const heatingActive = Boolean(row.heating_active ?? row.heatingActive);
+    // On EMS-ESP, mod_pct === 0 means burner OFF (pump overrun / standby); on OpenTherm, 0% with active flame is minChKw.
+    const burnerFiring = clampedPct == null || clampedPct > 0 || isOt;
+    const effFlow = flowVal ?? defaultFlowC;
+    const slotEff = specs.heatingSource === "gas_boiler"
+      ? computeBoilerCondensingEfficiency(effFlow, {
+          controlType: "modulating",
+          regime: clampedPct != null && clampedPct < 40 ? "tpi_maintenance" : "nominal",
+          loadRatio: clampedPct != null ? Math.max(0.15, clampedPct / 100) : 0.4,
+        }) / 100
+      : 1.0;
+
+    if (dhwActive && burnerFiring) {
+      a.d++;
+      const grossKw = clampedPct != null
+        ? (isOt
+            ? specs.minChKw + ((specs.maxDhwKw - specs.minChKw) * clampedPct) / 100
+            : Math.max(specs.minChKw, (specs.maxDhwKw * clampedPct) / 100))
+        : specs.maxDhwKw * 0.7;
+      a.dhwGrossKwh += grossKw * dtHr;
+      a.dhwNetKwh += grossKw * slotEff * dtHr;
+    } else if (heatingActive && burnerFiring) {
+      a.h++;
+      const grossKw = clampedPct != null
+        ? (isOt
+            ? specs.minChKw + ((specs.maxChKw - specs.minChKw) * clampedPct) / 100
+            : Math.max(specs.minChKw, (specs.maxChKw * clampedPct) / 100))
+        : (specs.minChKw + specs.maxChKw) * 0.35;
+      a.chGrossKwh += grossKw * dtHr;
+      a.chNetKwh += grossKw * slotEff * dtHr;
+      a.effWeightedHr += slotEff * dtHr;
+      a.effHr += dtHr;
+    }
+  }
+
+  for (const [slot, a] of slotAgg.entries()) {
+    if (a.n <= 0) continue;
+    const avgEff = a.effHr > 0 ? clamp(a.effWeightedHr / a.effHr, 0.72, 0.99) : 0.90;
+    let chNetKwhEst = a.chNetKwh;
+    let chKwhEst = a.chGrossKwh;
+    let energySource = "modulation";
+
+    // Prefer fine-resolution (0.01 kWh) hardware nrg_heat_kwh deltas when cross-checked against modulation integration
+    if (a.nrgHeatCount >= 2 && a.nrgHeatDelta > 0.01) {
+      const modNet = a.chNetKwh;
+      const consistent = modNet <= 0.08 || (a.nrgHeatDelta >= modNet * 0.55 - 0.08 && a.nrgHeatDelta <= modNet * 1.55 + 0.12);
+      if (consistent) {
+        chNetKwhEst = a.nrgHeatDelta;
+        chKwhEst = a.nrgHeatDelta / avgEff;
+        energySource = "nrg_counter";
+      }
+    }
+
+    let dhwKwhEst = a.dhwGrossKwh;
+    if (a.nrgDhwCount >= 2 && a.nrgDhwDelta > 0.01) {
+      const modDhwNet = a.dhwNetKwh;
+      const consistentDhw = modDhwNet <= 0.08 || (a.nrgDhwDelta >= modDhwNet * 0.55 - 0.08 && a.nrgDhwDelta <= modDhwNet * 1.55 + 0.15);
+      if (consistentDhw) {
+        dhwKwhEst = a.nrgDhwDelta / 0.88;
+      }
+    }
+
+    result.set(slot, {
+      samples: a.n,
+      coveredMs: Math.min(SLOT_MS, a.coveredMs),
+      heatFrac: a.h / a.n,
+      dhwFrac: a.d / a.n,
+      hActive: a.h,
+      dActive: a.d,
+      chKwhEst,
+      chNetKwhEst,
+      dhwKwhEst,
+      avgEff,
+      avgFlowC: a.flowCount > 0 ? Number((a.flowSum / a.flowCount).toFixed(1)) : null,
+      avgExhaustC: a.exhaustCount > 0 ? Number((a.exhaustSum / a.exhaustCount).toFixed(1)) : null,
+      heatStartsDelta: a.heatStartsFirst != null && a.heatStartsLast != null
+        ? Math.max(0, Math.round(a.heatStartsLast - a.heatStartsFirst))
+        : null,
+      energySource,
+    });
+  }
+  return result;
+}
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -137,6 +360,17 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
       protocol: "opentherm",
       flowTempC: numOrNull(raw.flowTempC ?? raw.boiler_temp ?? raw.tBoiler ?? raw.ch_temp),
       returnTempC: numOrNull(raw.returnTempC ?? raw.return_temp ?? raw.tRet),
+      selFlowTempC: numOrNull(raw.selFlowTempC ?? raw.ch_setpoint ?? raw.tSet),
+      exhaustTempC: (() => {
+        const ex = numOrNull(raw.exhaustTempC ?? raw.exhaust_temp ?? raw.tExhaust);
+        return ex != null && (ex > 5 || (burnerOn && ex > 0)) ? ex : null;
+      })(),
+      pumpModPct: numOrNull(raw.pumpModPct ?? raw.pump_mod),
+      gasMeterHeatKwh: numOrNull(raw.gasMeterHeatKwh),
+      gasMeterDhwKwh: numOrNull(raw.gasMeterDhwKwh),
+      nrgHeatKwh: numOrNull(raw.nrgHeatKwh),
+      nrgDhwKwh: numOrNull(raw.nrgDhwKwh),
+      heatStarts: numOrNull(raw.heatStarts ?? raw.burner_starts),
       modulationPct,
       burnerOn,
       heatingActive,
@@ -163,11 +397,23 @@ export function normalizeBoilerTelemetry(raw = {}, protocol = "ems_esp", now = D
   const explicitFault = raw.faultCode != null && isTruthyFaultField(raw.faultCode)
     ? String(raw.faultCode).trim()
     : null;
+  // Worcester Bosch Greenstar reports exhausttemp = 0 when burner is standby; sanitize to null so idle 0°C is never logged
+  const rawExhaust = numOrNull(raw.exhausttemp ?? raw.flueTempC ?? raw.exhaustTempC);
+  const exhaustTempC = rawExhaust != null && (rawExhaust > 5 || (burnerOn && rawExhaust > 0)) ? rawExhaust : null;
+  const rawHeatStarts = numOrNull(raw.heatstarts ?? raw.heatStarts);
   return {
     ts: now,
     protocol: "ems_esp",
     flowTempC: numOrNull(raw.curflowtemp ?? raw.flowtemp ?? raw.flowTempC),
     returnTempC: numOrNull(raw.rettemp ?? raw.returntemp ?? raw.returnTempC),
+    selFlowTempC: numOrNull(raw.selflowtemp ?? raw.selFlowTempC),
+    exhaustTempC,
+    pumpModPct: numOrNull(raw.heatingpumpmod ?? raw.pumpmod ?? raw.pumpModPct),
+    gasMeterHeatKwh: numOrNull(raw.gasmeterheat ?? raw.gasMeterHeatKwh),
+    gasMeterDhwKwh: numOrNull(raw.dhw?.gasmeter ?? raw.wwgasmeter ?? raw.gasMeterDhwKwh),
+    nrgHeatKwh: numOrNull(raw.nrgheat ?? raw.nrgHeatKwh),
+    nrgDhwKwh: numOrNull(raw.dhw?.nrg ?? raw.wwnrg ?? raw.nrgDhwKwh),
+    heatStarts: rawHeatStarts != null && rawHeatStarts >= 0 ? Math.round(rawHeatStarts) : null,
     modulationPct,
     burnerOn,
     heatingActive,
@@ -190,6 +436,7 @@ export class BoilerBusService extends EventEmitter {
     this.onPersistCommandedFlow = onPersistCommandedFlow;
     this.timer = null;
     this.failSafeTimer = null;
+    this.startedAt = null;
     this.latest = null;
     this.lastPersistedAt = 0;
     this.lastPersistedKey = "";
@@ -232,6 +479,7 @@ export class BoilerBusService extends EventEmitter {
     this.stop();
     const cfg = this._cfg();
     if (!cfg.enabled) return;
+    this.startedAt = Date.now();
 
     if (cfg.transport === "mqtt" && this.mqtt) {
       const topic = cfg.mqttTelemetryTopic || (cfg.protocol === "opentherm" ? "opentherm/status" : "ems-esp/boiler_data");
@@ -260,6 +508,7 @@ export class BoilerBusService extends EventEmitter {
   }
 
   stop() {
+    this.startedAt = null;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -283,10 +532,14 @@ export class BoilerBusService extends EventEmitter {
     this.failSafeReverted = false;
     this.busDisconnected = false;
     this.lastError = null;
-    // Throttle SQLite telemetry inserts to >= 30s OR immediate burner/DHW/fault state transition
-    // (prevents 10s MQTT feeds from writing 3.15M+ rows/yr)
+    // Throttle SQLite telemetry inserts while tolerating HTTP poll round-trip jitter
+    // (30s HTTP polls use 24s threshold so ±1s latency jitter never drops alternating rows; 10s MQTT stays 30s)
+    const pollMs = Math.max(10000, Number(cfg.pollIntervalSec ?? 30) * 1000);
+    const minPersistMs = cfg.transport === "mqtt"
+      ? 30 * 1000
+      : Math.max(10000, Math.min(25000, Math.floor(pollMs * 0.8)));
     const stateKey = `${norm.burnerOn ? 1 : 0}:${norm.heatingActive ? 1 : 0}:${norm.dhwActive ? 1 : 0}:${norm.faultCode || ""}`;
-    if (stateKey !== this.lastPersistedKey || (now - this.lastPersistedAt >= 30 * 1000)) {
+    if (stateKey !== this.lastPersistedKey || (now - this.lastPersistedAt >= minPersistMs)) {
       this.lastPersistedKey = stateKey;
       this.lastPersistedAt = now;
       try {
@@ -470,6 +723,17 @@ export class BoilerBusService extends EventEmitter {
       return { healthy: false, reverted: false };
     }
     const staleMs = Math.max(30000, Number(cfg.staleAfterSec ?? 120) * 1000);
+    const startupGraceMs = Math.min(30000, Math.max(15000, Math.floor(staleMs / 4)));
+    // Suppress spurious disconnect alerts during the brief initial boot window before the first poll returns
+    if (
+      !this.latest &&
+      !this.busDisconnected &&
+      !this.lastError &&
+      this.startedAt != null &&
+      (now - this.startedAt) < startupGraceMs
+    ) {
+      return { healthy: false, reverted: false, warmingUp: true };
+    }
     const stale = !this.latest || (now - this.latest.ts > staleMs);
     const unhealthy = stale || this.busDisconnected;
     if (unhealthy && !this.failSafeReverted) {

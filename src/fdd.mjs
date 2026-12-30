@@ -198,6 +198,8 @@ export function computeCusumUpper(values = [], { target = 0, slack = 0.5 } = {})
  */
 export function evaluateCusumFdd({
   readings = [],
+  boilerTelemetry6h = [],
+  boilerProtocol = "ems_esp",
   rooms = [],
   thermalSamples = [],
   gasRatioSamples = [], // Array of actual/expected heating gas ratios over clean heating hours
@@ -211,10 +213,84 @@ export function evaluateCusumFdd({
   const incidents = [];
 
   // 1. Short-Cycling Stress (acute -> immediatePush: true)
-  // Count heating_inferred 0->1 transitions over last 6 hours
-  const recent6h = (Array.isArray(readings) ? readings : [])
-    .filter((r) => r && Number.isFinite(r.ts) && (now - r.ts) <= 6 * 3600000 && r.ts <= now)
-    .sort((a, b) => a.ts - b.ts);
+  // Prefer direct boiler bus telemetry (`heat_starts` monotonic counter or 30s burner transitions) when >= 1h span is available;
+  // otherwise fall back to 2-min `readings` heating_inferred 0->1 transitions over last 6 hours.
+  const bt6h = (Array.isArray(boilerTelemetry6h) ? boilerTelemetry6h : [])
+    .filter((r) => r && Number.isFinite(Number(r.ts)) && (now - Number(r.ts)) <= 6 * 3600000 && Number(r.ts) <= now)
+    .sort((a, b) => Number(a.ts) - Number(b.ts));
+  let evaluatedShortCyclingViaBus = false;
+  if (bt6h.length >= 12 && (Number(bt6h[bt6h.length - 1].ts) - Number(bt6h[0].ts)) >= 55 * 60000) {
+    const isOt = boilerProtocol === "opentherm";
+    const isRowChFiring = (r) => {
+      const explicitOff = r.burnerOn === false || r.burner_on === 0;
+      const dhw = Boolean(r.dhw_active ?? r.dhwActive);
+      const ch = Boolean(r.heating_active ?? r.heatingActive);
+      const rawMod = r.mod_pct ?? r.modulationPct;
+      const pct = rawMod != null && rawMod !== "" && Number.isFinite(Number(rawMod)) ? Number(rawMod) : null;
+      return !explicitOff && !dhw && ch && (pct == null || pct > 0 || isOt);
+    };
+    let transitionCycles = 0;
+    let startsDelta = 0;
+    let prevStarts = finiteOrNull(bt6h[0].heat_starts ?? bt6h[0].heatStarts);
+    let hasStartsCounter = prevStarts !== null && prevStarts >= 0;
+    let totalOnMs = 0;
+    let firstOnTs = null;
+    let lastOnTs = null;
+    let prevOn = isRowChFiring(bt6h[0]);
+    if (prevOn) {
+      firstOnTs = Number(bt6h[0].ts);
+      lastOnTs = Number(bt6h[0].ts);
+    }
+    for (let i = 1; i < bt6h.length; i++) {
+      const ts = Number(bt6h[i].ts);
+      const curOn = isRowChFiring(bt6h[i]);
+      const dt = Math.min(5 * 60000, Math.max(0, ts - Number(bt6h[i - 1].ts)));
+      if (curOn) {
+        totalOnMs += dt;
+        if (firstOnTs === null) firstOnTs = ts;
+        lastOnTs = ts;
+      }
+      if (curOn && !prevOn) transitionCycles++;
+      prevOn = curOn;
+
+      const curStarts = finiteOrNull(bt6h[i].heat_starts ?? bt6h[i].heatStarts);
+      if (curStarts !== null && curStarts >= 0) {
+        if (prevStarts !== null) {
+          const ds = curStarts - prevStarts;
+          if (ds >= 0 && ds <= 20) {
+            startsDelta += ds;
+            hasStartsCounter = true;
+          }
+        }
+        prevStarts = curStarts;
+      }
+    }
+    evaluatedShortCyclingViaBus = true;
+    const cycles = hasStartsCounter ? Math.max(startsDelta, transitionCycles) : transitionCycles;
+    const activeSpanHrs = firstOnTs != null && lastOnTs != null
+      ? Math.max(1, (lastOnTs - firstOnTs) / 3600000)
+      : Math.max(1, (Number(bt6h[bt6h.length - 1].ts) - Number(bt6h[0].ts)) / 3600000);
+    const cyclesPerHr = cycles / activeSpanHrs;
+    const avgBurnMin = cycles > 0 ? (totalOnMs / 60000) / cycles : 99;
+    if (cyclesPerHr >= 5.5 && avgBurnMin <= 5.5 && cycles >= 6) {
+      incidents.push({
+        id: "fdd:short_cycling:1",
+        kind: "short_cycling",
+        nodeId: 1,
+        severity: "warning",
+        immediatePush: true,
+        score: roundTo(cyclesPerHr, 2),
+        title: "Boiler short-cycling detected",
+        detail: `${cyclesPerHr.toFixed(1)} burner cycles/hr (avg burn ${avgBurnMin.toFixed(1)}m, boiler bus). Increase minimum dwell time or check boiler bypass/TRV balance.`,
+      });
+    }
+  }
+
+  const recent6h = !evaluatedShortCyclingViaBus
+    ? (Array.isArray(readings) ? readings : [])
+        .filter((r) => r && Number.isFinite(r.ts) && (now - r.ts) <= 6 * 3600000 && r.ts <= now)
+        .sort((a, b) => a.ts - b.ts)
+    : [];
   if (recent6h.length >= 12) {
     let cycles = 0;
     let totalOnMs = 0;

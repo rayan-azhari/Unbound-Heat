@@ -737,7 +737,7 @@ Everything in this section is 100% optional. You only need it if you buy or run 
 
 • Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.
 
-• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
+• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning with zero smart-meter delay, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
 
 • Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.
 
