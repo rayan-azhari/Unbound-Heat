@@ -1552,12 +1552,21 @@ export class ThermostatDB {
     );
   }
 
-  getBoilerTelemetrySince(sinceTs, limit = 2000) {
+  getBoilerTelemetrySince(sinceTs, limit = 2000, untilTs = null) {
+    const safeLimit = Math.max(1, Math.min(60000, Number(limit) || 2000));
+    const since = Math.round(Number(sinceTs || 0));
+    if (untilTs != null && Number.isFinite(Number(untilTs))) {
+      return this.db.prepare(`
+        SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+               sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+        FROM boiler_telemetry WHERE ts >= ? AND ts < ? ORDER BY ts ASC LIMIT ?
+      `).all(since, Math.round(Number(untilTs)), safeLimit);
+    }
     return this.db.prepare(`
       SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
              sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
       FROM boiler_telemetry WHERE ts >= ? ORDER BY ts ASC LIMIT ?
-    `).all(Math.round(Number(sinceTs || 0)), Math.max(1, Math.min(60000, Number(limit) || 2000)));
+    `).all(since, safeLimit);
   }
 
   insertMpcShadowRun({ ts = Date.now(), horizon = [], shadowCostP = null, actualCostP = null, shadowComfortErr = null, actualComfortErr = null } = {}) {

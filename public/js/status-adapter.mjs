@@ -183,6 +183,7 @@ export function extractEverydaySummary(status, activeRoom = null) {
   const room = activeRoom || (Array.isArray(status.rooms) ? status.rooms[0] : null);
 
   const effPct =
+    status.energy24h?.boilerAvgEfficiencyPct ??
     status.energy24h?.regimes?.effectiveEfficiencyPct ??
     status.thermal?.estimatedEfficiencyPct ??
     null;
@@ -205,12 +206,19 @@ export function extractEverydaySummary(status, activeRoom = null) {
   const fddNote = fdd && !fdd.healthy ? `${fdd.incidentCount} boiler/TRV notice · ` : "";
   const reasonText = room?.decision?.reasonText || status.decision?.reasonText || "Running automatically";
 
+  const baseEffText = effPct != null ? `${Math.round(Number(effPct))}% eff` : "--% eff";
+  const dhwCost24h = status.energy24h?.dhwCost;
+  const consSrc = status.energy24h?.consumptionSource;
+  const effSubText = dhwCost24h != null && Number(dhwCost24h) > 0
+    ? `${baseEffText} · +${cur}${Number(dhwCost24h).toFixed(2)} HW`
+    : (consSrc === "boiler_bus" ? `${baseEffText} · Boiler` : baseEffText);
+
   return {
     currency: cur,
     outdoorTempText: wCur?.tempC != null ? `${Number(wCur.tempC).toFixed(1)}°C` : "--°C",
     outdoorCondText: wCur?.condition || "-",
     cost24hText: `${cur}${Number(status.energy24h?.estCost || 0).toFixed(2)}`,
-    effSubText: effPct != null ? `${Math.round(Number(effPct))}% eff` : "--% eff",
+    effSubText,
     nextTargetText: timedModeActive
       ? "Auto"
       : (nextBlk?.targetC != null ? `${Number(nextBlk.targetC).toFixed(1)}°` : "--°"),

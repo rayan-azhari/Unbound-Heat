@@ -1166,7 +1166,7 @@ export function createAppServer({
         const energyReadings = hours > 36 ? db.getReadingsSince(sinceMs, 2500, nodeId, untilMs) : readings;
         const summary = db.getDailySummary(sinceMs, nodeId, untilMs);
         const energy = typeof engine.getEnergySummary === "function"
-          ? engine.getEnergySummary(hours, nodeId, { readings: energyReadings, summary })
+          ? engine.getEnergySummary(hours, nodeId, { readings: energyReadings, summary, sinceMs, untilMs })
           : null;
         const thermal = typeof engine.getEffectiveThermalRates === "function"
           ? engine.getEffectiveThermalRates()

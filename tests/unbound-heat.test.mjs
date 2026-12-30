@@ -759,6 +759,48 @@ describe("Air Health Dew-Point Physics, Energy Cost & Push Notifications", () =>
       const second = await svc.notify({ eventType: "boilerFault", title: "Fault", message: "Check boiler", cooldownMinutes: 60 });
       assert.equal(second.skipped, "cooldown");
       assert.equal(fetchCalls, 1);
+
+      // Telegram URL must preserve literal ':' (never %3A), reject malformed tokens, and retry once on transient TLS disconnects
+      const seenUrls = [];
+      let tgAttempt = 0;
+      globalThis.fetch = async (url) => {
+        seenUrls.push(String(url));
+        tgAttempt++;
+        if (tgAttempt === 1) {
+          throw new Error("Client network socket disconnected before secure TLS connection was established");
+        }
+        return { ok: true, status: 200 };
+      };
+      const tgOk = await svc.sendTelegram(
+        { botToken: "9012345678:AAH_test-token_12345", chatId: "335995216" },
+        { title: "Test", message: "Hello", severity: "info" }
+      );
+      assert.equal(tgOk.ok, true, "Transient TLS disconnect must recover on automatic retry");
+      assert.equal(tgAttempt, 2);
+      assert.equal(seenUrls[0], "https://api.telegram.org/bot9012345678:AAH_test-token_12345/sendMessage");
+      assert.ok(!seenUrls[0].includes("%3A"), "Telegram bot token colon must not be percent-encoded");
+
+      // Malformed / path-injection bot tokens must be rejected locally without hitting the network
+      let badCalls = 0;
+      globalThis.fetch = async () => { badCalls++; return { ok: true, status: 200 }; };
+      const tgBad = await svc.sendTelegram(
+        { botToken: "9012345678:AAH/../getUpdates", chatId: "335995216" },
+        { title: "Test", message: "Hello", severity: "info" }
+      );
+      assert.equal(tgBad.ok, false);
+      assert.match(tgBad.error, /Invalid bot token format/);
+      assert.equal(badCalls, 0);
+
+      // HTTP 401 must NOT trigger retry
+      let authCalls = 0;
+      globalThis.fetch = async () => { authCalls++; return { ok: false, status: 401 }; };
+      const tg401 = await svc.sendTelegram(
+        { botToken: "9012345678:AAH_wrong_token", chatId: "335995216" },
+        { title: "Test", message: "Hello", severity: "info" }
+      );
+      assert.equal(tg401.ok, false);
+      assert.equal(tg401.error, "HTTP 401");
+      assert.equal(authCalls, 1);
     } finally {
       globalThis.fetch = origFetch;
     }

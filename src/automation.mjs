@@ -5495,7 +5495,11 @@ export class HeatingAutomationEngine extends EventEmitter {
         const cur = energy7d.currency;
         const slowFdd = (fddReport?.incidents || []).filter((i) => !i.immediatePush);
         const fddSuffix = slowFdd.length > 0 ? ` Maintenance note: ${slowFdd.map((i) => i.title).join("; ")}.` : "";
-        const msg = `Last 7 days: ${hrs}h heating (~${energy7d.estKwh} kWh, est. ${cur}${energy7d.estCost.toFixed(2)}). Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortScore ?? "--"}/100.${fddSuffix}`;
+        const dhwPart = energy7d.dhwKwh != null && energy7d.dhwKwh > 0
+          ? ` + ${energy7d.dhwKwh} kWh hot water (${cur}${Number(energy7d.dhwCost || 0).toFixed(2)})`
+          : "";
+        const isMeasured = energy7d.consumptionSource === "boiler_bus";
+        const msg = `Last 7 days: ${hrs}h heating (${isMeasured ? "" : "~"}${energy7d.estKwh} kWh, ${isMeasured ? "" : "est. "}${cur}${energy7d.estCost.toFixed(2)})${dhwPart}. Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortScore ?? "--"}/100.${fddSuffix}`;
         this.digestInFlight = true;
         Promise.resolve(
           this.notifications.notify({
@@ -5634,11 +5638,40 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   getEnergySummary(hours = 24, nodeId = null, precomputed = null) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
-    const sinceMs = Date.now() - hours * 3600 * 1000;
-    const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id);
-    const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 2500, id);
+    const nowMs = Date.now();
+    const untilMs = precomputed?.untilMs != null && Number.isFinite(Number(precomputed.untilMs))
+      ? Number(precomputed.untilMs)
+      : null;
+    const sinceMs = precomputed?.sinceMs != null && Number.isFinite(Number(precomputed.sinceMs))
+      ? Number(precomputed.sinceMs)
+      : ((untilMs ?? nowMs) - hours * 3600 * 1000);
+    const effUntilMs = untilMs ?? nowMs;
+    const summary = precomputed?.summary || this.db.getDailySummary(sinceMs, id, untilMs);
+    const readings = precomputed?.readings || this.db.getReadingsSince(sinceMs, 2500, id, untilMs);
     const thermal = precomputed?.thermal || this.getEffectiveThermalRates();
-    return this.energy.computeEnergySummary({ summary, readings, thermal, hours });
+    const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
+    let boilerTelemetryBySlot = precomputed?.boilerTelemetryBySlot || null;
+    if (!boilerTelemetryBySlot && heatingSource === "gas_boiler") {
+      const btRows = Array.isArray(precomputed?.boilerTelemetry)
+        ? precomputed.boilerTelemetry
+        : (this.db.getBoilerTelemetrySince?.(sinceMs, hours > 48 ? 30000 : 10000, untilMs) || []);
+      if (btRows.length > 0) {
+        boilerTelemetryBySlot = aggregateBoilerTelemetrySlots(btRows, {
+          energyCfg: this.config.energy,
+          protocol: this.config.bridges?.boilerBus?.protocol || "ems_esp",
+          flatProfile: this.getEffectiveFlatProfile(),
+        });
+      }
+    }
+    return this.energy.computeEnergySummary({
+      summary,
+      readings,
+      thermal,
+      hours,
+      sinceMs,
+      untilMs: effUntilMs,
+      boilerTelemetryBySlot,
+    });
   }
 
   getBoilerModulationState(mState, nodeId = null, thermal = null) {
@@ -5836,23 +5869,50 @@ export class HeatingAutomationEngine extends EventEmitter {
       return this._analyticsCache.value;
     }
 
-    const summary24h = this.db.getDailySummary(now - 24 * 60 * 60 * 1000, primaryId);
-    const energy24h = this.getEnergySummary(24, primaryId, { summary: summary24h, thermal });
-    const summary7d = this.db.getDailySummary(now - 168 * 60 * 60 * 1000, primaryId);
-    const readings7d = this.db.getReadingsSince(now - 168 * 60 * 60 * 1000, 2500, primaryId);
-    const energy7d = this.getEnergySummary(168, primaryId, { summary: summary7d, readings: readings7d, thermal });
+    const since24h = now - 24 * 60 * 60 * 1000;
+    const since7d = now - 168 * 60 * 60 * 1000;
+    const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
+    const bt7d = heatingSource === "gas_boiler"
+      ? (this.db.getBoilerTelemetrySince?.(since7d, 30000, now) || [])
+      : [];
+    const bt24h = bt7d.length > 0 ? bt7d.filter((r) => Number(r.ts) >= since24h) : [];
+
+    const summary24h = this.db.getDailySummary(since24h, primaryId);
+    const energy24h = this.getEnergySummary(24, primaryId, {
+      summary: summary24h,
+      thermal,
+      sinceMs: since24h,
+      untilMs: now,
+      boilerTelemetry: bt24h,
+    });
+    const summary7d = this.db.getDailySummary(since7d, primaryId);
+    const readings7d = this.db.getReadingsSince(since7d, 2500, primaryId);
+    const energy7d = this.getEnergySummary(168, primaryId, {
+      summary: summary7d,
+      readings: readings7d,
+      thermal,
+      sinceMs: since7d,
+      untilMs: now,
+      boilerTelemetry: bt7d,
+    });
 
     const smartMeter24h = this.smartMeter?.getMeteredSummary?.({
-      sinceMs: now - 24 * 60 * 60 * 1000,
+      sinceMs: since24h,
+      untilMs: now,
       hours: 24,
       nodeId: primaryId,
       thermal,
+      boilerTelemetry: bt24h,
+      boilerTelemetry7d: bt7d,
     }) || null;
     const smartMeter7d = this.smartMeter?.getMeteredSummary?.({
-      sinceMs: now - 168 * 60 * 60 * 1000,
+      sinceMs: since7d,
+      untilMs: now,
       hours: 168,
       nodeId: primaryId,
       thermal,
+      boilerTelemetry: bt7d,
+      boilerTelemetry7d: bt7d,
     }) || null;
 
     // Reuse already-watermarked smartMeter7d reading arrays (avoid re-reading pre-enrolment or trailing unpublished DCC zeros!)

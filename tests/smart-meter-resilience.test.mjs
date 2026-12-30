@@ -20,8 +20,10 @@ import {
   filterPublishedMeterRows,
   computeRoutineLookbackDays,
   computeElectricityMeterCost,
+  disaggregateGasUsage,
 } from "../src/smart-meter.mjs";
 import { EnergyCostService } from "../src/energy.mjs";
+import { aggregateBoilerTelemetrySlots } from "../src/boiler-bus.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
 import { parseGlowCadPayload } from "../src/local-meter.mjs";
 
@@ -784,6 +786,187 @@ describe("Smart meter sync resilience (Glowmarkt / Bright)", () => {
       assert.doesNotMatch(String(runB.stdout || ""), /gas=0h|elec=0h/);
     } finally {
       if (mockServer) await new Promise((r) => mockServer.close(r));
+      db.close();
+    }
+  });
+
+  it("blends live boiler_telemetry CH/DHW across estimated/hybrid/boiler_bus modes, disaggregates gas with boiler ratios, and populates boilerLiveFallback while awaiting DCC", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const baseMs = Date.UTC(2026, 11, 30, 8, 0, 0);
+      const endMs = baseMs + 4 * SLOT_MS; // 2-hour window (4 x 30m slots)
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        energy: {
+          heatingSource: "gas_boiler",
+          tariffMode: "octopus",
+          octopusProduct: "SILVER-24-12-31",
+          unitRatePence: 6.24,
+          boiler: {
+            preset: "worcester_greenstar_4000_25",
+            hasGasHobOrOven: true,
+            hobAllowanceKwhPerDay: 1.0,
+          },
+        },
+        smartMeter: {
+          enabled: true,
+          username: "user@example.com",
+          password: "secret",
+          gasResourceId: "gas-res-1",
+          gasFirstPublishedTs: baseMs - 48 * 3600000,
+          gasLastPublishedTs: baseMs - 24 * 3600000,
+        },
+      });
+      db.saveConfig(cfg);
+      // Persist distinct per-slot gas tariff rates (5.0p in slots 0-1, 10.0p in slots 2-3)
+      db.upsertTariffRates("SILVER-24-12-31", "gas", [
+        { validFrom: baseMs, validTo: baseMs + 2 * SLOT_MS, ratePence: 5.0 },
+        { validFrom: baseMs + 2 * SLOT_MS, validTo: endMs, ratePence: 10.0 },
+      ]);
+
+      // Thermostat readings across all 4 slots (calling for heat in slots 0-2, idle in slot 3)
+      const readings = [];
+      for (let m = 0; m <= 120; m += 5) {
+        const ts = baseMs + m * 60000;
+        const heating = m < 90;
+        readings.push({
+          ts,
+          indoor_c: heating ? 19.5 : 21.2,
+          target_c: 21.0,
+          outdoor_c: 6.0,
+          mode: "heat",
+          heating_inferred: heating ? 1 : 0,
+          reason: "schedule",
+        });
+      }
+      const svc = new EnergyCostService(() => cfg, db);
+
+      // 1. Zero boiler telemetry -> bit-for-bit estimated fallback
+      const estOnly = svc.computeEnergySummary({
+        summary: { heatingMinutes: 90 },
+        readings,
+        hours: 2,
+        sinceMs: baseMs,
+        untilMs: endMs,
+        boilerTelemetryBySlot: null,
+      });
+      assert.equal(estOnly.consumptionSource, "estimated");
+      assert.equal(estOnly.dhwKwh, null);
+      assert.equal(estOnly.dhwCost, null);
+      assert.equal(estOnly.boilerTotalKwh, null);
+      assert.equal(estOnly.boilerCoveragePct, 0);
+      assert.ok(estOnly.estKwh > 0);
+
+      // Build covered boiler telemetry map:
+      // Slot 0 (5p): 2.0 kWh CH (1.84 net -> 92% eff), 0.0 DHW, 12m burn
+      // Slot 1 (5p): 0.0 kWh CH (truthful idle override even though thermostat called!), 1.0 kWh DHW, 8m DHW burn
+      // Slot 2 (10p): 1.5 kWh CH (1.35 net -> 90% eff), 2.0 kWh DHW, 10m CH + 12m DHW burn
+      // Slot 3 (10p): 0.0 kWh CH, 0.0 kWh DHW
+      const fullBoilerMap = new Map([
+        [baseMs, { coveredMs: SLOT_MS, chKwhEst: 2.0, chNetKwhEst: 1.84, dhwKwhEst: 0.0, chBurnMs: 12 * 60000, dhwBurnMs: 0 }],
+        [baseMs + SLOT_MS, { coveredMs: SLOT_MS, chKwhEst: 0.0, chNetKwhEst: 0.0, dhwKwhEst: 1.0, chBurnMs: 0, dhwBurnMs: 8 * 60000 }],
+        [baseMs + 2 * SLOT_MS, { coveredMs: SLOT_MS, chKwhEst: 1.5, chNetKwhEst: 1.35, dhwKwhEst: 2.0, chBurnMs: 10 * 60000, dhwBurnMs: 12 * 60000 }],
+        [baseMs + 3 * SLOT_MS, { coveredMs: SLOT_MS, chKwhEst: 0.0, chNetKwhEst: 0.0, dhwKwhEst: 0.0, chBurnMs: 0, dhwBurnMs: 0 }],
+      ]);
+
+      // 2. Full boiler coverage (100% -> boiler_bus) with per-slot gas tariff pricing
+      const fullRes = svc.computeEnergySummary({
+        summary: { heatingMinutes: 90 },
+        readings,
+        hours: 2,
+        sinceMs: baseMs,
+        untilMs: endMs,
+        boilerTelemetryBySlot: fullBoilerMap,
+      });
+      assert.equal(fullRes.consumptionSource, "boiler_bus");
+      assert.equal(fullRes.boilerCoveragePct, 100);
+      assert.equal(fullRes.boilerMeasuredHours, 2.0);
+      assert.equal(fullRes.estKwh, 3.5);
+      // CH cost = 2.0 * 5p + 1.5 * 10p = 25p = £0.25
+      assert.equal(fullRes.estCost, 0.25);
+      assert.equal(fullRes.dhwKwh, 3.0);
+      // DHW cost = 1.0 * 5p + 2.0 * 10p = 25p = £0.25
+      assert.equal(fullRes.dhwCost, 0.25);
+      assert.equal(fullRes.dhwMinutes, 20);
+      assert.equal(fullRes.effectiveBurnerMinutes, 22);
+      assert.equal(fullRes.boilerTotalKwh, 6.5);
+      assert.equal(fullRes.boilerTotalCost, 0.5);
+      assert.equal(fullRes.boilerAvgEfficiencyPct, 91); // (1.84 + 1.35) / 3.5 = 91.1%
+      assert.ok(fullRes.estTotalHouseholdGasKwh > fullRes.boilerTotalKwh, "Gas hob allowance must remain in household gas total");
+
+      // 3. Partial boiler coverage (2 of 4 slots -> 50% hybrid)
+      const partialMap = new Map([
+        [baseMs + 2 * SLOT_MS, fullBoilerMap.get(baseMs + 2 * SLOT_MS)],
+        [baseMs + 3 * SLOT_MS, fullBoilerMap.get(baseMs + 3 * SLOT_MS)],
+      ]);
+      const hybridRes = svc.computeEnergySummary({
+        summary: { heatingMinutes: 90 },
+        readings,
+        hours: 2,
+        sinceMs: baseMs,
+        untilMs: endMs,
+        boilerTelemetryBySlot: partialMap,
+      });
+      assert.equal(hybridRes.consumptionSource, "hybrid");
+      assert.equal(hybridRes.boilerCoveragePct, 50);
+      assert.equal(hybridRes.boilerMeasuredHours, 1.0);
+      assert.equal(hybridRes.dhwKwh, 2.0);
+      assert.equal(hybridRes.dhwCost, 0.2);
+      assert.ok(hybridRes.estKwh > 1.5, "Hybrid mode must add simulated CH from uncovered slots 0-1 to measured slot 2");
+
+      // 4. disaggregateGasUsage() with boilerTelemetryBySlot uses exact CH/DHW split & clamps gas-hob excess
+      const gasMeterReadings = [
+        { ts: baseMs, kwh: 2.0 }, // 100% CH
+        { ts: baseMs + SLOT_MS, kwh: 1.0 }, // 100% DHW
+        { ts: baseMs + 2 * SLOT_MS, kwh: 5.0 }, // boiler 1.5 CH + 2.0 DHW = 3.5; excess 5.0 - 3.5*1.15 = 0.975 hob -> DHW bucket
+      ];
+      const disagg = disaggregateGasUsage({
+        gasMeterReadings,
+        thermostatReadings: [],
+        energyCfg: cfg.energy,
+        boilerTelemetryBySlot: fullBoilerMap,
+      });
+      assert.equal(disagg.coveredSlots, 3);
+      assert.equal(disagg.unclassifiedKwh, 0);
+      // Slot 0: 2.0 CH; Slot 1: 0 CH; Slot 2: boilerFuel=4.025 * (1.5/3.5)=1.725 CH -> total ~3.73 CH
+      assert.ok(Math.abs(disagg.spaceHeatingKwh - 3.73) < 0.03, `Expected ~3.73 kWh space heating, got ${disagg.spaceHeatingKwh}`);
+      assert.ok(Math.abs(disagg.dhwKwh - 4.27) < 0.03, `Expected ~4.27 kWh DHW+hob, got ${disagg.dhwKwh}`);
+
+      // 5. SmartMeterService.getMeteredSummary() populates boilerLiveFallback while awaitingDcc === true
+      for (let k = 0; k < 60; k++) {
+        const ts = baseMs + k * 30000;
+        const dhwOn = k < 20;
+        const chOn = k >= 30 && k < 50;
+        db.insertBoilerTelemetry({
+          ts,
+          flowTempC: dhwOn ? 48 : (chOn ? 53 : 33),
+          modulationPct: dhwOn ? 45 : (chOn ? 34 : 0),
+          heatingActive: chOn,
+          dhwActive: dhwOn,
+          nrgHeatKwh: chOn ? (k - 30) * (1.10 / 20) : (k >= 50 ? 1.10 : 0),
+          nrgDhwKwh: dhwOn ? k * (1.80 / 20) : 1.80,
+        });
+      }
+      const smSvc = new SmartMeterService({ getConfig: () => cfg, db, energyService: svc });
+      const smSummary = smSvc.getMeteredSummary({ sinceMs: baseMs, untilMs: baseMs + SLOT_MS, hours: 0.5, nodeId: 1 });
+      assert.equal(smSummary.awaitingDcc, true);
+      assert.ok(smSummary.boilerLiveFallback, "boilerLiveFallback must populate while awaiting DCC");
+      assert.equal(smSummary.boilerLiveFallback.coveredHours, 0.5);
+      assert.equal(smSummary.boilerLiveFallback.coveragePct, 100);
+      assert.ok(smSummary.boilerLiveFallback.chKwh > 1.0 && smSummary.boilerLiveFallback.chKwh < 1.5);
+      assert.ok(smSummary.boilerLiveFallback.dhwKwh > 1.7 && smSummary.boilerLiveFallback.dhwKwh < 2.3);
+      assert.equal(
+        smSummary.boilerLiveFallback.totalKwh,
+        Number((smSummary.boilerLiveFallback.chKwh + smSummary.boilerLiveFallback.dhwKwh).toFixed(2))
+      );
+      assert.equal(
+        smSummary.boilerLiveFallback.totalCostGbp,
+        Number((smSummary.boilerLiveFallback.chCostGbp + smSummary.boilerLiveFallback.dhwCostGbp).toFixed(2))
+      );
+      // Verify aggregateBoilerTelemetrySlots helper agrees
+      const aggCheck = aggregateBoilerTelemetrySlots(db.getBoilerTelemetrySince(baseMs, 2000, baseMs + SLOT_MS), { energyCfg: cfg.energy });
+      assert.equal(aggCheck.size, 1);
+    } finally {
       db.close();
     }
   });

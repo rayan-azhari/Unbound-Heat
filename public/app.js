@@ -68,7 +68,7 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v56";
+const CLIENT_PWA_CACHE = "unbound-heat-v58";
 
 let state = null;
 let activeSwCacheName = null;
@@ -741,15 +741,34 @@ const UI_BOILER_PRESETS = {
 function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
   if (!energy) return;
   const cur = energy.currency || state?.config?.energy?.currencySymbol || "£";
+  const consSrc = energy.consumptionSource || "estimated";
+  const hasBoilerRow = energy.dhwKwh != null && consSrc !== "estimated";
+  if ($("energyCardTitle")) {
+    $("energyCardTitle").textContent = consSrc === "boiler_bus"
+      ? "Heating & Hot Water Cost (Boiler Bus)"
+      : (hasBoilerRow ? "Heating & Hot Water Cost" : "Estimated Heating Cost & Savings");
+  }
   if ($("energyTariffBadge")) {
-    $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}`;
+    const srcTag = consSrc === "boiler_bus"
+      ? " · Live Boiler"
+      : (hasBoilerRow ? ` · ${Number(energy.boilerCoveragePct || 0)}% Boiler` : "");
+    $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}${srcTag}`;
   }
   if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Space Heat`;
   if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${Number(energy.estCost || 0).toFixed(2)}`;
   const avgKwLabel = energy.regimes?.avgModulatedGasKw != null
     ? `~${Number(energy.regimes.avgModulatedGasKw).toFixed(1)} kW mod`
     : `${energy.boilerOutputKw} kW`;
-  if ($("kpiEstKwh")) $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${avgKwLabel})`;
+  if ($("kpiEstKwh")) {
+    if (consSrc === "boiler_bus") {
+      const effTag = energy.boilerAvgEfficiencyPct != null ? `${energy.boilerAvgEfficiencyPct}% eff · ` : "";
+      $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${effTag}boiler)`;
+    } else if (hasBoilerRow) {
+      $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${Number(energy.boilerCoveragePct || 0)}% boiler)`;
+    } else {
+      $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${avgKwLabel})`;
+    }
+  }
   if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${Number(energy.condensingSavedGbp || 0).toFixed(2)}`;
   if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${Number(energy.totalSavedGbp || 0).toFixed(2)}`;
   if ($("kpiAutoSaved")) {
@@ -757,11 +776,50 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       ? `incl. ${cur}${Number(energy.automationSavedGbp).toFixed(2)} Auto`
       : "Condensing + Auto";
   }
+
+  const boilerRow = $("energyBoilerRow");
+  if (boilerRow) {
+    if (hasBoilerRow) {
+      boilerRow.classList.remove("hidden");
+      if ($("energyDhwLabel")) $("energyDhwLabel").textContent = `${rangeLabel} Hot Water`;
+      if ($("kpiDhwCost")) $("kpiDhwCost").textContent = `${cur}${Number(energy.dhwCost || 0).toFixed(2)}`;
+      if ($("kpiDhwKwh")) {
+        const dm = Math.round(Number(energy.dhwMinutes || 0));
+        const dmTag = dm > 0
+          ? ` · ${dm >= 60 ? `${Math.floor(dm / 60)}h ${dm % 60}m` : `${dm}m`} burn`
+          : "";
+        $("kpiDhwKwh").textContent = `${Number(energy.dhwKwh || 0).toFixed(1)} kWh${dmTag}`;
+      }
+      if ($("energyBoilerTotLabel")) $("energyBoilerTotLabel").textContent = `${rangeLabel} Total Boiler`;
+      if ($("kpiBoilerTotCost")) {
+        const totCost = energy.boilerTotalCost ?? ((energy.estCost || 0) + (energy.dhwCost || 0));
+        $("kpiBoilerTotCost").textContent = `${cur}${Number(totCost).toFixed(2)}`;
+      }
+      if ($("kpiBoilerTotKwh")) {
+        const totKwh = energy.boilerTotalKwh ?? ((energy.estKwh || 0) + (energy.dhwKwh || 0));
+        $("kpiBoilerTotKwh").textContent = `${Number(totKwh).toFixed(1)} kWh · Heat + HW`;
+      }
+    } else {
+      boilerRow.classList.add("hidden");
+    }
+  }
+
   const regStrip = $("energyRegimeStrip");
   if (regStrip) {
     const reg = energy.regimes;
     const bs = energy.boilerSpecs;
-    if (reg && bs) {
+    if (hasBoilerRow) {
+      const effNote = energy.boilerAvgEfficiencyPct != null ? ` · ${energy.boilerAvgEfficiencyPct}% measured condensing eff` : "";
+      const hobNote = bs?.hasGasHobOrOven && energy.estTotalHouseholdGasKwh != null
+        ? ` · Incl. est. gas hob: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${cur}${Number(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
+        : "";
+      const htcPart = reg?.derivedHtcWPerK != null ? ` · HTC ${reg.derivedHtcWPerK} W/K` : "";
+      const srcLead = consSrc === "boiler_bus"
+        ? `Boiler Bus measured (${Number(energy.boilerMeasuredHours || 0).toFixed(1)}h)`
+        : `Blended (${Number(energy.boilerMeasuredHours || 0).toFixed(1)}h / ${Number(energy.boilerCoveragePct || 0)}% Boiler Bus + model)`;
+      regStrip.textContent = `${srcLead}: Space ${Number(energy.estKwh || 0).toFixed(1)} · Hot Water ${Number(energy.dhwKwh || 0).toFixed(1)} kWh${effNote}${htcPart}${hobNote}`;
+      regStrip.classList.remove("hidden");
+    } else if (reg && bs) {
       const ctrlTag = bs.controlType === "modulating" ? "Modulating" : "Relay TPI";
       const nonHeatLbl = bs.hasGasHobOrOven ? "DHW/Hob" : "DHW";
       const totHouseStr = energy.estTotalHouseholdGasKwh != null
@@ -782,8 +840,12 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     const hddStr = hddPerf?.available && hddPerf.kwhPerHdd != null
       ? ` · ${Number(hddPerf.kwhPerHdd).toFixed(2)} kWh/HDD (${hddPerf.rating})`
       : "";
+    const hw7Str = energy7d.dhwKwh != null && Number(energy7d.dhwKwh) > 0
+      ? ` + ${Number(energy7d.dhwKwh).toFixed(1)} kWh HW (${c7}${Number(energy7d.dhwCost || 0).toFixed(2)})`
+      : "";
+    const lbl7 = energy7d.consumptionSource === "boiler_bus" ? "7-day boiler heat" : "7-day space heat est";
     $("energyWeekStrip").textContent =
-      `7-day space heat est: ${c7}${Number(energy7d.estCost || 0).toFixed(2)} (${Number(energy7d.estKwh || 0).toFixed(1)} kWh) + ${c7}${Number(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${Number(energy7d.totalSavedGbp || 0).toFixed(2)}${hddStr}${standStr}`;
+      `${lbl7}: ${c7}${Number(energy7d.estCost || 0).toFixed(2)} (${Number(energy7d.estKwh || 0).toFixed(1)} kWh)${hw7Str} + ${c7}${Number(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${Number(energy7d.totalSavedGbp || 0).toFixed(2)}${hddStr}${standStr}`;
   }
 }
 
@@ -862,7 +924,12 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     if (sm.lastError) {
       strip.textContent = `Sync issue (${sm.consecutiveFailures || 1} in a row): ${sm.lastError}. Retrying every 30 min; heating is unaffected.`;
     } else if (sm.awaitingDcc && hasAnyPublished) {
-      strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
+      const fb = sm.boilerLiveFallback;
+      if (fb && Number(fb.coveredHours || 0) >= 0.25) {
+        strip.textContent = `Awaiting DCC (${wmText || "pending"}). Live Boiler Bus (${rangeLabel}, ${fb.coveredHours}h): ${Number(fb.chKwh).toFixed(1)} kWh heat (${cur}${Number(fb.chCostGbp).toFixed(2)}) + ${Number(fb.dhwKwh).toFixed(1)} kWh hot water (${cur}${Number(fb.dhwCostGbp).toFixed(2)}).`;
+      } else {
+        strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
+      }
     } else if (hasData) {
       const b = sm.electricity?.bands;
       const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0 || (state?.config?.energy?.tou?.enabled && b.amberKwh > 0))
@@ -1368,7 +1435,14 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   }
   if (s.energy24h) {
     if ($("heroCostSub")) {
-      $("heroCostSub").textContent = `Est. ${cur}${Number(s.energy24h.estCost).toFixed(2)} · ${Number(s.energy24h.estKwh).toFixed(1)} kWh`;
+      const e24 = s.energy24h;
+      const srcPrefix = e24.consumptionSource === "boiler_bus"
+        ? "Boiler "
+        : (e24.consumptionSource === "hybrid" ? "Mix " : "Est. ");
+      const dhwSuffix = e24.dhwKwh != null && Number(e24.dhwKwh) > 0
+        ? ` · +${Number(e24.dhwKwh).toFixed(1)} HW`
+        : "";
+      $("heroCostSub").textContent = `${srcPrefix}${cur}${Number(e24.estCost).toFixed(2)} · ${Number(e24.estKwh).toFixed(1)} kWh${dhwSuffix}`;
     }
     if (historyRange === "24") {
       renderEnergyCard(s.energy24h, s.energy7d, "24h", s.hddPerformance);
@@ -2984,7 +3058,21 @@ $("btnTestNotif")?.addEventListener("click", async () => {
     clearSecretFlags.whUrl = false;
     editConfig.notifications = structuredClone(saveRes.config.notifications);
     const res = await api("POST", "/api/notifications/test", {});
-    showToast(res.sent ? "Test alert delivered!" : "Alert failed: check channel credentials");
+    const list = Array.isArray(res?.results) ? res.results : [];
+    const failed = list.filter((r) => !r.ok);
+    const passed = list.filter((r) => r.ok);
+    if (failed.length === 0 && res.sent) {
+      const names = passed.map((r) => r.channel).join(", ");
+      showToast(names ? `Test alert delivered (${names})!` : "Test alert delivered!");
+    } else if (passed.length > 0 && failed.length > 0) {
+      const failDesc = failed.map((r) => `${r.channel}: ${r.error || "failed"}`).join("; ");
+      showToast(`Partial delivery (${passed.map((r) => r.channel).join(", ")} ok) — failed: ${failDesc}`);
+    } else if (failed.length > 0) {
+      const failDesc = failed.map((r) => `${r.channel}: ${r.error || "failed"}`).join("; ");
+      showToast(`Alert failed — ${failDesc}`);
+    } else {
+      showToast("Alert failed: check channel credentials");
+    }
   } catch (e) {
     showToast(e.message);
   } finally {
@@ -3235,11 +3323,11 @@ const HELP_TOPICS = {
     labTip: "All readings persist locally in SQLite with unlimited retention and 1-tap CSV export.",
   },
   energyCost: {
-    title: "Estimated Heating Cost & Savings",
-    body: "Estimates how much energy and money your heating used for the selected time window, plus how much you saved from running your boiler efficiently and from Auto-Away / Open Window pauses.",
-    tip: "Works with fixed tariffs as well as UK Octopus Tracker, Agile, Cosy, and 3-band Time-of-Use tariffs.",
-    labTitle: "Estimated Heating Cost & Counterfactual Savings",
-    labBody: "Integrates 3-regime HHV fuel consumption and compares against an 84% HHV 70°C baseline (Condensing Saved) plus physics-grounded Away and Open-Window avoided fuel (Total Saved).",
+    title: "Heating & Hot Water Cost & Savings",
+    body: "Shows how much energy and money your heating used for the selected time window (and measured Hot Water & Total Boiler Gas whenever a Direct Boiler Bus bridge is connected), plus savings from condensing operation and Auto-Away / Open Window pauses.",
+    tip: "Works with fixed tariffs as well as UK Octopus Tracker, Agile, Cosy, and 3-band Time-of-Use tariffs. Gas hobs are separate from the boiler bus.",
+    labTitle: "Heating & Hot Water Cost (Boiler Bus / 3-Regime Blend)",
+    labBody: "Blends per-slot EMS-ESP/OpenTherm measured CH & DHW Gross (HHV) kWh on covered 30-min slots with 3-regime simulated CH on uncovered slots, priced per-slot against your active tariff; compares CH against an 84% HHV 70°C baseline (Condensing Saved) plus physics-grounded Away/Window avoided fuel.",
     labTip: "Supports Fixed p/kWh, Octopus Tracker, Agile, Cosy, and Static 3-Band ToU tariffs.",
   },
   learnedPhysics: {
@@ -3356,11 +3444,11 @@ const HELP_TOPICS = {
   },
   smartMeter: {
     title: "UK Smart Meter Readings",
-    body: "Displays your real half-hourly gas and electricity usage from your UK smart meter (via Hildebrand Bright), compares actual gas against the app's estimates, and breaks down electricity by Time-of-Use tariff bands.",
-    tip: "UK smart-meter readings normally arrive 30 to 60 minutes behind live time—this is normal across the UK meter network.",
+    body: "Displays your real half-hourly gas and electricity usage from your UK smart meter (via Hildebrand Bright), compares actual gas against the app's estimates, and breaks down electricity by Time-of-Use tariff bands. When DCC is delayed and a Direct Boiler Bus bridge is connected, shows live Boiler Bus heating and hot-water usage in the meantime.",
+    tip: "UK smart-meter readings normally arrive 30 to 60 minutes behind live time—or longer during upstream DCC delays.",
     labTitle: "UK Smart Meter Telemetry (Glowmarkt DCC / Bright)",
-    labBody: "Syncs half-hourly SMETS2/SMETS1 gas & electricity kWh via filterPublishedMeterRows(), prices Agile/Cosy/3-Band ToU, reconciles slot-aligned gas, and feeds 7-stage calibration. Metered Heat Loss (W/K) is raw all-weather energy/degree-hours (naturally slightly above wind-stripped calm HTC).",
-    labTip: "30–60 min DCC publish lag; auto-heals 3–7d gaps permanently in local SQLite.",
+    labBody: "Syncs half-hourly SMETS2/SMETS1 gas & electricity kWh via filterPublishedMeterRows(), uses direct boiler_telemetry CH/DHW ratios in disaggregateGasUsage() when overlapping, displays a 0h-lag boilerLiveFallback strip while awaiting DCC, reconciles slot-aligned gas against the simulator, and feeds 7-stage calibration.",
+    labTip: "30–60 min typical DCC publish lag; auto-heals 3–7d gaps permanently in local SQLite.",
   },
   smartMeterSettings: {
     title: "Connecting Your UK Smart Meter",

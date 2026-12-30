@@ -85,6 +85,8 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
         coveredMs: 0,
         h: 0,
         d: 0,
+        chBurnMs: 0,
+        dhwBurnMs: 0,
         chGrossKwh: 0,
         chNetKwh: 0,
         dhwGrossKwh: 0,
@@ -95,6 +97,8 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
         exhaustCount: 0,
         effWeightedHr: 0,
         effHr: 0,
+        dhwEffWeightedHr: 0,
+        dhwEffHr: 0,
         nrgHeatDelta: 0,
         nrgHeatCount: 0,
         prevNrgHeat: null,
@@ -168,6 +172,7 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
 
     if (dhwActive && burnerFiring) {
       a.d++;
+      a.dhwBurnMs += dtMs;
       const grossKw = clampedPct != null
         ? (isOt
             ? specs.minChKw + ((specs.maxDhwKw - specs.minChKw) * clampedPct) / 100
@@ -175,8 +180,11 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
         : specs.maxDhwKw * 0.7;
       a.dhwGrossKwh += grossKw * dtHr;
       a.dhwNetKwh += grossKw * slotEff * dtHr;
+      a.dhwEffWeightedHr += slotEff * dtHr;
+      a.dhwEffHr += dtHr;
     } else if (heatingActive && burnerFiring) {
       a.h++;
+      a.chBurnMs += dtMs;
       const grossKw = clampedPct != null
         ? (isOt
             ? specs.minChKw + ((specs.maxChKw - specs.minChKw) * clampedPct) / 100
@@ -192,9 +200,10 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
   for (const [slot, a] of slotAgg.entries()) {
     if (a.n <= 0) continue;
     const avgEff = a.effHr > 0 ? clamp(a.effWeightedHr / a.effHr, 0.72, 0.99) : 0.90;
+    const avgDhwEff = a.dhwEffHr > 0 ? clamp(a.dhwEffWeightedHr / a.dhwEffHr, 0.72, 0.99) : 0.88;
     let chNetKwhEst = a.chNetKwh;
     let chKwhEst = a.chGrossKwh;
-    let energySource = "modulation";
+    let chEnergySource = "modulation";
 
     // Prefer fine-resolution (0.01 kWh) hardware nrg_heat_kwh deltas when cross-checked against modulation integration
     if (a.nrgHeatCount >= 2 && a.nrgHeatDelta > 0.01) {
@@ -203,22 +212,32 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
       if (consistent) {
         chNetKwhEst = a.nrgHeatDelta;
         chKwhEst = a.nrgHeatDelta / avgEff;
-        energySource = "nrg_counter";
+        chEnergySource = "nrg_counter";
       }
     }
 
+    let dhwNetKwhEst = a.dhwNetKwh;
     let dhwKwhEst = a.dhwGrossKwh;
+    let dhwEnergySource = "modulation";
     if (a.nrgDhwCount >= 2 && a.nrgDhwDelta > 0.01) {
       const modDhwNet = a.dhwNetKwh;
       const consistentDhw = modDhwNet <= 0.08 || (a.nrgDhwDelta >= modDhwNet * 0.55 - 0.08 && a.nrgDhwDelta <= modDhwNet * 1.55 + 0.15);
       if (consistentDhw) {
-        dhwKwhEst = a.nrgDhwDelta / 0.88;
+        dhwNetKwhEst = a.nrgDhwDelta;
+        dhwKwhEst = a.nrgDhwDelta / avgDhwEff;
+        dhwEnergySource = "nrg_counter";
       }
     }
+
+    const energySource = (chEnergySource === "nrg_counter" || dhwEnergySource === "nrg_counter")
+      ? "nrg_counter"
+      : "modulation";
 
     result.set(slot, {
       samples: a.n,
       coveredMs: Math.min(SLOT_MS, a.coveredMs),
+      chBurnMs: Math.min(SLOT_MS, a.chBurnMs),
+      dhwBurnMs: Math.min(SLOT_MS, a.dhwBurnMs),
       heatFrac: a.h / a.n,
       dhwFrac: a.d / a.n,
       hActive: a.h,
@@ -226,16 +245,38 @@ export function aggregateBoilerTelemetrySlots(btRows = [], {
       chKwhEst,
       chNetKwhEst,
       dhwKwhEst,
+      dhwNetKwhEst,
       avgEff,
+      avgDhwEff,
       avgFlowC: a.flowCount > 0 ? Number((a.flowSum / a.flowCount).toFixed(1)) : null,
       avgExhaustC: a.exhaustCount > 0 ? Number((a.exhaustSum / a.exhaustCount).toFixed(1)) : null,
       heatStartsDelta: a.heatStartsFirst != null && a.heatStartsLast != null
         ? Math.max(0, Math.round(a.heatStartsLast - a.heatStartsFirst))
         : null,
       energySource,
+      chEnergySource,
+      dhwEnergySource,
     });
   }
   return result;
+}
+
+/**
+ * Determine whether a 30-minute boiler_telemetry slot has sufficient live coverage
+ * to override the simulated estimate. Completed 30-min slots require >= 20 min;
+ * in-progress or window-clipped boundary slots require >= 60% of their active span (>= 1 min).
+ */
+export function isBoilerSlotCovered(btSlot, slotStartMs, winStartMs = null, winEndMs = null) {
+  if (!btSlot || !Number.isFinite(Number(btSlot.coveredMs))) return false;
+  const SLOT_MS = 30 * 60 * 1000;
+  const sStart = Number(slotStartMs);
+  const effStart = winStartMs != null && Number.isFinite(Number(winStartMs)) ? Math.max(sStart, Number(winStartMs)) : sStart;
+  const effEnd = winEndMs != null && Number.isFinite(Number(winEndMs)) ? Math.min(sStart + SLOT_MS, Number(winEndMs)) : (sStart + SLOT_MS);
+  const slotSpanMs = Math.max(60000, effEnd - effStart);
+  const minCoverMs = slotSpanMs >= 29 * 60 * 1000
+    ? 20 * 60 * 1000
+    : Math.min(20 * 60 * 1000, Math.max(60000, slotSpanMs * 0.6));
+  return Number(btSlot.coveredMs) >= minCoverMs;
 }
 
 function clamp(v, min, max) {

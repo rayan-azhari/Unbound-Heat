@@ -596,7 +596,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">Estimated Heating Cost &amp; Savings <button type="button" class="help-btn" data-help="energyCost" aria-label="About Heating Cost and Savings">i</button></span>
+            <span class="head-with-help"><span id="energyCardTitle">Estimated Heating Cost &amp; Savings</span> <button type="button" class="help-btn" data-help="energyCost" aria-label="About Heating Cost and Savings">i</button></span>
             <span class="muted" id="energyTariffBadge">Fixed tariff</span>
           </div>
           <div class="metrics-grid">
@@ -614,6 +614,18 @@
               <div class="metric-label">Total Saved</div>
               <div class="metric-val accent-green" id="kpiTotalSaved">£0.00</div>
               <div class="metric-sub" id="kpiAutoSaved">Away + Window</div>
+            </div>
+          </div>
+          <div class="metrics-grid-2 hidden" id="energyBoilerRow">
+            <div class="metric">
+              <div class="metric-label" id="energyDhwLabel">Hot Water (DHW)</div>
+              <div class="metric-val accent-blue" id="kpiDhwCost">£0.00</div>
+              <div class="metric-sub" id="kpiDhwKwh">0.0 kWh</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label" id="energyBoilerTotLabel">Total Boiler Gas</div>
+              <div class="metric-val" id="kpiBoilerTotCost">£0.00</div>
+              <div class="metric-sub" id="kpiBoilerTotKwh">0.0 kWh · Heat + HW</div>
             </div>
           </div>
           <div class="info-strip hidden" id="energyRegimeStrip"></div>

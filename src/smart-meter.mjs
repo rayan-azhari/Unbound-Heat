@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { simulateModulatingBoiler, resolveBoilerSpecs } from "./energy.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
 import { runRecursiveCalibration } from "./physics-learner.mjs";
+import { aggregateBoilerTelemetrySlots, isBoilerSlotCovered } from "./boiler-bus.mjs";
 
 export const GLOWMARKT_BASE_URL = "https://api.glowmarkt.com/api/v0-1";
 export const BRIGHT_APPLICATION_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d";
@@ -314,7 +315,9 @@ export function disaggregateGasUsage({
   flatProfile = {},
   energyCfg = {},
   thermal = null,
+  boilerTelemetryBySlot = null,
 }) {
+  const specs = resolveBoilerSpecs(energyCfg);
   const slots = new Map();
   for (let i = 1; i < thermostatReadings.length; i++) {
     const prev = thermostatReadings[i - 1];
@@ -353,6 +356,35 @@ export function disaggregateGasUsage({
     if (!Number.isFinite(kwh) || kwh < 0) continue;
     totalGasKwh += kwh;
     const slot = Math.floor(m.ts / SLOT_MS) * SLOT_MS;
+
+    // Direct Boiler Bus ground-truth CH vs DHW split when >= 20m covered in this slot
+    const bt = boilerTelemetryBySlot?.get?.(slot);
+    if (bt && Number(bt.coveredMs || 0) >= 20 * 60 * 1000 && (bt.chKwhEst != null || bt.dhwKwhEst != null || bt.heatFrac != null || bt.dhwFrac != null)) {
+      coveredSlots++;
+      const chEst = Math.max(0, Number(bt.chKwhEst ?? 0));
+      const dhwEst = Math.max(0, Number(bt.dhwKwhEst ?? 0));
+      const hActive = Math.max(0, Number(bt.hActive ?? bt.heatFrac ?? 0));
+      const dActive = Math.max(0, Number(bt.dActive ?? bt.dhwFrac ?? 0));
+      const boilerCapKwh = chEst + dhwEst;
+      const anyFiring = boilerCapKwh > 0.005 || hActive > 0 || dActive > 0;
+      if (!anyFiring) {
+        dhwKwh += kwh;
+      } else {
+        let boilerFuelKwh = kwh;
+        let hobExcess = 0;
+        if (specs.hasGasHobOrOven && boilerCapKwh > 0.005 && kwh > boilerCapKwh * 1.25) {
+          hobExcess = Math.max(0, kwh - boilerCapKwh * 1.15);
+          boilerFuelKwh = Math.max(0, kwh - hobExcess);
+        }
+        const chShare = boilerCapKwh > 0.005
+          ? chEst / boilerCapKwh
+          : (hActive + dActive > 0 ? hActive / (hActive + dActive) : 0);
+        spaceHeatingKwh += boilerFuelKwh * chShare;
+        dhwKwh += boilerFuelKwh * (1 - chShare) + hobExcess;
+      }
+      continue;
+    }
+
     const info = slots.get(slot);
     if (!info || info.coveredMs < 5 * 60 * 1000) {
       unclassifiedKwh += kwh;
@@ -420,7 +452,6 @@ export function disaggregateGasUsage({
   const dhwPct = totalGasKwh > 0 ? Number(((dhwKwh / totalGasKwh) * 100).toFixed(1)) : 0;
   const coveredDays = Math.max(0.25, (coveredSlots * 30) / 1440);
   const dhwDailyAvgKwh = coveredSlots > 0 ? Number((dhwKwh / coveredDays).toFixed(2)) : 0;
-  const specs = resolveBoilerSpecs(energyCfg);
 
   return {
     totalGasKwh: Number(totalGasKwh.toFixed(2)),
@@ -1032,7 +1063,15 @@ export class SmartMeterService extends EventEmitter {
     };
   }
 
-  getMeteredSummary({ sinceMs, untilMs = null, hours = 24, nodeId = 1, thermal = null }) {
+  getMeteredSummary({
+    sinceMs,
+    untilMs = null,
+    hours = 24,
+    nodeId = 1,
+    thermal = null,
+    boilerTelemetry = null,
+    boilerTelemetry7d = null,
+  }) {
     const cfg = this.getConfig();
     const sm = cfg.smartMeter || {};
     const eCfg = cfg.energy || {};
@@ -1100,6 +1139,64 @@ export class SmartMeterService extends EventEmitter {
       days: elecReadings.length > 0 ? elecCoveredHours / 24 : 0,
     });
 
+    // Aggregate direct boiler bus telemetry (when present) for ground-truth CH/DHW split & 0h-lag DCC fallback
+    const boilerProtocol = cfg.bridges?.boilerBus?.protocol || "ems_esp";
+    const btWindowRows = isGasHeating
+      ? (Array.isArray(boilerTelemetry)
+          ? boilerTelemetry
+          : (this.db.getBoilerTelemetrySince?.(sinceMs, hours > 48 ? 30000 : 10000, untilMs) || []))
+      : [];
+    const boilerSlotsWindow = btWindowRows.length > 0
+      ? aggregateBoilerTelemetrySlots(btWindowRows, {
+          energyCfg: eCfg,
+          protocol: boilerProtocol,
+          flatProfile: cfg.flatProfile,
+        })
+      : null;
+
+    let boilerLiveFallback = null;
+    if (boilerSlotsWindow && boilerSlotsWindow.size > 0) {
+      const effEndMs = untilMs != null && Number.isFinite(Number(untilMs)) ? Number(untilMs) : nowMs;
+      const windowSpanMs = Math.max(60000, effEndMs - sinceMs);
+      let coveredMs = 0;
+      let chKwh = 0;
+      let dhwKwh = 0;
+      let chCostPence = 0;
+      let dhwCostPence = 0;
+      for (const [slotTs, bt] of boilerSlotsWindow.entries()) {
+        if (slotTs + SLOT_MS <= sinceMs || slotTs >= effEndMs) continue;
+        if (!isBoilerSlotCovered(bt, slotTs, sinceMs, effEndMs)) continue;
+        const effStart = Math.max(slotTs, sinceMs);
+        const effStop = Math.min(slotTs + SLOT_MS, effEndMs);
+        coveredMs += Math.max(0, effStop - effStart);
+        const cK = Math.max(0, Number(bt.chKwhEst || 0));
+        const dK = Math.max(0, Number(bt.dhwKwhEst || 0));
+        const rate = this.energyService?.getActiveGasUnitRatePence
+          ? this.energyService.getActiveGasUnitRatePence(new Date(slotTs)).unitRatePence
+          : Number(eCfg.unitRatePence ?? 6.24);
+        chKwh += cK;
+        dhwKwh += dK;
+        chCostPence += cK * rate;
+        dhwCostPence += dK * rate;
+      }
+      if (coveredMs > 0) {
+        const chRounded = Number(chKwh.toFixed(2));
+        const dhwRounded = Number(dhwKwh.toFixed(2));
+        const chCostGbp = Number((chCostPence / 100).toFixed(2));
+        const dhwCostGbp = Number((dhwCostPence / 100).toFixed(2));
+        boilerLiveFallback = {
+          chKwh: chRounded,
+          dhwKwh: dhwRounded,
+          totalKwh: Number((chRounded + dhwRounded).toFixed(2)),
+          chCostGbp,
+          dhwCostGbp,
+          totalCostGbp: Number((chCostGbp + dhwCostGbp).toFixed(2)),
+          coveredHours: Number((coveredMs / 3600000).toFixed(1)),
+          coveragePct: Math.round(Math.max(0, Math.min(100, (coveredMs / windowSpanMs) * 100))),
+        };
+      }
+    }
+
     // Un-downsampled multi-room telemetry for accurate reconciliation & disaggregation
     const rawAllWindow = gasReadings.length > 0
       ? (typeof this.db.getAllNodesReadingsSince === "function"
@@ -1115,6 +1212,7 @@ export class SmartMeterService extends EventEmitter {
           flatProfile: cfg.flatProfile,
           energyCfg: eCfg,
           thermal,
+          boilerTelemetryBySlot: boilerSlotsWindow,
         })
       : null;
 
@@ -1175,6 +1273,7 @@ export class SmartMeterService extends EventEmitter {
           flatProfile: cfg.flatProfile,
           energyCfg: eCfg,
           thermal,
+          boilerTelemetryBySlot: boilerSlotsWindow,
         });
         const meteredAlignedKwh = Number(alignedGas.reduce((s, r) => s + (Number(r.kwh) || 0), 0).toFixed(2));
         let weekdayFmt;
@@ -1265,6 +1364,18 @@ export class SmartMeterService extends EventEmitter {
       : [];
     const rawTh7d = mergeMultiRoomTelemetry(rawAll7d, nodeId);
     const th7d = gasPublishedEndMs != null ? rawTh7d.filter((r) => r.ts <= gasPublishedEndMs) : rawTh7d;
+    const bt7dRows = isGasHeating && gas7d.length >= 24
+      ? (Array.isArray(boilerTelemetry7d)
+          ? boilerTelemetry7d
+          : (this.db.getBoilerTelemetrySince?.(since7d, 30000) || []))
+      : [];
+    const boilerSlots7d = bt7dRows.length > 0
+      ? aggregateBoilerTelemetrySlots(bt7dRows, {
+          energyCfg: eCfg,
+          protocol: boilerProtocol,
+          flatProfile: cfg.flatProfile,
+        })
+      : null;
     const calibration = calibrateBoilerOutputKw({ gasMeterReadings: gas7d, thermostatReadings: th7d });
     const disagg7d = gas7d.length >= 24
       ? disaggregateGasUsage({
@@ -1273,6 +1384,7 @@ export class SmartMeterService extends EventEmitter {
           flatProfile: cfg.flatProfile,
           energyCfg: eCfg,
           thermal,
+          boilerTelemetryBySlot: boilerSlots7d,
         })
       : null;
     const htc = computeEmpiricalHTC({
@@ -1325,6 +1437,7 @@ export class SmartMeterService extends EventEmitter {
       reconciliation,
       calibration,
       htc,
+      boilerLiveFallback,
     };
   }
 }

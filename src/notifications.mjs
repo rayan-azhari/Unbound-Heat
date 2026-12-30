@@ -234,6 +234,7 @@ export function pinnedPostRequest({ url, address, family, headers = {}, body = "
     const payload = Buffer.from(String(body || ""), "utf8");
     const reqHeaders = {
       Host: url.host,
+      Connection: "close",
       "Content-Length": String(payload.length),
       ...headers,
     };
@@ -245,6 +246,7 @@ export function pinnedPostRequest({ url, address, family, headers = {}, body = "
         port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
         path: `${url.pathname}${url.search}`,
         method: "POST",
+        agent: false,
         headers: reqHeaders,
         timeout: timeoutMs,
         ...(isHttps ? { servername: url.hostname.replace(/^\[|\]$/g, "") } : {}),
@@ -282,6 +284,20 @@ function encodeHeaderTitle(title) {
   const clean = String(title || "Unbound Heat").replace(/[\r\n]+/g, " ");
   if (/^[\x20-\x7e]*$/.test(clean)) return clean;
   return `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
+}
+
+function isTransientTransportError(err) {
+  const code = String(err?.code || "").toUpperCase();
+  if (["ECONNRESET", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNABORTED"].includes(code)) {
+    return true;
+  }
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    msg.includes("socket disconnected before secure tls") ||
+    msg.includes("socket hang up") ||
+    msg.includes("request timed out") ||
+    msg.includes("econnreset")
+  );
 }
 
 export class NotificationService {
@@ -340,7 +356,7 @@ export class NotificationService {
     return n.events?.[eventType] !== false;
   }
 
-  async _dispatchPost(resolved, { headers, body }) {
+  async _dispatchPostOnce(resolved, { headers, body }) {
     const customFetch = this.usePinnedTransport
       ? null
       : (this.fetchImpl || (globalThis.fetch !== NATIVE_FETCH ? globalThis.fetch : null));
@@ -366,6 +382,16 @@ export class NotificationService {
       timeoutMs: 8000,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  }
+
+  async _dispatchPost(resolved, payload) {
+    try {
+      return await this._dispatchPostOnce(resolved, payload);
+    } catch (err) {
+      if (!isTransientTransportError(err)) throw err;
+      await new Promise((r) => setTimeout(r, 250));
+      return await this._dispatchPostOnce(resolved, payload);
+    }
   }
 
   async notify({ eventType, title, message, severity = "info", dedupeKey = null, cooldownMinutes = 60, force = false }) {
@@ -460,9 +486,13 @@ export class NotificationService {
     try {
       const botToken = String(tg.botToken || "").trim();
       const chatId = String(tg.chatId || "").trim();
+      // Preserve literal ':' required by Telegram Bot API while strictly preventing path/query injection
+      if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken)) {
+        return { channel: "telegram", ok: false, error: "Invalid bot token format (expected digits:secret from @BotFather)" };
+      }
       const prefix = severity === "critical" ? "[ALERT] " : severity === "warning" ? "[WARN] " : "";
       const text = `${prefix}${title}\n${message}`;
-      const rawUrl = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+      const rawUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
       const resolved = await assertAndResolveDestinationUrl(rawUrl, {
         lookupImpl: this.lookupImpl,
         allowPrivate: this.allowPrivate,

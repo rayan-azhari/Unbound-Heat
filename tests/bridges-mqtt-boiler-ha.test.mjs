@@ -28,6 +28,7 @@ import {
   DEFAULT_HYDRONIC_TAU_HOURS,
   stepHydronicEmitterKw,
   aggregateBoilerTelemetrySlots,
+  isBoilerSlotCovered,
   computeOptimalFlowTempC,
   normalizeBoilerTelemetry,
   BoilerBusService,
@@ -1142,6 +1143,97 @@ describe("v3.0.0 Pillar 3 & 4: Pure-JS MQTT 3.1.1, Boiler Bus (EMS-ESP/OpenTherm
       }));
       const otAgg = aggregateBoilerTelemetrySlots(otRows, { protocol: "opentherm" }).get(slot0);
       assert.ok(otAgg.chKwhEst >= 1.3 && otAgg.chKwhEst <= 1.7, `OpenTherm 0% active flame must integrate minChKw, got ${otAgg.chKwhEst}`);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("tracks CH/DHW burn durations, flow-weighted DHW condensing efficiency, in-progress slot coverage, and untilTs bounds", () => {
+    const db = new ThermostatDB(":memory:");
+    try {
+      const SLOT_MS = 30 * 60 * 1000;
+      const slot0 = Date.UTC(2026, 11, 30, 15, 0, 0);
+      const slot1 = slot0 + SLOT_MS;
+      const btRows = [];
+      // Slot 0: pure 15-min DHW condensing run at 48°C flow, 42% mod (Greenstar 4000), nrg_dhw_kwh +2.40 kWh
+      for (let k = 0; k < 60; k++) {
+        const dhwOn = k >= 10 && k < 40;
+        const ts = slot0 + k * 30000;
+        const nrgDhw = 10.0 + Math.max(0, Math.min(30, k - 10)) * (2.40 / 30);
+        const row = {
+          ts,
+          flow_c: dhwOn ? 48.0 : 32.0,
+          mod_pct: dhwOn ? 42 : 0,
+          heating_active: 0,
+          dhw_active: dhwOn ? 1 : 0,
+          nrg_dhw_kwh: nrgDhw,
+        };
+        btRows.push(row);
+        db.insertBoilerTelemetry({
+          ts,
+          flowTempC: row.flow_c,
+          modulationPct: row.mod_pct,
+          heatingActive: false,
+          dhwActive: dhwOn,
+          nrgDhwKwh: nrgDhw,
+        });
+      }
+      // Slot 1: 8 minutes elapsed (in-progress current slot), 4 minutes CH burn
+      for (let k = 0; k < 16; k++) {
+        const chOn = k < 8;
+        const ts = slot1 + k * 30000;
+        const row = {
+          ts,
+          flow_c: chOn ? 52.0 : 35.0,
+          mod_pct: chOn ? 30 : 0,
+          heating_active: chOn ? 1 : 0,
+          dhw_active: 0,
+          nrg_heat_kwh: 5.0 + Math.min(8, k) * (0.45 / 8),
+        };
+        btRows.push(row);
+        db.insertBoilerTelemetry({
+          ts,
+          flowTempC: row.flow_c,
+          modulationPct: row.mod_pct,
+          heatingActive: chOn,
+          dhwActive: false,
+          nrgHeatKwh: row.nrg_heat_kwh,
+        });
+      }
+
+      // SQLite untilTs upper bound strictly excludes rows >= slot1
+      const slot0Only = db.getBoilerTelemetrySince(slot0, 2000, slot1);
+      assert.equal(slot0Only.length, 60);
+      assert.ok(slot0Only.every((r) => r.ts < slot1));
+
+      const agg = aggregateBoilerTelemetrySlots(btRows, {
+        energyCfg: { boiler: { preset: "worcester_greenstar_4000_25" } },
+        protocol: "ems_esp",
+      });
+      const s0 = agg.get(slot0);
+      const s1 = agg.get(slot1);
+
+      // Pure DHW slot: nrg_counter used with real flow-dependent avgDhwEff (> 0.89 at 48°C condensing flow)
+      assert.equal(s0.chBurnMs, 0);
+      assert.equal(s0.dhwBurnMs, 15 * 60 * 1000);
+      assert.equal(s0.dhwEnergySource, "nrg_counter");
+      assert.equal(s0.energySource, "nrg_counter", "DHW-only slot using nrg_dhw_kwh must report nrg_counter");
+      assert.ok(s0.avgDhwEff > 0.89 && s0.avgDhwEff <= 0.96, `Expected condensing DHW eff > 0.89 at 48°C, got ${s0.avgDhwEff}`);
+      assert.ok(Math.abs(s0.dhwNetKwhEst - 2.40) < 0.12);
+      assert.ok(Math.abs(s0.dhwKwhEst - s0.dhwNetKwhEst / s0.avgDhwEff) < 0.02);
+
+      // In-progress slot 1: 4 min CH burn, 8 min total covered
+      assert.equal(s1.chBurnMs, 4 * 60 * 1000);
+      assert.equal(s1.dhwBurnMs, 0);
+
+      // isBoilerSlotCovered(): 20m threshold on completed slot vs 60% elapsed on in-progress slot
+      const winStart = slot0;
+      const winEnd = slot1 + 8 * 60 * 1000;
+      assert.equal(isBoilerSlotCovered({ coveredMs: 19 * 60000 }, slot0, winStart, winEnd), false);
+      assert.equal(isBoilerSlotCovered({ coveredMs: 20 * 60000 }, slot0, winStart, winEnd), true);
+      assert.equal(isBoilerSlotCovered({ coveredMs: 4 * 60000 }, slot1, winStart, winEnd), false);
+      assert.equal(isBoilerSlotCovered({ coveredMs: 5 * 60000 }, slot1, winStart, winEnd), true);
+      assert.equal(isBoilerSlotCovered(s1, slot1, winStart, winEnd), true);
     } finally {
       db.close();
     }

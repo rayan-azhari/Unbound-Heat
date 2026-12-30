@@ -195,6 +195,7 @@ export function resolveBoilerSpecs(energyCfg = {}) {
     rampMultiplier: Number(rampMultiplier.toFixed(2)),
     residualGain: Number(residualGain.toFixed(3)),
     hasGasHobOrOven,
+    hobAllowanceKwhPerDay: Number(hobAllowanceKwhPerDay.toFixed(2)),
     dhwBaselineKwhPerDay: Number(dhwBaselineKwhPerDay.toFixed(2)),
     priorNonHeatingKwhPerDay,
     nonHeatingBaseKwhPerDay: Number(nonHeatingBaseKwhPerDay.toFixed(2)),
@@ -1090,7 +1091,15 @@ export class EnergyCostService {
     return this.getActiveGasUnitRatePence(dateObj);
   }
 
-  computeEnergySummary({ summary, readings, thermal, hours = 24 }) {
+  computeEnergySummary({
+    summary,
+    readings,
+    thermal,
+    hours = 24,
+    sinceMs = null,
+    untilMs = null,
+    boilerTelemetryBySlot = null,
+  }) {
     const fullCfg = this.getConfig();
     const eCfg = fullCfg.energy || {};
     const flatProfile = fullCfg.flatProfile || {};
@@ -1117,48 +1126,220 @@ export class EnergyCostService {
     });
 
     const inferredMinutes = summary?.heatingMinutes || 0;
-    const effectiveBurnerMinutes = sim.available
+    let effectiveBurnerMinutes = sim.available
       ? sim.effectiveBurnerMinutes
       : inferredMinutes;
-    const burnerHours = effectiveBurnerMinutes / 60;
 
-    const estKwh = sim.available
+    let estKwh = sim.available
       ? sim.totalGasKwh
       : Number(((inferredMinutes / 60) * boilerKw).toFixed(2));
     let estCostPence = 0;
     let effectiveUnitRatePence = unitRatePence;
-    if (sim.available && sim.estBySlot instanceof Map && sim.estBySlot.size > 0) {
-      let slotKwhSum = 0;
-      for (const [slotTs, slotKwh] of sim.estBySlot.entries()) {
-        if (!Number.isFinite(slotKwh) || slotKwh <= 0) continue;
-        const slotTariff = isElectricHeating
-          ? this.getActiveElectricityUnitRatePence(new Date(slotTs))
-          : this.getActiveGasUnitRatePence(new Date(slotTs));
-        const rate = Number.isFinite(slotTariff?.unitRatePence) ? slotTariff.unitRatePence : unitRatePence;
-        estCostPence += slotKwh * rate;
-        slotKwhSum += slotKwh;
-      }
-      if (slotKwhSum > 0) {
-        effectiveUnitRatePence = estCostPence / slotKwhSum;
-      }
-    } else {
-      estCostPence = estKwh * unitRatePence;
-    }
-    const estCost = Number((estCostPence / 100).toFixed(2));
-    const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
-    const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
+    let dhwKwh = null;
+    let dhwCost = null;
+    let dhwMinutes = 0;
+    let boilerTotalKwh = null;
+    let boilerTotalCost = null;
+    let consumptionSource = "estimated";
+    let boilerCoveragePct = 0;
+    let boilerMeasuredHours = 0;
+    let boilerAvgEfficiencyPct = null;
+    let effPct = sim.available
+      ? sim.effectiveEfficiencyPct
+      : (thermal?.estimatedEfficiencyPct ?? 91);
 
     const coveredDays = sim.available && sim.coveredHours > 0
       ? Math.max(0.1, sim.coveredHours / 24)
       : days;
-    const nonHeatingEstKwh = isElectricHeating
+    let nonHeatingEstKwh = isElectricHeating
       ? 0
       : sim.available && (sim.weekdayHours + sim.weekendHours) > 0
         ? Number(((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay).toFixed(2))
         : Number((specs.nonHeatingBaseKwhPerDay * coveredDays).toFixed(2));
-    const estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
-    const estTotalHouseholdGasCostGbp = Number(((estCostPence + nonHeatingEstKwh * effectiveUnitRatePence) / 100).toFixed(2));
+    let estTotalHouseholdGasKwh = 0;
+    let estTotalHouseholdGasCostGbp = 0;
 
+    let usedBoilerBlend = false;
+    if (!isElectricHeating && boilerTelemetryBySlot instanceof Map && boilerTelemetryBySlot.size > 0) {
+      const SLOT_MS = 30 * 60 * 1000;
+      // Derive deterministic [winStartMs, winEndMs] without relying on un-passed Date.now()
+      let maxObservedTs = null;
+      let minObservedTs = null;
+      if (Array.isArray(readings) && readings.length > 0) {
+        const firstR = Number(readings[0]?.ts);
+        const lastR = Number(readings[readings.length - 1]?.ts);
+        if (Number.isFinite(firstR)) minObservedTs = firstR;
+        if (Number.isFinite(lastR)) maxObservedTs = lastR;
+      }
+      for (const slotTs of boilerTelemetryBySlot.keys()) {
+        const s = Number(slotTs);
+        if (!Number.isFinite(s)) continue;
+        if (minObservedTs == null || s < minObservedTs) minObservedTs = s;
+        if (maxObservedTs == null || s + SLOT_MS > maxObservedTs) maxObservedTs = s + SLOT_MS;
+      }
+      const winEndMs = untilMs != null && Number.isFinite(Number(untilMs))
+        ? Number(untilMs)
+        : (maxObservedTs != null
+            ? maxObservedTs
+            : ((sinceMs != null && Number.isFinite(Number(sinceMs)) ? Number(sinceMs) : 0) + Number(hours || 24) * 3600000));
+      const winStartMs = sinceMs != null && Number.isFinite(Number(sinceMs))
+        ? Number(sinceMs)
+        : (winEndMs - Number(hours || 24) * 3600000);
+      const windowSpanMs = Math.max(60000, winEndMs - winStartMs);
+
+      const slotKeys = new Set();
+      if (sim.available && sim.estBySlot instanceof Map) {
+        for (const s of sim.estBySlot.keys()) {
+          if (s + SLOT_MS > winStartMs && s < winEndMs) slotKeys.add(s);
+        }
+      }
+      for (const s of boilerTelemetryBySlot.keys()) {
+        if (s + SLOT_MS > winStartMs && s < winEndMs) slotKeys.add(s);
+      }
+
+      let boilerMeasuredSlots = 0;
+      let boilerCoveredMs = 0;
+      let boilerChKwh = 0;
+      let boilerChNetKwh = 0;
+      let boilerChCostPence = 0;
+      let boilerChBurnMs = 0;
+      let boilerDhwKwh = 0;
+      let boilerDhwCostPence = 0;
+      let boilerDhwBurnMs = 0;
+      let simUncoveredChKwh = 0;
+      let simUncoveredChCostPence = 0;
+
+      for (const slotTs of slotKeys) {
+        const effStart = Math.max(slotTs, winStartMs);
+        const effEnd = Math.min(slotTs + SLOT_MS, winEndMs);
+        const slotSpanMs = Math.max(0, effEnd - effStart);
+        if (slotSpanMs <= 0) continue;
+
+        const bt = boilerTelemetryBySlot.get(slotTs);
+        const minCoverMs = slotSpanMs >= 29 * 60 * 1000
+          ? 20 * 60 * 1000
+          : Math.min(20 * 60 * 1000, Math.max(60000, slotSpanMs * 0.6));
+        const slotCovered = Boolean(bt && Number(bt.coveredMs || 0) >= minCoverMs);
+
+        const slotTariff = this.getActiveGasUnitRatePence(new Date(slotTs));
+        const rate = Number.isFinite(slotTariff?.unitRatePence) ? slotTariff.unitRatePence : unitRatePence;
+
+        if (slotCovered) {
+          boilerMeasuredSlots++;
+          boilerCoveredMs += slotSpanMs;
+          const chKwhSlot = Math.max(0, Number(bt.chKwhEst || 0));
+          const chNetSlot = Math.max(0, Number(bt.chNetKwhEst || 0));
+          const dhwKwhSlot = Math.max(0, Number(bt.dhwKwhEst || 0));
+          boilerChKwh += chKwhSlot;
+          boilerChNetKwh += chNetSlot;
+          boilerChCostPence += chKwhSlot * rate;
+          boilerChBurnMs += Math.max(0, Number(bt.chBurnMs || 0));
+          boilerDhwKwh += dhwKwhSlot;
+          boilerDhwCostPence += dhwKwhSlot * rate;
+          boilerDhwBurnMs += Math.max(0, Number(bt.dhwBurnMs || 0));
+        } else if (sim.available && sim.estBySlot instanceof Map) {
+          const simKwhSlot = Math.max(0, Number(sim.estBySlot.get(slotTs) || 0));
+          simUncoveredChKwh += simKwhSlot;
+          simUncoveredChCostPence += simKwhSlot * rate;
+        }
+      }
+
+      if (boilerMeasuredSlots > 0) {
+        usedBoilerBlend = true;
+        const boilerCoveredHours = boilerCoveredMs / 3600000;
+        boilerMeasuredHours = Number(boilerCoveredHours.toFixed(1));
+        boilerCoveragePct = Math.round(Math.max(0, Math.min(100, (boilerCoveredMs / windowSpanMs) * 100)));
+        consumptionSource = boilerCoveragePct >= 90 ? "boiler_bus" : "hybrid";
+
+        let totalChKwh = boilerChKwh + simUncoveredChKwh;
+        let totalChCostPence = boilerChCostPence + simUncoveredChCostPence;
+        if (!sim.available) {
+          const uncoveredFrac = Math.max(0, 1 - boilerCoveragePct / 100);
+          const fallbackUncoveredCh = ((inferredMinutes / 60) * boilerKw) * uncoveredFrac;
+          totalChKwh = boilerChKwh + fallbackUncoveredCh;
+          totalChCostPence = boilerChCostPence + fallbackUncoveredCh * unitRatePence;
+        }
+
+        estKwh = Number(totalChKwh.toFixed(2));
+        estCostPence = totalChCostPence;
+        effectiveUnitRatePence = totalChKwh > 0 ? totalChCostPence / totalChKwh : unitRatePence;
+
+        dhwKwh = Number(boilerDhwKwh.toFixed(2));
+        dhwCost = Number((boilerDhwCostPence / 100).toFixed(2));
+        dhwMinutes = Math.round(boilerDhwBurnMs / 60000);
+        boilerTotalKwh = Number((estKwh + dhwKwh).toFixed(2));
+        boilerTotalCost = Number((Number((estCostPence / 100).toFixed(2)) + dhwCost).toFixed(2));
+
+        // Combine measured CH burn minutes on covered slots with prorated simulator minutes on uncovered slots
+        const measuredChMin = boilerChBurnMs / 60000;
+        let uncoveredBurnMin = 0;
+        if (sim.available && sim.totalGasKwh > 0.01) {
+          const simUncoveredFrac = Math.max(0, Math.min(1, simUncoveredChKwh / sim.totalGasKwh));
+          uncoveredBurnMin = sim.effectiveBurnerMinutes * simUncoveredFrac;
+        } else {
+          uncoveredBurnMin = (sim.available ? sim.effectiveBurnerMinutes : inferredMinutes) * Math.max(0, 1 - boilerCoveragePct / 100);
+        }
+        effectiveBurnerMinutes = Math.round(measuredChMin + uncoveredBurnMin);
+
+        // Household non-heating gas: measured DHW + pro-rata hob on covered hours + baseline on uncovered hours
+        const windowHours = windowSpanMs / 3600000;
+        const totalWindowHours = sim.available && sim.coveredHours > 0
+          ? Math.max(boilerCoveredHours, sim.coveredHours)
+          : Math.max(boilerCoveredHours, windowHours);
+        const uncoveredHours = Math.max(0, totalWindowHours - boilerCoveredHours);
+        const hobAllowance = Number(specs.hobAllowanceKwhPerDay ?? (specs.hasGasHobOrOven ? 1.8 : 0));
+        const hobCoveredKwh = specs.hasGasHobOrOven && Number.isFinite(hobAllowance)
+          ? (boilerCoveredHours / 24) * hobAllowance
+          : 0;
+        let uncoveredNonHeatKwh = 0;
+        if (uncoveredHours > 0) {
+          if (sim.available && (sim.weekdayHours + sim.weekendHours) > 0) {
+            const simNonHeatPerHr = ((sim.weekdayHours / 24) * specs.nonHeatingWeekdayKwhPerDay + (sim.weekendHours / 24) * specs.nonHeatingWeekendKwhPerDay) / (sim.weekdayHours + sim.weekendHours);
+            uncoveredNonHeatKwh = uncoveredHours * simNonHeatPerHr;
+          } else {
+            uncoveredNonHeatKwh = (uncoveredHours / 24) * specs.nonHeatingBaseKwhPerDay;
+          }
+        }
+        nonHeatingEstKwh = Number((boilerDhwKwh + hobCoveredKwh + uncoveredNonHeatKwh).toFixed(2));
+        estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
+        estTotalHouseholdGasCostGbp = Number(((estCostPence + boilerDhwCostPence + (hobCoveredKwh + uncoveredNonHeatKwh) * effectiveUnitRatePence) / 100).toFixed(2));
+
+        // Measured condensing efficiency blended with uncovered simulated CH share
+        if (boilerChKwh > 0.05 && boilerChNetKwh > 0) {
+          boilerAvgEfficiencyPct = Math.round(Math.max(72, Math.min(99, (boilerChNetKwh / boilerChKwh) * 100)));
+          const simEffPct = sim.available ? sim.effectiveEfficiencyPct : (thermal?.estimatedEfficiencyPct ?? 91);
+          effPct = Math.round((boilerChKwh * boilerAvgEfficiencyPct + simUncoveredChKwh * simEffPct) / Math.max(0.01, boilerChKwh + simUncoveredChKwh));
+        }
+      }
+    }
+
+    if (!usedBoilerBlend) {
+      if (sim.available && sim.estBySlot instanceof Map && sim.estBySlot.size > 0) {
+        let slotKwhSum = 0;
+        for (const [slotTs, slotKwh] of sim.estBySlot.entries()) {
+          if (!Number.isFinite(slotKwh) || slotKwh <= 0) continue;
+          const slotTariff = isElectricHeating
+            ? this.getActiveElectricityUnitRatePence(new Date(slotTs))
+            : this.getActiveGasUnitRatePence(new Date(slotTs));
+          const rate = Number.isFinite(slotTariff?.unitRatePence) ? slotTariff.unitRatePence : unitRatePence;
+          estCostPence += slotKwh * rate;
+          slotKwhSum += slotKwh;
+        }
+        if (slotKwhSum > 0) {
+          effectiveUnitRatePence = estCostPence / slotKwhSum;
+        }
+      } else {
+        estCostPence = estKwh * unitRatePence;
+      }
+      estTotalHouseholdGasKwh = Number((estKwh + nonHeatingEstKwh).toFixed(2));
+      estTotalHouseholdGasCostGbp = Number(((estCostPence + nonHeatingEstKwh * effectiveUnitRatePence) / 100).toFixed(2));
+    }
+
+    const estCost = Number((estCostPence / 100).toFixed(2));
+    const standingChargeGbp = Number(((standingPencePerDay * days) / 100).toFixed(2));
+    const totalWithStandingGbp = Number((estCost + standingChargeGbp).toFixed(2));
+
+    const burnerHours = (effectiveBurnerMinutes + dhwMinutes) / 60;
     const activeElec = this.getActiveElectricityUnitRatePence();
     const avgElecPence = activeElec?.unitRatePence ?? 25.0;
     const standbyHours = Math.max(0, Number(hours || 24) - burnerHours);
@@ -1167,9 +1348,6 @@ export class EnergyCostService {
     const auxElecKwh = isElectricHeating ? 0 : Number((burnerHours * pumpKw + standbyHours * standbyKw).toFixed(3));
     const auxElecCostGbp = Number(((auxElecKwh * avgElecPence) / 100).toFixed(2));
 
-    const effPct = sim.available
-      ? sim.effectiveEfficiencyPct
-      : (thermal?.estimatedEfficiencyPct ?? 91);
     const baselineEffPct = isElectricHeating ? 100 : 84;
     const condensingFraction = !isElectricHeating && effPct > baselineEffPct
       ? Math.max(0, (effPct - baselineEffPct) / effPct)
@@ -1277,6 +1455,15 @@ export class EnergyCostService {
       effectiveBurnerMinutes,
       estKwh,
       estCost,
+      dhwKwh,
+      dhwCost,
+      dhwMinutes,
+      boilerTotalKwh,
+      boilerTotalCost,
+      consumptionSource,
+      boilerCoveragePct,
+      boilerMeasuredHours,
+      boilerAvgEfficiencyPct,
       nonHeatingEstKwh,
       estTotalHouseholdGasKwh,
       estTotalHouseholdGasCostGbp,

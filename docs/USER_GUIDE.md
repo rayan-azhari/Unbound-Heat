@@ -460,7 +460,7 @@ The Climate & Boiler Activity chart plots your indoor temperature (amber), targe
 
 Tap the range buttons (Today, 6h, 24h, 7d) or use the ‹ / › day arrows to browse earlier days. Tap any coloured series pill to show or hide that line.
 
-Below it, 'Estimated Heating Cost & Savings' breaks down your spend, how much extra gas your condensing boiler saved compared to a hot 70°C setting, and how much you avoided spending thanks to Auto-Away and Open Window pauses.
+Below it, 'Heating & Hot Water Cost & Savings' breaks down your space heating spend, condensing savings compared to a hot 70°C flow setting, and Auto-Away / Open Window savings. Whenever a Direct Boiler Bus bridge (EMS-ESP or OpenTherm) is connected, it automatically switches covered windows to live boiler measurements and reveals a dedicated Hot Water (DHW) and Total Boiler Gas row right underneath—even with 0-hour delay while UK smart meters are still catching up.
 
 #### When to use it
 - Check the chart to see how quickly your flat warmed up this morning, how slowly it cooled overnight, or whether a sunny afternoon boosted indoor temperature for free.
@@ -469,6 +469,7 @@ Below it, 'Estimated Heating Cost & Savings' breaks down your spend, how much ex
 #### How it works day-to-day
 - All telemetry is stored permanently on your own device with unlimited retention.
 - If your thermostat ever went offline briefly, the chart shows a clean gap rather than drawing a misleading fake line.
+- Boiler-measured totals cover everything passing through your boiler (Space Heating + Hot Water); if you cook with a gas hob, its estimated allowance is kept separate so numbers remain transparent.
 
 > **Good to know:** Hover or tap anywhere on the chart to inspect exact temperatures and humidity at that minute.
 
@@ -492,7 +493,7 @@ If you have a Time-of-Use electricity tariff (like Green Off-Peak / Amber Standa
 - Tap 'Sync Now' anytime you want to pull the freshest half-hourly readings immediately.
 
 #### How it works day-to-day
-- UK DCC smart-meter readings normally arrive with a 30 to 60 minute delay—this is normal across the UK national meter network, not a fault.
+- UK DCC smart-meter readings normally arrive with a 30 to 60 minute delay—or longer during upstream DCC outages. If you also have a Direct Boiler Bus bridge connected, the card shows a live 0-hour-lag Boiler Bus heating & hot-water summary while awaiting DCC.
 - All synced readings are saved permanently in your local database. If a day had a missing slot, Unbound Heat automatically backfills gaps over the next sync.
 - Note: 'Metered Heat Loss' includes windy and rainy weather as well as calm days, so it naturally reads a touch higher than the calm-weather heat loss shown in Adaptive Physics.
 
@@ -737,7 +738,7 @@ Everything in this section is 100% optional. You only need it if you buy or run 
 
 • Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.
 
-• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning with zero smart-meter delay, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
+• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), feed live Space Heating and Hot Water (DHW) gas usage and cost straight into the Home summary, Heating & Hot Water Cost card, Weekly Digest, and Smart Meter fallback with 0-hour delay, sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
 
 • Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.
 

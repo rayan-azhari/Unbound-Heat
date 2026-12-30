@@ -1101,4 +1101,95 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       cleanup();
     }
   });
+
+  it("exposes live boiler CH/DHW consumption on /api/status & /api/history and formats Everyday summary HW suffix", async () => {
+    const { db, cleanup } = makeTempDb();
+    let app = null;
+    try {
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        energy: {
+          heatingSource: "gas_boiler",
+          unitRatePence: 6.24,
+          boiler: { preset: "worcester_greenstar_4000_25", hasGasHobOrOven: true },
+        },
+        bridges: { boilerBus: { enabled: true, protocol: "ems_esp" } },
+      });
+      db.saveConfig(cfg);
+
+      // Seed 60 minutes of recent readings + boiler_telemetry with both CH and DHW burns
+      const nowMs = Date.now();
+      const SLOT_MS = 30 * 60 * 1000;
+      const slot0 = Math.floor((nowMs - 45 * 60000) / SLOT_MS) * SLOT_MS;
+      for (let m = 0; m <= 45; m += 5) {
+        db.insertReading({
+          ts: slot0 + m * 60000,
+          node_id: 1,
+          indoor_c: 20.5,
+          target_c: 21.0,
+          outdoor_c: 7.0,
+          mode: "heat",
+          heating_inferred: m < 20 ? 1 : 0,
+          reason: "schedule",
+        });
+      }
+      for (let k = 0; k < 60; k++) {
+        const chOn = k < 20;
+        const dhwOn = k >= 30 && k < 50;
+        db.insertBoilerTelemetry({
+          ts: slot0 + k * 30000,
+          flowTempC: chOn ? 53.0 : (dhwOn ? 49.0 : 34.0),
+          modulationPct: chOn ? 34 : (dhwOn ? 45 : 0),
+          heatingActive: chOn,
+          dhwActive: dhwOn,
+          nrgHeatKwh: chOn ? k * (1.20 / 20) : 1.20,
+          nrgDhwKwh: dhwOn ? (k - 30) * (1.80 / 20) : (k >= 50 ? 1.80 : 0),
+        });
+      }
+
+      const matter = new ContractStubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 7.0, humidityPct: 70 }, exposure: { windHeatLossMultiplier: 1.0 } });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, enabled: true });
+      presence.poll = () => {};
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      app = createAppServer({ db, matter, weather, presence, engine, smartMeterService: engine.smartMeter });
+      await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+      const { port } = app.server.address();
+
+      const stRes = await fetch(`http://127.0.0.1:${port}/api/status`).then((r) => r.json());
+      assert.ok(stRes.energy24h, "energy24h present");
+      assert.ok(["hybrid", "boiler_bus"].includes(stRes.energy24h.consumptionSource));
+      assert.ok(stRes.energy24h.dhwKwh > 1.5, `Expected live DHW kWh > 1.5, got ${stRes.energy24h.dhwKwh}`);
+      assert.ok(stRes.energy24h.dhwCost > 0);
+      assert.equal(stRes.energy24h.boilerTotalKwh, Number((stRes.energy24h.estKwh + stRes.energy24h.dhwKwh).toFixed(2)));
+      assert.equal(stRes.energy24h.boilerTotalCost, Number((stRes.energy24h.estCost + stRes.energy24h.dhwCost).toFixed(2)));
+      assert.ok(stRes.smartMeter24h?.boilerLiveFallback?.dhwKwh > 1.5);
+
+      const histRes = await fetch(`http://127.0.0.1:${port}/api/history?range=today`).then((r) => r.json());
+      assert.ok(["hybrid", "boiler_bus"].includes(histRes.energy.consumptionSource));
+      assert.ok(histRes.energy.dhwKwh > 1.5);
+      assert.ok(histRes.smartMeter?.boilerLiveFallback?.totalKwh > 2.5);
+
+      // Everyday summary adapter formats effSubText cleanly across estimated / boiler_bus / +HW states
+      const vmWithHw = extractEverydaySummary(stRes, stRes.rooms?.[0]);
+      assert.match(vmWithHw.effSubText, /% eff · \+£\d+\.\d{2} HW$/);
+
+      const vmBoilerOnly = extractEverydaySummary({
+        ...stRes,
+        energy24h: { ...stRes.energy24h, consumptionSource: "boiler_bus", dhwCost: 0, boilerAvgEfficiencyPct: 93 },
+      }, stRes.rooms?.[0]);
+      assert.equal(vmBoilerOnly.effSubText, "93% eff · Boiler");
+
+      const vmEstimated = extractEverydaySummary({
+        ...stRes,
+        energy24h: { ...stRes.energy24h, consumptionSource: "estimated", dhwCost: null, boilerAvgEfficiencyPct: null, regimes: { effectiveEfficiencyPct: 91 } },
+      }, stRes.rooms?.[0]);
+      assert.equal(vmEstimated.effSubText, "91% eff");
+    } finally {
+      if (app?.server) await new Promise((r) => app.server.close(r));
+      cleanup();
+    }
+  });
 });

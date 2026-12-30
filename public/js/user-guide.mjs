@@ -866,7 +866,7 @@ export const GUIDE_CHAPTERS = [
         whatItDoes: [
           "The Climate & Boiler Activity chart plots your indoor temperature (amber), target temperature (dashed line), outdoor temperature (blue), humidity (green), and shaded bands showing when the boiler was actively heating.",
           "Tap the range buttons (Today, 6h, 24h, 7d) or use the ‹ / › day arrows to browse earlier days. Tap any coloured series pill to show or hide that line.",
-          "Below it, 'Estimated Heating Cost & Savings' breaks down your spend, how much extra gas your condensing boiler saved compared to a hot 70°C setting, and how much you avoided spending thanks to Auto-Away and Open Window pauses."
+          "Below it, 'Heating & Hot Water Cost & Savings' breaks down your space heating spend, condensing savings compared to a hot 70°C flow setting, and Auto-Away / Open Window savings. Whenever a Direct Boiler Bus bridge (EMS-ESP or OpenTherm) is connected, it automatically switches covered windows to live boiler measurements and reveals a dedicated Hot Water (DHW) and Total Boiler Gas row right underneath—even with 0-hour delay while UK smart meters are still catching up."
         ],
         whenToUse: [
           "Check the chart to see how quickly your flat warmed up this morning, how slowly it cooled overnight, or whether a sunny afternoon boosted indoor temperature for free.",
@@ -874,19 +874,21 @@ export const GUIDE_CHAPTERS = [
         ],
         howItBehaves: [
           "All telemetry is stored permanently on your own device with unlimited retention.",
-          "If your thermostat ever went offline briefly, the chart shows a clean gap rather than drawing a misleading fake line."
+          "If your thermostat ever went offline briefly, the chart shows a clean gap rather than drawing a misleading fake line.",
+          "Boiler-measured totals cover everything passing through your boiler (Space Heating + Hot Water); if you cook with a gas hob, its estimated allowance is kept separate so numbers remain transparent."
         ],
         tip: "Hover or tap anywhere on the chart to inspect exact temperatures and humidity at that minute.",
         lab: {
-          summary: "Canvas dual-axis renderer (public/js/chart.mjs) with 100k-point safe bounds, outage-gap splitting, binary hover search, and 3-regime HHV cost accounting.",
+          summary: "Canvas dual-axis renderer (public/js/chart.mjs) with 100k-point safe bounds, outage-gap splitting, binary hover search, and per-slot Boiler-Bus / 3-Regime HHV heating & hot-water cost accounting.",
           mechanism: [
             "splitContiguousSegments() breaks polylines across telemetry outages rather than interpolating across missing intervals.",
-            "Energy cost card compares actual estimated gas vs. 84% HHV 70°C baseline (Condensing Saved) and physics-grounded Away/Window avoided kWh (Total Saved)."
+            "EnergyCostService.computeEnergySummary() blends measured boiler_telemetry CH & DHW Gross (HHV) kWh on covered 30-min slots (20m threshold on past slots, 60% elapsed on the in-progress slot) with 3-regime simulated CH on uncovered slots, priced per-slot against the active tariff.",
+            "Compares Space Heating against an 84% HHV 70°C baseline (Condensing Saved, using live measured boiler condensing efficiency when available) plus physics-grounded Away/Window avoided kWh (Total Saved)."
           ],
           thresholds: [
-            "Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile (Elec), Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs."
+            "Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile (Elec), Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs; consumptionSource transitions smoothly from 'estimated' -> 'hybrid' -> 'boiler_bus' (>= 90% coverage)."
           ],
-          sourceFiles: ["public/js/chart.mjs", "src/energy.mjs"]
+          sourceFiles: ["public/js/chart.mjs", "src/energy.mjs", "src/boiler-bus.mjs"]
         },
         related: ["smart-meter-insights", "home-at-a-glance"]
       }
@@ -916,15 +918,16 @@ export const GUIDE_CHAPTERS = [
           "Tap 'Sync Now' anytime you want to pull the freshest half-hourly readings immediately."
         ],
         howItBehaves: [
-          "UK DCC smart-meter readings normally arrive with a 30 to 60 minute delay—this is normal across the UK national meter network, not a fault.",
+          "UK DCC smart-meter readings normally arrive with a 30 to 60 minute delay—or longer during upstream DCC outages. If you also have a Direct Boiler Bus bridge connected, the card shows a live 0-hour-lag Boiler Bus heating & hot-water summary while awaiting DCC.",
           "All synced readings are saved permanently in your local database. If a day had a missing slot, Unbound Heat automatically backfills gaps over the next sync.",
           "Note: 'Metered Heat Loss' includes windy and rainy weather as well as calm days, so it naturally reads a touch higher than the calm-weather heat loss shown in Adaptive Physics."
         ],
         tip: "If you have a gas hob or gas oven on the same gas meter, tick 'Gas Hob / Gas Oven Shares Smart Meter' in Settings so cooking bursts do not confuse your heating estimates.",
         lab: {
-          summary: "Glowmarkt Bright DCC API integration with single-source filterPublishedMeterRows(), 3–7d gap auto-healing, slot-aligned reconciliation, and ToU/Agile/Cosy pricing.",
+          summary: "Glowmarkt Bright DCC API integration with single-source filterPublishedMeterRows(), boiler-bus CH/DHW disaggregation & 0h-lag fallback, 3–7d gap auto-healing, slot-aligned reconciliation, and ToU/Agile/Cosy pricing.",
           mechanism: [
             "Every backend consumer of meter_readings routes through filterPublishedMeterRows() to exclude unpublished/zero-lag trailing DCC slots.",
+            "disaggregateGasUsage() uses direct boiler_telemetry CH/DHW ratios on covered slots (matching the FDD disaggregator), while getMeteredSummary() attaches a 0h-lag boilerLiveFallback summary whenever DCC is delayed; Metered vs Estimated reconciliation stays anchored to the thermal simulator so model drift remains visible.",
             "Metered Heat Loss (W/K) computes raw all-weather delivered space-heating energy divided by degree-hours; Adaptive Physics strips wind infiltration and DHW/hob bursts to estimate calm HTC.",
             "Tariff Replay compares your actual half-hourly consumption across alternative tariffs."
           ],
@@ -1327,7 +1330,7 @@ export const GUIDE_CHAPTERS = [
         whatItDoes: [
           "Everything in this section is 100% optional. You only need it if you buy or run extra local smart-home gear:",
           "• Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.",
-          "• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning with zero smart-meter delay, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.",
+          "• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), feed live Space Heating and Hot Water (DHW) gas usage and cost straight into the Home summary, Heating & Hot Water Cost card, Weekly Digest, and Smart Meter fallback with 0-hour delay, sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.",
           "• Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.",
           "• Octopus Account Sync: Automatically imports your exact Octopus Energy rates using your Octopus account number and API key.",
           "• Solar PV Excess Export Dump: For heat pumps or electric heaters only—stores free surplus solar power as extra warmth in your home instead of exporting it cheaply.",

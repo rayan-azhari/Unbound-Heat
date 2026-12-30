@@ -394,20 +394,21 @@ T_surf,corner = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,
 
 ### Dual-Axis Telemetry Chart, Outage Gap Splitting & 3-Regime Cost Breakdown
 
-**Level:** `Everyday` — Canvas dual-axis renderer (public/js/chart.mjs) with 100k-point safe bounds, outage-gap splitting, binary hover search, and 3-regime HHV cost accounting.
+**Level:** `Everyday` — Canvas dual-axis renderer (public/js/chart.mjs) with 100k-point safe bounds, outage-gap splitting, binary hover search, and per-slot Boiler-Bus / 3-Regime HHV heating & hot-water cost accounting.
 
 #### Model, Control & Architecture
 - splitContiguousSegments() breaks polylines across telemetry outages rather than interpolating across missing intervals.
-- Energy cost card compares actual estimated gas vs. 84% HHV 70°C baseline (Condensing Saved) and physics-grounded Away/Window avoided kWh (Total Saved).
+- EnergyCostService.computeEnergySummary() blends measured boiler_telemetry CH & DHW Gross (HHV) kWh on covered 30-min slots (20m threshold on past slots, 60% elapsed on the in-progress slot) with 3-regime simulated CH on uncovered slots, priced per-slot against the active tariff.
+- Compares Space Heating against an 84% HHV 70°C baseline (Condensing Saved, using live measured boiler condensing efficiency when available) plus physics-grounded Away/Window avoided kWh (Total Saved).
 
 #### Exact Thresholds & Guardrails
-- Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile (Elec), Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs.
+- Supports Fixed p/kWh, Octopus Tracker (Gas), Octopus Agile (Elec), Octopus Cosy (Heat Pump), and Static 3-Band ToU tariffs; consumptionSource transitions smoothly from 'estimated' -> 'hybrid' -> 'boiler_bus' (>= 90% coverage).
 
 #### Operational Guidance
 - Check the chart to see how quickly your flat warmed up this morning, how slowly it cooled overnight, or whether a sunny afternoon boosted indoor temperature for free.
 - Tap 'Export All Telemetry (CSV)' anytime if you want to open your raw history in Excel or Google Sheets.
 
-**Source Modules:** `public/js/chart.mjs` · `src/energy.mjs`
+**Source Modules:** `public/js/chart.mjs` · `src/energy.mjs` · `src/boiler-bus.mjs`
 
 ## 5. Smart Meters, Boiler Health & Care (Insights Tab)
 
@@ -415,10 +416,11 @@ T_surf,corner = clamp(T_out + f_Rsi·(T_air − T_out) + 0.65·(T_env − T_env,
 
 ### Half-Hourly SMETS2/SMETS1 DCC Sync, Slot Reconciliation & ToU Electricity
 
-**Level:** `Optional` — Glowmarkt Bright DCC API integration with single-source filterPublishedMeterRows(), 3–7d gap auto-healing, slot-aligned reconciliation, and ToU/Agile/Cosy pricing.
+**Level:** `Optional` — Glowmarkt Bright DCC API integration with single-source filterPublishedMeterRows(), boiler-bus CH/DHW disaggregation & 0h-lag fallback, 3–7d gap auto-healing, slot-aligned reconciliation, and ToU/Agile/Cosy pricing.
 
 #### Model, Control & Architecture
 - Every backend consumer of meter_readings routes through filterPublishedMeterRows() to exclude unpublished/zero-lag trailing DCC slots.
+- disaggregateGasUsage() uses direct boiler_telemetry CH/DHW ratios on covered slots (matching the FDD disaggregator), while getMeteredSummary() attaches a 0h-lag boilerLiveFallback summary whenever DCC is delayed; Metered vs Estimated reconciliation stays anchored to the thermal simulator so model drift remains visible.
 - Metered Heat Loss (W/K) computes raw all-weather delivered space-heating energy divided by degree-hours; Adaptive Physics strips wind infiltration and DHW/hob bursts to estimate calm HTC.
 - Tariff Replay compares your actual half-hourly consumption across alternative tariffs.
 

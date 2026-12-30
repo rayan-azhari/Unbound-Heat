@@ -677,9 +677,11 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
 
     // Zero-TOCTOU DNS-pinned POST test against an ephemeral local server
     let receivedHost = null;
+    let receivedConn = null;
     let receivedBody = "";
     const srv = http.createServer((req, res) => {
       receivedHost = req.headers.host;
+      receivedConn = req.headers.connection;
       req.on("data", (c) => { receivedBody += c.toString("utf8"); });
       req.on("end", () => { res.writeHead(200); res.end("ok"); });
     });
@@ -695,6 +697,7 @@ describe("v2.6.0 Security, SSRF, Encrypted Streaming Backup, SQLite Scale & Ops"
       });
       assert.equal(res.ok, true);
       assert.equal(receivedHost, `webhook.example.test:${port}`);
+      assert.equal(receivedConn, "close", "pinnedPostRequest must bypass Node 22 keep-alive pool with fresh sockets");
       assert.deepEqual(JSON.parse(receivedBody), { hello: "pinned" });
     } finally {
       await new Promise((r) => srv.close(r));
