@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (3.4.0+)
+## 3.5.0
 - **EMS-ESP Telemetry Hardening, Hydronic-Lag EKF & Boiler-Backed Offline Learning (`public/sw.js` `v56`):**
   - Fixed dead `passing_trv` boiler health lookup (`src/automation.mjs` now checks `boilerBus.checkFailSafe(now).healthy` and `.latest`), eliminated spurious boot disconnect/reconnect push alerts with a `15–30s` `BoilerBusService` startup grace window, and prevented `±30ms` HTTP poll latency jitter from halving 30-second SQLite `boiler_telemetry` persistence cadence (`minPersistMs = 80%` of poll interval).
   - Extended `boiler_telemetry` with 8 additive nullable columns (`sel_flow_c`, sanitized `exhaust_c`, `pump_mod_pct`, `gas_heat_kwh`, `gas_dhw_kwh`, `nrg_heat_kwh`, `nrg_dhw_kwh`, `heat_starts`, raised 14-day query limit to `60,000` rows, and wired into JSON/`UHBK3` streaming backup/restore) and added live condensing **Flue** exhaust temperature subtext to the Live Boiler card.

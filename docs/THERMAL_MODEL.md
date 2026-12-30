@@ -280,7 +280,7 @@ Before applying parameter updates, `runRecursiveCalibration()` scores the **prev
 
 ---
 
-## 11. v3.1–v3.4 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
+## 11. v3.1–v3.5 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
 
 ### 11.1 Continuous-Discrete 2R2C `TiTeRia` Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
 

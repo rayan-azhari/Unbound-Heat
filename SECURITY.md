@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `3.4.x` | Yes (active maintenance & security updates) |
-| `3.3.x` | Security fixes only (upgrade to `3.4.x` recommended) |
-| `< 3.3` | No |
+| `3.5.x` | Yes (active maintenance & security updates) |
+| `3.4.x` | Security fixes only (upgrade to `3.5.x` recommended) |
+| `< 3.4` | No |
 
 ## Security Architecture
 
