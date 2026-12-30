@@ -424,11 +424,14 @@ describe("Stage 3: Control Safety Invariants & Closed-Loop v3 Bridges", () => {
         tapwateractive: "on",
         heatingactive: "off",
         syspress: 1.5,
+        servicecode: " --",
+        servicecodenumber: 203,
       }, "ems_esp");
       assert.equal(showerNorm.modulationPct, 42, "curburnpow must not be masked by numeric burngas2=0");
       assert.equal(showerNorm.burnerOn, true);
       assert.equal(showerNorm.dhwActive, true);
       assert.equal(showerNorm.heatingActive, false);
+      assert.equal(showerNorm.faultCode, null, "Worcester Bosch Greenstar 4000 standby servicecode ' --' must not be flagged as a fault");
 
       db.insertBoilerTelemetry(showerNorm);
       const btRows = db.getBoilerTelemetrySince(Date.now() - 60000);

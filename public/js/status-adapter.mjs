@@ -389,6 +389,132 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     bridgesActiveParts,
     bridgesStatusText: bridgesActiveParts.length > 0 ? bridgesActiveParts.join(" · ") : "No optional bridges enabled.",
     bridgesSummaryBadgeText: bridgesActiveParts.length > 0 ? `${bridgesActiveParts.length} active` : "Optional",
+    boilerBus: buildBoilerBusDisplay(bridges?.boilerBus),
+  };
+}
+
+/**
+ * Pure view-model builder for the Live Direct Boiler Telemetry cards (Home + Insights/Lab).
+ * Automatically hidden when Direct Boiler Bus is disabled.
+ */
+export function buildBoilerBusDisplay(bb) {
+  if (!bb || !bb.enabled) {
+    return { visible: false };
+  }
+  const m = bb.liveMetrics || null;
+  const healthy = Boolean(bb.healthy);
+  const protoLabel = bb.protocol === "opentherm" ? "OpenTherm" : "EMS-ESP";
+  const minF = Number.isFinite(Number(bb.minFlowC)) ? Math.round(Number(bb.minFlowC)) : 38;
+  const maxF = Number.isFinite(Number(bb.maxFlowC)) ? Math.round(Number(bb.maxFlowC)) : 68;
+
+  let badgeText = "Standby";
+  let badgeClass = "pill pill-away";
+  if (!healthy) {
+    badgeText = bb.failSafeReverted ? "Fail-Safe" : "Offline";
+    badgeClass = "pill pill-danger";
+  } else if (m?.faultCode) {
+    badgeText = `Fault ${m.faultCode}`;
+    badgeClass = "pill pill-danger";
+  } else if (m?.mode === "dhw") {
+    badgeText = "Hot Water";
+    badgeClass = "pill pill-warn";
+  } else if (m?.mode === "heating" || m?.mode === "burner") {
+    badgeText = "Heating";
+    badgeClass = "pill pill-home";
+  } else if (m?.mode === "pump_purge") {
+    badgeText = "Pump / Purge";
+    badgeClass = "pill pill-away";
+  }
+
+  const flowValText = m?.flowTempC != null ? `${Number(m.flowTempC).toFixed(1)}°C` : "--.-°C";
+  let returnSubText = "Return --°C";
+  if (m?.returnTempC != null) {
+    returnSubText = `Return ${Number(m.returnTempC).toFixed(1)}°C`;
+  } else if (m?.estReturnTempC != null) {
+    returnSubText = `Est. ret ~${Number(m.estReturnTempC).toFixed(1)}°C`;
+  } else if (m?.mode === "pump_purge") {
+    returnSubText = "Pre-purge / pump";
+  } else if (m?.flowTempC != null && !m?.burnerOn) {
+    returnSubText = "Pipe cooling";
+  }
+
+  const modValText = m?.modulationPct != null ? `${Math.round(Number(m.modulationPct))}%` : "--%";
+  const netKw = Number(m?.netKw ?? 0);
+  const powerSubText = netKw > 0
+    ? `${netKw.toFixed(1)} kW net`
+    : (m?.mode === "pump_purge" ? "No flame yet" : (m?.mode === "standby" ? "Burner idle" : "0.0 kW"));
+
+  const isIdleBurner = Boolean(healthy && m && !m.burnerOn);
+  const effValText = m?.efficiencyPct != null
+    ? `${Math.round(Number(m.efficiencyPct))}%`
+    : (isIdleBurner ? "Idle" : "--%");
+  const effClass = m?.condensing === true
+    ? "metric-val accent-green"
+    : (m?.condensing === false ? "metric-val accent-amber" : "metric-val");
+  const condensingSubText = m?.condensing === true
+    ? "Condensing (<54°C)"
+    : (m?.condensing === false
+      ? "Non-condensing"
+      : (m?.mode === "pump_purge"
+        ? "Pre-purge / pump"
+        : (isIdleBurner ? "Burner off" : "Waiting for data")));
+
+  const press = m?.pressureBar;
+  const pressureValText = press != null ? `${Number(press).toFixed(1)} bar` : "-- bar";
+  let pressureSubText = "System pressure";
+  if (press != null) {
+    if (press < 0.8) pressureSubText = "Low (<0.8 bar)";
+    else if (press > 2.5) pressureSubText = "High (>2.5 bar)";
+    else pressureSubText = "Healthy (1.0–2.0)";
+  }
+
+  const recFlowC = bb.recommendedFlow?.flowTempC;
+  const cmdFlowC = bb.lastCommandedFlowC;
+  let targetFlowValText = "--°C";
+  if (bb.autoModulateFlow && cmdFlowC != null) {
+    targetFlowValText = `${Math.round(Number(cmdFlowC))}°C`;
+  } else if (recFlowC != null) {
+    targetFlowValText = `${Math.round(Number(recFlowC))}°C`;
+  }
+
+  let targetFlowSubText = `Read-only · rec. (${minF}–${maxF}°C)`;
+  if (bb.failSafeReverted) {
+    targetFlowSubText = "Reverted to boiler dial";
+  } else if (bb.autoModulateFlow && cmdFlowC != null) {
+    targetFlowSubText = `Commanded (${minF}–${maxF}°C)`;
+  } else if (bb.autoModulateFlow) {
+    targetFlowSubText = `Auto-mod (${minF}–${maxF}°C)`;
+  }
+
+  const controlLabel = bb.autoModulateFlow ? "Auto-modulating flow" : "Read-only telemetry";
+  let summaryLine = `Direct ${protoLabel} · ${controlLabel} (${minF}–${maxF}°C) · Pressure ${pressureValText}`;
+  if (!healthy) {
+    summaryLine = bb.lastError
+      ? `Boiler bridge offline (${bb.lastError}) — safely reverted to local boiler dial.`
+      : `Waiting for live ${protoLabel} telemetry…`;
+  } else if (m?.faultCode) {
+    summaryLine = `Boiler reports fault code ${m.faultCode} · Pressure ${pressureValText}.`;
+  } else if (m?.returnIsEstimated) {
+    summaryLine = `${protoLabel} live · ${controlLabel} · Return estimated via EN 442 · Pressure ${pressureValText}`;
+  }
+
+  return {
+    visible: true,
+    healthy,
+    badgeText,
+    badgeClass,
+    flowValText,
+    returnSubText,
+    modValText,
+    powerSubText,
+    effValText,
+    effClass,
+    condensingSubText,
+    pressureValText,
+    pressureSubText,
+    targetFlowValText,
+    targetFlowSubText,
+    summaryLine,
   };
 }
 

@@ -737,7 +737,7 @@ Everything in this section is 100% optional. You only need it if you buy or run 
 
 • Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.
 
-• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can read true burner power, separate heating from hot water accurately, and gently adjust radiator water temperature automatically for maximum condensing savings.
+• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
 
 • Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.
 
@@ -752,7 +752,7 @@ Everything in this section is 100% optional. You only need it if you buy or run 
 - Enable only the specific bridge(s) matching hardware you have physically set up on your local network.
 
 #### How it works day-to-day
-- Safety first: if a Direct Boiler Bus bridge ever loses connection or goes silent, Unbound Heat automatically hands control straight back to your boiler's built-in curve and local thermostat relay so you are never left without heat.
+- Safety first: if a Direct Boiler Bus bridge loses Wi-Fi or the physical EMS bus cable disconnects (e.g., loose wire while the ESP32 stays online), Unbound Heat immediately stops ingesting stale readings, hands control straight back to your boiler's built-in dial and local thermostat relay, raises a Home Watchdog alert banner, and sends a push notification (plus a recovery alert once reconnected).
 - For security, all local bridges only talk to devices on your own home network (private LAN / localhost) by default.
 
 > **Good to know:** Remember to tap 'Save All Settings' after enabling or editing any bridge.

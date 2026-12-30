@@ -1327,7 +1327,7 @@ export const GUIDE_CHAPTERS = [
         whatItDoes: [
           "Everything in this section is 100% optional. You only need it if you buy or run extra local smart-home gear:",
           "• Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.",
-          "• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can read true burner power, separate heating from hot water accurately, and gently adjust radiator water temperature automatically for maximum condensing savings.",
+          "• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency, and system pressure), sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.",
           "• Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.",
           "• Octopus Account Sync: Automatically imports your exact Octopus Energy rates using your Octopus account number and API key.",
           "• Solar PV Excess Export Dump: For heat pumps or electric heaters only—stores free surplus solar power as extra warmth in your home instead of exporting it cheaply.",
@@ -1338,14 +1338,14 @@ export const GUIDE_CHAPTERS = [
           "Enable only the specific bridge(s) matching hardware you have physically set up on your local network."
         ],
         howItBehaves: [
-          "Safety first: if a Direct Boiler Bus bridge ever loses connection or goes silent, Unbound Heat automatically hands control straight back to your boiler's built-in curve and local thermostat relay so you are never left without heat.",
+          "Safety first: if a Direct Boiler Bus bridge loses Wi-Fi or the physical EMS bus cable disconnects (e.g., loose wire while the ESP32 stays online), Unbound Heat immediately stops ingesting stale readings, hands control straight back to your boiler's built-in dial and local thermostat relay, raises a Home Watchdog alert banner, and sends a push notification (plus a recovery alert once reconnected).",
           "For security, all local bridges only talk to devices on your own home network (private LAN / localhost) by default."
         ],
         tip: "Remember to tap 'Save All Settings' after enabling or editing any bridge.",
         lab: {
           summary: "Zero-dependency local bridge suite: pure-JS MQTT 3.1.1 (node:net/node:tls), EMS-ESP/OpenTherm Inverse-EN442 flow controller, Glow CAD 10s parser, Octopus GraphQL sync, Solar PV mass-dump, and HA WebSocket bridge.",
           mechanism: [
-            "Boiler Bus (src/boiler-bus.mjs) ingests live curburnpow, heatingActive, dhwActive, and flow/return temps into EKF & FDD, writes optimal condensing flow temperature via Inverse-EN442 (using derived radiatorRatedKwAtDt50 and 60s steady-state keep-alive), throttles DB telemetry writes to 30s, and executes a retryable active fail-safe flow reset if telemetry goes stale (> staleAfterSec).",
+            "Boiler Bus (src/boiler-bus.mjs) ingests live curburnpow, heatingActive, dhwActive, syspress, and flow/return temps (whitelisting normal Worcester Bosch standby codes like ' --') into EKF, FDD, ground-truth isHeatingInferred(), and live Home/Insights Boiler Telemetry cards (showing firing-only condensing efficiency & EN 442 return estimate when no return thermistor is fitted). On EMS-ESP HTTP polls, it inspects the gateway's system-info bus.busStatus alongside live boiler telemetry so physical EMS bus disconnects trigger immediate fail-safe reversion, Watchdog banner alerts, and push disconnect/recovery notifications instead of ingesting frozen cached values. Supports UI-configurable minFlowC/maxFlowC bounds, Inverse-EN442 flow modulation (60s steady-state keep-alive), 30s DB throttle, and retryable active fail-safe flow reset.",
             "Home Assistant Bridge (src/ha-bridge.mjs) authenticates via SUPERVISOR_TOKEN (in HA Add-on) or LLAT over /api/websocket for 0s binary_sensor window shutoff and person.* OR-fused presence, with auth_ok state resync, per-entity 404 tolerance, and 60-minute continuous-outage stale-state auto-expiry.",
             "All local bridges enforce RFC 1918 / loopback / .local / supervisor allowlist via DNS-pinned resolvePinnedLocalHost() and pinnedLocalHttpRequest across HTTP, MQTT TCP/TLS, and HA WebSockets (allowRemote: false by default)."
           ],
@@ -1524,6 +1524,7 @@ export const HELP_TOPIC_TO_GUIDE_ID = {
   empcPlan: "predictive-plan-empc",
   empcPresets: "predictive-plan-empc",
   ekfLab: "thermal-twin-and-cold-wall",
+  boilerTelemetry: "settings-optional-bridges",
   fddCard: "boiler-health-and-fuel",
   optimalAdvisor: "optimal-settings-advisor",
   whatIfCoach: "what-if-savings-coach",

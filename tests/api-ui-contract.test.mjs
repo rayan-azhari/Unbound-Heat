@@ -34,6 +34,7 @@ import {
   buildAdaptiveBoostPresets,
   formatPwaVersionTag,
   buildAppVersionDisplay,
+  buildBoilerBusDisplay,
 } from "../public/js/status-adapter.mjs";
 import {
   buildRoomCardsModel,
@@ -791,6 +792,185 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
         fromOfflineCache: true,
       });
       assert.equal(offline.text, "Unbound Heat v3.3.1 · PWA v49 · Offline cache");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("computes liveMetrics on bridges.boilerBus and formats Live Boiler Telemetry cards across all states", () => {
+    const { db, cleanup } = makeTempDb();
+    try {
+      const matter = new ContractStubMatter();
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: { getData: () => null },
+        presence: { getState: () => ({ isHome: true }) },
+        notifications: { send: async () => ({ ok: true }) },
+      });
+      // Disabled by default -> hidden card
+      const offStatus = engine.getBridgesStatus();
+      assert.equal(offStatus.boilerBus.liveMetrics, null);
+      assert.deepEqual(buildBoilerBusDisplay(offStatus.boilerBus), { visible: false });
+      assert.deepEqual(buildBoilerBusDisplay(null), { visible: false });
+
+      // Enable EMS-ESP and ingest real Worcester Bosch Greenstar 4000 heating payload (no return sensor)
+      engine.config.bridges.boilerBus.enabled = true;
+      engine.config.bridges.boilerBus.minFlowC = 38;
+      engine.config.bridges.boilerBus.maxFlowC = 54;
+      engine.config.bridges.boilerBus.autoModulateFlow = false;
+      engine.boilerBus._ingest({
+        curflowtemp: 53.3,
+        curburnpow: 34,
+        burngas: "on",
+        heatingactive: "on",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      const heatStatus = engine.getBridgesStatus();
+      const hm = heatStatus.boilerBus.liveMetrics;
+      assert.ok(hm, "liveMetrics should be populated once telemetry arrives");
+      assert.equal(hm.flowTempC, 53.3);
+      assert.equal(hm.returnTempC, null);
+      assert.equal(hm.returnIsEstimated, true);
+      assert.ok(hm.estReturnTempC > 40 && hm.estReturnTempC < 50, `Expected estReturnTempC ~45.6C, got ${hm.estReturnTempC}`);
+      assert.equal(hm.condensing, true);
+      assert.ok(hm.efficiencyPct > 88 && hm.efficiencyPct < 94, `Expected condensing eff ~90%, got ${hm.efficiencyPct}`);
+      assert.equal(hm.modulationPct, 34);
+      assert.ok(hm.netKw > 6 && hm.netKw < 9, `Expected netKw ~7.4kW, got ${hm.netKw}`);
+      assert.equal(hm.mode, "heating");
+      assert.equal(hm.faultCode, null);
+
+      const vmHeat = buildBoilerBusDisplay(heatStatus.boilerBus);
+      assert.equal(vmHeat.visible, true);
+      assert.equal(vmHeat.badgeText, "Heating");
+      assert.equal(vmHeat.badgeClass, "pill pill-home");
+      assert.equal(vmHeat.flowValText, "53.3°C");
+      assert.match(vmHeat.returnSubText, /^Est\. ret ~/);
+      assert.equal(vmHeat.modValText, "34%");
+      assert.match(vmHeat.powerSubText, /kW net$/);
+      assert.equal(vmHeat.effClass, "metric-val accent-green");
+      assert.equal(vmHeat.pressureValText, "1.1 bar");
+      assert.equal(vmHeat.pressureSubText, "Healthy (1.0–2.0)");
+      assert.match(vmHeat.targetFlowSubText, /Read-only · rec\. \(38–54°C\)/);
+
+      // DHW with measured return sensor + Auto-Modulating commanded flow + non-condensing high flow
+      engine.config.bridges.boilerBus.autoModulateFlow = true;
+      engine.boilerBus.lastCommandedFlowC = 44;
+      engine.boilerBus._ingest({
+        curflowtemp: 68.0,
+        rettemp: 57.5,
+        curburnpow: 70,
+        burngas: "on",
+        heatingactive: "off",
+        tapwateractive: "on",
+        syspress: 2.7,
+        servicecode: "201",
+      });
+      const dhwStatus = engine.getBridgesStatus();
+      const vmDhw = buildBoilerBusDisplay(dhwStatus.boilerBus);
+      assert.equal(vmDhw.badgeText, "Hot Water");
+      assert.equal(vmDhw.badgeClass, "pill pill-warn");
+      assert.equal(vmDhw.returnSubText, "Return 57.5°C");
+      assert.equal(vmDhw.effClass, "metric-val accent-amber");
+      assert.equal(vmDhw.condensingSubText, "Non-condensing");
+      assert.equal(vmDhw.pressureSubText, "High (>2.5 bar)");
+      assert.equal(vmDhw.targetFlowValText, "44°C");
+      assert.match(vmDhw.targetFlowSubText, /Commanded \(38–54°C\)/);
+
+      // Standby + low pressure + fault + offline/fail-safe display branches
+      const vmFault = buildBoilerBusDisplay({
+        enabled: true,
+        healthy: true,
+        protocol: "opentherm",
+        autoModulateFlow: true,
+        minFlowC: 38,
+        maxFlowC: 60,
+        recommendedFlow: { flowTempC: 42 },
+        liveMetrics: { flowTempC: 39, estReturnTempC: 35, condensing: true, efficiencyPct: 94, modulationPct: 0, netKw: 0, mode: "standby", pressureBar: 0.6, faultCode: "EA" },
+      });
+      assert.equal(vmFault.badgeText, "Fault EA");
+      assert.equal(vmFault.badgeClass, "pill pill-danger");
+      assert.equal(vmFault.pressureSubText, "Low (<0.8 bar)");
+      assert.equal(vmFault.powerSubText, "Burner idle");
+      assert.match(vmFault.summaryLine, /fault code EA/);
+
+      const vmFailSafe = buildBoilerBusDisplay({
+        enabled: true,
+        healthy: false,
+        failSafeReverted: true,
+        lastError: "ETIMEDOUT",
+        protocol: "ems_esp",
+      });
+      assert.equal(vmFailSafe.badgeText, "Fail-Safe");
+      assert.equal(vmFailSafe.badgeClass, "pill pill-danger");
+      assert.equal(vmFailSafe.targetFlowSubText, "Reverted to boiler dial");
+      assert.match(vmFailSafe.summaryLine, /ETIMEDOUT/);
+
+      // Standby (burner off, cooling pipe at 33.9C): must NOT claim 95% efficiency
+      engine.boilerBus._ingest({
+        curflowtemp: 33.9,
+        curburnpow: 0,
+        burngas: "off",
+        heatingactive: "off",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      const sbStatus = engine.getBridgesStatus();
+      assert.equal(sbStatus.boilerBus.liveMetrics.mode, "standby");
+      assert.equal(sbStatus.boilerBus.liveMetrics.efficiencyPct, null);
+      assert.equal(sbStatus.boilerBus.liveMetrics.estReturnTempC, null);
+      const vmSb = buildBoilerBusDisplay(sbStatus.boilerBus);
+      assert.equal(vmSb.badgeText, "Standby");
+      assert.equal(vmSb.effValText, "Idle");
+      assert.equal(vmSb.condensingSubText, "Burner off");
+      assert.equal(vmSb.returnSubText, "Pipe cooling");
+      assert.equal(engine.isHeatingInferred({ mode: "heat", temperatureC: 21.4, targetC: 21.5, piHeatingDemand: null, heatingActive: null }, 1), false);
+
+      // Pre-purge / pump overrun (heatingactive=on, burngas=off, 0% mod)
+      engine.boilerBus._ingest({
+        curflowtemp: 32.2,
+        curburnpow: 0,
+        burngas: "off",
+        heatingactive: "on",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      const ppStatus = engine.getBridgesStatus();
+      assert.equal(ppStatus.boilerBus.liveMetrics.mode, "pump_purge");
+      assert.equal(ppStatus.boilerBus.liveMetrics.efficiencyPct, null);
+      const vmPp = buildBoilerBusDisplay(ppStatus.boilerBus);
+      assert.equal(vmPp.badgeText, "Pump / Purge");
+      assert.equal(vmPp.effValText, "Idle");
+      assert.equal(vmPp.condensingSubText, "Pre-purge / pump");
+      assert.equal(vmPp.powerSubText, "No flame yet");
+      assert.equal(engine.isHeatingInferred({ mode: "heat", temperatureC: 21.4, targetC: 21.5, piHeatingDemand: null, heatingActive: null }, 1), false);
+
+      // Live TPI maintenance burn at 21.4C vs 21.5C (0.1C gap): ground-truth boiler flame syncs dial & Rooms card
+      engine.boilerBus._ingest({
+        curflowtemp: 44.6,
+        curburnpow: 29,
+        burngas: "on",
+        heatingactive: "on",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      assert.equal(engine.isHeatingInferred({ mode: "heat", temperatureC: 21.4, targetC: 21.5, piHeatingDemand: null, heatingActive: null }, 1), true);
+      const syncedRooms = buildRoomCardsModel({
+        rooms: [{
+          nodeId: 1,
+          name: "Living Room",
+          thermostat: { available: true, mode: "heat", temperatureC: 21.4, targetC: 21.5, piHeatingDemand: null, heatingInferred: true },
+          decision: { desiredMode: "heat", desiredTargetC: 21.5, reasonCode: "empc" },
+        }],
+        bridges: engine.getBridgesStatus(),
+      });
+      assert.equal(syncedRooms[0].stateLabel, "Heating 29%");
+      assert.equal(syncedRooms[0].stateTone, "heat");
     } finally {
       cleanup();
     }

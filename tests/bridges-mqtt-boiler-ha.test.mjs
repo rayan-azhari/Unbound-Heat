@@ -839,4 +839,137 @@ describe("v3.0.0 Pillar 3 & 4: Pure-JS MQTT 3.1.1, Boiler Bus (EMS-ESP/OpenTherm
       db.close();
     }
   });
+
+  it("detects EMS-ESP physical bus disconnect (loose cable while Wi-Fi stays online), notifies user, raises watchdog banner, and clears on reconnect", async () => {
+    let busState = "connected";
+    let httpUp = true;
+    let flowC = 46.2;
+    const emsServer = http.createServer((req, res) => {
+      if (!httpUp) {
+        res.writeHead(503);
+        return res.end("offline");
+      }
+      if (req.url === "/api/system/info" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({
+          bus: {
+            busStatus: busState,
+            busProtocol: "HT3",
+            busRxLineQuality: busState === "connected" ? 100 : 0,
+            busTxLineQuality: busState === "connected" ? 100 : 0,
+          },
+        }));
+      }
+      if (req.url === "/api/boiler" && req.method === "GET") {
+        // Real EMS-ESP continues serving cached stale /api/boiler JSON even when physical EMS bus is disconnected
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({
+          curflowtemp: flowC,
+          curburnpow: 34,
+          burngas: "on",
+          heatingactive: "on",
+          tapwateractive: "off",
+          syspress: 1.1,
+          servicecode: " --",
+        }));
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => emsServer.listen(0, "127.0.0.1", r));
+    const emsUrl = `http://127.0.0.1:${emsServer.address().port}`;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "unbound-ems-bus-disc-"));
+    const db = new ThermostatDB(path.join(tmpDir, "bus.db"));
+    const notificationsSent = [];
+    try {
+      const st = { available: true, temperatureC: 21.0, targetC: 21.5, mode: "heat", humidityPct: 45 };
+      const matter = {
+        getState: () => ({ ...st, nodeId: 1 }),
+        getAllNodes: () => [{ ...st, nodeId: 1 }],
+        getAllSensors: () => [],
+        getNodeState: () => ({ ...st, nodeId: 1 }),
+        setHeatingSetpoint: async () => ({ ok: true }),
+        setSystemMode: async () => ({ ok: true }),
+        on: () => {},
+      };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: { getData: () => ({ current: { tempC: 7, humidityPct: 75, windKmh: 10 }, upcoming: [] }) },
+        presence: { getState: () => ({ isHome: true }) },
+        notifications: { notify: (n) => { notificationsSent.push(n); return { sent: true }; } },
+      });
+      engine.config.bridges.boilerBus.enabled = true;
+      engine.config.bridges.boilerBus.protocol = "ems_esp";
+      engine.config.bridges.boilerBus.transport = "http";
+      engine.config.bridges.boilerBus.baseUrl = emsUrl;
+      engine.config.bridges.boilerBus.staleAfterSec = 60;
+
+      // 1. Healthy poll succeeds and watchdog is clean
+      const ok1 = await engine.boilerBus.poll();
+      assert.equal(ok1.flowTempC, 46.2);
+      assert.equal(engine.boilerBus.getStatus().healthy, true);
+      assert.equal(engine.boilerBus.getStatus().busDisconnected, false);
+      assert.equal(engine.getWatchdogStatus().boilerBusAlert, null);
+      assert.equal(notificationsSent.length, 0);
+
+      // 2. Simulate loose 3.3V wire: ESP32 Wi-Fi still answers /api/boiler 200 OK with frozen data,
+      //    but /api/system/info reports busStatus="disconnected"
+      busState = "disconnected";
+      const rowsBefore = db.getBoilerTelemetrySince(0).length;
+      const pollDown = await engine.boilerBus.poll();
+      assert.equal(pollDown, null, "Must refuse to ingest frozen cached /api/boiler data when EMS bus is disconnected");
+      assert.equal(db.getBoilerTelemetrySince(0).length, rowsBefore, "Must not log bogus telemetry rows while bus is disconnected");
+
+      const stDown = engine.boilerBus.getStatus();
+      assert.equal(stDown.healthy, false);
+      assert.equal(stDown.busDisconnected, true);
+      assert.equal(stDown.failSafeReverted, true);
+      assert.match(stDown.lastError, /EMS bus disconnected/i);
+
+      // Notification & Watchdog Banner both fire immediately
+      assert.equal(notificationsSent.length, 1);
+      assert.equal(notificationsSent[0].eventType, "boilerFault");
+      assert.equal(notificationsSent[0].title, "Boiler EMS Bus Disconnected");
+      assert.equal(notificationsSent[0].severity, "warning");
+      assert.equal(notificationsSent[0].dedupeKey, "boiler_bus_failsafe");
+
+      const wdDown = engine.getWatchdogStatus();
+      assert.equal(wdDown.hasActiveAlert, true);
+      assert.ok(wdDown.boilerBusAlert);
+      assert.equal(wdDown.boilerBusAlert.busDisconnected, true);
+
+      // 3. Re-seat wire: busStatus returns to "connected" -> recovers cleanly & sends recovery notification
+      busState = "connected";
+      flowC = 44.5;
+      const okBack = await engine.boilerBus.poll();
+      assert.equal(okBack.flowTempC, 44.5);
+      assert.equal(engine.boilerBus.getStatus().healthy, true);
+      assert.equal(engine.boilerBus.getStatus().busDisconnected, false);
+      assert.equal(engine.getWatchdogStatus().boilerBusAlert, null);
+      assert.equal(notificationsSent.length, 2);
+      assert.equal(notificationsSent[1].title, "Boiler Controller Reconnected");
+      assert.equal(notificationsSent[1].severity, "info");
+
+      // 4. Total ESP32 Wi-Fi / power loss (HTTP 503 + staleAfterSec elapsed) -> notifies & raises watchdog alert
+      httpUp = false;
+      const pollOffline = await engine.boilerBus.poll();
+      assert.equal(pollOffline, null);
+      const staleNow = Date.now() + 120 * 1000;
+      const fsOutage = engine.boilerBus.checkFailSafe(staleNow);
+      assert.equal(fsOutage.healthy, false);
+      assert.equal(fsOutage.reverted, true);
+      assert.equal(notificationsSent.length, 3);
+      assert.equal(notificationsSent[2].title, "Boiler Controller Disconnected");
+      assert.match(notificationsSent[2].message, /HTTP 503/);
+      const wdOutage = engine.getWatchdogStatus(staleNow);
+      assert.equal(wdOutage.hasActiveAlert, true);
+      assert.equal(wdOutage.boilerBusAlert.busDisconnected, false);
+    } finally {
+      db.close();
+      await new Promise((r) => emsServer.close(r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

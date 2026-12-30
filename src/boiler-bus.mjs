@@ -57,7 +57,7 @@ function isTruthyFaultField(v) {
 const EMS_NORMAL_SERVICE_CODES = new Set([
   "0H", "=H", "-H", "~H", "0A", "0C", "0E", "0L", "0P", "0U", "0Y",
   "200", "201", "202", "203", "204", "205", "208", "265", "270", "283", "284", "305",
-  "---", "",
+  "--", "---", "-", "",
 ]);
 
 /**
@@ -200,6 +200,10 @@ export class BoilerBusService extends EventEmitter {
     this._failSafeResetInFlight = false;
     this._lastFailSafeAttemptAt = 0;
     this.lastError = null;
+    this.busStatus = null;
+    this.busDisconnected = false;
+    this.busRxQuality = null;
+    this.busTxQuality = null;
     this._mqttHandler = null;
   }
 
@@ -274,8 +278,10 @@ export class BoilerBusService extends EventEmitter {
     const cfg = this._cfg();
     const norm = normalizeBoilerTelemetry(raw, cfg.protocol || "ems_esp", now);
     if (!norm) return null;
+    const wasReverted = Boolean(this.failSafeReverted || this.busDisconnected);
     this.latest = norm;
     this.failSafeReverted = false;
+    this.busDisconnected = false;
     this.lastError = null;
     // Throttle SQLite telemetry inserts to >= 30s OR immediate burner/DHW/fault state transition
     // (prevents 10s MQTT feeds from writing 3.15M+ rows/yr)
@@ -286,6 +292,9 @@ export class BoilerBusService extends EventEmitter {
       try {
         this.db?.insertBoilerTelemetry?.(norm);
       } catch {}
+    }
+    if (wasReverted) {
+      this.emit("recovered", { reason: "Direct boiler bus connectivity restored." });
     }
     this.emit("telemetry", norm);
     return norm;
@@ -317,6 +326,37 @@ export class BoilerBusService extends EventEmitter {
     if (cfg.apiToken) headers.Authorization = `Bearer ${cfg.apiToken}`;
 
     try {
+      // On EMS-ESP, inspect /api/system/info first so a disconnected physical EMS bus
+      // (e.g. loose 3.3V/TX/RX/P1 wire while ESP32 Wi-Fi is still up) is caught immediately
+      // instead of ingesting frozen cached /api/boiler snapshots forever.
+      if (cfg.protocol !== "opentherm") {
+        try {
+          const infoUrl = new URL("/api/system/info", base).toString();
+          const infoRes = await this._httpRequest(infoUrl, { method: "GET", headers, timeoutMs: 4000 });
+          if (infoRes.ok) {
+            const sysInfo = await infoRes.json();
+            const bus = sysInfo?.bus;
+            if (bus && typeof bus === "object") {
+              const rawStatus = bus.busStatus;
+              this.busStatus = rawStatus != null ? String(rawStatus).trim().toLowerCase() : null;
+              this.busRxQuality = numOrNull(bus.busRxLineQuality);
+              this.busTxQuality = numOrNull(bus.busTxLineQuality);
+              const isBusDown = rawStatus === false || this.busStatus === "disconnected" || this.busStatus === "offline";
+              if (isBusDown) {
+                this.busDisconnected = true;
+                this.lastError = "EMS bus disconnected on controller — check BBQKees wiring (3.3V/GND/TX/RX/P1) or boiler power";
+                this.checkFailSafe();
+                return null;
+              }
+              if (this.busStatus === "connected") {
+                this.busDisconnected = false;
+              }
+            }
+          }
+        } catch {
+          // Tolerate minimal EMS-ESP mocks or firmware without /api/system/info
+        }
+      }
       const res = await this._httpRequest(url, { method: "GET", headers, timeoutMs: 5000 });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
@@ -431,13 +471,18 @@ export class BoilerBusService extends EventEmitter {
     }
     const staleMs = Math.max(30000, Number(cfg.staleAfterSec ?? 120) * 1000);
     const stale = !this.latest || (now - this.latest.ts > staleMs);
-    if (stale && !this.failSafeReverted) {
+    const unhealthy = stale || this.busDisconnected;
+    if (unhealthy && !this.failSafeReverted) {
       this.failSafeReverted = true;
       if (this.lastCommandedFlowC != null) {
         this.pendingFailSafeReset = true;
       }
-      const reason = "Boiler telemetry stale — reverted to local relay / built-in boiler curve";
-      this.emit("failsafe", { reason });
+      const reason = this.busDisconnected
+        ? (this.lastError || "EMS bus disconnected — check wiring or boiler power; reverted to local boiler dial")
+        : (this.lastError
+          ? `Boiler controller unreachable (${this.lastError}) — reverted to local relay / built-in boiler curve`
+          : "Boiler telemetry stale — reverted to local relay / built-in boiler curve");
+      this.emit("failsafe", { reason, busDisconnected: this.busDisconnected });
     }
     if (
       this.pendingFailSafeReset &&
@@ -447,7 +492,7 @@ export class BoilerBusService extends EventEmitter {
     ) {
       this.revertToFailSafeFlow(null, { allowDisabled: true, now }).catch(() => {});
     }
-    return { healthy: !stale, reverted: this.failSafeReverted };
+    return { healthy: !unhealthy, reverted: this.failSafeReverted };
   }
 
   getStatus(now = Date.now()) {
@@ -459,6 +504,10 @@ export class BoilerBusService extends EventEmitter {
       transport: cfg.transport || "http",
       healthy: Boolean(cfg.enabled && fs.healthy),
       failSafeReverted: Boolean(cfg.enabled && fs.reverted),
+      busStatus: this.busStatus,
+      busDisconnected: Boolean(cfg.enabled && this.busDisconnected),
+      busRxQuality: this.busRxQuality,
+      busTxQuality: this.busTxQuality,
       latest: this.latest,
       lastCommandedFlowC: this.lastCommandedFlowC,
       lastCommandAt: this.lastCommandAt,

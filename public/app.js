@@ -68,7 +68,7 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v49";
+const CLIENT_PWA_CACHE = "unbound-heat-v54";
 
 let state = null;
 let activeSwCacheName = null;
@@ -687,6 +687,12 @@ function renderWatchdogBanner(s) {
     const pct = b.batteryPct != null ? ` (${Number(b.batteryPct)}%)` : "";
     items.push(
       `<div class="watchdog-item warn"><strong>Low Battery (${escapeHtml(b.roomName)}):</strong> Matter reports ${escapeHtml(b.batteryLevel)} battery level${escapeHtml(pct)}.</div>`
+    );
+  }
+  if (wd.boilerBusAlert) {
+    const label = wd.boilerBusAlert.busDisconnected ? "Boiler EMS Bus Disconnected" : "Boiler Controller Offline";
+    items.push(
+      `<div class="watchdog-item warn"><strong>${escapeHtml(label)}:</strong> ${escapeHtml(wd.boilerBusAlert.reason || "Check EMS-ESP power or wiring.")}</div>`
     );
   }
   if (wd.dbIntegrity && wd.dbIntegrity.ok === false) {
@@ -2373,6 +2379,8 @@ function populateForms() {
     $("cfgBoilerBusToken").value = "";
     $("cfgBoilerBusToken").placeholder = br.boilerBus?.hasApiToken ? "Saved locally (leave blank to keep)" : "optional";
     toggleClearButton("btnClearBoilerToken", Boolean(br.boilerBus?.hasApiToken));
+    $("cfgBoilerMinFlow").value = br.boilerBus?.minFlowC ?? 38;
+    $("cfgBoilerMaxFlow").value = br.boilerBus?.maxFlowC ?? 68;
     $("cfgBoilerAutoMod").checked = Boolean(br.boilerBus?.autoModulateFlow);
 
     $("cfgGlowCadEnabled").checked = Boolean(br.glowCad?.enabled);
@@ -2813,6 +2821,8 @@ function collectSettingsIntoEditConfig() {
         protocol: $("cfgBoilerBusProto").value || "ems_esp",
         transport: $("cfgBoilerBusTransport").value || "http",
         baseUrl: $("cfgBoilerBusUrl").value.trim(),
+        minFlowC: Math.round(numOr("cfgBoilerMinFlow", 38)),
+        maxFlowC: Math.round(numOr("cfgBoilerMaxFlow", 68)),
         autoModulateFlow: Boolean($("cfgBoilerAutoMod").checked),
         ...(boilerTok ? { apiToken: boilerTok } : {}),
         ...(clearSecretFlags.boilerToken ? { clearApiToken: true } : {}),
@@ -3399,6 +3409,14 @@ const HELP_TOPICS = {
     labTitle: "2R2C Thermal Twin (EKF-MLE), Dynamic Gains, VTT Mould & Occupancy",
     labBody: "Continuous-discrete 2R2C TiTeRia EKF-MLE with two-layer dynamic internal gains: learned SMETS2 electricity/occupancy diurnal schedule Q_sched(t) (gas homes only, preventing HP/electric double-counting) plus an online-only exact 3-state augmented EKF disturbance observer [T_air, T_env, qDistKw] (τ_d = 2.5h, disabled during offline 14d MAP identification to protect HTC/cE/kWind/aSol identifiability). Drives Ojanen (2010) VTT Mould Index M(t) ∈ [0, 6] and Operative T_op boost (+0.5°C cap, integrated directly into eMPC).",
     labTip: "Predictive Occupancy builds 96-slot weekday/weekend histograms and only engages pre-heat after >= 14 days at >= 75% confidence (30m auto-cancel).",
+  },
+  boilerTelemetry: {
+    title: "Live Boiler Telemetry",
+    body: "Reads live flow temperature, burner modulation, water pressure, and heating/hot-water status straight from your boiler over your local EMS-ESP or OpenTherm bridge. Keeping return temperature below 54°C keeps a condensing boiler in its high-efficiency (~90%+) condensing zone.",
+    tip: "Some boilers (like the Worcester Bosch Greenstar 4000) have no internal return-water sensor — Unbound Heat estimates return temp from live flow temp and your radiators' EN 442 temperature drop.",
+    labTitle: "Direct Boiler Bus Telemetry (EMS-ESP / OpenTherm)",
+    labBody: "Polls live boiler flowTempC, returnTempC (or EN 442 load-scaled ΔT estimate when no return thermistor is fitted), curburnpow modulation %, net kW output, CH vs. DHW burner flags, and syspress (bar). Feeds ground-truth net space-heating kW into the 2R2C EKF and deterministic CH/DHW separation into FDD.",
+    labTip: "Keep Auto-Modulate Flow Temp off for 24h after first wiring to verify clean telemetry, then set Max Flow ≤ your boiler's front-panel dial before enabling Inverse-EN442 modulation.",
   },
   fddCard: {
     title: "Boiler Health & Weekly Gas Split",
@@ -4198,10 +4216,58 @@ function renderV3Panels(s) {
     }
   }
 
-  // 6. Local Bridges live status strip in Settings
+  // 6. Local Bridges live status strip in Settings + Live Boiler Telemetry cards (Home + Insights)
   if (labVm.hasBridges && $("bridgesSettingsStatus")) {
     $("bridgesSettingsStatus").textContent = labVm.bridgesStatusText;
     if ($("bridgesSummaryBadge")) $("bridgesSummaryBadge").textContent = labVm.bridgesSummaryBadgeText;
+  }
+  const bbVm = labVm.boilerBus;
+  const bbRaw = s.bridges?.boilerBus;
+  const showBoilerCards = Boolean(bbVm?.visible);
+  $("homeBoilerCard")?.classList.toggle("hidden", !showBoilerCards);
+  $("labBoilerCard")?.classList.toggle("hidden", !showBoilerCards);
+  if (showBoilerCards) {
+    if ($("homeBoilerBadge")) {
+      $("homeBoilerBadge").textContent = bbVm.badgeText;
+      $("homeBoilerBadge").className = bbVm.badgeClass;
+    }
+    if ($("homeBoilerFlow")) $("homeBoilerFlow").textContent = bbVm.flowValText;
+    if ($("homeBoilerReturn")) $("homeBoilerReturn").textContent = bbVm.returnSubText;
+    if ($("homeBoilerMod")) $("homeBoilerMod").textContent = bbVm.modValText;
+    if ($("homeBoilerPower")) $("homeBoilerPower").textContent = bbVm.powerSubText;
+    if ($("homeBoilerEff")) {
+      $("homeBoilerEff").textContent = bbVm.effValText;
+      $("homeBoilerEff").className = bbVm.effClass;
+    }
+    if ($("homeBoilerCond")) $("homeBoilerCond").textContent = bbVm.condensingSubText;
+    if ($("homeBoilerSummary")) $("homeBoilerSummary").textContent = bbVm.summaryLine;
+
+    if ($("labBoilerBadge")) {
+      $("labBoilerBadge").textContent = bbVm.badgeText;
+      $("labBoilerBadge").className = bbVm.badgeClass;
+    }
+    if ($("labBoilerFlow")) $("labBoilerFlow").textContent = bbVm.flowValText;
+    if ($("labBoilerReturn")) $("labBoilerReturn").textContent = bbVm.returnSubText;
+    if ($("labBoilerMod")) $("labBoilerMod").textContent = bbVm.modValText;
+    if ($("labBoilerPower")) $("labBoilerPower").textContent = bbVm.powerSubText;
+    if ($("labBoilerEff")) {
+      $("labBoilerEff").textContent = bbVm.effValText;
+      $("labBoilerEff").className = bbVm.effClass;
+    }
+    if ($("labBoilerCond")) $("labBoilerCond").textContent = bbVm.condensingSubText;
+    if ($("labBoilerPressure")) $("labBoilerPressure").textContent = bbVm.pressureValText;
+    if ($("labBoilerPressureSub")) $("labBoilerPressureSub").textContent = bbVm.pressureSubText;
+    if ($("labBoilerTargetFlow")) $("labBoilerTargetFlow").textContent = bbVm.targetFlowValText;
+    if ($("labBoilerTargetSub")) $("labBoilerTargetSub").textContent = bbVm.targetFlowSubText;
+    if ($("labBoilerModeVal")) {
+      $("labBoilerModeVal").textContent = bbRaw?.failSafeReverted
+        ? "Fail-Safe"
+        : (bbRaw?.autoModulateFlow ? "Auto-Mod" : "Read-Only");
+    }
+    if ($("labBoilerModeSub")) {
+      $("labBoilerModeSub").textContent = bbRaw?.protocol === "opentherm" ? "OpenTherm" : "EMS-ESP";
+    }
+    if ($("labBoilerSummary")) $("labBoilerSummary").textContent = bbVm.summaryLine;
   }
 
   // Redraw predictive canvas if Insights tab is visible

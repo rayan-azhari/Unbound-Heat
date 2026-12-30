@@ -404,17 +404,33 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.boilerBus.pendingFailSafeReset = true;
       }
     }
-    this.boilerBus.on("failsafe", ({ reason } = {}) => {
+    this.boilerBus.on("failsafe", ({ reason, busDisconnected } = {}) => {
       this._lastAutoFlowC = null;
-      this.db.logEvent("alert", "Boiler bus fail-safe activated", reason || "Reverted to safe baseline flow temperature");
+      const title = busDisconnected ? "Boiler EMS Bus Disconnected" : "Boiler Controller Disconnected";
+      const detail = reason || "Direct boiler bus telemetry lost; reverted to safe local baseline.";
+      this.db.logEvent("alert", title, detail);
       this.notifications?.notify({
         eventType: "boilerFault",
-        title: "Boiler Bus Fail-Safe Activated",
-        message: reason || "Direct boiler bus telemetry went stale; reverted to safe local baseline.",
+        title,
+        message: detail,
         severity: "warning",
         dedupeKey: "boiler_bus_failsafe",
         cooldownMinutes: 120,
       });
+      this.emit("update");
+    });
+    this.boilerBus.on("recovered", ({ reason } = {}) => {
+      const detail = reason || "Direct boiler bus connectivity restored.";
+      this.db.logEvent("info", "Boiler bus reconnected", detail);
+      this.notifications?.notify({
+        eventType: "boilerFault",
+        title: "Boiler Controller Reconnected",
+        message: detail,
+        severity: "info",
+        dedupeKey: "boiler_bus_recovered",
+        cooldownMinutes: 15,
+      });
+      this.emit("update");
     });
     this.localMeter = new LocalMeterBridgeService({ getConfig: () => this.config });
     this.localMeter.on("reading", (reading) => this._ingestGlowCadReading(reading));
@@ -1081,9 +1097,84 @@ export class HeatingAutomationEngine extends EventEmitter {
       intervalDays: 7,
       upcomingSlots: upcomingGrid,
     });
+    const bbStatus = this.boilerBus.getStatus();
+    const bbCfg = this.config.bridges?.boilerBus || {};
+    const specs = resolveBoilerSpecs(this.config.energy);
+    const bbLatest = bbStatus.latest;
+    let liveMetrics = null;
+    if (bbLatest) {
+      const flowC = bbLatest.flowTempC != null && Number.isFinite(Number(bbLatest.flowTempC))
+        ? Number(bbLatest.flowTempC)
+        : null;
+      const measuredRetC = bbLatest.returnTempC != null && Number.isFinite(Number(bbLatest.returnTempC))
+        ? Number(bbLatest.returnTempC)
+        : null;
+      const modPct = bbLatest.modulationPct != null && Number.isFinite(Number(bbLatest.modulationPct))
+        ? Math.max(0, Math.min(100, Number(bbLatest.modulationPct)))
+        : null;
+      const burnerOn = Boolean(bbLatest.burnerOn);
+      const loadRatio = modPct != null ? Math.max(0.15, Math.min(1, modPct / 100)) : 0.4;
+      let estReturnC = measuredRetC;
+      if (estReturnC == null && burnerOn && flowC != null) {
+        if (bbLatest.heatingActive) {
+          const effDt = 11 * Math.max(0.55, Math.min(1.0, 0.55 + 0.45 * loadRatio));
+          estReturnC = Number(Math.max(indoorNow + 0.5, flowC - effDt).toFixed(1));
+        } else if (bbLatest.dhwActive) {
+          estReturnC = Number(Math.max(25, flowC - 12).toFixed(1));
+        } else {
+          estReturnC = Number(Math.max(indoorNow + 0.5, flowC - 9).toFixed(1));
+        }
+      }
+      const designDeltaTC = (flowC != null && estReturnC != null)
+        ? Math.max(2, flowC - estReturnC)
+        : 11;
+      const efficiencyPct = (burnerOn && flowC != null)
+        ? computeBoilerCondensingEfficiency(flowC, {
+            controlType: bbCfg.autoModulateFlow ? "modulating" : (specs.controlType || "relay_tpi"),
+            regime: "nominal",
+            loadRatio,
+            designDeltaTC,
+          })
+        : null;
+      const maxChKw = Number(specs.maxChKw || 24);
+      const grossKw = (burnerOn && modPct != null)
+        ? Number(((modPct / 100) * maxChKw).toFixed(2))
+        : 0;
+      const netKw = (grossKw > 0 && efficiencyPct != null)
+        ? Number((grossKw * (efficiencyPct / 100)).toFixed(2))
+        : 0;
+      const mode = burnerOn
+        ? (bbLatest.dhwActive ? "dhw" : (bbLatest.heatingActive ? "heating" : "burner"))
+        : (bbLatest.heatingActive ? "pump_purge" : "standby");
+      liveMetrics = {
+        burnerOn,
+        flowTempC: flowC,
+        returnTempC: measuredRetC,
+        estReturnTempC: estReturnC,
+        returnIsEstimated: measuredRetC == null && estReturnC != null,
+        condensing: (burnerOn && estReturnC != null) ? estReturnC < 54.0 : null,
+        efficiencyPct,
+        modulationPct: modPct,
+        grossKw,
+        netKw,
+        mode,
+        pressureBar: bbLatest.pressureBar != null && Number.isFinite(Number(bbLatest.pressureBar))
+          ? Number(bbLatest.pressureBar)
+          : null,
+        faultCode: bbLatest.faultCode || null,
+        updatedAt: bbLatest.ts || null,
+      };
+    }
     return {
       mqtt: this.mqttClient ? this.mqttClient.getStatus() : { enabled: Boolean(this.config.bridges?.mqtt?.enabled), connected: false },
-      boilerBus: { ...this.boilerBus.getStatus(), recommendedFlow },
+      boilerBus: {
+        ...bbStatus,
+        autoModulateFlow: Boolean(bbCfg.autoModulateFlow),
+        minFlowC: Number(bbCfg.minFlowC ?? 38),
+        maxFlowC: Number(bbCfg.maxFlowC ?? 68),
+        recommendedFlow,
+        liveMetrics,
+      },
       localMeter: { ...this.localMeter.getStatus(), solarDump, legionellaAdvisory },
       ha: this.haBridge.getStatus(),
     };
@@ -5415,6 +5506,15 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
 
+    const bbWatchdog = this.config.bridges?.boilerBus?.enabled ? this.boilerBus.getStatus(now) : null;
+    const boilerBusAlert = bbWatchdog && (bbWatchdog.failSafeReverted || bbWatchdog.busDisconnected)
+      ? {
+          protocol: bbWatchdog.protocol || "ems_esp",
+          busDisconnected: Boolean(bbWatchdog.busDisconnected),
+          reason: bbWatchdog.lastError || "Boiler controller telemetry lost — reverted safely to local boiler dial.",
+        }
+      : null;
+
     return {
       enabled: this.config.watchdog?.enabled !== false,
       hasActiveAlert:
@@ -5422,11 +5522,13 @@ export class HeatingAutomationEngine extends EventEmitter {
         offlineNodes.length > 0 ||
         staleNodes.length > 0 ||
         lowBatteryNodes.length > 0 ||
+        Boolean(boilerBusAlert) ||
         !this.dbIntegrity.ok,
       boilerFaults,
       offlineNodes,
       staleNodes,
       lowBatteryNodes,
+      boilerBusAlert,
       dbIntegrity: this.dbIntegrity,
     };
   }
@@ -5546,6 +5648,22 @@ export class HeatingAutomationEngine extends EventEmitter {
     // Prefer native Matter Thermostat demand/running-state telemetry (clusters 513/8 and 513/41) when available
     if (mState.heatingActive != null) return Boolean(mState.heatingActive);
     if (mState.piHeatingDemand != null) return Number(mState.piHeatingDemand) > 0;
+    // Prefer live EMS-ESP / OpenTherm boiler ground truth when bridge is healthy
+    const bbCfg = this.config.bridges?.boilerBus;
+    if (bbCfg?.enabled && this.boilerBus?.latest) {
+      const bbStatus = this.boilerBus.getStatus();
+      if (bbStatus.healthy) {
+        const tel = bbStatus.latest;
+        const chBurning = Boolean(tel?.burnerOn && (tel?.heatingActive || !tel?.dhwActive));
+        const roomIds = this.getRoomIds();
+        if (roomIds.length <= 1) return chBurning;
+        if (!chBurning) return false;
+        const id = nodeId ?? mState.nodeId ?? this.getPrimaryNodeId();
+        if (id === this.getPrimaryNodeId() && mState.temperatureC != null && mState.targetC != null && mState.temperatureC <= mState.targetC + 0.2) {
+          return true;
+        }
+      }
+    }
     if (mState.temperatureC == null || mState.targetC == null) return false;
     if (mState.temperatureC <= mState.targetC - 0.15) return true;
     const id = nodeId ?? mState.nodeId ?? this.getPrimaryNodeId();
