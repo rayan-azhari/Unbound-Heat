@@ -41,33 +41,39 @@ It replaces cloud-locked membership features (geofencing, open-window detection,
 ```mermaid
 flowchart LR
   subgraph Hardware["Local Heating Hardware"]
-    Boiler["Condensing Gas Boiler\n(e.g. Worcester Bosch Greenstar)"]
+    Boiler["Condensing Boiler / HP\n(e.g. Worcester Bosch Greenstar)"]
     TBR["Thread Border Router\n(e.g. tado° Wireless Receiver X)"]
     Thermostat["Matter Thermostat / TRVs\n(e.g. tado° Sensor X)"]
+    EMS["Direct Boiler Bus (Optional)\n(EMS-ESP / OpenTherm LAN)"]
     Boiler <-->|"Relay TPI / Modulating"| TBR
+    Boiler <-->|"EMS / OpenTherm"| EMS
     TBR <-->|"Thread 1.3 Mesh"| Thermostat
   end
 
-  subgraph Host["Local Linux Host / Raspberry Pi"]
-    MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws (loopback)"]
+  subgraph Host["Local Linux Host / Raspberry Pi / HA Add-on"]
+    MS["python-matter-server\n(Docker --network=host)\nws://127.0.0.1:5580/ws"]
     UH["Unbound Heat (Node.js 22)\nsrc/server.mjs · :8080"]
-    PL["Closed-Loop Adaptive Physics\nsrc/physics-learner.mjs\n(2-Node MAP + 7-Stage Calibrator)"]
+    CTL["2R2C EKF · eMPC · FDD\n& 7-Stage Physics Learner"]
+    AN["Multi-Day Analytics Suite\n(GET /api/analytics & /api/history)"]
     DB[("SQLite WAL\ndata/thermostat.db")]
-    LAN["Wi-Fi Presence\n(ping · ARP · mDNS)"]
+    LAN["Wi-Fi Presence & Bridges\n(mDNS · ARP · MQTT · HA WS)"]
     UH <-->|"Matter WS"| MS
     UH <--> DB
-    UH <--> PL
-    PL <--> DB
-    UH --> LAN
+    UH <--> CTL
+    CTL <--> DB
+    DB --> AN
+    AN --> UH
+    UH <--> LAN
   end
 
   subgraph External["Local Clients & Optional APIs"]
     OM["Open-Meteo Weather\n(Tilted Solar & Wind)"]
-    DCC["UK Smart Meters & Grid\n(Bright DCC · ESO · Octopus)"]
-    PWA["Phone & Desktop PWA\n(LAN / Tailscale HTTPS)"]
+    DCC["UK Smart Meters & Grid\n(Bright DCC · Glow CAD · Octopus)"]
+    PWA["Phone & Tablet PWA\n(Everyday · Lab · Kiosk)"]
   end
 
   MS <-->|"Matter IPv6/UDP 5540"| Thermostat
+  EMS <-->|"HTTP / MQTT (LAN)"| UH
   UH --> OM
   UH --> DCC
   PWA <-->|"HTTP + SSE"| UH

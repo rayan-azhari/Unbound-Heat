@@ -181,7 +181,8 @@ flowchart TD
   subgraph Inputs["Live Data Sources (SQLite WAL)"]
     TH["Matter Telemetry\n(2-min readings: T_in, T_target, T_out, wind, solar)"]
     TS["thermal_samples\n(60-day clean heatup / cooldown / overshoot runs)"]
-    GM["UK DCC Gas Meter\n(14-day PT30M kWh, leading & trailing zeros trimmed)"]
+    GM["UK DCC Smart Meters\n(14–30d PT30M gas & elec, watermark-trimmed)"]
+    BT["Direct Boiler Bus (Optional)\n(30s boiler_telemetry: mod, flow, nrg, starts)"]
   end
 
   subgraph StageA["2-Node Cooldown Learner (learnEnvelopeDynamics)"]
@@ -203,21 +204,27 @@ flowchart TD
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
   end
 
-  subgraph ClosedLoop["Live Control & Simulation Consumers"]
+  subgraph ClosedLoop["Live Control, Analytics & Simulation Consumers"]
     OS["Optimal Stop\n(uses Phase 1 air-node coast rate)"]
     WX["WeatherService & Pre-Heat\n(uses learned windSensitivity)"]
+    EKF["2R2C EKF & Receding-Horizon eMPC\n(3-state online gains, τ_rad=10m lag, 24h plan)"]
     SIM["3-Regime Boiler Simulator\n(uses HTC, kW, ramp, TPI, gain, wkdy/wknd DHW)"]
-    UI["Insights Adaptive Physics Card\n(Confidence tier, Accuracy %, τ, MAE, Recalibrate)"]
+    UI["Insights & Multi-Day Analytics\n(Adaptive Physics, Daily Energy, Energy Signature)"]
   end
 
   TS --> EP
   TH --> S2
   GM --> S2
+  BT -->|"0h-lag CH bridge & DHW cleaning"| S2
+  BT -->|"τ_rad=10m hydronic lag"| EKF
+  GM -->|"diurnalElecKw (0.85x heat gain)"| EKF
   P2 --> S1
   P1 --> OS
   S1 --> WX
   S7 --> SIM
-  S7 --> UI
+  S7 --> EKF
+  SIM --> UI
+  EKF --> UI
 ```
 
 ### 10.1 2-Node (2R2C) Cooldown Decomposition & Huber-IRLS Bayesian MAP Wind Regression
@@ -280,7 +287,7 @@ Before applying parameter updates, `runRecursiveCalibration()` scores the **prev
 
 ---
 
-## 11. v3.1–v3.5 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD & Inverse-EN442
+## 11. v3.1–v3.6 Grey-Box 2R2C `TiTeRia` EKF-MLE, Ojanen VTT Mould, eMPC, CUSUM FDD, Inverse-EN442 & Energy Signature
 
 ### 11.1 Continuous-Discrete 2R2C `TiTeRia` Grey-Box EKF-MLE (`src/ekf-2r2c.mjs`)
 
@@ -321,6 +328,17 @@ $$\min_{u \in [0, 1]^H} \sum_{k=0}^{H-1} \left[\frac{p_k + w_{\text{CO}_2}\cdot 
 - **Cross-Fuel Disaggregation:** Separates thermostat-aligned 7-day metered gas (bounded by `resolveFuelWatermarkBounds()` and aligned to multi-room `mergeMultiRoomTelemetry()` thermostat coverage so pre-enrolment zeros and pre-install backfilled gas are never misattributed to DHW) into Space Heating (from `simulateModulatingBoiler`), Boiler Standby Trickle (overnight idle baseline), Gas Hob/Oven (local-timezone meal-hour electricity co-occurrence above baseline), and Domestic Hot Water (remaining non-heating bursts). When EMS-ESP/OpenTherm is connected, single-source `aggregateBoilerTelemetrySlots()` (integrating flow-dependent modulation kWh and cross-checking `0.01 kWh` hardware `nrg_heat_kwh`/`nrg_dhw_kwh` deltas with midnight-reset safety) takes precedence for CH/DHW/hob separation, while live burner power passes through the `τ_rad = 10 min` hydronic emitter buffer into EKF.
 - **5 CUSUM Fault Detectors:** Flags `short_cycling` (preferring hardware `heat_starts` deltas / 30-second burner transitions from `boiler_telemetry` over `>= 1h` active spans when connected, falling back to 2-minute `readings`) and `passing_trv` (gated on live `boilerBus.checkFailSafe().healthy` & `.latest` with 5-minute post-setback thermal-inertia grace) as acute immediate pushes, and slow drift in $\Delta T$-normalized `radiator_sludge`, `boiler_scale` (daily-median clean-slot ratio over 30d), and `envelope_leak` (nightly 2-node settled $\ge 120\text{m}$ post-shutoff directional-wind-normalized CUSUM over 60-day history; Weekly Digest / Thermal Lab).
 - **LMTD-Inverted EMS-ESP / OpenTherm Flow Control & Hardware Resilience:** Derives the home's BS EN 442 `radiatorRatedKwAtDt50` from calibrated `warmupGasKw` & `boilerFlowTempC`, accepts direct `requiredKw = u0 * pMaxNetKw` under `empc_active` or Follow-Me / weather-compensated `demandRatio` under `priority_rules` (keeping steady-state condensing flow + `60s` Worcester/Bosch `selflowtemp` keep-alive active during daytime hold while immediately yielding to Boost / Frost Guard / Open Window / Off overrides), detects physical EMS bus disconnects via `/api/system/info` (`bus.busStatus`), suppresses spurious startup disconnect alerts with a `15–30s` boot grace window, persists rich Greenstar 4000 counters (`sel_flow_c`, sanitized `exhaust_c`, `pump_mod_pct`, `gas_heat_kwh`, `gas_dhw_kwh`, `nrg_heat_kwh`, `nrg_dhw_kwh`, `heat_starts`) with jitter-tolerant HTTP throttling (`80%` of poll interval), surfaces firing-only condensing efficiency & flue temperature (`exhaustTempC`) in `liveMetrics`, and executes a retryable active `selflowtemp` reset to `flatProfile.boilerFlowTempC` (`55 °C`) on stale telemetry, toggle-off, or `SIGTERM`.
+
+### 11.5 Multi-Day Energy Disaggregation & Net-Thermal Home Energy Signature (`src/insights.mjs`)
+
+- **Daily Hybrid Energy Series (`buildDailyEnergySeries()`):** Aggregates 14–30 DST-safe calendar days using `disaggregateMultiFuelUsage()` backed by `simulateModulatingBoiler()` (`expectedSpaceBySlot`) and `isBoilerSlotCovered()`-gated `boiler_telemetry` slots so relay-TPI steady-hold gas is never misattributed to DHW/hob. On unsettled days awaiting UK DCC publication, partial `boiler_live` days blend live CH/DHW measurements on covered slots with simulated CH on uncovered slots, while flagging in-progress days (`isPartialDay`) for clean exclusion from averages and regressions.
+- **Net-Thermal Building Energy Signature (`computeEnergySignature()`):** Fits an ordinary least-squares line of daily space-heating energy $E_{\text{space},d}\ [\text{kWh/day}]$ against mean outdoor temperature $\bar{T}_{\text{out},d}$ across complete heating days (`isPartialDay !== true`), converting gross gas slope into net delivered thermal heat-loss rate for direct comparison against EKF calm HTC:
+
+$$\text{HTC}_{\text{sig}} = \frac{-m \cdot \eta_{\text{eff}} \cdot 1000}{24}\ [\text{W/K}], \qquad T_{\text{bal}} = -\frac{b}{m}\ [^\circ\text{C}]$$
+
+where $m < 0$ is the daily slope ($\text{kWh}/^\circ\text{C}$), $\eta_{\text{eff}}$ is the home's effective boiler condensing efficiency (or `1.0` for electric/heat-pump delivered heat), and days with residual $|r_d| > \max(2.5,\; 2\sigma)$ are flagged as wind/window/guest outliers.
+
+- **Consistent Diurnal Electricity & Internal Heat Gains (`buildDiurnalElectricityProfile()`):** Computes the 24-hour median electrical load profile (kW, preferring raw watermarked SMETS2 `elecRows` and converting back from `0.85×` thermal `diurnalElecKw` when falling back) tagged by active Green/Amber/Red ToU band, surfacing both true electrical kW/kWh and the `85%` thermal internal heat gain (`heatGainKw`) without conflating units.
 
 ---
 

@@ -67,14 +67,17 @@ flowchart LR
   MC["MatterThermostatClient\n(src/matter-client.mjs)"] -->|"readings & thermal_samples"| DB[("ThermostatDB\n(src/db.mjs)")]
   SM["SmartMeterService\n(src/smart-meter.mjs)"] -->|"PT30M gas & elec kWh"| DB
   BB["BoilerBusService\n(src/boiler-bus.mjs)"] -->|"30s boiler_telemetry &\nτ_rad=10m hydronic buffer"| DB
-  DB -->|"14d readings/gas/boiler + 60d samples"| PL["Physics Learner & EKF\n(physics-learner.mjs · ekf-2r2c.mjs)"]
+  DB -->|"14d readings/gas/boiler + 60d samples"| PL["Physics Learner & 2R2C EKF\n(physics-learner.mjs · ekf-2r2c.mjs)"]
   PL -->|"energy.learned + HTC + kW + 2R2C"| DB
   PL -->|"learned windSensitivity"| WX["WeatherService\n(src/weather.mjs)"]
-  PL -->|"Phase-1 air coast & τ_env"| AE["HeatingAutomationEngine\n(src/automation.mjs)"]
+  PL -->|"Phase-1 air coast & 3-state EKF"| AE["HeatingAutomationEngine\n(automation.mjs · empc.mjs · fdd.mjs)"]
   PL -->|"HTC, ramp, TPI, gain, DHW"| EN["EnergyCostService\n(src/energy.mjs)"]
+  DB -->|"30d telemetry, meters, shadow & occ"| INS["Multi-Day Analytics & Insights\n(src/insights.mjs)"]
   WX -->|"windMult & tilted solar"| AE
   WX -->|"windMult"| EN
-  AE -->|"Matter writes & SSE status"| SRV["HTTP / SSE Server\n(src/server.mjs)"]
+  EN -->|"blended CH/DHW cost & sim slots"| INS
+  AE -->|"Matter writes, EMS flow & SSE"| SRV["HTTP / SSE Server\n(src/server.mjs)"]
+  INS -->|"GET /api/analytics & /api/history"| SRV
 ```
 
 ---
