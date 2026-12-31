@@ -27,6 +27,7 @@ import { classifyBackupUpload } from "../public/js/backup-io.mjs";
 import { getHomeMinutesOfDay } from "../public/js/time.mjs";
 import { isNightDimHour } from "../public/js/kiosk.mjs";
 import { renderPredictiveTimelineCanvas } from "../public/js/predictive-timeline.mjs";
+import { renderTariffBenchmarksHtml } from "../public/js/analytics-charts.mjs";
 import { GUIDE_CHAPTERS } from "../public/js/user-guide.mjs";
 import {
   extractEverydaySummary,
@@ -243,7 +244,7 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       const base = `http://127.0.0.1:${port}`;
 
       try {
-        const [status, plan, fdd, bridges, advisor, flow, whatIf, history, diag] = await Promise.all([
+        const [status, plan, fdd, bridges, advisor, flow, whatIf, history, diag, analytics] = await Promise.all([
           fetch(`${base}/api/status`).then((r) => r.json()),
           fetch(`${base}/api/empc/plan?hours=24`).then((r) => r.json()),
           fetch(`${base}/api/fdd`).then((r) => r.json()),
@@ -253,6 +254,7 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
           fetch(`${base}/api/simulate/what-if`).then((r) => r.json()),
           fetch(`${base}/api/history?hours=24`).then((r) => r.json()),
           fetch(`${base}/api/diagnostics`).then((r) => r.json()),
+          fetch(`${base}/api/analytics?days=30`).then((r) => r.json()),
         ]);
 
         // 1. Static-over-real-payload dotted-chain audit across ALL frontend JS files
@@ -260,6 +262,7 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
           status,
           s: status,
           lastStatus: status,
+          lastAnalyticsData: analytics,
           plan,
           ekf: status.ekf,
           hygro: status.hygrothermal,
@@ -845,7 +848,7 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       const vmHeat = buildBoilerBusDisplay(heatStatus.boilerBus);
       assert.equal(vmHeat.visible, true);
       assert.equal(vmHeat.badgeText, "Heating");
-      assert.equal(vmHeat.badgeClass, "pill pill-home");
+      assert.equal(vmHeat.badgeClass, "pill pill-heat");
       assert.equal(vmHeat.flowValText, "53.3°C");
       assert.match(vmHeat.returnSubText, /^Est\. ret ~/);
       assert.equal(vmHeat.modValText, "34%");
@@ -971,6 +974,30 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       });
       assert.equal(syncedRooms[0].stateLabel, "Heating 29%");
       assert.equal(syncedRooms[0].stateTone, "heat");
+
+      // Standby burner while 0.9C below target (boost / TPI off-phase): must report Calling · Standby (0% bar), never Heating 39%
+      engine.boilerBus._ingest({
+        curflowtemp: 28.3,
+        curburnpow: 0,
+        burngas: "off",
+        heatingactive: "off",
+        tapwateractive: "off",
+        syspress: 1.1,
+        servicecode: " --",
+      });
+      const callingRooms = buildRoomCardsModel({
+        rooms: [{
+          nodeId: 1,
+          name: "Living Room",
+          boost: { targetC: 22.0 },
+          thermostat: { available: true, mode: "heat", temperatureC: 21.1, targetC: 22.0, piHeatingDemand: null, heatingInferred: false },
+          decision: { desiredMode: "heat", desiredTargetC: 22.0, reasonCode: "boost" },
+        }],
+        bridges: engine.getBridgesStatus(),
+      });
+      assert.equal(callingRooms[0].stateLabel, "Calling · Standby");
+      assert.equal(callingRooms[0].stateTone, "warn");
+      assert.equal(callingRooms[0].demandPct, 0);
     } finally {
       cleanup();
     }
@@ -1167,7 +1194,8 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       assert.equal(stRes.energy24h.boilerTotalCost, Number((stRes.energy24h.estCost + stRes.energy24h.dhwCost).toFixed(2)));
       assert.ok(stRes.smartMeter24h?.boilerLiveFallback?.dhwKwh > 1.5);
 
-      const histRes = await fetch(`http://127.0.0.1:${port}/api/history?range=today`).then((r) => r.json());
+      // Use hours=6 instead of range=today so the 45-min seeded slot never crosses midnight UTC between 00:00–00:59
+      const histRes = await fetch(`http://127.0.0.1:${port}/api/history?hours=6`).then((r) => r.json());
       assert.ok(["hybrid", "boiler_bus"].includes(histRes.energy.consumptionSource));
       assert.ok(histRes.energy.dhwKwh > 1.5);
       assert.ok(histRes.smartMeter?.boilerLiveFallback?.totalKwh > 2.5);
@@ -1187,6 +1215,64 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
         energy24h: { ...stRes.energy24h, consumptionSource: "estimated", dhwCost: null, boilerAvgEfficiencyPct: null, regimes: { effectiveEfficiencyPct: 91 } },
       }, stRes.rooms?.[0]);
       assert.equal(vmEstimated.effSubText, "91% eff");
+
+      // Enriched /api/history includes boilerTelemetry + boilerPeriodStats, and /api/analytics returns all 6 suites
+      assert.ok(Array.isArray(histRes.boilerTelemetry) && histRes.boilerTelemetry.length > 0, "history must return boilerTelemetry when boilerBus enabled");
+      assert.ok(histRes.boilerPeriodStats && histRes.boilerPeriodStats.sampleCount > 0, "history must return boilerPeriodStats");
+      assert.ok(Array.isArray(histRes.roomSeries), "history must return roomSeries array");
+
+      const anRes = await fetch(`http://127.0.0.1:${port}/api/analytics?days=14`).then((r) => r.json());
+      assert.equal(anRes.days, 14);
+      assert.ok(Array.isArray(anRes.dailyEnergy) && anRes.dailyEnergy.length >= 14);
+      assert.ok(anRes.pressureHistory && Array.isArray(anRes.pressureHistory.points));
+      assert.ok(anRes.energySignature && Array.isArray(anRes.energySignature.points));
+      assert.ok(anRes.empcScorecard && Array.isArray(anRes.empcScorecard.runs));
+      assert.ok(anRes.diurnalElec && typeof anRes.diurnalElec.available === "boolean");
+      assert.ok(anRes.occupancy && typeof anRes.occupancy.distinctDays === "number");
+
+      // DB newest-first boiler telemetry truncation guard + multi-day shadow runs query
+      const latest5 = db.getBoilerTelemetrySince(slot0, 5);
+      assert.equal(latest5.length, 5);
+      assert.equal(latest5[4].ts, slot0 + 59 * 30000, "getBoilerTelemetrySince must retain the NEWEST rows in chronological order when capped");
+      assert.ok(latest5[0].ts < latest5[4].ts, "Returned boiler telemetry must stay sorted ts ASC");
+
+      for (let m = 0; m < 120; m++) {
+        db.insertMpcShadowRun({ ts: nowMs - (120 - m) * 900_000, horizon: [{ t: 21 }], shadowCostP: 210, actualCostP: 220, shadowComfortErr: 0.15, actualComfortErr: 0.3 });
+      }
+      const multiShadow = db.getMpcShadowRunsSince(nowMs - 7 * 86400_000, 3000);
+      assert.equal(multiShadow.length, 120, "getMpcShadowRunsSince must return >96 multi-day runs");
+      assert.equal(multiShadow[0].horizon_json, undefined, "getMpcShadowRunsSince should omit bulky horizon_json");
+
+      // Watermark filtering, configRevision cache invalidation, nodeId cache bound & getAllNodes roomSeries
+      db.upsertMeterReadings("gas", [
+        { ts: nowMs - 10 * 86400_000, kwh: 0 },
+        { ts: nowMs - 2 * 86400_000, kwh: 2.1 },
+        { ts: nowMs - 1800_000, kwh: 0 }, // trailing unpublished zero
+      ]);
+      db.upsertMeterReadings("electricity", [{ ts: nowMs - 2 * 86400_000, kwh: 0.4 }]);
+      engine.configRevision++;
+      const anAfter = engine.getAnalyticsDashboard({ days: 14 });
+      assert.equal(anAfter.dailyEnergy[0].standingGbp, Number(((engine.config.energy.standingChargePence ?? 30.2) / 100).toFixed(2)));
+      assert.equal(anAfter.empcScorecard.runsCount, 120, "Analytics scorecard must include all multi-day runs within window");
+
+      // Arbitrary nodeIds normalize to primary and never grow cache unboundedly
+      for (let badId = 900; badId < 925; badId++) {
+        const res = engine.getAnalyticsDashboard({ days: 14, nodeId: badId });
+        assert.equal(res.nodeId, engine.getPrimaryNodeId());
+      }
+      assert.ok(engine._analyticsDashCache.size <= 12, "Analytics cache must stay bounded");
+
+      // Multi-room history uses matter.getAllNodes() even for rooms not yet listed in config.rooms
+      matter.getAllNodes = () => [{ nodeId: 1, temperatureC: 20.5 }, { nodeId: 2, temperatureC: 18.8 }];
+      db.insertReading({ ts: nowMs - 1800_000, node_id: 2, indoor_c: 18.8, target_c: 19.0, humidity_pct: 52, mode: "heat", heating_inferred: 0, outdoor_c: 7.0 });
+      const histMulti = engine.getHistoryEnhancements({ sinceMs: nowMs - 3 * 3600_000, hours: 3, nodeId: 1 });
+      assert.equal(histMulti.roomSeries.length, 1, "roomSeries must discover unconfigured paired nodes via matter.getAllNodes()");
+      assert.equal(histMulti.roomSeries[0].nodeId, 2);
+
+      // Tariff Replay UI contract on real engine status payload
+      if (stRes.tariffReplay?.electricity?.available) {
+        assert.match(renderTariffBenchmarksHtml(stRes.tariffReplay), /Electricity Benchmarks/);
+      }
     } finally {
       if (app?.server) await new Promise((r) => app.server.close(r));
       cleanup();

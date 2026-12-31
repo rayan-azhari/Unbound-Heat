@@ -6,30 +6,47 @@
 
 let activeModalStack = [];
 
-function setShellInert(inert) {
-  const shell = document.querySelector(".app-shell");
-  if (!shell) return;
-  if ("inert" in shell) {
-    shell.inert = Boolean(inert);
+function setElInert(el, inert) {
+  if (!el) return;
+  if ("inert" in el) {
+    el.inert = Boolean(inert);
   } else {
-    shell.setAttribute("aria-hidden", inert ? "true" : "false");
+    el.setAttribute("aria-hidden", inert ? "true" : "false");
   }
+}
+
+function setShellInert(inert) {
+  setElInert(document.querySelector(".app-shell"), inert);
+}
+
+function getVisibleFocusables(modal) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return [];
+  return [
+    ...modal.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    ),
+  ].filter((el) => el.offsetParent !== null && !el.classList?.contains("hidden") && !el.closest?.(".hidden"));
 }
 
 export function trapFocusInModal(modal, e) {
   if (e.key !== "Tab" || !modal || modal.classList.contains("hidden")) return;
-  const focusables = [
-    ...modal.querySelectorAll(
-      'button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
-    ),
-  ].filter((el) => el.offsetParent !== null);
-  if (focusables.length === 0) return;
+  const focusables = getVisibleFocusables(modal);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    return;
+  }
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
-  if (e.shiftKey && document.activeElement === first) {
+  const active = document.activeElement;
+  if (!active || (typeof modal.contains === "function" && !modal.contains(active))) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+    return;
+  }
+  if (e.shiftKey && active === first) {
     e.preventDefault();
     last.focus();
-  } else if (!e.shiftKey && document.activeElement === last) {
+  } else if (!e.shiftKey && active === last) {
     e.preventDefault();
     first.focus();
   }
@@ -37,16 +54,39 @@ export function trapFocusInModal(modal, e) {
 
 export function openModalElement(modal, initialFocusEl = null) {
   if (!modal) return;
-  const prevFocus = document.activeElement;
+  let prevFocus = document.activeElement;
+  for (let i = activeModalStack.length - 1; i >= 0; i--) {
+    if (activeModalStack[i].modal === modal) {
+      prevFocus = activeModalStack[i].prevFocus;
+      activeModalStack.splice(i, 1);
+    }
+  }
+  if (activeModalStack.length > 0) {
+    setElInert(activeModalStack[activeModalStack.length - 1].modal, true);
+  }
   activeModalStack.push({ modal, prevFocus });
   modal.classList.remove("hidden");
+  setElInert(modal, false);
   setShellInert(true);
-  setTimeout(() => (initialFocusEl || modal.querySelector("input, button"))?.focus(), 20);
+  setTimeout(() => {
+    if (modal.classList.contains("hidden")) return;
+    const focusTarget = (
+      initialFocusEl
+      && !initialFocusEl.disabled
+      && initialFocusEl.offsetParent !== null
+      && !initialFocusEl.classList?.contains("hidden")
+      && !initialFocusEl.closest?.(".hidden")
+    )
+      ? initialFocusEl
+      : (getVisibleFocusables(modal)[0] || modal.querySelector("input:not([disabled]), button:not([disabled])"));
+    focusTarget?.focus();
+  }, 20);
 }
 
 export function closeModalElement(modal) {
   if (!modal) return;
   modal.classList.add("hidden");
+  setElInert(modal, false);
   let entry = null;
   for (let i = activeModalStack.length - 1; i >= 0; i--) {
     if (activeModalStack[i].modal === modal) {
@@ -56,8 +96,10 @@ export function closeModalElement(modal) {
   }
   if (activeModalStack.length === 0) {
     setShellInert(false);
+  } else {
+    setElInert(activeModalStack[activeModalStack.length - 1].modal, false);
   }
-  if (entry?.prevFocus && typeof entry.prevFocus.focus === "function") {
+  if (entry?.prevFocus && typeof entry.prevFocus.focus === "function" && entry.prevFocus.isConnected !== false) {
     try { entry.prevFocus.focus(); } catch {}
   }
 }
@@ -133,6 +175,10 @@ export function openPassphraseModal({ title = "Enter Passphrase", body = "", pla
     inputWrap.classList.remove("hidden");
     inputEl.value = "";
     inputEl.placeholder = placeholder;
+    const lblText = placeholder || title || "Passphrase";
+    inputEl.setAttribute("aria-label", lblText);
+    const labelEl = document.getElementById("dialogInputLabel");
+    if (labelEl) labelEl.textContent = lblText;
     errEl.textContent = "";
     errEl.classList.add("hidden");
     okBtn.textContent = confirmLabel;

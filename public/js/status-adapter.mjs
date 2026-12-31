@@ -379,12 +379,24 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     }
   }
 
+  const zAbs = ekf?.lastInnovationZ != null && Number.isFinite(Number(ekf.lastInnovationZ))
+    ? Math.abs(Number(ekf.lastInnovationZ))
+    : null;
+  const ekfHealthMeter = {
+    available: zAbs != null,
+    zAbs: zAbs != null ? Number(zAbs.toFixed(2)) : null,
+    zPctOfLimit: zAbs != null ? Math.min(100, Math.round((zAbs / 4.0) * 100)) : 0,
+    statusTone: zAbs == null ? "idle" : (zAbs >= 3.2 ? "danger" : (zAbs >= 2.0 ? "warn" : "ok")),
+    rmseText: ekf?.rmseC != null && Number.isFinite(Number(ekf.rmseC)) ? `RMSE ${Number(ekf.rmseC).toFixed(2)}°C` : null,
+  };
+
   return {
     hasEkf: Boolean(ekf),
     ekfTwinTempsText: `${airStr}° / ${envStr}°`,
     ekfHtcValText,
     ekfHtcCiText,
     ekfIntGainText,
+    ekfHealthMeter,
     hasHygro: Boolean(hygro),
     vttIndexText: vttIdx.toFixed(2),
     vttRiskBadgeText: `VTT ${vttIdx.toFixed(2)} (${mouldLvl})`,
@@ -428,7 +440,7 @@ export function buildBoilerBusDisplay(bb) {
     badgeClass = "pill pill-warn";
   } else if (m?.mode === "heating" || m?.mode === "burner") {
     badgeText = "Heating";
-    badgeClass = "pill pill-home";
+    badgeClass = "pill pill-heat";
   } else if (m?.mode === "pump_purge") {
     badgeText = "Pump / Purge";
     badgeClass = "pill pill-away";
@@ -506,6 +518,23 @@ export function buildBoilerBusDisplay(bb) {
     summaryLine = `${protoLabel} live · ${controlLabel} · Return estimated via EN 442 · Pressure ${pressureValText}`;
   }
 
+  const pumpModText = m?.pumpModPct != null ? `${Math.round(Number(m.pumpModPct))}%` : "--%";
+  const pumpSubText = m?.pumpModPct != null
+    ? (Number(m.pumpModPct) > 0 ? "Circulating" : "Pump idle")
+    : "Pump speed";
+  const startsRateText = m?.startsPerHour24h != null
+    ? `${Number(m.startsPerHour24h).toFixed(1)}/hr`
+    : (m?.startsLastHour != null ? `${m.startsLastHour}/hr` : "--");
+  const startsSubText = m?.heatStarts != null
+    ? `${Number(m.heatStarts).toLocaleString("en-GB")} total starts`
+    : "24h burner cycling";
+  const condensing24hText = m?.condensingPct24h != null
+    ? `${Math.round(Number(m.condensingPct24h))}%`
+    : "--%";
+  const condensing24hSubText = m?.condensingPct24h != null
+    ? (Number(m.condensingPct24h) >= 85 ? "Optimal condensing" : "Watch flow temp")
+    : "24h burn share";
+
   return {
     visible: true,
     healthy,
@@ -522,8 +551,73 @@ export function buildBoilerBusDisplay(bb) {
     pressureSubText,
     targetFlowValText,
     targetFlowSubText,
+    pumpModText,
+    pumpSubText,
+    startsRateText,
+    startsSubText,
+    condensing24hText,
+    condensing24hSubText,
     summaryLine,
   };
+}
+
+/**
+ * Subtle conditional micro-signals for the Control Dial card:
+ *  - Time-to-Target ETA (only while actively warming >= 0.2°C below target)
+ *  - Live Boiler Firing pill (only while EMS-ESP/OpenTherm burner is actively firing)
+ */
+export function buildDialMicroSignals(status, activeRoom = null) {
+  const th = activeRoom?.thermostat || status?.thermostat || {};
+  const isOff = th.mode === "off";
+  const indoor = th.temperatureC != null && Number.isFinite(Number(th.temperatureC)) ? Number(th.temperatureC) : null;
+  const target = activeRoom?.decision?.desiredTargetC ?? th.targetC;
+  const targetNum = target != null && Number.isFinite(Number(target)) ? Number(target) : null;
+  const gap = (indoor != null && targetNum != null) ? (targetNum - indoor) : 0;
+
+  let etaText = null;
+  if (!isOff && (th.heatingInferred || activeRoom?.boost || gap >= 0.25) && gap >= 0.2) {
+    let mins = null;
+    const traj = status?.empc?.latestPlan?.trajectory;
+    const nowMs = status?.now || Date.now();
+    if (Array.isArray(traj) && traj.length > 0) {
+      const hit = traj.find((p) => Number.isFinite(p?.tAirC) && p.tAirC >= (targetNum - 0.1) && Number(p.ts) > nowMs);
+      if (hit) {
+        mins = Math.round((Number(hit.ts) - nowMs) / 60000);
+      }
+    }
+    if (mins == null) {
+      const rate = Number(status?.thermal?.heatUpRateCPerHour || 0);
+      if (Number.isFinite(rate) && rate >= 0.15) {
+        mins = Math.round((gap / rate) * 60);
+      }
+    }
+    if (mins != null && Number.isFinite(mins)) {
+      const clamped = Math.max(2, Math.min(180, mins));
+      const dur = clamped < 60
+        ? `${clamped}m`
+        : `${Math.floor(clamped / 60)}h${clamped % 60 ? ` ${clamped % 60}m` : ""}`;
+      const prefix = th.heatingInferred ? "Warming" : "Calling";
+      etaText = `${prefix} · ~${dur} to ${targetNum.toFixed(1)}°C`;
+    }
+  }
+
+  let burnerChipText = null;
+  let burnerChipTone = "heat";
+  const bb = status?.bridges?.boilerBus;
+  const m = bb?.liveMetrics;
+  if (bb?.enabled && bb?.healthy && m?.burnerOn) {
+    const flowStr = m.flowTempC != null ? `${Number(m.flowTempC).toFixed(1)}°C` : "";
+    if (m.mode === "dhw") {
+      burnerChipText = flowStr ? `Hot Water · ${flowStr}` : "Hot Water";
+      burnerChipTone = "dhw";
+    } else {
+      const modStr = m.modulationPct != null ? `${Math.round(Number(m.modulationPct))}%` : "On";
+      burnerChipText = flowStr ? `Burner ${modStr} · ${flowStr}` : `Burner ${modStr}`;
+      burnerChipTone = "heat";
+    }
+  }
+
+  return { etaText, burnerChipText, burnerChipTone };
 }
 
 /**

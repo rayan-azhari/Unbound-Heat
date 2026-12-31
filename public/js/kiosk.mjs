@@ -6,6 +6,20 @@ import { safeGetStorage, safeSetStorage } from "./storage.mjs";
 
 export const UI_MODE_KEY = "unbound_ui_mode";
 export const KIOSK_MODE_KEY = "unbound_kiosk_mode";
+export const INSIGHTS_GROUP_KEY = "unbound_insights_group";
+export const VALID_INSIGHTS_GROUPS = ["plan", "energy", "system", "all"];
+
+export function resolveInsightsGroup({ storage = null } = {}) {
+  const raw = storage ? storage.getItem(INSIGHTS_GROUP_KEY) : safeGetStorage(INSIGHTS_GROUP_KEY);
+  return VALID_INSIGHTS_GROUPS.includes(raw) ? raw : "plan";
+}
+
+export function persistInsightsGroup(group, storage = null) {
+  const clean = VALID_INSIGHTS_GROUPS.includes(group) ? group : "plan";
+  if (storage) storage.setItem(INSIGHTS_GROUP_KEY, clean);
+  else safeSetStorage(INSIGHTS_GROUP_KEY, clean);
+  return clean;
+}
 
 /**
  * Resolve persisted UI mode ("everyday" default vs "lab") and Kiosk flag (?kiosk=1 or saved).

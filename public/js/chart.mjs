@@ -114,7 +114,14 @@ export function formatChartAxisLabel(ts, spanMs, timezone = "Europe/London") {
   return formatHomeTime(ts, timezone);
 }
 
-export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx = -1, isLight = false, timezone = "Europe/London" }) {
+/**
+ * Choose tooltip anchor side so it never obscures the active crosshair.
+ */
+export function computeChartTooltipSide(relX) {
+  return Number(relX) < 0.52 ? "right" : "left";
+}
+
+export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx = -1, isLight = false, timezone = "Europe/London", emptyMessage = "", roomSeries = [], showRoomCompare = false }) {
   if (!canvas) return;
   const dpr = (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1;
   const rect = canvas.getBoundingClientRect();
@@ -126,17 +133,19 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, w, h);
 
-  const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.06)";
-  const labelCol = isLight ? "#475569" : "#9aa8bf";
-  const humAxisCol = isLight ? "#047857" : "#34d399";
+  const gridCol = isLight ? "rgba(15,23,42,0.09)" : "rgba(255,255,255,0.06)";
+  const labelCol = isLight ? "#334155" : "#9aa8bf";
+  const humAxisCol = isLight ? "#065f46" : "#34d399";
+  const indoorCol = isLight ? "#c2410c" : "#f97316";
+  const outdoorCol = isLight ? "#0369a1" : "#0ea5e9";
   const targetCol = isLight ? "#334155" : "#e5e7eb";
-  const crossCol = isLight ? "rgba(15,23,42,0.35)" : "rgba(255,255,255,0.35)";
+  const crossCol = isLight ? "rgba(15,23,42,0.40)" : "rgba(255,255,255,0.35)";
 
   if (!readings || readings.length < 1) {
     ctx.fillStyle = labelCol;
     ctx.font = "13px sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText("No telemetry recorded for this period", w / 2, h / 2);
+    ctx.fillText(emptyMessage || "No telemetry recorded for this period", w / 2, h / 2);
     ctx.textAlign = "start";
     return;
   }
@@ -146,7 +155,8 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
   const showOutdoor = Boolean(chartSeries.outdoor);
   const showHumidity = Boolean(chartSeries.humidity);
   const showHeating = Boolean(chartSeries.heating);
-  const hasAnyTemp = showIndoor || showTarget || showOutdoor;
+  const activeRooms = showRoomCompare && Array.isArray(roomSeries) ? roomSeries.filter((r) => Array.isArray(r?.points) && r.points.length > 0) : [];
+  const hasAnyTemp = showIndoor || showTarget || showOutdoor || activeRooms.length > 0;
 
   const pad = {
     top: 16,
@@ -157,7 +167,13 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
   const plotW = Math.max(100, w - pad.left - pad.right);
   const plotH = h - pad.top - pad.bottom;
 
-  const { minY, spanY, minHum, maxHum, spanHum } = computeAxisBounds(readings, chartSeries);
+  const boundsInput = activeRooms.length > 0
+    ? [...readings, ...activeRooms.flatMap((r) => r.points)]
+    : readings;
+  const { minY, spanY, minHum, maxHum, spanHum } = computeAxisBounds(
+    boundsInput,
+    activeRooms.length > 0 ? { ...chartSeries, indoor: true } : chartSeries
+  );
 
   const minT = readings[0].ts;
   const maxT = Math.max(readings[readings.length - 1].ts, minT + 60000);
@@ -260,10 +276,37 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
     ctx.restore();
   };
 
-  if (showOutdoor) drawSeries("outdoor_c", yOf, "#0ea5e9", { lineWidth: 2.1 });
+  if (showOutdoor) drawSeries("outdoor_c", yOf, outdoorCol, { lineWidth: 2.1 });
   if (showHumidity) drawSeries("humidity_pct", yOfHum, humAxisCol, { lineWidth: 1.9 });
   if (showTarget) drawSeries("target_c", yOf, targetCol, { dashed: true, lineWidth: 1.5 });
-  if (showIndoor) drawSeries("indoor_c", yOf, "#f97316", { lineWidth: 2.3 });
+  if (activeRooms.length > 0) {
+    const roomPalette = isLight
+      ? ["#6d28d9", "#0f766e", "#be123c", "#4338ca"]
+      : ["#a78bfa", "#2dd4bf", "#f472b6", "#818cf8"];
+    activeRooms.forEach((rm, rIdx) => {
+      const col = roomPalette[rIdx % roomPalette.length];
+      const segs = splitContiguousSegments(rm.points, "indoor_c", maxGapMs);
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.fillStyle = col;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 3]);
+      for (const seg of segs) {
+        if (seg.length === 1) {
+          ctx.beginPath();
+          ctx.arc(xOf(seg[0].ts), yOf(seg[0].indoor_c), 3, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(xOf(seg[0].ts), yOf(seg[0].indoor_c));
+          for (let i = 1; i < seg.length; i++) ctx.lineTo(xOf(seg[i].ts), yOf(seg[i].indoor_c));
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    });
+  }
+  if (showIndoor) drawSeries("indoor_c", yOf, indoorCol, { lineWidth: 2.3 });
 
   if (hoverIdx >= 0 && readings[hoverIdx]) {
     const hr = readings[hoverIdx];
@@ -281,8 +324,9 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
       ctx.arc(hx, yVal, 4, 0, Math.PI * 2);
       ctx.fill();
     };
-    if (showIndoor && hr.indoor_c != null) drawDot(yOf(hr.indoor_c), "#f97316");
-    if (showOutdoor && hr.outdoor_c != null) drawDot(yOf(hr.outdoor_c), "#0ea5e9");
+    if (showIndoor && hr.indoor_c != null) drawDot(yOf(hr.indoor_c), indoorCol);
+    if (showTarget && hr.target_c != null) drawDot(yOf(hr.target_c), targetCol);
+    if (showOutdoor && hr.outdoor_c != null) drawDot(yOf(hr.outdoor_c), outdoorCol);
     if (showHumidity && hr.humidity_pct != null) drawDot(yOfHum(hr.humidity_pct), humAxisCol);
   }
 

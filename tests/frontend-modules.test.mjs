@@ -26,16 +26,57 @@ import {
   splitContiguousSegments,
   formatChartAxisLabel,
   renderTempChartCanvas,
+  computeChartTooltipSide,
 } from "../public/js/chart.mjs";
 import { buildBackupExportRequest, classifyBackupUpload } from "../public/js/backup-io.mjs";
 import {
   extractEverydaySummary,
   extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
+  buildDialMicroSignals,
+  buildBoilerBusDisplay,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
 } from "../public/js/status-adapter.mjs";
-import { computeRovingNextIndex, bindRovingKeyNavigation } from "../public/js/roving-a11y.mjs";
+import {
+  findNearestBoilerIndex,
+  formatBoilerTooltip,
+  renderBoilerTimelineCanvas,
+  formatPressureTooltip,
+  renderPressureSparklineCanvas,
+  findDailyBarIndex,
+  formatDailyEnergyTooltip,
+  renderDailyEnergyChartCanvas,
+  formatDiurnalElecTooltip,
+  renderDiurnalElecCanvas,
+  findNearestSignatureIndex,
+  formatEnergySignatureTooltip,
+  renderEnergySignatureCanvas,
+  formatEmpcScorecardTooltip,
+  renderEmpcScorecardCanvas,
+  renderOccupancyRibbonHtml,
+  renderTariffBenchmarksHtml,
+  renderRegimeAndSavingsHtml,
+} from "../public/js/analytics-charts.mjs";
+import {
+  computeTariffReplay,
+  downsampleBoilerTelemetry,
+  computeBoilerPeriodStats,
+  buildDailyEnergySeries,
+  buildPressureHistorySeries,
+  computeEnergySignature,
+  buildEmpcScorecardSeries,
+  buildDiurnalElectricityProfile,
+} from "../src/insights.mjs";
+import { computeRovingNextIndex, syncRovingTabindex, syncAllRovingTabindexes, bindRovingKeyNavigation } from "../public/js/roving-a11y.mjs";
+import {
+  trapFocusInModal,
+  openModalElement,
+  closeModalElement,
+  getTopModal,
+  openConfirmModal,
+  openPassphraseModal,
+} from "../public/js/modal.mjs";
 import {
   GUIDE_CATEGORIES,
   GUIDE_CHAPTERS,
@@ -168,9 +209,22 @@ describe("v2.6.0 Frontend ES Modules (public/js/*.mjs)", () => {
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { summarizePredictiveTimeline, renderPredictiveTimelineCanvas } from "../public/js/predictive-timeline.mjs";
+import {
+  summarizePredictiveTimeline,
+  renderPredictiveTimelineCanvas,
+  findPredictiveHoverPoint,
+  formatPredictiveTooltip,
+} from "../public/js/predictive-timeline.mjs";
 import { buildRoomCardsModel, renderRoomGridHtml, renderFddDisaggHtml } from "../public/js/room-grid.mjs";
-import { resolveUiExperienceState, persistUiMode, persistKioskMode, isNightDimHour, applyExperienceClasses } from "../public/js/kiosk.mjs";
+import {
+  resolveUiExperienceState,
+  persistUiMode,
+  persistKioskMode,
+  isNightDimHour,
+  applyExperienceClasses,
+  resolveInsightsGroup,
+  persistInsightsGroup,
+} from "../public/js/kiosk.mjs";
 import { isBarcodeDetectorSupported, extractMatterPairingPayload } from "../public/js/qr-scanner.mjs";
 import { computeWhatIfReplay } from "../src/insights.mjs";
 
@@ -968,5 +1022,779 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
       labMd,
       "docs/THERMAL_LAB_GUIDE.md is out of sync with renderUserGuideMarkdown({ level: 'lab' })"
     );
+  });
+
+  it("supports predictive chart scrubbing, smart tooltip flipping, and Insights sub-tab persistence", () => {
+    const now = Date.UTC(2026, 0, 15, 12, 0, 0);
+    const historyReadings = [
+      { ts: now - 6 * 3600000, indoor_c: 19.2, target_c: 20.0, heating_inferred: 1 },
+      { ts: now - 2 * 3600000, indoor_c: 20.4, target_c: 21.0, heating_inferred: 0 },
+    ];
+    const trajectory = [
+      { ts: now + 3600000, tAirC: 20.8, tEnvC: 19.5, targetC: 21.0, tAirLow95C: 20.3, tAirHigh95C: 21.3, u: 0.4, unitPence: 6.2 },
+      { ts: now + 12 * 3600000, tAirC: 18.4, tEnvC: 18.9, targetC: 17.5, u: 0.0, unitPence: 28.5 },
+    ];
+    const rect = { left: 10, width: 410 };
+
+    // Null / empty safety
+    assert.equal(findPredictiveHoverPoint({ clientX: 50, rect: null, historyReadings, trajectory, nowMs: now }), null);
+    assert.equal(findPredictiveHoverPoint({ clientX: 50, rect, historyReadings: [], trajectory: [], nowMs: now }), null);
+    assert.equal(formatPredictiveTooltip(null), null);
+
+    // Past hit (left third of 36h window)
+    const pastHit = findPredictiveHoverPoint({ clientX: 10 + 36 + 60, rect, historyReadings, trajectory, nowMs: now });
+    assert.equal(pastHit.kind, "past");
+    assert.equal(pastHit.ts, historyReadings[0].ts);
+    const pastTip = formatPredictiveTooltip(pastHit, { tz: "Europe/London", currency: "£" });
+    assert.match(pastTip.title, /Past/);
+    assert.match(pastTip.line1, /Air 19\.2°C/);
+    assert.match(pastTip.line2, /Heating active/);
+
+    // Idle past hit
+    const idleHit = findPredictiveHoverPoint({ clientX: 10 + 36 + 100, rect, historyReadings, trajectory, nowMs: now });
+    assert.equal(idleHit.kind, "past");
+    const idleTip = formatPredictiveTooltip(idleHit, { tz: "Europe/London" });
+    assert.match(idleTip.line2, /Burner idle/);
+
+    // Future hit (right two-thirds of 36h window)
+    const futHit = findPredictiveHoverPoint({ clientX: 10 + 36 + 150, rect, historyReadings, trajectory, nowMs: now });
+    assert.equal(futHit.kind, "future");
+    assert.equal(futHit.ts, trajectory[0].ts);
+    const futTipGbp = formatPredictiveTooltip(futHit, { tz: "Europe/London", currency: "£" });
+    assert.match(futTipGbp.title, /Forecast/);
+    assert.match(futTipGbp.line1, /Air 20\.8°C \(20\.3–21\.3°\)/);
+    assert.match(futTipGbp.line2, /Wall 19\.5°C · Heat 40% · 6\.2p\/kWh/);
+    const futTipEur = formatPredictiveTooltip(futHit, { tz: "Europe/London", currency: "€" });
+    assert.match(futTipEur.line2, /€0\.06\/kWh/);
+
+    // Single-side fallback (trajectory only)
+    const trajOnly = findPredictiveHoverPoint({ clientX: 10 + 36 + 20, rect, historyReadings: [], trajectory, nowMs: now });
+    assert.equal(trajOnly.kind, "future");
+
+    // Canvas crosshair + arc highlight rendering when hoverTs is supplied (past & future)
+    let arcs = 0;
+    const mockCtx = {
+      save() {}, restore() {}, scale() {}, clearRect() {},
+      beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, fill() {}, fillRect() {}, fillText() {}, setLineDash() {},
+      arc() { arcs++; },
+    };
+    const canvas = { width: 480, height: 215, clientWidth: 480, clientHeight: 215, getContext: () => mockCtx };
+    renderPredictiveTimelineCanvas(canvas, { historyReadings, trajectory, nowMs: now, isDark: false, hoverTs: pastHit.ts });
+    assert.equal(arcs, 1);
+    renderPredictiveTimelineCanvas(canvas, { historyReadings, trajectory, nowMs: now, isDark: true, hoverTs: futHit.ts });
+    assert.equal(arcs, 3);
+
+    // Smart tooltip side flip
+    assert.equal(computeChartTooltipSide(0.2), "right");
+    assert.equal(computeChartTooltipSide(0.51), "right");
+    assert.equal(computeChartTooltipSide(0.52), "left");
+    assert.equal(computeChartTooltipSide(0.9), "left");
+
+    // Insights sub-tab persistence in kiosk.mjs
+    const mem = new Map();
+    const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+    assert.equal(resolveInsightsGroup({ storage }), "plan");
+    assert.equal(persistInsightsGroup("energy", storage), "energy");
+    assert.equal(resolveInsightsGroup({ storage }), "energy");
+    assert.equal(persistInsightsGroup("invalid_tab", storage), "plan");
+    assert.equal(resolveInsightsGroup({ storage }), "plan");
+  });
+
+  it("enforces WCAG light-mode chart contrast, target hover dot, past outage gap-splitting, and 375px predictive X-ticks", () => {
+    const baseTs = Date.UTC(2026, 1, 10, 8, 0, 0);
+    const chartStrokeColors = [];
+    const chartFillColors = [];
+    let chartArcs = 0;
+    const chartCtx = {
+      save() {}, restore() {}, scale() {}, clearRect() {},
+      beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+      stroke() { chartStrokeColors.push(this.strokeStyle); },
+      fill() { chartFillColors.push(this.fillStyle); },
+      fillRect() {},
+      arc() { chartArcs++; },
+      setLineDash() {},
+      fillText() {},
+      createLinearGradient() { return { addColorStop() {} }; },
+      strokeStyle: "",
+      fillStyle: "",
+    };
+    const chartCanvas = {
+      width: 0, height: 0,
+      getBoundingClientRect: () => ({ width: 380, height: 245 }),
+      getContext: () => chartCtx,
+    };
+    const readings = [
+      { ts: baseTs, indoor_c: 19.5, target_c: 20.5, outdoor_c: 6.0, humidity_pct: 52, heating_inferred: 1 },
+      { ts: baseTs + 300_000, indoor_c: 19.9, target_c: 20.5, outdoor_c: 6.1, humidity_pct: 51, heating_inferred: 1 },
+    ];
+    renderTempChartCanvas(chartCanvas, readings, {
+      chartSeries: { indoor: true, target: true, outdoor: true, humidity: true, heating: true },
+      hoverIdx: 1,
+      isLight: true,
+    });
+    assert.equal(chartArcs, 4, "Hover should draw dots for indoor, target, outdoor, and humidity");
+    assert.ok(chartStrokeColors.includes("#c2410c"), "Light-mode indoor stroke must use WCAG >=3:1 #c2410c");
+    assert.ok(chartStrokeColors.includes("#0369a1"), "Light-mode outdoor stroke must use WCAG >=3:1 #0369a1");
+    assert.ok(!chartStrokeColors.includes("#f97316") && !chartStrokeColors.includes("#0ea5e9"));
+
+    // Custom emptyMessage support for error states
+    const texts = [];
+    const emptyCtx = { ...chartCtx, fillText(t) { texts.push(t); } };
+    renderTempChartCanvas({ ...chartCanvas, getContext: () => emptyCtx }, [], {
+      chartSeries: { indoor: true },
+      isLight: true,
+      emptyMessage: "Could not load history",
+    });
+    assert.ok(texts.includes("Could not load history"));
+
+    // Predictive timeline: past outage gap splits air segments & skips outage heating shading + narrow 375px ticks
+    const now = Date.UTC(2026, 1, 10, 14, 0, 0);
+    const gappedHist = [
+      { ts: now - 10 * 3600000, indoor_c: 18.5, target_c: 19.0, heating_inferred: 1 },
+      { ts: now - 9.5 * 3600000, indoor_c: 19.0, target_c: 19.0, heating_inferred: 1 },
+      // 4-hour outage gap (> 45m threshold)
+      { ts: now - 5 * 3600000, indoor_c: 19.5, target_c: 20.0, heating_inferred: 1 },
+      { ts: now - 4.5 * 3600000, indoor_c: 20.0, target_c: 20.0, heating_inferred: 1 },
+    ];
+    const traj = [
+      { ts: now + 30 * 60000, tAirC: 20.2, tEnvC: 19.2, targetC: 20.5, u: 0.3, unitPence: 6.2 },
+      { ts: now + 6 * 3600000, tAirC: 20.5, tEnvC: 19.4, targetC: 20.5, u: 0.2, unitPence: 6.2 },
+    ];
+    const predStrokes = [];
+    const predHeatRects = [];
+    const predXLabels = [];
+    const predCtx = {
+      strokeStyle: "", fillStyle: "", textAlign: "left", textBaseline: "top",
+      save() {}, restore() {}, scale() {}, clearRect() {},
+      beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+      stroke() { predStrokes.push(this.strokeStyle); },
+      fill() {},
+      fillRect(x, y, w, h) { if (h === 18) predHeatRects.push({ x, w }); },
+      fillText(t, x, y) { if (y >= 195) predXLabels.push({ t, x, align: this.textAlign }); },
+      setLineDash() {},
+    };
+    const narrowCanvas = { width: 320, height: 215, clientWidth: 320, clientHeight: 215, getContext: () => predCtx };
+    renderPredictiveTimelineCanvas(narrowCanvas, { historyReadings: gappedHist, trajectory: traj, nowMs: now, isDark: false });
+    assert.equal(predHeatRects.length, 2, "Heating bar must NOT bridge across the 4h outage gap");
+    assert.equal(predStrokes.filter((c) => c === "#c2410c").length, 2, "Past air stroke must split into 2 contiguous segments");
+    assert.ok(predStrokes.includes("#b45309"), "Light-mode forecast stroke must use WCAG >=3:1 #b45309");
+    assert.ok(predStrokes.includes("#0369a1"), "Light-mode wall fabric stroke must use WCAG >=3:1 #0369a1");
+    assert.equal(predXLabels.length, 4, "Narrow 320px/375px predictive canvas must reduce X-axis ticks to 4");
+    assert.equal(predXLabels[0].align, "left");
+    assert.equal(predXLabels[predXLabels.length - 1].align, "right");
+  });
+
+  it("enforces roving tabindex, horizontal tablist arrow guard, manual radiogroups, and nested modal inert/focus recovery", () => {
+    // 1. roving-a11y.mjs: horizontal tablist ignores ArrowUp/ArrowDown; vertical supports them
+    assert.equal(computeRovingNextIndex("ArrowDown", 0, 3, { orientation: "horizontal" }), -1);
+    assert.equal(computeRovingNextIndex("ArrowUp", 1, 3, { orientation: "horizontal" }), -1);
+    assert.equal(computeRovingNextIndex("ArrowDown", 0, 3, { orientation: "vertical" }), 1);
+    assert.equal(computeRovingNextIndex("ArrowUp", 0, 3, { orientation: "vertical" }), 2);
+
+    const makeEl = (name, attrs = {}) => {
+      const map = new Map(Object.entries(attrs));
+      const classes = new Set();
+      return {
+        name,
+        disabled: false,
+        classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+        getAttribute: (k) => map.get(k) ?? null,
+        setAttribute: (k, v) => map.set(k, String(v)),
+        hasAttribute: (k) => map.has(k),
+        focused: 0,
+        clicked: 0,
+        focus() { this.focused += 1; },
+        click() { this.clicked += 1; },
+        closest(sel) {
+          if (sel.includes("radiogroup")) return radioGroup;
+          if (sel.includes("radio")) return this;
+          return null;
+        },
+      };
+    };
+
+    const r1 = makeEl("auto", { "aria-checked": "true" });
+    const r2 = makeEl("eco", { "aria-checked": "false" });
+    const r3 = makeEl("off", { "aria-checked": "false" });
+    const radioGroup = {
+      getAttribute: (k) => (k === "role" ? "radiogroup" : null),
+      hasAttribute: (k) => k === "data-roving-manual",
+      querySelectorAll: () => [r1, r2, r3],
+    };
+
+    const listeners = {};
+    const fakeRoot = {
+      querySelectorAll: () => [radioGroup],
+      addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    };
+    bindRovingKeyNavigation(fakeRoot);
+    assert.equal(r1.getAttribute("tabindex"), "0");
+    assert.equal(r2.getAttribute("tabindex"), "-1");
+    assert.equal(r3.getAttribute("tabindex"), "-1");
+
+    // Pressing ArrowRight on radiogroup moves focus + roving tabindex WITHOUT calling .click() (no live POST spam)
+    let prevented = false;
+    listeners.keydown({ key: "ArrowRight", target: r1, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(r2.focused, 1);
+    assert.equal(r2.clicked, 0, "Radiogroup arrow traversal must not fire .click()");
+    assert.equal(r1.getAttribute("tabindex"), "-1");
+    assert.equal(r2.getAttribute("tabindex"), "0");
+
+    // Tabbing away (focusout to external element) restores tabindex="0" back to the truly checked radio (r1)
+    listeners.focusout({ target: r2, relatedTarget: null });
+    assert.equal(r1.getAttribute("tabindex"), "0", "focusout must restore tabindex='0' to the checked radio");
+    assert.equal(r2.getAttribute("tabindex"), "-1");
+
+    // Clicking updates roving tabindex
+    listeners.click({ target: r3 });
+    assert.equal(r3.getAttribute("tabindex"), "0");
+    assert.equal(r2.getAttribute("tabindex"), "-1");
+    syncRovingTabindex(radioGroup, r1);
+    assert.equal(r1.getAttribute("tabindex"), "0");
+    syncAllRovingTabindexes(fakeRoot);
+
+    // 2. modal.mjs: nested modal inert management, re-open prevFocus preservation & trapFocusInModal recovery
+    const prevDocument = globalThis.document;
+    const shell = { inert: false };
+    const mkBtn = (id) => ({ id, offsetParent: {}, focused: 0, focus() { this.focused += 1; if (globalThis.document) globalThis.document.activeElement = this; } });
+    const mkModal = (id, buttons) => {
+      const classes = new Set(["hidden"]);
+      return {
+        id,
+        inert: false,
+        classList: {
+          add: (c) => classes.add(c),
+          remove: (c) => classes.delete(c),
+          contains: (c) => classes.has(c),
+        },
+        querySelector: () => buttons[0] || null,
+        querySelectorAll: () => buttons,
+        contains: (el) => buttons.includes(el),
+      };
+    };
+    const triggerBtn = mkBtn("trigger");
+    const m1Btn1 = mkBtn("m1b1");
+    const m1Btn2 = mkBtn("m1b2");
+    const m2Btn1 = mkBtn("m2b1");
+    const modal1 = mkModal("modal1", [m1Btn1, m1Btn2]);
+    const modal2 = mkModal("modal2", [m2Btn1]);
+    globalThis.document = {
+      activeElement: triggerBtn,
+      querySelector: (sel) => (sel === ".app-shell" ? shell : null),
+    };
+    try {
+      openModalElement(modal1, m1Btn1);
+      assert.equal(shell.inert, true);
+      assert.equal(modal1.inert, false);
+      assert.equal(getTopModal(), modal1);
+
+      // Re-opening an already-open modal must NOT overwrite its original prevFocus with an internal element
+      globalThis.document.activeElement = m1Btn2;
+      openModalElement(modal1, m1Btn1);
+
+      // Simulate dynamic innerHTML detaching activeElement -> Tab must recover inside modal1
+      globalThis.document.activeElement = { id: "detached" };
+      let tabPrevented = false;
+      trapFocusInModal(modal1, { key: "Tab", shiftKey: false, preventDefault: () => { tabPrevented = true; } });
+      assert.equal(tabPrevented, true);
+      assert.equal(globalThis.document.activeElement, m1Btn1);
+
+      // Shift+Tab from first wraps to last
+      tabPrevented = false;
+      trapFocusInModal(modal1, { key: "Tab", shiftKey: true, preventDefault: () => { tabPrevented = true; } });
+      assert.equal(tabPrevented, true);
+      assert.equal(globalThis.document.activeElement, m1Btn2);
+
+      // Nested modal2 inerts modal1
+      openModalElement(modal2, m2Btn1);
+      assert.equal(modal1.inert, true);
+      assert.equal(modal2.inert, false);
+      assert.equal(getTopModal(), modal2);
+
+      // Closing modal2 restores modal1 (shell remains inert)
+      closeModalElement(modal2);
+      assert.equal(modal1.inert, false);
+      assert.equal(shell.inert, true);
+      assert.equal(getTopModal(), modal1);
+
+      // Closing modal1 restores shell and original triggerBtn focus (not m1Btn2)
+      closeModalElement(modal1);
+      assert.equal(shell.inert, false);
+      assert.equal(getTopModal(), null);
+      assert.equal(globalThis.document.activeElement, triggerBtn);
+    } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  it("covers openConfirmModal and openPassphraseModal lifecycle & accessibility labels", async () => {
+    const prevDocument = globalThis.document;
+    const shell = { inert: false };
+    const mkDomEl = (id) => {
+      const cls = new Set();
+      const ev = new Map();
+      const attrs = new Map();
+      return {
+        id,
+        textContent: "",
+        value: "",
+        placeholder: "",
+        className: "",
+        offsetParent: {},
+        focused: 0,
+        focus() { this.focused += 1; if (globalThis.document) globalThis.document.activeElement = this; },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        classList: {
+          add: (c) => cls.add(c),
+          remove: (c) => cls.delete(c),
+          contains: (c) => cls.has(c),
+        },
+        addEventListener(type, fn) { ev.set(type, fn); },
+        removeEventListener(type, fn) { if (ev.get(type) === fn) ev.delete(type); },
+        emit(type, payload = {}) { ev.get(type)?.(payload); },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        contains: () => true,
+      };
+    };
+    const triggerBtn = mkDomEl("triggerBtn");
+    const dialogModal = mkDomEl("dialogModal");
+    dialogModal.classList.add("hidden");
+    const domMap = new Map([
+      ["dialogModal", dialogModal],
+      ["dialogModalTitle", mkDomEl("dialogModalTitle")],
+      ["dialogModalBody", mkDomEl("dialogModalBody")],
+      ["dialogInputWrap", mkDomEl("dialogInputWrap")],
+      ["dialogInput", mkDomEl("dialogInput")],
+      ["dialogInputLabel", mkDomEl("dialogInputLabel")],
+      ["dialogError", mkDomEl("dialogError")],
+      ["btnDialogConfirm", mkDomEl("btnDialogConfirm")],
+      ["btnDialogCancel", mkDomEl("btnDialogCancel")],
+      ["btnCloseDialog", mkDomEl("btnCloseDialog")],
+      ["dialogBackdrop", mkDomEl("dialogBackdrop")],
+      ["dialogForm", mkDomEl("dialogForm")],
+    ]);
+    const docEv = new Map();
+    globalThis.document = {
+      activeElement: triggerBtn,
+      querySelector: (sel) => (sel === ".app-shell" ? shell : null),
+      getElementById: (id) => domMap.get(id) || null,
+      addEventListener: (t, fn) => docEv.set(t, fn),
+      removeEventListener: (t, fn) => { if (docEv.get(t) === fn) docEv.delete(t); },
+    };
+    try {
+      const pConfirm = openConfirmModal({ title: "Unpair?", body: "Sure?", confirmLabel: "Unpair", danger: true });
+      assert.equal(domMap.get("btnDialogConfirm").className, "btn-primary btn-danger");
+      domMap.get("dialogForm").emit("submit", { preventDefault() {} });
+      assert.equal(await pConfirm, true);
+
+      const pCancel = openConfirmModal({ title: "Reset?" });
+      docEv.get("keydown")?.({ key: "Escape" });
+      assert.equal(await pCancel, false);
+
+      const pPass = openPassphraseModal({ title: "Backup", placeholder: "Enter key", minLength: 6 });
+      assert.equal(domMap.get("dialogInput").getAttribute("aria-label"), "Enter key");
+      assert.equal(domMap.get("dialogInputLabel").textContent, "Enter key");
+      domMap.get("dialogInput").value = "abc";
+      domMap.get("dialogForm").emit("submit", { preventDefault() {} });
+      assert.match(domMap.get("dialogError").textContent, /at least 6/);
+      domMap.get("dialogInput").value = "secret123";
+      domMap.get("dialogForm").emit("submit", { preventDefault() {} });
+      assert.equal(await pPass, "secret123");
+      assert.equal(domMap.get("dialogInput").value, "", "passphrase input cleared on finish");
+
+      const pPassEsc = openPassphraseModal({ title: "Backup" });
+      docEv.get("keydown")?.({ key: "Escape" });
+      assert.equal(await pPassEsc, null);
+    } finally {
+      globalThis.document = prevDocument;
+    }
+  });
+
+  it("verifies PWA UI/UX & Accessibility audit regression invariants across index.html, styles.css, app.js & sw.js", () => {
+    const html = fs.readFileSync(path.join(REPO_ROOT, "public", "index.html"), "utf8");
+    const css = fs.readFileSync(path.join(REPO_ROOT, "public", "styles.css"), "utf8");
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, "public", "app.js"), "utf8");
+    const swJs = fs.readFileSync(path.join(REPO_ROOT, "public", "sw.js"), "utf8");
+
+    // Zero <button> tags missing type="..."
+    const buttonsWithoutType = html.split("\n").filter((l) => /<button\b/.test(l) && !/type=/.test(l));
+    assert.deepEqual(buttonsWithoutType, [], "Every <button> in index.html must declare an explicit type attribute");
+
+    // Heading hierarchy & ARIA attributes
+    assert.match(html, /<h1[^>]+id="topbarTitle"/);
+    assert.match(html, /<h2[^>]+class="card-title/);
+    assert.match(html, /id="dialogError"[^>]*role="alert"/);
+    assert.match(html, /id="authError"[^>]*role="alert"/);
+    assert.match(html, /id="guideSearchMeta"[^>]*aria-live="polite"/);
+    assert.match(html, /id="predictiveCanvas"[^>]*aria-describedby="predSummaryStrip"/);
+    assert.match(html, /id="tempChart"[^>]*aria-describedby="tempChartSummary"/);
+    assert.match(html, /id="cfgAreaM2"/);
+    assert.match(html, /min="20" max="500" id="cfgAreaM2"/);
+    assert.match(html, /id="cfgKioskModeToggle"/);
+    assert.ok(!/id="btnUiMode"[^>]*aria-label=/.test(html), "#btnUiMode must not override its visible text with aria-label");
+
+    // DOM order matches visual order for #energyDateInput and mobile .block-row (no CSS order mismatch)
+    assert.ok(html.indexOf('id="btnEnergyNextDay"') < html.indexOf('id="energyDateInput"'));
+    assert.ok(!/\.energy-date-input[\s\S]{0,80}order:\s*4/.test(css));
+    assert.ok(!/\.block-row\s+input\[data-field="label"\][^}]*order:/m.test(css), "Mobile .block-row must preserve DOM-to-visual Tab order without CSS order");
+
+    // Kiosk night dim uses ::after overlay, not filter on body
+    assert.ok(!/body\.kiosk-night-dim\s*\{[^}]*filter:/m.test(css));
+    assert.match(css, /body\.kiosk-night-dim::after\s*\{/);
+
+    // Sensor check item & focus ring / hit-slop fixes
+    assert.match(css, /\.sensor-check-item\s*\{/);
+    assert.ok(!/details\.settings-section\s*\{[^}]*overflow:\s*hidden/m.test(css));
+    assert.match(css, /details\.settings-section\s*\{[^}]*scroll-margin-top:/m);
+    assert.ok(!/\.series-btn:not\(\.active\)\s*\{[^}]*opacity:\s*0\.4/m.test(css));
+
+    // app.js fixes: dirty guard, backspace-safe Settings filter, visibility-gated canvas redraws, pointercancel, no v3.3.0, cache parity v61
+    assert.match(appJs, /NON_CONFIG_SETTINGS_SELECTOR/);
+    assert.match(appJs, /node !== root && cl\?\.contains\("filter-hidden"\)/, "Settings search must never skip previously .filter-hidden root sections on backspace/refinement");
+    assert.match(appJs, /function isCanvasVisible\(/);
+    assert.match(appJs, /tempCanvas\.addEventListener\("pointercancel"/);
+    assert.match(appJs, /predCanvas\.addEventListener\("pointercancel"/);
+    assert.ok(!appJs.includes("v3.3.0"), "Thermal Lab Guide header must not hardcode v3.3.0");
+    assert.equal((appJs.match(/fetchEmpcPlanIfNeeded\(false\)/g) || []).length, 3, "Only switchTab + 60s interval (history & kiosk) should call fetchEmpcPlanIfNeeded(false)");
+    const swCacheVer = swJs.match(/const CACHE_NAME = "(unbound-heat-v\d+)"/)?.[1];
+    const appCacheVer = appJs.match(/const CLIENT_PWA_CACHE = "(unbound-heat-v\d+)"/)?.[1];
+    assert.ok(swCacheVer, "sw.js must declare CACHE_NAME");
+    assert.equal(appCacheVer, swCacheVer, "app.js CLIENT_PWA_CACHE must match sw.js CACHE_NAME");
+    assert.match(swJs, /"\.\/js\/analytics-charts\.mjs"/);
+  });
+
+  it("renders all 6 telemetry analytics charts, HTML builders, dial micro-signals, and multi-room overlay cleanly", () => {
+    const now = Date.UTC(2026, 1, 15, 14, 0, 0);
+    const makeCanvas = (w = 460, h = 210) => {
+      let strokes = 0;
+      let fills = 0;
+      let arcs = 0;
+      const ctx = {
+        strokeStyle: "", fillStyle: "", lineWidth: 1, font: "", textAlign: "left", textBaseline: "alphabetic", globalAlpha: 1,
+        save() {}, restore() {}, scale() {}, clearRect() {}, clip() {}, rect() {},
+        beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+        stroke() { strokes++; }, fill() { fills++; },
+        fillRect() { fills++; }, strokeRect() { strokes++; },
+        fillText() {}, setLineDash() {},
+        arc() { arcs++; },
+        createLinearGradient() { return { addColorStop() {} }; },
+      };
+      return {
+        canvas: { width: w, height: h, clientWidth: w, clientHeight: h, getBoundingClientRect: () => ({ width: w, height: h, left: 0, top: 0 }), getContext: () => ctx },
+        stats: () => ({ strokes, fills, arcs }),
+      };
+    };
+
+    // 1. Backend pure analytics builders
+    const rawBt = Array.from({ length: 420 }, (_, i) => ({
+      ts: now - (420 - i) * 60_000,
+      flow_c: i % 10 === 0 ? 58 : 47.5,
+      return_c: null,
+      sel_flow_c: 48,
+      mod_pct: i % 3 === 0 ? 0 : (i % 10 === 0 ? 60 : 22),
+      pump_mod_pct: i % 3 === 0 ? 0 : 65,
+      exhaust_c: 42.1,
+      pressure_bar: 1.2 - i * 0.0002,
+      heating_active: i % 10 !== 0 && i % 3 !== 0 ? 1 : 0,
+      dhw_active: i % 10 === 0 ? 1 : 0,
+      heat_starts: 100 + Math.floor(i / 30),
+    }));
+    const dsBt = downsampleBoilerTelemetry(rawBt, 120);
+    assert.equal(dsBt.length, 120);
+    const btStats = computeBoilerPeriodStats(rawBt);
+    assert.ok(btStats.sampleCount === 420 && btStats.condensingPct != null && btStats.heatStartsDelta >= 10);
+    assert.equal(computeBoilerPeriodStats([]).sampleCount, 0);
+
+    // Boiler timeline chart + hit-test + tooltip
+    const btC = makeCanvas(460, 200);
+    const btOut = renderBoilerTimelineCanvas(btC.canvas, dsBt, { isLight: true, tz: "Europe/London", hoverIdx: 10 });
+    assert.equal(btOut.count, 120);
+    assert.ok(btC.stats().arcs >= 1);
+    assert.equal(renderBoilerTimelineCanvas(makeCanvas().canvas, [], { isLight: false }).count, 0);
+    const btIdx = findNearestBoilerIndex(dsBt, dsBt[5].ts + 1000);
+    assert.equal(btIdx, 5);
+    const btTip = formatBoilerTooltip(dsBt[5], "Europe/London");
+    assert.match(btTip.line1, /Flow/);
+    assert.equal(formatBoilerTooltip(null), null);
+
+    // 2. Pressure 30d trend + sparkline
+    const pressRows = Array.from({ length: 10 }, (_, d) => ({
+      ts: now - (9 - d) * 86400_000,
+      pressure_bar: 1.4 - d * 0.03,
+    }));
+    const ph = buildPressureHistorySeries(pressRows, { days: 30, timezone: "Europe/London", now });
+    assert.equal(ph.points.length, 10);
+    assert.equal(ph.status, "falling");
+    const pC = makeCanvas(460, 118);
+    assert.equal(renderPressureSparklineCanvas(pC.canvas, ph.points, { isLight: false, hoverIdx: 4 }).count, 10);
+    assert.equal(renderPressureSparklineCanvas(makeCanvas().canvas, [], { isLight: true }).count, 0);
+    assert.match(formatPressureTooltip(ph.points[0]).line1, /bar/);
+    assert.equal(formatPressureTooltip(null), null);
+
+    // 3. Daily Energy hybrid series (metered + boiler_live + estimated) + stacked chart
+    const dailyReadings = [];
+    const gasRows = [];
+    const boilerSlots = new Map();
+    for (let d = 0; d < 10; d++) {
+      const dayBase = now - (9 - d) * 86400_000;
+      const outTemp = 2 + d * 1.4;
+      for (let h = 0; h < 24; h++) {
+        dailyReadings.push({ ts: dayBase - h * 3600_000, indoor_c: 20.5, outdoor_c: outTemp, wind_kmh: 12, heating_inferred: h < 10 ? 1 : 0 });
+      }
+      if (d < 8) {
+        for (let s = 0; s < 24; s++) {
+          gasRows.push({ ts: dayBase - s * 1800_000, kwh: Math.max(0.1, (16 - outTemp) * 0.08) });
+        }
+      } else if (d === 8) {
+        for (let s = 0; s < 10; s++) {
+          const slotTs = Math.floor((dayBase - s * 1800_000) / 1800_000) * 1800_000;
+          boilerSlots.set(slotTs, { chGrossKwh: 0.7, dhwGrossKwh: 0.2 });
+        }
+      }
+    }
+    const daily = buildDailyEnergySeries({ days: 10, timezone: "Europe/London", readings: dailyReadings, gasRows, boilerSlots, energyCfg: { unitRatePence: 6.2, hasGasHob: true }, now });
+    assert.ok(daily.some((d) => d.source === "metered"));
+    assert.ok(daily.some((d) => d.source === "boiler_live"));
+    const deC = makeCanvas(460, 215);
+    assert.equal(renderDailyEnergyChartCanvas(deC.canvas, daily, { metric: "cost", currency: "£", isLight: true, hoverIdx: 2 }).count, daily.length);
+    assert.equal(renderDailyEnergyChartCanvas(deC.canvas, daily, { metric: "kwh", currency: "£", isLight: false, hoverIdx: 8 }).count, daily.length);
+    assert.equal(renderDailyEnergyChartCanvas(makeCanvas().canvas, [], { isLight: false }).count, 0);
+    assert.equal(findDailyBarIndex(daily, 0.5), Math.floor(0.5 * daily.length));
+    assert.match(formatDailyEnergyTooltip(daily.find((d) => d.source === "boiler_live"), { metric: "cost", currency: "£" }).title, /Live Boiler/);
+    assert.equal(formatDailyEnergyTooltip(null), null);
+
+    // 4. Energy signature scatter
+    const sig = computeEnergySignature(daily, { ekfHtcWPerK: 138 });
+    assert.equal(sig.available, true);
+    assert.ok(sig.slopeWPerK > 0 && sig.r2 >= 0);
+    const sigC = makeCanvas(440, 200);
+    assert.equal(renderEnergySignatureCanvas(sigC.canvas, sig, { isLight: true, hoverIdx: 1 }).count, sig.points.length);
+    assert.equal(renderEnergySignatureCanvas(makeCanvas().canvas, { points: [] }, { isLight: false }).count, 0);
+    const nearSig = findNearestSignatureIndex(sig.points, 200, 100, { left: 0, top: 0, width: 440, height: 200 });
+    assert.ok(nearSig >= -1);
+    assert.match(formatEnergySignatureTooltip(sig.points[0]).line1, /kWh space heat/);
+    assert.equal(formatEnergySignatureTooltip(null), null);
+
+    // 5. eMPC Scorecard
+    const shadowRuns = Array.from({ length: 10 }, (_, i) => ({
+      ts: now - (10 - i) * 3600_000,
+      shadow_cost_p: 180 - i * 2,
+      actual_cost_p: 195,
+      shadow_comfort_err: 0.16,
+      actual_comfort_err: 0.35,
+    }));
+    const sc = buildEmpcScorecardSeries(shadowRuns);
+    assert.equal(sc.runsCount, 10);
+    assert.ok(sc.totalSavingsP > 0);
+    const scC = makeCanvas(440, 185);
+    assert.equal(renderEmpcScorecardCanvas(scC.canvas, sc, { currency: "£", isLight: false, hoverIdx: 5 }).count, 10);
+    assert.equal(renderEmpcScorecardCanvas(makeCanvas().canvas, { runs: [] }, { isLight: true }).count, 0);
+    assert.match(formatEmpcScorecardTooltip(sc.runs[0], "£").line1, /Cumulative/);
+    assert.equal(formatEmpcScorecardTooltip(null), null);
+
+    // 6. Diurnal electricity profile
+    const learned24 = Array.from({ length: 24 }, (_, h) => (h >= 17 && h <= 20 ? 0.85 : 0.25));
+    const di = buildDiurnalElectricityProfile({ learnedDiurnalKw: learned24, energyCfg: { tou: { enabled: true, greenStart: "23:00", greenEnd: "06:00", redStart: "16:00", redEnd: "19:00" } } });
+    assert.equal(di.available, true);
+    assert.equal(di.slots.length, 24);
+    assert.equal(di.slots[2].band, "green");
+    assert.equal(di.slots[17].band, "red");
+    const diC = makeCanvas(460, 155);
+    assert.equal(renderDiurnalElecCanvas(diC.canvas, di, { isLight: true, hoverIdx: 17 }).count, 24);
+    assert.equal(renderDiurnalElecCanvas(makeCanvas().canvas, { available: false, slots: [] }, { isLight: false }).count, 0);
+    assert.match(formatDiurnalElecTooltip(di.slots[17]).title, /Red Peak/);
+    assert.equal(formatDiurnalElecTooltip(null), null);
+
+    // Regression guard: High-DPR (3x mobile) repeated hover redraws must NEVER exponentially grow canvas height
+    const prevWin = globalThis.window;
+    globalThis.window = { devicePixelRatio: 3 };
+    try {
+      const dprMock = makeCanvas(320, 155);
+      // Simulate real HTML5 Canvas where setting .height updates getAttribute("height")
+      dprMock.canvas.getAttribute = (attr) => (attr === "height" ? String(dprMock.canvas.height) : null);
+      dprMock.canvas.getBoundingClientRect = () => ({ width: 320, height: 155 });
+      for (let i = 0; i < 10; i++) {
+        renderDiurnalElecCanvas(dprMock.canvas, di, { isLight: false, hoverIdx: i });
+      }
+      assert.equal(dprMock.canvas.width, 960, "3x DPR width must remain stable at 320 * 3 after 10 redraws");
+      assert.equal(dprMock.canvas.height, 465, "3x DPR height must remain stable at 155 * 3 after 10 redraws");
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+    }
+
+    // 7. HTML builders (Occupancy Ribbon, Tariff Benchmarks, Regime & Savings)
+    const occHtml = renderOccupancyRibbonHtml(
+      { distinctDays: 14, minHistoryDays: 14, weekdayProb: Array.from({ length: 96 }, (_, s) => (s >= 36 && s < 64 ? 0.1 : 0.85)), weekendProb: Array(96).fill(0.8) },
+      "weekday",
+      [{ start: "07:00", targetC: 21.0 }, { start: "22:00", targetC: 17.5 }]
+    );
+    assert.match(occHtml, /warm-empty/, "Scheduled 21°C during <25% occupancy hours must highlight warm-empty");
+    const tariffHtml = renderTariffBenchmarksHtml({
+      currency: "£",
+      electricity: { available: true, bestOption: "EDF Green", potentialAnnualSavingGbp: 45, benchmarks: [{ name: "Current", totalGbp: 10.5, isCurrent: true }, { name: "EDF Green", totalGbp: 9.2 }] },
+      gas: { available: true, days: 7, currentGbp: 18.0, priceCapGbp: 15.0 },
+    });
+    assert.match(tariffHtml, /EDF Green/);
+    assert.match(tariffHtml, /Ofgem Price Cap/);
+    const regHtml = renderRegimeAndSavingsHtml(
+      { currency: "£", regimes: { rampKwh: 1.5, heatupKwh: 10.0, maintenanceKwh: 14.0 } },
+      { condensingSavedGbp: 2.4, automationSavedGbp: 1.8, awayMinutes: 180, windowPausedMinutes: 20, optimalStopMinutes: 30, auxElecCostGbp: 0.45 }
+    );
+    assert.match(regHtml, /Firing Regimes/);
+    assert.match(regHtml, /Condensing £2\.40/);
+    assert.match(regHtml, /Auto-Away 3\.0h/);
+
+    // 8. Dial micro-signals, extended BoilerBus display & Multi-room chart overlay
+    const sigWarm = buildDialMicroSignals({
+      now,
+      thermal: { heatUpRateCPerHour: 1.2 },
+      bridges: { boilerBus: { enabled: true, healthy: true, liveMetrics: { burnerOn: true, mode: "heating", modulationPct: 24, flowTempC: 49.5 } } },
+    }, { thermostat: { mode: "heat", temperatureC: 19.6, targetC: 21.0, heatingInferred: true } });
+    assert.match(sigWarm.etaText, /Warming · ~1h 10m to 21\.0°C/);
+    assert.equal(sigWarm.burnerChipText, "Burner 24% · 49.5°C");
+
+    const sigCalling = buildDialMicroSignals({
+      now,
+      thermal: { heatUpRateCPerHour: 1.2 },
+      bridges: { boilerBus: { enabled: true, healthy: true, liveMetrics: { burnerOn: false, mode: "standby", flowTempC: 28.3 } } },
+    }, { boost: { targetC: 22.0 }, thermostat: { mode: "heat", temperatureC: 21.1, targetC: 22.0, heatingInferred: false } });
+    assert.match(sigCalling.etaText, /^Calling · ~\d+m to 22\.0°C$/);
+    assert.equal(sigCalling.burnerChipText, null);
+
+    const sigIdle = buildDialMicroSignals({
+      now,
+      bridges: { boilerBus: { enabled: true, healthy: true, liveMetrics: { burnerOn: false, mode: "standby", flowTempC: 34.0 } } },
+    }, { thermostat: { mode: "heat", temperatureC: 21.0, targetC: 21.0, heatingInferred: false } });
+    assert.equal(sigIdle.etaText, null);
+    assert.equal(sigIdle.burnerChipText, null);
+
+    const bbVm = buildBoilerBusDisplay({
+      enabled: true, healthy: true, protocol: "ems_esp",
+      liveMetrics: { burnerOn: true, mode: "heating", flowTempC: 49, estReturnTempC: 42, condensing: true, efficiencyPct: 92, modulationPct: 20, netKw: 4.4, pressureBar: 1.3, pumpModPct: 62, startsPerHour24h: 1.4, heatStarts: 21659, condensingPct24h: 94 },
+    });
+    assert.equal(bbVm.badgeClass, "pill pill-heat");
+    assert.equal(bbVm.pumpModText, "62%");
+    assert.equal(bbVm.startsRateText, "1.4/hr");
+    assert.equal(bbVm.condensing24hText, "94%");
+
+    const labVm = extractLabPanelsViewModel({ ekf: { tAirC: 20.5, tEnvC: 19.4, htcWPerK: 138, lastInnovationZ: 0.4, rmseC: 0.16 } });
+    assert.equal(labVm.ekfHealthMeter.available, true);
+    assert.equal(labVm.ekfHealthMeter.statusTone, "ok");
+
+    // Multi-room overlay renders dashed room strokes cleanly
+    const mrC = makeCanvas(400, 245);
+    renderTempChartCanvas(mrC.canvas, [
+      { ts: now - 3600_000, indoor_c: 20.0, target_c: 21.0 },
+      { ts: now, indoor_c: 20.6, target_c: 21.0 },
+    ], {
+      chartSeries: { indoor: true, target: true },
+      isLight: false,
+      showRoomCompare: true,
+      roomSeries: [{ nodeId: 2, name: "Bedroom", points: [{ ts: now - 3600_000, indoor_c: 18.2 }, { ts: now, indoor_c: 18.5 }] }],
+    });
+    assert.ok(mrC.stats().strokes >= 4);
+
+    // 9. Regression guards for analytics physics, Tariff Replay contract, Signature hit-test, Boiler stats & Diurnal units
+    // 9a. renderTariffBenchmarksHtml must render real computeTariffReplay() output (periodGbp + id: "current")
+    const realElecRows = Array.from({ length: 48 * 7 }, (_, i) => ({
+      ts: now - (48 * 7 - i) * 1800_000,
+      kwh: (i % 48 >= 32 && i % 48 < 38) ? 0.55 : 0.14,
+    }));
+    const realGasRows = Array.from({ length: 48 * 7 }, (_, i) => ({
+      ts: now - (48 * 7 - i) * 1800_000,
+      kwh: 0.75,
+    }));
+    const realReplay = computeTariffReplay({
+      gasKwh: realGasRows.reduce((a, r) => a + r.kwh, 0),
+      elecReadings: realElecRows,
+      gasReadings: realGasRows,
+      energyCfg: {
+        currencySymbol: "£",
+        unitRatePence: 8.65,
+        standingChargePence: 30.2,
+        tou: { enabled: true, name: "EDF Freephase", greenStart: "23:00", greenEnd: "06:00", redStart: "16:00", redEnd: "19:00", greenRatePence: 15, amberRatePence: 24, redRatePence: 44 },
+      },
+    });
+    const realTariffHtml = renderTariffBenchmarksHtml(realReplay);
+    assert.match(realTariffHtml, /Electricity Benchmarks/, "Real computeTariffReplay() output (periodGbp) must render Electricity Benchmarks");
+    assert.match(realTariffHtml, /UK Standard Flat/, "Benchmark rows must not be filtered out as cost=0");
+    assert.match(realTariffHtml, /tariff-fill (best|current)/, "Current/best tariff must be styled via id='current' / bestOption");
+    assert.match(realTariffHtml, /Gas vs UK Price Cap/);
+
+    // 9b. findNearestSignatureIndex must match renderEnergySignatureCanvas axis when balancePointC > 18°C
+    const sigPts = [
+      { dateStr: "2026-12-20", avgOutdoorC: 4, spaceKwh: 38 },
+      { dateStr: "2026-12-21", avgOutdoorC: 10, spaceKwh: 26 },
+      { dateStr: "2026-12-22", avgOutdoorC: 14, spaceKwh: 16 },
+    ];
+    const sigRect = { left: 0, top: 0, width: 440, height: 200 };
+    // With balancePointC = 24 -> xMin=3, xMax=25, plotW=386 -> point at 14°C sits at x = 40 + ((14-3)/22)*386 = 233px
+    const xAt14WithBal24 = 40 + ((14 - 3) / (25 - 3)) * (440 - 40 - 14);
+    const yAt16 = 16 + (1 - 16 / 40) * (200 - 16 - 26);
+    assert.equal(
+      findNearestSignatureIndex(sigPts, xAt14WithBal24, yAt16, sigRect, { balancePointC: 24 }),
+      2,
+      "Hit-test with balancePointC=24 must pick the exact plotted dot"
+    );
+
+    // 9c. computeBoilerPeriodStats: OpenTherm 0% active flame, EMS-ESP idle DHW, 30s cadence & transient 0 heat_starts
+    const otRows = [
+      { ts: now - 120_000, flow_c: 44, mod_pct: 0, heating_active: 1, dhw_active: 0, heat_starts: 500 },
+      { ts: now - 90_000, flow_c: 45, mod_pct: 0, heating_active: 1, dhw_active: 0, heat_starts: 0 }, // transient glitch
+      { ts: now - 60_000, flow_c: 46, mod_pct: 0, heating_active: 1, dhw_active: 0, heat_starts: 502 },
+    ];
+    const otStats = computeBoilerPeriodStats(otRows, { protocol: "opentherm" });
+    assert.equal(otStats.condensingPct, 100, "OpenTherm mod_pct=0 with heating_active must count as CH burn");
+    assert.equal(otStats.heatStartsDelta, 2, "Transient 0 heat_starts must not corrupt counter delta");
+    const emsIdleDhw = computeBoilerPeriodStats([
+      { ts: now - 60_000, flow_c: 38, mod_pct: 0, heating_active: 0, dhw_active: 1 },
+      { ts: now - 30_000, flow_c: 38, mod_pct: 0, heating_active: 0, dhw_active: 1 },
+    ], { protocol: "ems_esp" });
+    assert.equal(emsIdleDhw.dhwMinutes, 0, "EMS-ESP mod_pct=0 post-purge must not accumulate DHW minutes");
+
+    // 9d. buildDailyEnergySeries: standingChargePence key, DST spring-forward, expectedSpaceBySlot parity, partial boiler blend & gross->net HTC
+    const dstNow = Date.parse("2026-03-29T00:30:00Z"); // UK BST spring-forward night
+    const dstSeries = buildDailyEnergySeries({ days: 10, timezone: "Europe/London", energyCfg: { standingChargePence: 30.2, unitRatePence: 8.65 }, now: dstNow });
+    assert.equal(dstSeries.length, 10, "DST spring-forward must never skip a calendar day");
+    assert.equal(dstSeries[0].standingGbp, 0.3, "standingChargePence (30.2p -> £0.30) must be respected");
+
+    // Partial boiler-bus day blends covered live slots + uncovered simulated slots
+    const dayStart = Math.floor((now - 86400_000) / 86400_000) * 86400_000;
+    const partExp = new Map();
+    const partBt = new Map();
+    for (let s = 0; s < 48; s++) {
+      const sTs = dayStart + s * 1800_000;
+      partExp.set(sTs, 0.6);
+      if (s >= 24) partBt.set(sTs, { coveredMs: 1800_000, chKwhEst: 0.7, dhwKwhEst: 0.1 });
+    }
+    const blended = buildDailyEnergySeries({ days: 7, timezone: "UTC", expectedSpaceBySlot: partExp, boilerSlots: partBt, energyCfg: { unitRatePence: 8.65 }, now: dayStart + 86400_000 + 3600_000 });
+    const yday = blended.find((d) => d.source === "boiler_live");
+    assert.ok(yday, "Unsettled day with 24 covered boiler slots must report boiler_live");
+    assert.ok(Math.abs(yday.spaceKwh - (24 * 0.7 + 24 * 0.6)) < 0.2, `Partial boiler day must blend uncovered slots (got ${yday.spaceKwh})`);
+
+    // Gross -> Net condensing efficiency scaling in computeEnergySignature
+    const cleanDays = [
+      { dateStr: "2026-12-20", source: "metered", avgOutdoorC: 4, spaceKwh: 44, readingCount: 300, isPartialDay: false },
+      { dateStr: "2026-12-21", source: "metered", avgOutdoorC: 8, spaceKwh: 32, readingCount: 300, isPartialDay: false },
+      { dateStr: "2026-12-22", source: "metered", avgOutdoorC: 12, spaceKwh: 20, readingCount: 300, isPartialDay: false },
+      { dateStr: "2026-12-23", source: "estimated", avgOutdoorC: 5, spaceKwh: 2, readingCount: 300, isPartialDay: true }, // partial day must be excluded!
+    ];
+    const sigNet = computeEnergySignature(cleanDays, { ekfHtcWPerK: 114, avgEfficiency: 0.91, heatingSource: "gas_boiler" });
+    assert.equal(sigNet.points.length, 3, "isPartialDay entries must be excluded from Energy Signature");
+    assert.equal(sigNet.slopeWPerK, Math.round((3.0 * 0.91 * 1000) / 24), "Gas boiler slopeWPerK must scale gross slope by condensing efficiency");
+
+    // 9e. buildDiurnalElectricityProfile: consistent electrical kW vs 85% heatGainKw across metered and learned branches
+    const diMetered = buildDiurnalElectricityProfile({ elecRows: realElecRows, learnedDiurnalKw: learned24, timezone: "Europe/London" });
+    assert.equal(diMetered.source, "metered", "Raw metered elecRows should be preferred over thermal-scaled learned profile");
+    assert.ok(Math.abs(diMetered.totalDailyHeatGainKwh - diMetered.totalDailyKwh * 0.85) < 0.15);
+    const diLearned = buildDiurnalElectricityProfile({ elecRows: [], learnedDiurnalKw: learned24, timezone: "Europe/London" });
+    assert.equal(diLearned.source, "learned");
+    assert.ok(Math.abs(diLearned.slots[17].kw - 1.0) < 0.01, "Learned thermal 0.85 kW must convert back to 1.00 kW electrical");
+    assert.equal(diLearned.slots[17].heatGainKw, 0.85);
   });
 });

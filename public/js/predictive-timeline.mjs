@@ -9,12 +9,99 @@
 
 import { formatHomeTime } from "./time.mjs";
 
+export const PREDICTIVE_PAD = { left: 36, right: 14, top: 22, bottom: 26 };
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
 function fmtHour(ts, tz = "Europe/London") {
   return formatHomeTime(ts, tz);
+}
+
+function findNearestByTs(list, targetTs) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  if (list.length === 1) return list[0];
+  let lo = 0;
+  let hi = list.length - 1;
+  if (targetTs <= list[0].ts) return list[0];
+  if (targetTs >= list[hi].ts) return list[hi];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const t = list[mid].ts;
+    if (t === targetTs) return list[mid];
+    if (t < targetTs) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.abs(targetTs - list[hi].ts) <= Math.abs(list[lo].ts - targetTs) ? list[hi] : list[lo];
+}
+
+/**
+ * Resolve pointer X coordinate on the Past 12h -> Next 24h predictive canvas to the nearest point.
+ */
+export function findPredictiveHoverPoint({
+  clientX,
+  rect,
+  historyReadings = [],
+  trajectory = [],
+  nowMs = Date.now(),
+} = {}) {
+  if (!rect || rect.width <= 0 || !Number.isFinite(clientX)) return null;
+  const plotW = Math.max(1, rect.width - PREDICTIVE_PAD.left - PREDICTIVE_PAD.right);
+  const relX = clamp((clientX - rect.left - PREDICTIVE_PAD.left) / plotW, 0, 1);
+  const pastSpanMs = 12 * 3600000;
+  const futureSpanMs = 24 * 3600000;
+  const tMin = nowMs - pastSpanMs;
+  const tMax = nowMs + futureSpanMs;
+  const targetTs = tMin + relX * (tMax - tMin);
+
+  const hist = (Array.isArray(historyReadings) ? historyReadings : [])
+    .filter((r) => r && Number.isFinite(r.ts) && r.ts >= tMin && r.ts <= nowMs && Number.isFinite(r.indoor_c))
+    .sort((a, b) => a.ts - b.ts);
+  const traj = (Array.isArray(trajectory) ? trajectory : [])
+    .filter((p) => p && Number.isFinite(p.ts) && p.ts >= nowMs - 15 * 60000 && p.ts <= tMax + 30 * 60000)
+    .sort((a, b) => a.ts - b.ts);
+
+  if (hist.length === 0 && traj.length === 0) return null;
+
+  if ((targetTs <= nowMs && hist.length > 0) || traj.length === 0) {
+    const pt = findNearestByTs(hist, targetTs);
+    return pt ? { kind: "past", ts: pt.ts, relX, point: pt } : null;
+  }
+  const pt = findNearestByTs(traj, targetTs);
+  return pt ? { kind: "future", ts: pt.ts, relX, point: pt } : null;
+}
+
+/**
+ * Format structured plain-text tooltip lines for a predictive timeline hover hit.
+ */
+export function formatPredictiveTooltip(hit, { tz = "Europe/London", currency = "£" } = {}) {
+  if (!hit || !hit.point) return null;
+  const timeStr = fmtHour(hit.ts, tz);
+  const p = hit.point;
+  if (hit.kind === "past") {
+    const l1 = [`Air ${Number(p.indoor_c).toFixed(1)}°C`];
+    if (Number.isFinite(p.target_c)) l1.push(`Target ${Number(p.target_c).toFixed(1)}°C`);
+    const l2 = [p.heating_inferred ? "Heating active" : "Burner idle"];
+    return { title: `${timeStr} · Past`, line1: l1.join(" · "), line2: l2.join(" · ") };
+  }
+  const l1 = [];
+  if (Number.isFinite(p.tAirC)) {
+    const ci = Number.isFinite(p.tAirLow95C) && Number.isFinite(p.tAirHigh95C)
+      ? ` (${Number(p.tAirLow95C).toFixed(1)}–${Number(p.tAirHigh95C).toFixed(1)}°)`
+      : "";
+    l1.push(`Air ${Number(p.tAirC).toFixed(1)}°C${ci}`);
+  }
+  if (Number.isFinite(p.targetC)) l1.push(`Target ${Number(p.targetC).toFixed(1)}°C`);
+  const l2 = [];
+  if (Number.isFinite(p.tEnvC)) l2.push(`Wall ${Number(p.tEnvC).toFixed(1)}°C`);
+  if (Number.isFinite(p.u)) l2.push(`Heat ${Math.round(clamp(Number(p.u), 0, 1) * 100)}%`);
+  if (Number.isFinite(p.unitPence) && Number(p.unitPence) > 0) {
+    l2.push(currency === "£"
+      ? `${Number(p.unitPence).toFixed(1)}p/kWh`
+      : `${currency}${(Number(p.unitPence) / 100).toFixed(2)}/kWh`);
+  }
+  return { title: `${timeStr} · Forecast`, line1: l1.join(" · "), line2: l2.join(" · ") };
 }
 
 /**
@@ -107,7 +194,7 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
  */
 export function renderPredictiveTimelineCanvas(
   canvas,
-  { historyReadings = [], trajectory = [], nowMs = Date.now(), isDark = true, tz = "Europe/London" } = {}
+  { historyReadings = [], trajectory = [], nowMs = Date.now(), isDark = true, tz = "Europe/London", hoverTs = null } = {}
 ) {
   if (!canvas || typeof canvas.getContext !== "function") return null;
   const ctx = canvas.getContext("2d");
@@ -125,10 +212,10 @@ export function renderPredictiveTimelineCanvas(
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  const padL = 36;
-  const padR = 14;
-  const padT = 22;
-  const padB = 26;
+  const padL = PREDICTIVE_PAD.left;
+  const padR = PREDICTIVE_PAD.right;
+  const padT = PREDICTIVE_PAD.top;
+  const padB = PREDICTIVE_PAD.bottom;
   const plotW = cssW - padL - padR;
   const plotH = cssH - padT - padB;
 
@@ -172,9 +259,15 @@ export function renderPredictiveTimelineCanvas(
   const yOf = (temp) => padT + (1 - clamp((temp - yMin) / (yMax - yMin), 0, 1)) * plotH;
   const nowX = xOf(nowMs);
 
-  const gridCol = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)";
-  const textCol = isDark ? "rgba(226,232,240,0.68)" : "rgba(30,41,59,0.68)";
-  const futureBg = isDark ? "rgba(56,189,248,0.035)" : "rgba(14,165,233,0.045)";
+  const gridCol = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.09)";
+  const textCol = isDark ? "rgba(226,232,240,0.78)" : "#334155";
+  const futureBg = isDark ? "rgba(56,189,248,0.035)" : "rgba(3,105,161,0.045)";
+  const pastAirCol = isDark ? "#ff7a3d" : "#c2410c";
+  const forecastAirCol = isDark ? "#ffb347" : "#b45309";
+  const fabricCol = isDark ? "#38bdf8" : "#0369a1";
+  const nowCol = isDark ? "#38bdf8" : "#0369a1";
+  const nowLineCol = isDark ? "rgba(56,189,248,0.75)" : "rgba(3,105,161,0.78)";
+  const maxPastGapMs = 45 * 60 * 1000;
 
   // 1. Subtle future horizon backdrop
   ctx.fillStyle = futureBg;
@@ -226,12 +319,13 @@ export function renderPredictiveTimelineCanvas(
     ctx.fillText(`${val}°`, padL - 5, y);
   }
 
-  // 4. Historical heating shading + planned eMPC modulation bars at bottom
+  // 4. Historical heating shading (gap-aware so outages don't paint solid bars) + planned eMPC modulation bars
   for (let i = 1; i < hist.length; i++) {
-    if (hist[i].heating_inferred) {
+    const gap = hist[i].ts - hist[i - 1].ts;
+    if (hist[i].heating_inferred && gap <= maxPastGapMs) {
       const x1 = xOf(hist[i - 1].ts);
       const x2 = xOf(hist[i].ts);
-      ctx.fillStyle = isDark ? "rgba(255,107,53,0.18)" : "rgba(234,88,12,0.14)";
+      ctx.fillStyle = isDark ? "rgba(255,107,53,0.18)" : "rgba(194,65,12,0.15)";
       ctx.fillRect(x1, padT + plotH - 18, Math.max(1, x2 - x1), 18);
     }
   }
@@ -241,7 +335,7 @@ export function renderPredictiveTimelineCanvas(
     const x1 = xOf(traj[i].ts);
     const x2 = i + 1 < traj.length ? xOf(traj[i + 1].ts) : Math.min(padL + plotW, x1 + plotW / 48);
     const barH = Math.max(3, u * 22);
-    ctx.fillStyle = isDark ? "rgba(255,138,76,0.34)" : "rgba(234,88,12,0.26)";
+    ctx.fillStyle = isDark ? "rgba(255,138,76,0.34)" : "rgba(194,65,12,0.28)";
     ctx.fillRect(x1, padT + plotH - barH, Math.max(1, x2 - x1 - 0.5), barH);
   }
 
@@ -266,28 +360,32 @@ export function renderPredictiveTimelineCanvas(
       ctx.lineTo(x, y);
     }
     ctx.closePath();
-    ctx.fillStyle = isDark ? "rgba(255,159,67,0.16)" : "rgba(234,88,12,0.13)";
+    ctx.fillStyle = isDark ? "rgba(255,159,67,0.16)" : "rgba(180,83,9,0.14)";
     ctx.fill();
   }
 
-  // 6. Target setpoint step-line (past + future)
+  // 6. Target setpoint step-line (past gap-aware + future)
   ctx.save();
   ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = isDark ? "rgba(255,255,255,0.45)" : "rgba(15,23,42,0.40)";
+  ctx.strokeStyle = isDark ? "rgba(255,255,255,0.48)" : "rgba(15,23,42,0.52)";
   ctx.lineWidth = 1.25;
   ctx.beginPath();
-  let started = false;
+  let prevTargetTs = null;
   for (const r of hist) {
     if (!Number.isFinite(r.target_c)) continue;
     const x = xOf(r.ts);
     const y = yOf(r.target_c);
-    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    if (prevTargetTs == null || r.ts - prevTargetTs > maxPastGapMs) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+    prevTargetTs = r.ts;
   }
   for (const p of traj) {
     if (!Number.isFinite(p.targetC)) continue;
     const x = xOf(p.ts);
     const y = yOf(p.targetC);
-    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    if (prevTargetTs == null || p.ts - prevTargetTs > maxPastGapMs) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+    prevTargetTs = p.ts;
   }
   ctx.stroke();
   ctx.restore();
@@ -296,7 +394,7 @@ export function renderPredictiveTimelineCanvas(
   if (traj.length >= 2) {
     ctx.save();
     ctx.setLineDash([6, 3]);
-    ctx.strokeStyle = isDark ? "#38bdf8" : "#0284c7";
+    ctx.strokeStyle = fabricCol;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     traj.forEach((p, i) => {
@@ -309,32 +407,54 @@ export function renderPredictiveTimelineCanvas(
     ctx.restore();
   }
 
-  // 8. Historical indoor air temperature (solid warm amber)
-  if (hist.length >= 2) {
-    ctx.strokeStyle = "#ff7a3d";
+  // 8. Historical indoor air temperature (gap-aware segments so telemetry outages break cleanly)
+  if (hist.length >= 1) {
+    const pastSegments = [];
+    let curSeg = [];
+    let prevTs = null;
+    for (const r of hist) {
+      if (prevTs != null && r.ts - prevTs > maxPastGapMs && curSeg.length > 0) {
+        pastSegments.push(curSeg);
+        curSeg = [];
+      }
+      curSeg.push(r);
+      prevTs = r.ts;
+    }
+    if (curSeg.length > 0) pastSegments.push(curSeg);
+
+    ctx.strokeStyle = pastAirCol;
+    ctx.fillStyle = pastAirCol;
     ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    hist.forEach((r, i) => {
-      const x = xOf(r.ts);
-      const y = yOf(r.indoor_c);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    for (const seg of pastSegments) {
+      if (seg.length === 1) {
+        ctx.fillRect(xOf(seg[0].ts) - 2, yOf(seg[0].indoor_c) - 2, 4, 4);
+      } else {
+        ctx.beginPath();
+        seg.forEach((r, i) => {
+          const x = xOf(r.ts);
+          const y = yOf(r.indoor_c);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+    }
   }
 
-  // 9. Predicted indoor air temperature (bright glowing amber-gold)
+  // 9. Predicted indoor air temperature (high-contrast amber-ochre in light, warm gold in dark)
   if (traj.length >= 2) {
-    ctx.strokeStyle = "#ffb347";
+    ctx.strokeStyle = forecastAirCol;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    if (hist.length > 0) {
-      ctx.moveTo(xOf(hist[hist.length - 1].ts), yOf(hist[hist.length - 1].indoor_c));
+    const lastHist = hist.length > 0 ? hist[hist.length - 1] : null;
+    const bridgeHist = Boolean(lastHist && Math.abs(traj[0].ts - lastHist.ts) <= maxPastGapMs);
+    if (bridgeHist) {
+      ctx.moveTo(xOf(lastHist.ts), yOf(lastHist.indoor_c));
     }
     traj.forEach((p, i) => {
       const x = xOf(p.ts);
       const y = yOf(p.tAirC);
-      if (i === 0 && hist.length === 0) ctx.moveTo(x, y);
+      if (i === 0 && !bridgeHist) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
@@ -342,29 +462,67 @@ export function renderPredictiveTimelineCanvas(
 
   // 10. "NOW" vertical divider + pill tag
   ctx.save();
-  ctx.strokeStyle = isDark ? "rgba(56,189,248,0.75)" : "rgba(2,132,199,0.75)";
+  ctx.strokeStyle = nowLineCol;
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   ctx.moveTo(nowX, padT - 4);
   ctx.lineTo(nowX, padT + plotH);
   ctx.stroke();
-  ctx.fillStyle = isDark ? "#38bdf8" : "#0284c7";
+  ctx.fillStyle = nowCol;
   ctx.font = "bold 9.5px system-ui, -apple-system, sans-serif";
   ctx.textAlign = "center";
   ctx.fillText("NOW", nowX, padT - 10);
   ctx.restore();
 
-  // 11. X-axis time ticks (-12h, -6h, Now, +6h, +12h, +18h, +24h)
+  // 10b. Interactive scrub crosshair & highlight dots (only when hovering/scrubbing)
+  if (Number.isFinite(hoverTs)) {
+    const hx = xOf(hoverTs);
+    ctx.save();
+    ctx.strokeStyle = isDark ? "rgba(255,255,255,0.45)" : "rgba(15,23,42,0.40)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + plotH);
+    ctx.stroke();
+
+    if (typeof ctx.arc === "function") {
+      const drawDot = (yVal, color) => {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(hx, yVal, 4, 0, Math.PI * 2);
+        ctx.fill();
+      };
+      if (hoverTs <= nowMs && hist.length > 0) {
+        const hp = findNearestByTs(hist, hoverTs);
+        if (hp && Number.isFinite(hp.indoor_c)) drawDot(yOf(hp.indoor_c), pastAirCol);
+      } else if (traj.length > 0) {
+        const tp = findNearestByTs(traj, hoverTs);
+        if (tp && Number.isFinite(tp.tAirC)) drawDot(yOf(tp.tAirC), forecastAirCol);
+        if (tp && Number.isFinite(tp.tEnvC)) drawDot(yOf(tp.tEnvC), fabricCol);
+      }
+    }
+    ctx.restore();
+  }
+
+  // 11. X-axis time ticks (adaptive density on narrow <=375px phones so outer labels never crowd)
   ctx.fillStyle = textCol;
   ctx.font = "10px system-ui, -apple-system, sans-serif";
-  ctx.textAlign = "center";
   ctx.textBaseline = "top";
-  const tickOffsets = [-12, -6, 0, 6, 12, 18, 24];
+  const tickOffsets = plotW < 340 ? [-12, 0, 12, 24] : [-12, -6, 0, 6, 12, 18, 24];
   for (const hOff of tickOffsets) {
     const ts = nowMs + hOff * 3600000;
     const x = xOf(ts);
     const lbl = hOff === 0 ? "Now" : fmtHour(ts, tz);
-    ctx.fillText(lbl, clamp(x, padL + 16, cssW - padR - 16), padT + plotH + 7);
+    if (hOff === -12) {
+      ctx.textAlign = "left";
+      ctx.fillText(lbl, padL, padT + plotH + 7);
+    } else if (hOff === 24) {
+      ctx.textAlign = "right";
+      ctx.fillText(lbl, padL + plotW, padT + plotH + 7);
+    } else {
+      ctx.textAlign = "center";
+      ctx.fillText(lbl, x, padT + plotH + 7);
+    }
   }
 
   ctx.restore();

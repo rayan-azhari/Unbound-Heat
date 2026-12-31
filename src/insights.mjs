@@ -5,6 +5,8 @@
  */
 
 import { simulateFlowTemperature, computeHeatPumpCop } from "./energy.mjs";
+import { disaggregateMultiFuelUsage } from "./fdd.mjs";
+import { isBoilerSlotCovered } from "./boiler-bus.mjs";
 
 function localParts(ts, timezone = "Europe/London") {
   let parts;
@@ -1254,4 +1256,749 @@ export function computeOptimalSettingsAdvisor({
       ? `${activeItems.length} optimisation${activeItems.length === 1 ? "" : "s"} found (~${currency}${combinedMonthlySavingsGbp.toFixed(2)}/mo) keeping your ${peakSchedC.toFixed(1)}°C schedule.`
       : `Your settings are already near-optimal for your ${peakSchedC.toFixed(1)}°C schedule.`,
   };
+}
+
+// ============================================================================
+// Rich Telemetry & Analytics Dashboard Builders (Boiler, Daily Energy,
+// Pressure Trend, Energy Signature, eMPC Scorecard & Diurnal Electricity)
+// ============================================================================
+
+function estimateBoilerReturnFromRow(row, isOt = false) {
+  const ret = row?.return_c ?? row?.returnTempC ?? row?.returnC;
+  if (ret != null && Number.isFinite(Number(ret))) return Number(ret);
+  const flow = row?.flow_c ?? row?.flowTempC ?? row?.flowC;
+  const mod = row?.mod_pct ?? row?.modulationPct ?? row?.modPct;
+  const hasMod = mod != null && Number.isFinite(Number(mod));
+  const isDhw = Boolean(row?.dhw_active ?? row?.dhwActive);
+  const isHeat = Boolean(row?.heating_active ?? row?.heatingActive);
+  const burning = (hasMod && Number(mod) > 0) || Boolean(row?.burnerOn) || (isOt && (isHeat || isDhw));
+  if (!burning || flow == null || !Number.isFinite(Number(flow))) return null;
+  const loadRatio = hasMod
+    ? Math.max(0.15, Math.min(1, Number(mod) / 100))
+    : 0.4;
+  const dt = isDhw ? 12 : 11 * Math.max(0.55, Math.min(1, 0.55 + 0.45 * loadRatio));
+  return Number(Math.max(18, Number(flow) - dt).toFixed(1));
+}
+
+function normalizeBoilerRowForChart(row, isOt = false) {
+  if (!row || !Number.isFinite(Number(row.ts))) return null;
+  const flowRaw = row.flow_c ?? row.flowTempC ?? row.flowC;
+  const retRaw = row.return_c ?? row.returnTempC ?? row.returnC;
+  const selRaw = row.sel_flow_c ?? row.selFlowTempC ?? row.selFlowC;
+  const modRaw = row.mod_pct ?? row.modulationPct ?? row.modPct;
+  const pumpRaw = row.pump_mod_pct ?? row.pumpModPct;
+  const exhRaw = row.exhaust_c ?? row.exhaustTempC ?? row.exhaustC;
+  const pressRaw = row.pressure_bar ?? row.pressureBar;
+  const startsRaw = row.heat_starts ?? row.heatStarts;
+  const flowC = flowRaw != null && Number.isFinite(Number(flowRaw)) ? Number(Number(flowRaw).toFixed(1)) : null;
+  const returnC = retRaw != null && Number.isFinite(Number(retRaw)) ? Number(Number(retRaw).toFixed(1)) : null;
+  const estReturnC = returnC != null ? returnC : estimateBoilerReturnFromRow(row, isOt);
+  const hasMod = modRaw != null && Number.isFinite(Number(modRaw));
+  return {
+    ts: Math.round(Number(row.ts)),
+    flowC,
+    returnC,
+    estReturnC,
+    selFlowC: selRaw != null && Number.isFinite(Number(selRaw)) ? Number(Number(selRaw).toFixed(1)) : null,
+    modPct: hasMod ? Math.max(0, Math.min(100, Math.round(Number(modRaw)))) : 0,
+    hasMod,
+    pumpModPct: pumpRaw != null && Number.isFinite(Number(pumpRaw)) ? Math.max(0, Math.min(100, Math.round(Number(pumpRaw)))) : null,
+    exhaustC: exhRaw != null && Number.isFinite(Number(exhRaw)) ? Number(Number(exhRaw).toFixed(1)) : null,
+    pressureBar: pressRaw != null && Number.isFinite(Number(pressRaw)) ? Number(Number(pressRaw).toFixed(2)) : null,
+    heatingActive: Boolean(row.heating_active ?? row.heatingActive),
+    dhwActive: Boolean(row.dhw_active ?? row.dhwActive),
+    heatStarts: startsRaw != null && Number.isFinite(Number(startsRaw)) ? Math.round(Number(startsRaw)) : null,
+  };
+}
+
+/**
+ * Downsample boiler_telemetry rows while preserving burner/DHW transitions and peak modulation.
+ */
+export function downsampleBoilerTelemetry(rows = [], maxPoints = 360) {
+  const norm = (Array.isArray(rows) ? rows : [])
+    .map((r) => normalizeBoilerRowForChart(r, false))
+    .filter(Boolean)
+    .sort((a, b) => a.ts - b.ts);
+  const limit = Math.max(16, Math.min(1000, Number(maxPoints) || 360));
+  if (norm.length <= limit) return norm;
+
+  const step = norm.length / limit;
+  const out = [];
+  for (let i = 0; i < limit; i++) {
+    const start = Math.floor(i * step);
+    const end = Math.min(norm.length, Math.max(start + 1, Math.floor((i + 1) * step)));
+    let pick = norm[start];
+    for (let j = start + 1; j < end; j++) {
+      const r = norm[j];
+      if (r.dhwActive && !pick.dhwActive) {
+        pick = r;
+      } else if (r.modPct > pick.modPct) {
+        pick = r;
+      }
+    }
+    out.push(pick);
+  }
+  return out;
+}
+
+/**
+ * Compute condensing %, burner starts/hr, and CH/DHW runtime stats from boiler_telemetry rows.
+ */
+export function computeBoilerPeriodStats(rows = [], { protocol = "ems_esp" } = {}) {
+  const isOt = protocol === "opentherm";
+  const norm = (Array.isArray(rows) ? rows : [])
+    .map((r) => normalizeBoilerRowForChart(r, isOt))
+    .filter(Boolean)
+    .sort((a, b) => a.ts - b.ts);
+  if (norm.length === 0) {
+    return {
+      sampleCount: 0,
+      condensingPct: null,
+      heatStartsDelta: 0,
+      startsPerHour: null,
+      avgFlowC: null,
+      avgModPct: null,
+      chMinutes: 0,
+      dhwMinutes: 0,
+    };
+  }
+  // Infer nominal cadence for the first sample instead of hardcoding 60s
+  const sampleDts = [];
+  for (let i = 1; i < Math.min(norm.length, 40); i++) {
+    const d = norm[i].ts - norm[i - 1].ts;
+    if (d > 0 && d <= 5 * 60000) sampleDts.push(d);
+  }
+  sampleDts.sort((a, b) => a - b);
+  const nominalDtMs = sampleDts.length > 0 ? sampleDts[Math.floor(sampleDts.length / 2)] : 30000;
+
+  let chBurnSamples = 0;
+  let condensingSamples = 0;
+  let sumFlow = 0;
+  let flowN = 0;
+  let sumMod = 0;
+  let modN = 0;
+  let chMs = 0;
+  let dhwMs = 0;
+  let firstStarts = null;
+  let lastStarts = null;
+  let transitionStarts = 0;
+  let prevHeating = false;
+
+  for (let i = 0; i < norm.length; i++) {
+    const r = norm[i];
+    const dtMs = i > 0 ? Math.min(10 * 60000, Math.max(0, r.ts - norm[i - 1].ts)) : nominalDtMs;
+    // On EMS-ESP, modPct === 0 means burner OFF (pump overrun / standby); on OpenTherm, 0% with active flame is minChKw.
+    const isBurning = !r.hasMod || r.modPct > 0 || isOt;
+    const isDhwBurn = isBurning && r.dhwActive;
+    const isChBurn = isBurning && r.heatingActive && !r.dhwActive;
+    if (isChBurn) {
+      chBurnSamples++;
+      chMs += dtMs;
+      if (r.estReturnC != null && r.estReturnC < 54.0) condensingSamples++;
+      if (r.flowC != null) {
+        sumFlow += r.flowC;
+        flowN++;
+      }
+      sumMod += r.modPct;
+      modN++;
+    } else if (isDhwBurn) {
+      dhwMs += dtMs;
+    }
+    // Guard against transient 0 counter glitches (matches aggregateBoilerTelemetrySlots)
+    if (r.heatStarts != null && r.heatStarts >= 0) {
+      if (firstStarts == null && r.heatStarts > 0) firstStarts = r.heatStarts;
+      if (r.heatStarts > 0 && (lastStarts == null || r.heatStarts >= lastStarts)) lastStarts = r.heatStarts;
+    }
+    if (isChBurn && !prevHeating) transitionStarts++;
+    prevHeating = isChBurn;
+  }
+
+  const spanHours = norm.length >= 2 ? Math.max(0.25, (norm[norm.length - 1].ts - norm[0].ts) / 3600000) : 0.25;
+  const heatStartsDelta = (firstStarts != null && lastStarts != null && lastStarts >= firstStarts)
+    ? (lastStarts - firstStarts)
+    : transitionStarts;
+  return {
+    sampleCount: norm.length,
+    condensingPct: chBurnSamples > 0 ? Math.round((condensingSamples / chBurnSamples) * 100) : null,
+    heatStartsDelta,
+    startsPerHour: spanHours >= 0.5 ? Number((heatStartsDelta / spanHours).toFixed(1)) : null,
+    avgFlowC: flowN > 0 ? Number((sumFlow / flowN).toFixed(1)) : null,
+    avgModPct: modN > 0 ? Math.round(sumMod / modN) : null,
+    chMinutes: Math.round(chMs / 60000),
+    dhwMinutes: Math.round(dhwMs / 60000),
+  };
+}
+
+/**
+ * Build chronological 14d/30d daily stacked energy series (Space / DHW / Hob + Outdoor Temp / HDD)
+ * with seamless hybrid fallback to live EMS-ESP boiler telemetry or thermal estimate on unsettled DCC days.
+ */
+export function buildDailyEnergySeries({
+  days = 30,
+  timezone = "Europe/London",
+  readings = [],
+  gasRows = [],
+  elecRows = [],
+  boilerSlots = null,
+  expectedSpaceBySlot = null,
+  energyCfg = {},
+  energyService = null,
+  now = Date.now(),
+} = {}) {
+  const nDays = Math.max(7, Math.min(30, Math.round(Number(days) || 30)));
+  const isElectricHeat = energyCfg?.heatingSource === "heat_pump" || energyCfg?.heatingSource === "electric_direct";
+  const staticRatePence = Number(energyCfg?.unitRatePence ?? (isElectricHeat ? 25.0 : 6.24));
+  const standingPence = isElectricHeat
+    ? Math.max(0, Number(energyCfg?.tou?.standingChargePence ?? energyCfg?.standingChargePence ?? 36.0))
+    : Math.max(0, Number(energyCfg?.standingChargePence ?? energyCfg?.gasStandingChargePence ?? 31.65));
+  const boilerKw = Math.max(2, Number(energyCfg?.boilerOutputKw ?? 8));
+  const hasGasHob = Boolean(energyCfg?.boiler?.hasGasHobOrOven ?? energyCfg?.hasGasHob);
+  const SLOT_MS = 30 * 60 * 1000;
+
+  const ratePenceAt = (ts) => {
+    if (energyService) {
+      const r = isElectricHeat
+        ? energyService.getActiveElectricityUnitRatePence?.(ts)?.unitRatePence
+        : energyService.getActiveGasUnitRatePence?.(ts)?.unitRatePence;
+      if (r != null && Number.isFinite(Number(r))) return Number(r);
+    }
+    return staticRatePence;
+  };
+
+  // DST-safe calendar-day buckets anchored to UTC noon of the local today date
+  const todayStr = localParts(now, timezone).dateStr;
+  const [ty, tm, td] = todayStr.split("-").map(Number);
+  const buckets = new Map();
+  for (let i = nDays - 1; i >= 0; i--) {
+    const noonUtc = Date.UTC(ty, tm - 1, td - i, 12, 0, 0);
+    const dateStr = new Date(noonUtc).toISOString().slice(0, 10);
+    buckets.set(dateStr, {
+      dateStr,
+      noonUtc,
+      sumOut: 0, outN: 0,
+      sumIn: 0, inN: 0,
+      sumWind: 0, windN: 0,
+      heatMin: 0,
+      readN: 0,
+      readSlotSet: new Set(),
+      gasRows: [],
+      elecRows: [],
+      meteredGasKwh: 0,
+      meteredSlots: 0,
+      boilerChKwh: 0,
+      boilerDhwKwh: 0,
+      boilerCoveredSlots: new Set(),
+      expectedSlots: new Map(),
+    });
+  }
+
+  let prevReadTs = null;
+  const slotHeatStats = new Map();
+  const sortedReadings = (Array.isArray(readings) ? readings : [])
+    .filter((r) => r && Number.isFinite(r.ts))
+    .sort((a, b) => a.ts - b.ts);
+  for (const r of sortedReadings) {
+    const slotTs = Math.floor(r.ts / SLOT_MS) * SLOT_MS;
+    const st = slotHeatStats.get(slotTs) || { n: 0, h: 0, holdN: 0, heatMin: 0 };
+    st.n++;
+    if (r.heating_inferred) st.h++;
+    const tgt = r.target_c != null ? Number(r.target_c) : null;
+    const ind = r.indoor_c != null ? Number(r.indoor_c) : null;
+    if (r.mode !== "off" && tgt != null && ind != null && tgt >= 17.5 && (tgt - ind) >= -0.6) {
+      st.holdN++;
+    }
+    const dtMin = prevReadTs != null ? Math.min(15, Math.max(0.5, (r.ts - prevReadTs) / 60000)) : 1;
+    if (r.heating_inferred) st.heatMin += dtMin;
+    slotHeatStats.set(slotTs, st);
+
+    const dStr = localParts(r.ts, timezone).dateStr;
+    const b = buckets.get(dStr);
+    if (!b) { prevReadTs = r.ts; continue; }
+    b.readN++;
+    b.readSlotSet.add(slotTs);
+    if (r.outdoor_c != null && Number.isFinite(Number(r.outdoor_c))) {
+      b.sumOut += Number(r.outdoor_c);
+      b.outN++;
+    }
+    if (r.indoor_c != null && Number.isFinite(Number(r.indoor_c))) {
+      b.sumIn += Number(r.indoor_c);
+      b.inN++;
+    }
+    if (r.wind_kmh != null && Number.isFinite(Number(r.wind_kmh))) {
+      b.sumWind += Number(r.wind_kmh);
+      b.windN++;
+    }
+    if (r.heating_inferred) b.heatMin += dtMin;
+    prevReadTs = r.ts;
+  }
+
+  if (expectedSpaceBySlot instanceof Map) {
+    for (const [slotTs, estKwh] of expectedSpaceBySlot.entries()) {
+      const sTs = Number(slotTs);
+      const val = Math.max(0, Number(estKwh || 0));
+      if (!Number.isFinite(sTs)) continue;
+      const b = buckets.get(localParts(sTs, timezone).dateStr);
+      if (b) b.expectedSlots.set(sTs, val);
+    }
+  }
+
+  if (boilerSlots && typeof boilerSlots.entries === "function") {
+    for (const [slotTs, slot] of boilerSlots.entries()) {
+      const sTs = Number(slotTs);
+      const dStr = localParts(sTs, timezone).dateStr;
+      const b = buckets.get(dStr);
+      if (!b || !slot) continue;
+      // Enforce coverage gate when coveredMs is present (matches computeEnergySummary)
+      const covered = slot.coveredMs != null ? isBoilerSlotCovered(slot, sTs, null, now) : true;
+      if (!covered) continue;
+      b.boilerCoveredSlots.add(sTs);
+      b.boilerChKwh += Math.max(0, Number(slot.chKwhEst ?? slot.chGrossKwh ?? 0));
+      b.boilerDhwKwh += Math.max(0, Number(slot.dhwKwhEst ?? slot.dhwGrossKwh ?? 0));
+    }
+  }
+
+  for (const e of (Array.isArray(elecRows) ? elecRows : [])) {
+    if (!e || !Number.isFinite(e.ts)) continue;
+    const b = buckets.get(localParts(e.ts, timezone).dateStr);
+    if (b) b.elecRows.push(e);
+  }
+
+  for (const g of (Array.isArray(gasRows) ? gasRows : [])) {
+    if (!g || !Number.isFinite(g.ts)) continue;
+    const b = buckets.get(localParts(g.ts, timezone).dateStr);
+    if (!b) continue;
+    const kwh = Math.max(0, Number(g.kwh || 0));
+    b.meteredSlots++;
+    b.meteredGasKwh += kwh;
+    b.gasRows.push({ ts: g.ts, kwh });
+  }
+
+  const learnedNonHeat = Number(energyCfg?.learned?.nonHeatingWeekdayKwhPerDay);
+  const fallbackNonHeatDaily = Number.isFinite(learnedNonHeat) && learnedNonHeat > 0.5 ? learnedNonHeat : 6.5;
+
+  const out = [];
+  for (const b of buckets.values()) {
+    const avgOutdoorC = b.outN > 0 ? Number((b.sumOut / b.outN).toFixed(1)) : null;
+    const avgIndoorC = b.inN > 0 ? Number((b.sumIn / b.inN).toFixed(1)) : null;
+    const windKmh = b.windN > 0 ? Number((b.sumWind / b.windN).toFixed(1)) : null;
+    const hdd = avgOutdoorC != null ? Number(Math.max(0, 15.5 - avgOutdoorC).toFixed(2)) : null;
+
+    let source = "empty";
+    let spaceKwh = 0;
+    let dhwKwh = 0;
+    let hobKwh = 0;
+    let totalCostGbp = 0;
+    let isPartialDay = b.dateStr === todayStr;
+
+    if (b.meteredSlots >= 16) {
+      source = "metered";
+      const coveredGas = [];
+      let uncoveredKwh = 0;
+      let uncoveredCount = 0;
+      const hasSim = expectedSpaceBySlot instanceof Map && expectedSpaceBySlot.size > 0;
+
+      for (const g of b.gasRows) {
+        const slotTs = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
+        totalCostGbp += (g.kwh * ratePenceAt(g.ts)) / 100;
+        const hasCov = b.boilerCoveredSlots.has(slotTs)
+          || (hasSim && b.expectedSlots.has(slotTs))
+          || (!hasSim && slotHeatStats.has(slotTs));
+        if (hasCov) {
+          coveredGas.push(g);
+        } else {
+          uncoveredKwh += g.kwh;
+          uncoveredCount++;
+        }
+      }
+
+      if (coveredGas.length > 0) {
+        if (hasSim || b.boilerCoveredSlots.size > 0) {
+          // Single-source disaggregation matching FDD (src/fdd.mjs)
+          const dayDisagg = disaggregateMultiFuelUsage({
+            gasMeterReadings: coveredGas,
+            elecMeterReadings: b.elecRows,
+            expectedSpaceBySlot: hasSim ? b.expectedSlots : new Map(),
+            boilerTelemetryBySlot: boilerSlots,
+            hasGasHobOrOven: hasGasHob,
+            timezone,
+          });
+          spaceKwh += dayDisagg.spaceHeatingKwh;
+          dhwKwh += dayDisagg.dhwKwh + dayDisagg.standbyTrickleKwh;
+          hobKwh += dayDisagg.hobOvenKwh;
+        } else {
+          // Lightweight fallback when buildDailyEnergySeries is called standalone without expectedSpaceBySlot
+          for (const g of coveredGas) {
+            if (g.kwh <= 0.005) continue;
+            const slotTs = Math.floor(g.ts / SLOT_MS) * SLOT_MS;
+            const lp = localParts(g.ts, timezone);
+            const st = slotHeatStats.get(slotTs);
+            const heatFrac = st && st.n > 0 ? st.h / st.n : 0;
+            const holdFrac = st && st.n > 0 ? st.holdN / st.n : 0;
+            let spaceShare = 0;
+            if (heatFrac > 0) {
+              spaceShare = heatFrac >= 0.3 ? 1.0 : Math.min(1.0, 0.35 + heatFrac * 2.2);
+            } else if (holdFrac >= 0.5) {
+              spaceShare = 0.78;
+            }
+            spaceKwh += g.kwh * spaceShare;
+            const rem = g.kwh * (1 - spaceShare);
+            if (rem > 0) {
+              const isMeal = (lp.minutesOfDay >= 660 && lp.minutesOfDay < 900) || (lp.minutesOfDay >= 1020 && lp.minutesOfDay < 1320);
+              const hobFrac = hasGasHob ? (isMeal ? 0.45 : 0.15) : 0;
+              hobKwh += rem * hobFrac;
+              dhwKwh += rem * (1 - hobFrac);
+            }
+          }
+        }
+      }
+
+      if (uncoveredKwh > 0.005) {
+        // Pre-telemetry backfill slots: separate proportional daily non-heating baseline without distorting covered slots
+        const fracOfDay = Math.min(1, uncoveredCount / 48);
+        const nonHeat = Math.min(uncoveredKwh, fallbackNonHeatDaily * fracOfDay);
+        spaceKwh += Math.max(0, uncoveredKwh - nonHeat);
+        dhwKwh += hasGasHob ? nonHeat * 0.72 : nonHeat;
+        hobKwh += hasGasHob ? nonHeat * 0.28 : 0;
+      }
+    } else if (b.boilerCoveredSlots.size >= 4 && (b.boilerChKwh + b.boilerDhwKwh) > 0.02) {
+      source = "boiler_live";
+      spaceKwh = b.boilerChKwh;
+      dhwKwh = b.boilerDhwKwh;
+      hobKwh = 0;
+      // Blend uncovered earlier/later slots of the same day so mid-day installs or outages don't truncate the bar
+      let blendedSlots = 0;
+      for (const [slotTs, estKwh] of b.expectedSlots.entries()) {
+        if (b.boilerCoveredSlots.has(slotTs)) continue;
+        blendedSlots++;
+        spaceKwh += estKwh;
+      }
+      if (blendedSlots === 0 && b.expectedSlots.size === 0) {
+        for (const slotTs of b.readSlotSet) {
+          if (b.boilerCoveredSlots.has(slotTs)) continue;
+          const st = slotHeatStats.get(slotTs);
+          if (st) {
+            blendedSlots++;
+            spaceKwh += (st.heatMin / 60) * boilerKw * 0.55;
+          }
+        }
+      }
+      if (b.boilerCoveredSlots.size + blendedSlots < 20) isPartialDay = true;
+      totalCostGbp = ((spaceKwh + dhwKwh) * ratePenceAt(b.noonUtc)) / 100;
+    } else if (b.readN > 0) {
+      source = "estimated";
+      if (b.expectedSlots.size > 0) {
+        for (const [slotTs, estKwh] of b.expectedSlots.entries()) {
+          spaceKwh += estKwh;
+          totalCostGbp += (estKwh * ratePenceAt(slotTs)) / 100;
+        }
+        if (b.expectedSlots.size < 20) isPartialDay = true;
+      } else {
+        spaceKwh = (b.heatMin / 60) * boilerKw * 0.55;
+        totalCostGbp = (spaceKwh * ratePenceAt(b.noonUtc)) / 100;
+        if (b.readSlotSet.size < 18) isPartialDay = true;
+      }
+      dhwKwh = 0;
+      hobKwh = 0;
+    }
+
+    const totalGasKwh = spaceKwh + dhwKwh + hobKwh;
+    const standingGbp = standingPence / 100;
+    out.push({
+      dateStr: b.dateStr,
+      source,
+      spaceKwh: Number(spaceKwh.toFixed(2)),
+      dhwKwh: Number(dhwKwh.toFixed(2)),
+      hobKwh: Number(hobKwh.toFixed(2)),
+      totalGasKwh: Number(totalGasKwh.toFixed(2)),
+      totalCostGbp: Number(totalCostGbp.toFixed(2)),
+      standingGbp: Number(standingGbp.toFixed(2)),
+      avgOutdoorC,
+      avgIndoorC,
+      hdd,
+      windKmh,
+      readingCount: b.readN,
+      isPartialDay,
+    });
+  }
+  return out;
+}
+
+/**
+ * Aggregate 30-day boiler system pressure trend (bar) to catch slow leaks before lockout.
+ */
+export function buildPressureHistorySeries(boilerRows = [], { days = 30, timezone = "Europe/London", now = Date.now() } = {}) {
+  const nDays = Math.max(7, Math.min(30, Math.round(Number(days) || 30)));
+  const cutoff = now - nDays * 86400000;
+  const byDay = new Map();
+  for (const r of (Array.isArray(boilerRows) ? boilerRows : [])) {
+    if (!r || !Number.isFinite(Number(r.ts)) || Number(r.ts) < cutoff) continue;
+    const p = Number(r.pressure_bar ?? r.pressureBar);
+    if (!Number.isFinite(p) || p <= 0.1 || p > 4.5) continue;
+    const dateStr = localParts(Number(r.ts), timezone).dateStr;
+    const cur = byDay.get(dateStr) || { dateStr, ts: Number(r.ts), sum: 0, n: 0, min: p, max: p };
+    cur.ts = Math.max(cur.ts, Number(r.ts));
+    cur.sum += p;
+    cur.n++;
+    if (p < cur.min) cur.min = p;
+    if (p > cur.max) cur.max = p;
+    byDay.set(dateStr, cur);
+  }
+  const points = [...byDay.values()]
+    .sort((a, b) => a.dateStr.localeCompare(b.dateStr))
+    .map((d) => ({
+      dateStr: d.dateStr,
+      ts: d.ts,
+      avgBar: Number((d.sum / d.n).toFixed(2)),
+      minBar: Number(d.min.toFixed(2)),
+      maxBar: Number(d.max.toFixed(2)),
+      samples: d.n,
+    }));
+
+  let barPer30d = null;
+  if (points.length >= 3) {
+    const t0 = points[0].ts;
+    const xs = points.map((p) => (p.ts - t0) / 86400000);
+    const ys = points.map((p) => p.avgBar);
+    const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+    const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < xs.length; i++) {
+      num += (xs[i] - mx) * (ys[i] - my);
+      den += (xs[i] - mx) ** 2;
+    }
+    if (den > 0.25) barPer30d = Number(((num / den) * 30).toFixed(2));
+  }
+
+  const latestBar = points.length > 0 ? points[points.length - 1].avgBar : null;
+  let status = "nodata";
+  if (latestBar != null) {
+    if (latestBar < 0.8) status = "low";
+    else if (latestBar > 2.5) status = "high";
+    else if (barPer30d != null && barPer30d <= -0.15) status = "falling";
+    else status = "stable";
+  }
+  return { points, latestBar, barPer30d, status };
+}
+
+/**
+ * Compute Home Energy Signature (Daily Space Heat kWh vs Outdoor Temp °C) OLS regression.
+ */
+export function computeEnergySignature(dailySeries = [], {
+  ekfHtcWPerK = null,
+  avgEfficiency = null,
+  heatingSource = "gas_boiler",
+} = {}) {
+  const arr = Array.isArray(dailySeries) ? dailySeries : [];
+  const positiveCounts = arr
+    .map((d) => Number(d?.readingCount || 0))
+    .filter((n) => n > 0)
+    .sort((a, b) => a - b);
+  const medianReads = positiveCounts.length > 0 ? positiveCounts[Math.floor(positiveCounts.length / 2)] : 0;
+  const minFullReads = medianReads >= 36 ? Math.floor(medianReads * 0.45) : 0;
+
+  const pts = arr
+    .filter((d) => {
+      if (!d || d.source === "empty" || d.isPartialDay === true || d.avgOutdoorC == null || d.spaceKwh <= 0.1) return false;
+      if (minFullReads > 0 && d.readingCount != null && d.readingCount > 0 && d.readingCount < minFullReads) return false;
+      return true;
+    })
+    .map((d) => ({
+      dateStr: d.dateStr,
+      avgOutdoorC: Number(d.avgOutdoorC),
+      spaceKwh: Number(d.spaceKwh),
+      source: d.source,
+      windKmh: d.windKmh ?? null,
+      outlier: false,
+    }));
+
+  if (pts.length < 3) {
+    return {
+      available: false,
+      points: pts,
+      slopeKwhPerC: null,
+      slopeWPerK: null,
+      interceptKwh: null,
+      balancePointC: null,
+      r2: null,
+      ekfHtcWPerK: ekfHtcWPerK != null && Number.isFinite(Number(ekfHtcWPerK)) ? Number(ekfHtcWPerK) : null,
+    };
+  }
+
+  const xs = pts.map((p) => p.avgOutdoorC);
+  const ys = pts.map((p) => p.spaceKwh);
+  const spanX = Math.max(...xs) - Math.min(...xs);
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+    syy += (ys[i] - my) ** 2;
+  }
+
+  if (spanX < 1.5 || sxx <= 1e-6 || sxy >= 0) {
+    return {
+      available: false,
+      points: pts,
+      slopeKwhPerC: null,
+      slopeWPerK: null,
+      interceptKwh: null,
+      balancePointC: null,
+      r2: null,
+      ekfHtcWPerK: ekfHtcWPerK != null && Number.isFinite(Number(ekfHtcWPerK)) ? Number(ekfHtcWPerK) : null,
+    };
+  }
+
+  const slopeKwhPerC = sxy / sxx;
+  const interceptKwh = my - slopeKwhPerC * mx;
+  const r2 = syy > 1e-6 ? Math.max(0, Math.min(1, (sxy * sxy) / (sxx * syy))) : 0;
+  const resids = pts.map((p) => p.spaceKwh - (slopeKwhPerC * p.avgOutdoorC + interceptKwh));
+  const sigma = Math.sqrt(resids.reduce((a, r) => a + r * r, 0) / Math.max(1, resids.length - 1));
+  const thresh = Math.max(2.5, 2 * sigma);
+  for (let i = 0; i < pts.length; i++) {
+    pts[i].outlier = Math.abs(resids[i]) > thresh;
+  }
+  const balancePointC = Math.max(10, Math.min(24, -interceptKwh / slopeKwhPerC));
+  // Convert gross fuel slope to net delivered thermal W/K for apples-to-apples comparison with EKF calm HTC
+  const thermalFactor = heatingSource === "gas_boiler"
+    ? Math.max(0.75, Math.min(0.99, Number.isFinite(Number(avgEfficiency)) && Number(avgEfficiency) > 0 ? Number(avgEfficiency) : 0.91))
+    : 1.0;
+  return {
+    available: true,
+    points: pts,
+    slopeKwhPerC: Number(slopeKwhPerC.toFixed(3)),
+    slopeWPerK: Math.round((-slopeKwhPerC * thermalFactor * 1000) / 24),
+    interceptKwh: Number(interceptKwh.toFixed(2)),
+    balancePointC: Number(balancePointC.toFixed(1)),
+    r2: Number(r2.toFixed(2)),
+    ekfHtcWPerK: ekfHtcWPerK != null && Number.isFinite(Number(ekfHtcWPerK)) ? Number(ekfHtcWPerK) : null,
+  };
+}
+
+/**
+ * Build chronological eMPC Shadow/Active counterfactual savings & comfort RMSE scorecard.
+ */
+export function buildEmpcScorecardSeries(shadowRuns = []) {
+  const valid = (Array.isArray(shadowRuns) ? shadowRuns : [])
+    .filter((r) => r && Number.isFinite(Number(r.ts)) && Number.isFinite(Number(r.shadow_cost_p)) && Number.isFinite(Number(r.actual_cost_p)))
+    .sort((a, b) => Number(a.ts) - Number(b.ts));
+
+  let cumSavP = 0;
+  let sumShadow = 0;
+  let sumBase = 0;
+  let sumShadowErr = 0;
+  let sumBaseErr = 0;
+  let baseErrN = 0;
+
+  const runs = valid.map((r, idx) => {
+    const ts = Math.round(Number(r.ts));
+    const prevTs = idx > 0 ? Math.round(Number(valid[idx - 1].ts)) : null;
+    const nextTs = idx + 1 < valid.length ? Math.round(Number(valid[idx + 1].ts)) : null;
+    const dtHours = prevTs != null
+      ? Math.max(0.05, (ts - prevTs) / 3600000)
+      : (nextTs != null ? Math.max(0.05, (nextTs - ts) / 3600000) : 24);
+    // Each shadow run is a 24h counterfactual forecast: integrate proportionally by elapsed dt / 24h to avoid double-counting 15m overlapping runs
+    const horizonWeight = Math.min(1, Math.max(1 / 96, dtHours / 24));
+    const shP = Number(r.shadow_cost_p);
+    const acP = Number(r.actual_cost_p);
+    const savP = acP - shP;
+    cumSavP += savP * horizonWeight;
+    sumShadow += shP * horizonWeight;
+    sumBase += acP * horizonWeight;
+    const shErr = Number.isFinite(Number(r.shadow_comfort_err)) ? Number(r.shadow_comfort_err) : null;
+    const acErr = Number.isFinite(Number(r.actual_comfort_err)) ? Number(r.actual_comfort_err) : null;
+    if (shErr != null) sumShadowErr += shErr;
+    if (acErr != null) { sumBaseErr += acErr; baseErrN++; }
+    return {
+      ts,
+      shadowCostP: Number(shP.toFixed(1)),
+      actualCostP: Number(acP.toFixed(1)),
+      savingsP: Number(savP.toFixed(1)),
+      cumulativeSavingsP: Number(cumSavP.toFixed(1)),
+      shadowComfortRmseC: shErr != null ? Number(shErr.toFixed(3)) : null,
+      actualComfortRmseC: acErr != null ? Number(acErr.toFixed(3)) : null,
+    };
+  });
+
+  return {
+    runsCount: runs.length,
+    runs,
+    totalSavingsP: Number(cumSavP.toFixed(1)),
+    avgSavingsPct: sumBase > 0.5 ? Number((((sumBase - sumShadow) / sumBase) * 100).toFixed(1)) : 0,
+    avgShadowRmseC: runs.length > 0 ? Number((sumShadowErr / runs.length).toFixed(3)) : null,
+    avgBaselineRmseC: baseErrN > 0 ? Number((sumBaseErr / baseErrN).toFixed(3)) : null,
+  };
+}
+
+/**
+ * Build 24-hour electricity usage & internal heat gain profile tagged with active ToU bands.
+ */
+export function buildDiurnalElectricityProfile({
+  elecRows = [],
+  learnedDiurnalKw = null,
+  energyCfg = {},
+  timezone = "Europe/London",
+} = {}) {
+  const tou = energyCfg?.tou || {};
+  const touActive = Boolean(tou.enabled || energyCfg?.tariffMode === "tou_static");
+  const gStart = parseHHMM(tou.greenStart || "23:00");
+  const gEnd = parseHHMM(tou.greenEnd || "06:00");
+  const rStart = parseHHMM(tou.redStart || "16:00");
+  const rEnd = parseHHMM(tou.redEnd || "19:00");
+
+  const inWindow = (mins, s, e) => (s <= e ? (mins >= s && mins < e) : (mins >= s || mins < e));
+  const bandForHour = (h) => {
+    if (!touActive) return "standard";
+    const m = h * 60 + 30;
+    if (inWindow(m, gStart, gEnd)) return "green";
+    if (inWindow(m, rStart, rEnd)) return "red";
+    return "amber";
+  };
+
+  // Consistent electrical kW units across both branches (energy.learned.diurnalElecKw stores 0.85x thermal heat gain)
+  const ELEC_HEAT_GAIN_FRACTION = 0.85;
+  let kwArr = null;
+  let heatGainArr = null;
+  let source = "none";
+
+  if (Array.isArray(elecRows) && elecRows.length >= 24) {
+    const byHour = Array.from({ length: 24 }, () => []);
+    for (const r of elecRows) {
+      if (!r || !Number.isFinite(r.ts) || !Number.isFinite(Number(r.kwh))) continue;
+      const hr = Math.floor(localParts(r.ts, timezone).minutesOfDay / 60) % 24;
+      // Half-hourly kWh -> average electrical kW (* 2)
+      byHour[hr].push(Math.max(0, Number(r.kwh) * 2));
+    }
+    if (byHour.some((a) => a.length > 0)) {
+      kwArr = byHour.map((vals) => {
+        if (!vals.length) return 0;
+        const sorted = vals.slice().sort((a, b) => a - b);
+        const mid = sorted[Math.floor(sorted.length / 2)];
+        return Number(mid.toFixed(3));
+      });
+      heatGainArr = kwArr.map((kw) => Number((kw * ELEC_HEAT_GAIN_FRACTION).toFixed(3)));
+      source = "metered";
+    }
+  } else if (Array.isArray(learnedDiurnalKw) && learnedDiurnalKw.length === 24 && learnedDiurnalKw.every((v) => Number.isFinite(Number(v)))) {
+    heatGainArr = learnedDiurnalKw.map((v) => Math.max(0, Number(Number(v).toFixed(3))));
+    kwArr = heatGainArr.map((hg) => Number((hg / ELEC_HEAT_GAIN_FRACTION).toFixed(3)));
+    source = "learned";
+  }
+
+  if (!kwArr) {
+    return { available: false, source: "none", slots: [], totalDailyKwh: 0, totalDailyHeatGainKwh: 0 };
+  }
+  const slots = kwArr.map((kw, hour) => ({
+    hour,
+    kw,
+    heatGainKw: heatGainArr[hour],
+    kwhPerDay: Number(kw.toFixed(3)),
+    band: bandForHour(hour),
+  }));
+  const totalDailyKwh = Number(slots.reduce((a, s) => a + s.kwhPerDay, 0).toFixed(2));
+  const totalDailyHeatGainKwh = Number(slots.reduce((a, s) => a + s.heatGainKw, 0).toFixed(2));
+  return { available: true, source, slots, totalDailyKwh, totalDailyHeatGainKwh };
 }

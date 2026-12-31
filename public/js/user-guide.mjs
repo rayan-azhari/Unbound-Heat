@@ -170,8 +170,8 @@ export const GUIDE_CHAPTERS = [
         keywords: ["everyday", "thermal lab", "dark mode", "light mode", "kiosk", "tablet", "header", "install", "basics", "start"],
         summary: "Keep things calm with Everyday Mode, switch to Thermal Lab when you want deep numbers, or turn a tablet into a wall thermostat.",
         whatItDoes: [
-          "Unbound Heat is organised into four simple tabs at the bottom of your screen: Control (adjust heating right now), Insights (costs, savings, and smart advice), Schedule (your daily timetable), and Settings (one-time setup).",
-          "In the top bar, the Everyday / Thermal Lab pill lets you choose how much detail you want to see. Everyday Mode hides technical graphs and keeps only clear, calm summaries. Thermal Lab reveals extra engineering charts, wall-temperature readouts, and advanced tuning controls.",
+          "Unbound Heat is organised into four simple tabs at the bottom of your screen: Control (adjust heating right now), Insights (grouped into sticky Plan & Climate, Energy & Savings, Boiler & System, and All sub-views), Schedule (your daily timetable), and Settings (one-time setup with a live search filter at the top).",
+          "In the top bar, the Everyday / Thermal Lab pill lets you choose how much detail you want to see. Everyday Mode hides technical graphs and keeps only clear, calm summaries. Thermal Lab reveals extra engineering charts (including Home Energy Signature and the eMPC Scorecard), wall-temperature readouts, and advanced tuning controls.",
           "Next to it are quick buttons for the User Guide (?), Wall-Tablet Kiosk Mode (⊞), Light/Dark theme (◐), and your Home / Away badge."
         ],
         whenToUse: [
@@ -591,7 +591,7 @@ export const GUIDE_CHAPTERS = [
         summary: "Create three separate daily heating timetables—Weekday, Weekend, and Work From Home—shown on a colour-coded 24-hour bar.",
         whatItDoes: [
           "Each timetable is a simple list of time blocks—for example: 06:30 Morning 20.5°C, 09:00 Daytime 17.5°C, 17:30 Evening 21.0°C, 22:30 Night 17.5°C.",
-          "The coloured bar above the list lets you visually check all 24 hours at a glance (warmer colours mean higher temperatures, cooler blues mean lower night/day setbacks)."
+          "The coloured bar above the list lets you visually check all 24 hours at a glance (warmer colours mean higher temperatures, cooler blues mean lower night/day setbacks). Once enough Wi-Fi presence history is collected, an Occupancy Ribbon underneath highlights each hour's typical probability of being home—flagging any hours scheduled warm while the flat is usually empty."
         ],
         whenToUse: [
           "Set Weekday for your normal work/commute routine, Weekend for relaxed mornings and daytime warmth, and WFH for days you stay in on a weekday.",
@@ -864,9 +864,9 @@ export const GUIDE_CHAPTERS = [
         keywords: ["chart", "graph", "history", "today", "7d", "csv", "export", "cost", "savings", "humidity", "boiler activity"],
         summary: "Explore your room temperature, target, outdoor weather, humidity, and boiler firing history across any day or week—plus estimated cost and savings.",
         whatItDoes: [
-          "The Climate & Boiler Activity chart plots your indoor temperature (amber), target temperature (dashed line), outdoor temperature (blue), humidity (green), and shaded bands showing when the boiler was actively heating.",
-          "Tap the range buttons (Today, 6h, 24h, 7d) or use the ‹ / › day arrows to browse earlier days. Tap any coloured series pill to show or hide that line.",
-          "Below it, 'Heating & Hot Water Cost & Savings' breaks down your space heating spend, condensing savings compared to a hot 70°C flow setting, and Auto-Away / Open Window savings. Whenever a Direct Boiler Bus bridge (EMS-ESP or OpenTherm) is connected, it automatically switches covered windows to live boiler measurements and reveals a dedicated Hot Water (DHW) and Total Boiler Gas row right underneath—even with 0-hour delay while UK smart meters are still catching up."
+          "The Climate & Boiler Activity chart plots your indoor temperature (amber), target temperature (dashed line), outdoor temperature (blue), humidity (green), and shaded bands showing when the boiler was actively heating. In multi-room homes, tap 'Compare Rooms' to overlay other rooms' indoor temperatures.",
+          "Tap the range buttons (Today, 6h, 24h, 7d), use the ‹ / › day arrows, or pick a calendar date—the Energy & Savings and Boiler Operation Timeline views stay synchronised to the same window.",
+          "Under Energy & Savings, the 14d / 30d Daily Energy & Outdoor Temp chart stacks daily Space Heating, Hot Water, and Hob/Other gas use (in £ or kWh) alongside daily outdoor temperature, seamlessly blending live boiler measurements on unsettled DCC days. Under Boiler & System, the Boiler Operation Timeline and 30-Day Boiler Pressure Trend track flow temperature, modulation, hot-water spikes, and system bar drift."
         ],
         whenToUse: [
           "Check the chart to see how quickly your flat warmed up this morning, how slowly it cooled overnight, or whether a sunny afternoon boosted indoor temperature for free.",
@@ -911,7 +911,7 @@ export const GUIDE_CHAPTERS = [
         whatItDoes: [
           "Once you connect the free Hildebrand Bright app in Settings, this card displays your real metered gas and electricity cost and kWh alongside your home's measured heat loss.",
           "The 'Metered vs Estimated Gas' bar comparison shows how closely Unbound Heat's heating model matches your actual gas meter—and helps Unbound Heat calibrate itself automatically to your boiler.",
-          "If you have a Time-of-Use electricity tariff (like Green Off-Peak / Amber Standard / Red Peak, Octopus Agile, or Cosy), it also shows how much electricity you used in each price band and whether another tariff could save you money."
+          "The companion Tariff Benchmarks & 24h Electricity Profile card compares your real electricity and gas bills against UK benchmark tariffs (including the Ofgem Price Cap) with horizontal bars, and charts your typical 24-hour electricity profile by Green / Amber / Red Time-of-Use band alongside its ~85% internal heat gain."
         ],
         whenToUse: [
           "Connect your smart meter if you live in the UK with a SMETS2 (or compatible SMETS1) meter—it unlocks exact real-world cost tracking, boiler gas breakdown, and automatic accuracy calibration.",
@@ -1533,7 +1533,11 @@ export const HELP_TOPIC_TO_GUIDE_ID = {
   whatIfCoach: "what-if-savings-coach",
   tempChart: "climate-chart-and-cost",
   energyCost: "climate-chart-and-cost",
+  dailyEnergy: "climate-chart-and-cost",
   smartMeter: "smart-meter-insights",
+  tariffVisual: "smart-meter-insights",
+  energySignature: "thermal-twin-and-cold-wall",
+  empcScorecard: "predictive-plan-empc",
   learnedPhysics: "learned-physics-and-flow-sim",
   flowSim: "learned-physics-and-flow-sim",
   gridCare: "grid-carbon-and-care",

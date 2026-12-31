@@ -1,4 +1,4 @@
-const CACHE_NAME = "unbound-heat-v58";
+const CACHE_NAME = "unbound-heat-v65";
 const ASSETS = [
   "./",
   "./index.html",
@@ -12,6 +12,7 @@ const ASSETS = [
   "./js/chart.mjs",
   "./js/modal.mjs",
   "./js/predictive-timeline.mjs",
+  "./js/analytics-charts.mjs",
   "./js/room-grid.mjs",
   "./js/kiosk.mjs",
   "./js/qr-scanner.mjs",

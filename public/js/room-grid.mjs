@@ -21,7 +21,9 @@ export function buildRoomCardsModel(status) {
   const balById = new Map(balRooms.map((r) => [Number(r.nodeId), r]));
 
   const bb = status?.bridges?.boilerBus;
-  const bbLiveModPct = (bb?.enabled && bb?.healthy && bb?.latest?.burnerOn && (bb?.latest?.heatingActive || !bb?.latest?.dhwActive) && Number.isFinite(Number(bb?.latest?.modulationPct)))
+  const bbHealthy = Boolean(bb?.enabled && bb?.healthy);
+  const bbBurnerHeating = Boolean(bbHealthy && bb?.latest?.burnerOn && (bb?.latest?.heatingActive || !bb?.latest?.dhwActive));
+  const bbLiveModPct = (bbBurnerHeating && Number.isFinite(Number(bb?.latest?.modulationPct)))
     ? Math.round(Number(bb.latest.modulationPct))
     : null;
 
@@ -34,11 +36,14 @@ export function buildRoomCardsModel(status) {
       ? d.desiredTargetC
       : (Number.isFinite(t.targetC) ? t.targetC : null);
     const gap = temp != null && target != null ? target - temp : 0;
-    const demandPct = Number.isFinite(t.piHeatingDemand)
-      ? Math.round(t.piHeatingDemand)
-      : (t.heatingInferred && bbLiveModPct != null && bbLiveModPct > 0
-        ? bbLiveModPct
-        : (t.mode === "heat" && gap > 0.2 ? Math.min(100, Math.round(gap * 45)) : 0));
+    const bbStandbyOverride = bbHealthy && !bbBurnerHeating && !t.heatingInferred;
+    const demandPct = bbStandbyOverride
+      ? 0
+      : (Number.isFinite(t.piHeatingDemand)
+        ? Math.round(t.piHeatingDemand)
+        : (t.heatingInferred && bbLiveModPct != null && bbLiveModPct > 0
+          ? bbLiveModPct
+          : (t.mode === "heat" && gap > 0.2 ? Math.min(100, Math.round(gap * 45)) : 0)));
 
     let stateLabel = "Idle";
     let stateTone = "idle";
@@ -54,6 +59,14 @@ export function buildRoomCardsModel(status) {
     } else if (d.desiredMode === "off" || t.mode === "off") {
       stateLabel = "Off";
       stateTone = "muted";
+    } else if (bbStandbyOverride) {
+      if (gap >= 0.25 || r.boost) {
+        stateLabel = "Calling · Standby";
+        stateTone = "warn";
+      } else {
+        stateLabel = "At Target";
+        stateTone = "ok";
+      }
     } else if (demandPct >= 10 || gap >= 0.4 || t.heatingInferred) {
       stateLabel = demandPct > 0 ? `Heating ${demandPct}%` : "Heating";
       stateTone = "heat";

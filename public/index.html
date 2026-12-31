@@ -23,23 +23,27 @@
         <div class="brand-mark">
           <span id="connDot" class="status-dot offline" title="Matter link" aria-hidden="true"></span>
         </div>
-        <div>
-          <div class="topbar-title" id="topbarTitle">Unbound Heat</div>
+        <div class="topbar-brand-text">
+          <h1 class="topbar-title" id="topbarTitle">Unbound Heat</h1>
           <div class="topbar-sub" id="topbarSub">Connecting to Matter…</div>
         </div>
       </div>
       <div class="topbar-right">
-        <button id="btnUiMode" class="mode-pill-btn" title="Switch between calm Everyday Mode and Thermal Lab" aria-label="Toggle Everyday or Thermal Lab mode">
+        <button type="button" id="btnUiMode" class="mode-pill-btn" title="Switch between calm Everyday Mode and Thermal Lab">
           <span id="uiModeLabel">Everyday</span>
         </button>
-        <button id="btnUserGuide" class="icon-pill-btn" title="Open User Guide & Manual" aria-label="Open User Guide and Manual">
-          <span aria-hidden="true">?</span>
+        <button type="button" id="btnUserGuide" class="icon-pill-btn" title="Open User Guide & Manual" aria-label="Open User Guide and Manual">
+          <svg viewBox="0 0 24 24" class="topbar-ico" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.8.9c0 1.6-2.3 2.1-2.3 3.4M12 17.2h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button id="btnKioskToggle" class="icon-pill-btn" title="Toggle Wall-Tablet Kiosk Mode" aria-label="Toggle Wall-Tablet Kiosk Mode">
-          <span aria-hidden="true">⊞</span>
+        <button type="button" id="btnKioskToggle" class="icon-pill-btn" title="Toggle Wall-Tablet Kiosk Mode" aria-label="Toggle Wall-Tablet Kiosk Mode">
+          <svg viewBox="0 0 24 24" class="topbar-ico" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
         </button>
-        <button id="btnThemeQuick" class="icon-pill-btn" title="Switch theme (System / Light / Dark)" aria-label="Switch theme">
-          <span id="themeQuickIcon" aria-hidden="true">◐</span>
+        <button type="button" id="btnThemeQuick" class="icon-pill-btn" title="Switch theme (System / Light / Dark)" aria-label="Switch theme (currently Follows device)">
+          <span id="themeQuickIcon" class="theme-icon-wrap" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="topbar-ico theme-svg" data-theme-svg="system"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
+            <svg viewBox="0 0 24 24" class="topbar-ico theme-svg" data-theme-svg="light"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 24 24" class="topbar-ico theme-svg" data-theme-svg="dark"><path d="M20.2 14.8A8.5 8.5 0 0 1 9.2 3.8a8.5 8.5 0 1 0 11 11z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
         </button>
         <span id="presenceBadge" class="pill pill-home">Home</span>
       </div>
@@ -65,7 +69,7 @@
         <!-- First-Run Matter Pairing Wizard (shown only when 0 thermostats paired) -->
         <div class="card wizard-card hidden" id="setupWizardCard">
           <div class="card-head">
-            <span>Welcome to Unbound Heat</span>
+            <h2 class="card-title">Welcome to Unbound Heat</h2>
             <span class="badge-chip">First-Time Setup</span>
           </div>
           <p class="tip-text" style="margin-bottom: 12px;">
@@ -81,14 +85,14 @@
               </div>
             </label>
           </div>
-          <button class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
+          <button type="button" class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
           <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
         </div>
 
         <!-- Active Watchdog Alerts -->
         <div class="card alert-card hidden" id="watchdogBanner" role="alert">
           <div class="card-head">
-            <span>System Watchdog Alert</span>
+            <h2 class="card-title">System Watchdog Alert</h2>
             <span class="badge-chip badge-danger" id="watchdogBadge">ACTION NEEDED</span>
           </div>
           <div id="watchdogList" class="watchdog-list"></div>
@@ -97,7 +101,7 @@
         <!-- Summer Overheating / Night-Purge Advisor -->
         <div class="card hidden" id="overheatingBanner" role="status">
           <div class="card-head">
-            <span id="overheatHeadline">Overheating Advisor</span>
+            <h2 class="card-title" id="overheatHeadline">Overheating Advisor</h2>
             <span class="pill pill-warn" id="overheatBadge">ADVISORY</span>
           </div>
           <div class="reason-text" id="overheatAdvice" style="text-align:left;"></div>
@@ -106,13 +110,17 @@
         <!-- Multi-Room Switcher -->
         <div class="room-strip hidden" id="roomTabs" role="tablist" aria-label="Rooms"></div>
 
+        <div class="home-col-primary">
         <div class="card dial-card state-idle" id="dialCard">
           <div class="dial-top-meta">
             <div class="head-with-help">
               <span class="badge-chip" id="modeBadge">AUTO</span>
               <button type="button" class="help-btn" data-help="dial" aria-label="About the thermostat dial">i</button>
             </div>
-            <span class="badge-chip subtle" id="humidityChip">Humidity --%</span>
+            <div class="dial-meta-right">
+              <span class="badge-chip dial-boiler-chip hidden" id="dialBoilerChip">Burner</span>
+              <span class="badge-chip subtle" id="humidityChip">Humidity --%</span>
+            </div>
           </div>
 
           <div class="dial-wrap" id="dialInteract" tabindex="0" role="slider" aria-label="Target temperature" aria-valuemin="5" aria-valuemax="30" aria-valuenow="21" title="Drag or tap around the arc, or use arrow keys, to set temperature">
@@ -160,6 +168,7 @@
           <div class="dial-controls">
             <button type="button" class="step-btn" id="btnMinus" aria-label="Decrease target by 0.5 degrees">−</button>
             <div class="reason-box">
+              <div class="dial-eta hidden" id="dialEtaLine" aria-live="polite"></div>
               <div class="reason-text" id="reasonText" aria-live="polite">Initialising controller…</div>
               <div class="reason-actions">
                 <button type="button" class="btn-why" id="btnWhyHeating">Why?</button>
@@ -169,11 +178,13 @@
             <button type="button" class="step-btn" id="btnPlus" aria-label="Increase target by 0.5 degrees">+</button>
           </div>
         </div>
+        </div>
 
+        <div class="home-col-secondary">
         <!-- Calm Everyday Smart Status Card (compact summary in Everyday mode) -->
         <div class="card everyday-only" id="everydaySummaryCard">
           <div class="card-head">
-            <span class="head-with-help">Home At a Glance <button type="button" class="help-btn" data-help="heating24h" aria-label="About Past 24h Heating and Cost">i</button></span>
+            <h2 class="card-title head-with-help">Home At a Glance <button type="button" class="help-btn" data-help="heating24h" aria-label="About Past 24h Heating and Cost">i</button></h2>
             <span class="pill pill-home" id="evMouldBadge">Air Safe</span>
           </div>
           <div class="metrics-grid">
@@ -199,7 +210,7 @@
         <!-- Whole-Home Room Grid (shown when 1+ Matter rooms paired) -->
         <div class="card hidden" id="homeRoomGridCard">
           <div class="card-head">
-            <span>Rooms</span>
+            <h2 class="card-title">Rooms</h2>
             <span class="muted" id="roomGridMeta">Tap a room to control</span>
           </div>
           <div id="homeRoomGrid" class="room-grid"></div>
@@ -208,7 +219,7 @@
         <!-- Live Direct Boiler Telemetry (shown automatically when EMS-ESP / OpenTherm bridge is enabled) -->
         <div class="card hidden" id="homeBoilerCard">
           <div class="card-head">
-            <span class="head-with-help">Live Boiler <button type="button" class="help-btn" data-help="boilerTelemetry" aria-label="About Live Boiler Telemetry">i</button></span>
+            <h2 class="card-title head-with-help">Live Boiler <button type="button" class="help-btn" data-help="boilerTelemetry" aria-label="About Live Boiler Telemetry">i</button></h2>
             <span class="pill pill-away" id="homeBoilerBadge">Standby</span>
           </div>
           <div class="metrics-grid">
@@ -262,7 +273,7 @@
         <!-- Quick Boost -->
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">Quick Boost <button type="button" class="help-btn" data-help="quickBoost" aria-label="About Quick Boost">i</button></span>
+            <h2 class="card-title head-with-help">Quick Boost <button type="button" class="help-btn" data-help="quickBoost" aria-label="About Quick Boost">i</button></h2>
             <span class="muted" id="boostMeta">Timed warm-up</span>
           </div>
           <div class="chip-row" id="boostChipRow">
@@ -276,13 +287,13 @@
         <!-- Mode & WFH -->
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">Operating Mode <button type="button" class="help-btn" data-help="operatingMode" aria-label="About Operating Modes">i</button></span>
+            <h2 class="card-title head-with-help">Operating Mode <button type="button" class="help-btn" data-help="operatingMode" aria-label="About Operating Modes">i</button></h2>
             <label class="inline-switch">
               <input type="checkbox" id="wfhToggle" />
               <span>WFH Schedule</span>
             </label>
           </div>
-          <div class="segmented" id="modeSegmented" role="radiogroup" aria-label="Operating mode">
+          <div class="segmented" id="modeSegmented" role="radiogroup" aria-label="Operating mode" data-roving-manual="true">
             <button type="button" role="radio" aria-checked="true" data-mode="auto" class="active">Auto</button>
             <button type="button" role="radio" aria-checked="false" data-mode="eco">Eco</button>
             <button type="button" role="radio" aria-checked="false" data-mode="holiday">Holiday</button>
@@ -294,12 +305,12 @@
               <span class="mode-timer-status" id="modeTimerStatus">Until changed</span>
             </div>
             <div class="mode-duration-row" id="modeDurationRow" role="group" aria-label="Mode duration">
-              <button type="button" class="mode-dur-btn active" data-mode-dur="0">Forever</button>
-              <button type="button" class="mode-dur-btn" data-mode-dur="60">1h</button>
-              <button type="button" class="mode-dur-btn" data-mode-dur="120">2h</button>
-              <button type="button" class="mode-dur-btn" data-mode-dur="180">3h</button>
-              <button type="button" class="mode-dur-btn" data-mode-dur="360">6h</button>
-              <button type="button" class="mode-dur-btn" id="modeDurNextBtn" data-mode-dur="next">Next block</button>
+              <button type="button" class="mode-dur-btn active" aria-pressed="true" data-mode-dur="0">Forever</button>
+              <button type="button" class="mode-dur-btn" aria-pressed="false" data-mode-dur="60">1h</button>
+              <button type="button" class="mode-dur-btn" aria-pressed="false" data-mode-dur="120">2h</button>
+              <button type="button" class="mode-dur-btn" aria-pressed="false" data-mode-dur="180">3h</button>
+              <button type="button" class="mode-dur-btn" aria-pressed="false" data-mode-dur="360">6h</button>
+              <button type="button" class="mode-dur-btn" aria-pressed="false" id="modeDurNextBtn" data-mode-dur="next">Next block</button>
             </div>
             <div class="lookup-row mode-timer-custom">
               <input type="datetime-local" id="modeUntilInput" aria-label="Resume automatic schedule at date and time" />
@@ -329,8 +340,8 @@
         <!-- Weather & Thermal Physics Card (Thermal Lab) -->
         <div class="card lab-only">
           <div class="card-head">
-            <span class="head-with-help"><span id="weatherCardTitle">Local Weather &amp; Thermal Model</span> <button type="button" class="help-btn" data-help="weatherModel" aria-label="About Local Weather and Thermal Model">i</button></span>
-            <span class="muted" id="weatherCond">-</span>
+            <h2 class="card-title head-with-help"><span id="weatherCardTitle">Local Weather &amp; Thermal Model</span> <button type="button" class="help-btn" data-help="weatherModel" aria-label="About Local Weather and Thermal Model">i</button></h2>
+            <span class="muted weather-cond-wrap" id="weatherCond">-</span>
           </div>
           <div class="metrics-grid">
             <div class="metric">
@@ -356,7 +367,7 @@
         <!-- Air Health & Dew-Point Condensation Monitor (Thermal Lab) -->
         <div class="card lab-only">
           <div class="card-head">
-            <span class="head-with-help">Air Health &amp; Condensation Risk <button type="button" class="help-btn" data-help="airHealth" aria-label="About Air Health and Dew Point">i</button></span>
+            <h2 class="card-title head-with-help">Air Health &amp; Condensation Risk <button type="button" class="help-btn" data-help="airHealth" aria-label="About Air Health and Dew Point">i</button></h2>
             <span class="pill pill-home" id="airRiskBadge">Healthy air</span>
           </div>
           <div class="metrics-grid">
@@ -382,7 +393,7 @@
         <!-- Presence Card (Thermal Lab) -->
         <div class="card lab-only">
           <div class="card-head">
-            <span class="head-with-help">Wi-Fi Presence <button type="button" class="help-btn" data-help="presence" aria-label="About Wi-Fi Presence">i</button></span>
+            <h2 class="card-title head-with-help">Wi-Fi Presence <button type="button" class="help-btn" data-help="presence" aria-label="About Wi-Fi Presence">i</button></h2>
             <div style="display:flex;gap:12px;align-items:center;">
               <button type="button" class="link-btn hidden" id="btnHeadingHome">Heading Home</button>
               <button type="button" class="link-btn" id="btnPollPresence">Scan Now</button>
@@ -390,20 +401,28 @@
           </div>
           <div id="preArrivalStrip" class="info-strip hidden" style="margin-top:0;margin-bottom:8px;"></div>
           <div id="presenceList" class="presence-list"></div>
-          <div class="segmented small" id="presenceSegmented" role="radiogroup" aria-label="Presence override">
+          <div class="segmented small" id="presenceSegmented" role="radiogroup" aria-label="Presence override" data-roving-manual="true">
             <button type="button" role="radio" aria-checked="true" data-presence="auto" class="active">Auto Wi-Fi</button>
             <button type="button" role="radio" aria-checked="false" data-presence="home">Force Home</button>
             <button type="button" role="radio" aria-checked="false" data-presence="away">Force Away</button>
           </div>
         </div>
+        </div>
       </section>
 
       <!-- TAB 2: INSIGHTS & HISTORY -->
-      <section id="tab-history" class="tab-panel" role="tabpanel" aria-label="Insights">
+      <section id="tab-history" class="tab-panel" role="tabpanel" aria-label="Insights" data-insights-active="plan">
+        <div class="insights-subnav" id="insightsSubNav" role="tablist" aria-label="Insights sections">
+          <button type="button" role="tab" aria-selected="true" class="insights-sub-btn active" data-insights-tab="plan">Plan &amp; Climate</button>
+          <button type="button" role="tab" aria-selected="false" class="insights-sub-btn" data-insights-tab="energy">Energy &amp; Savings</button>
+          <button type="button" role="tab" aria-selected="false" class="insights-sub-btn" data-insights-tab="system">Boiler &amp; System</button>
+          <button type="button" role="tab" aria-selected="false" class="insights-sub-btn" data-insights-tab="all">All</button>
+        </div>
+
         <!-- v3.0.0 Pillar 2 & 8: Continuous Past 12h -> Next 24h Predictive Timeline & eMPC Control -->
-        <div class="card" id="predictiveTimelineCard">
+        <div class="card insights-wide" id="predictiveTimelineCard" data-insights-group="plan">
           <div class="card-head">
-            <span class="head-with-help">Past 12h → Next 24h Predictive Plan <button type="button" class="help-btn" data-help="empcPlan" aria-label="About Predictive Plan and eMPC">i</button></span>
+            <h2 class="card-title head-with-help">Past 12h → Next 24h Predictive Plan <button type="button" class="help-btn" data-help="empcPlan" aria-label="About Predictive Plan and eMPC">i</button></h2>
             <span class="pill pill-away" id="empcStrategyBadge">Rules</span>
           </div>
           <div class="pred-legend" aria-label="Predictive chart legend">
@@ -415,13 +434,14 @@
             <span><i class="pred-swatch bar-heat"></i>Heating</span>
           </div>
           <div class="chart-box">
-            <canvas id="predictiveCanvas" height="215" role="img" aria-label="Past 12 hours and next 24 hours predicted temperature and tariff timeline"></canvas>
+            <canvas id="predictiveCanvas" height="215" role="img" aria-label="Past 12 hours and next 24 hours predicted temperature and tariff timeline" aria-describedby="predSummaryStrip"></canvas>
+            <div id="predictiveTooltip" class="chart-tooltip hidden"></div>
           </div>
           <div class="info-strip" id="predSummaryStrip">Computing 24h 2R2C thermal trajectory…</div>
           <div class="empc-controls lab-only" id="empcControlsBox">
             <div class="empc-row">
               <span class="head-with-help muted">eMPC Preset <button type="button" class="help-btn sm" data-help="empcPresets" aria-label="About eMPC Presets and Carbon Weight">i</button></span>
-              <div class="segmented small" id="empcPresetSeg" role="radiogroup" aria-label="eMPC optimization preset">
+              <div class="segmented small" id="empcPresetSeg" role="radiogroup" aria-label="eMPC optimization preset" data-roving-manual="true">
                 <button type="button" role="radio" aria-checked="false" data-empc-preset="eco">Eco Saver</button>
                 <button type="button" role="radio" aria-checked="true" data-empc-preset="balanced" class="active">Balanced</button>
                 <button type="button" role="radio" aria-checked="false" data-empc-preset="comfort">Comfort First</button>
@@ -441,9 +461,9 @@
         </div>
 
         <!-- v3.0.0 Pillar 1, 6 & 7: 2R2C Digital Twin, VTT Mould Index & Occupancy Learner (Thermal Lab) -->
-        <div class="card lab-only" id="ekfLabCard">
+        <div class="card lab-only" id="ekfLabCard" data-insights-group="system">
           <div class="card-head">
-            <span class="head-with-help">2R2C Thermal Twin &amp; VTT Hygrothermal Lab <button type="button" class="help-btn" data-help="ekfLab" aria-label="About 2R2C Thermal Twin and VTT Mould Index">i</button></span>
+            <h2 class="card-title head-with-help">2R2C Thermal Twin &amp; VTT Hygrothermal Lab <button type="button" class="help-btn" data-help="ekfLab" aria-label="About 2R2C Thermal Twin and VTT Mould Index">i</button></h2>
             <span class="pill pill-home" id="vttRiskBadge">VTT 0.00</span>
           </div>
           <div class="metrics-grid">
@@ -464,6 +484,15 @@
             </div>
           </div>
           <div class="muted" id="ekfIntGainSub" style="font-size:11.5px;margin-top:8px;">Internal gains: -- kW</div>
+          <div class="ekf-safety-wrap hidden" id="ekfHealthBarWrap">
+            <div class="ekf-safety-head">
+              <span id="ekfHealthLabel">EKF Innovation |z| 0.00 / 4.00</span>
+              <span class="muted" id="ekfHealthRmse">RMSE --°C</span>
+            </div>
+            <div class="ekf-safety-track" role="img" aria-label="EKF innovation proximity to 4.0 auto-fallback safety limit">
+              <span class="ekf-safety-fill ok" id="ekfHealthFill" style="width:0%"></span>
+            </div>
+          </div>
           <div class="toggle-list" style="margin-top:10px;">
             <label class="toggle-row">
               <span>Operative Cold-Wall Comfort Boost (max +0.5°C)</span>
@@ -476,10 +505,10 @@
           </div>
         </div>
 
-        <!-- Live Direct Boiler Bus Telemetry (Insights / Thermal Lab detail card, shown when enabled) -->
-        <div class="card hidden" id="labBoilerCard">
+        <!-- Live Direct Boiler Bus Telemetry (Everyday & Thermal Lab detail card, shown when enabled) -->
+        <div class="card insights-wide hidden" id="labBoilerCard" data-insights-group="system">
           <div class="card-head">
-            <span class="head-with-help">Live Direct Boiler Bus <button type="button" class="help-btn" data-help="boilerTelemetry" aria-label="About Live Direct Boiler Bus Telemetry">i</button></span>
+            <h2 class="card-title head-with-help">Live Direct Boiler Bus <button type="button" class="help-btn" data-help="boilerTelemetry" aria-label="About Live Direct Boiler Bus Telemetry">i</button></h2>
             <span class="pill pill-away" id="labBoilerBadge">Standby</span>
           </div>
           <div class="metrics-grid">
@@ -516,87 +545,122 @@
               <div class="metric-sub" id="labBoilerModeSub">EMS-ESP</div>
             </div>
           </div>
+          <div class="metrics-grid" style="margin-top:8px;">
+            <div class="metric">
+              <div class="metric-label">Pump Speed</div>
+              <div class="metric-val" id="labBoilerPumpMod">--%</div>
+              <div class="metric-sub" id="labBoilerPumpSub">Pump speed</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">Burner Cycling</div>
+              <div class="metric-val" id="labBoilerStarts">--</div>
+              <div class="metric-sub" id="labBoilerStartsSub">24h starts/hr</div>
+            </div>
+            <div class="metric">
+              <div class="metric-label">24h Condensing</div>
+              <div class="metric-val accent-green" id="labBoilerCond24h">--%</div>
+              <div class="metric-sub" id="labBoilerCond24hSub">24h burn share</div>
+            </div>
+          </div>
           <div class="info-strip" id="labBoilerSummary">Connecting to direct boiler bus…</div>
+
+          <div class="boiler-charts-stack">
+            <div class="boiler-chart-head">
+              <strong>Boiler Operation Timeline</strong>
+              <div class="range-pills" id="boilerRangePills" role="group" aria-label="Boiler timeline range">
+                <button type="button" data-range="today" class="active" aria-pressed="true">Day</button>
+                <button type="button" data-range="6" aria-pressed="false">6h</button>
+                <button type="button" data-range="24" aria-pressed="false">24h</button>
+                <button type="button" data-range="168" aria-pressed="false">7d</button>
+              </div>
+            </div>
+            <div class="day-nav-bar energy-day-bar" id="boilerDayNavBar" role="group" aria-label="Select date for boiler operation timeline">
+              <button type="button" class="day-nav-btn" id="btnBoilerPrevDay" aria-label="Previous day">‹</button>
+              <button type="button" class="day-nav-label" id="boilerDayNavLabel" title="Jump to Today">Today</button>
+              <button type="button" class="day-nav-btn" id="btnBoilerNextDay" aria-label="Next day" disabled>›</button>
+              <input type="date" class="energy-date-input" id="boilerDateInput" aria-label="Pick calendar date for boiler timeline" />
+            </div>
+            <div class="pred-legend" aria-label="Boiler timeline legend">
+              <span><i class="pred-swatch line-past"></i>Flow °C</span>
+              <span><i class="pred-swatch line-target"></i>Target °C</span>
+              <span><i class="pred-swatch line-cond"></i>54°C Condensing</span>
+              <span><i class="pred-swatch bar-heat"></i>Mod %</span>
+              <span><i class="pred-swatch bar-dhw"></i>Hot Water</span>
+            </div>
+            <div class="chart-box">
+              <canvas id="boilerTimelineCanvas" height="200" role="img" aria-label="Boiler flow temperature, target flow, condensing threshold, modulation, and hot water timeline" aria-describedby="boilerTimelineSummary"></canvas>
+              <div id="boilerTimelineTooltip" class="chart-tooltip hidden"></div>
+            </div>
+            <div class="info-strip" id="boilerTimelineSummary">Loading direct boiler timeline…</div>
+
+            <div class="pressure-head">
+              <strong>30-Day Boiler Pressure Trend</strong>
+              <span class="pill pill-away" id="pressureTrendBadge">--</span>
+            </div>
+            <div class="chart-box">
+              <canvas id="pressureSparklineCanvas" height="118" role="img" aria-label="30-day boiler system pressure trend in bar" aria-describedby="pressureSummary"></canvas>
+              <div id="pressureTooltip" class="chart-tooltip hidden"></div>
+            </div>
+            <div class="muted" id="pressureSummary" style="font-size:11.5px;">Safe operating band: 1.0–2.0 bar.</div>
+          </div>
+        </div>
+
+        <!-- Thermal Lab: Home Energy Signature Scatter & eMPC Savings Scorecard -->
+        <div class="card lab-only" id="energySignatureCard" data-insights-group="system">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">Home Energy Signature <button type="button" class="help-btn" data-help="energySignature" aria-label="About Home Energy Signature">i</button></h2>
+            <span class="pill pill-away" id="energySignatureBadge">--</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="energySignatureCanvas" height="200" role="img" aria-label="Daily space heating energy versus outdoor temperature scatter plot with fitted HTC slope" aria-describedby="energySignatureSummary"></canvas>
+            <div id="energySignatureTooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="info-strip" id="energySignatureSummary">Collecting heating days across outdoor temperatures…</div>
+        </div>
+
+        <div class="card lab-only" id="empcScorecardCard" data-insights-group="system">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">eMPC Savings &amp; Comfort Scorecard <button type="button" class="help-btn" data-help="empcScorecard" aria-label="About eMPC Savings and Comfort Scorecard">i</button></h2>
+            <span class="pill pill-away" id="empcScorecardBadge">--</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="empcScorecardCanvas" height="185" role="img" aria-label="eMPC cumulative counterfactual savings and comfort RMSE trend" aria-describedby="empcScorecardSummary"></canvas>
+            <div id="empcScorecardTooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="info-strip" id="empcScorecardSummary">Enable eMPC Shadow or Active mode to track cumulative counterfactual savings.</div>
         </div>
 
         <!-- v3.0.0 Pillar 5: Multi-Fuel Gas Disaggregation & CUSUM Fault Diagnostics -->
-        <div class="card" id="fddCard">
+        <div class="card" id="fddCard" data-insights-group="system">
           <div class="card-head">
-            <span class="head-with-help">Boiler Health &amp; Multi-Fuel Breakdown <button type="button" class="help-btn" data-help="fddCard" aria-label="About Boiler Health and Multi-Fuel Breakdown">i</button></span>
+            <h2 class="card-title head-with-help">Boiler Health &amp; Multi-Fuel Breakdown <button type="button" class="help-btn" data-help="fddCard" aria-label="About Boiler Health and Multi-Fuel Breakdown">i</button></h2>
             <span class="pill pill-home" id="fddHealthBadge">Healthy</span>
           </div>
           <div id="fddContent"></div>
         </div>
 
-        <!-- v3.1.0: Unified Optimal Settings Advisor (visible in Everyday Mode & Thermal Lab) -->
-        <div class="card" id="optimalAdvisorCard">
+        <!-- Synchronized Energy vs Smart Meter Date & Period Picker -->
+        <div class="card insights-wide energy-period-card" id="energyDateCard" data-insights-group="energy">
           <div class="card-head">
-            <span class="head-with-help">Optimal Settings Advisor <button type="button" class="help-btn" data-help="optimalAdvisor" aria-label="About Optimal Settings Advisor">i</button></span>
-            <span class="pill pill-home" id="advisorSavingsBadge">Optimised</span>
+            <h2 class="card-title">Compare Energy vs Smart Meter</h2>
+            <div class="range-pills" id="energyRangePills" role="group" aria-label="Energy comparison range">
+              <button type="button" data-range="today" class="active" aria-pressed="true">Day</button>
+              <button type="button" data-range="6" aria-pressed="false">6h</button>
+              <button type="button" data-range="24" aria-pressed="false">24h</button>
+              <button type="button" data-range="168" aria-pressed="false">7d</button>
+            </div>
           </div>
-          <div id="optimalAdvisorContent"></div>
-        </div>
-
-        <!-- v3.0.0 Pillar 8: 30-Day What-If Replay Coach -->
-        <div class="card" id="whatIfCard">
-          <div class="card-head">
-            <span class="head-with-help">30-Day What-If Savings Coach <button type="button" class="help-btn" data-help="whatIfCoach" aria-label="About 30-Day What-If Savings Coach">i</button></span>
-            <span class="pill pill-away" id="whatIfDeltaBadge">--</span>
-          </div>
-          <div class="flow-sim-wrap">
-            <div class="flow-sim-slider-row">
-              <span class="muted" style="min-width:92px;font-size:12px;">Schedule Temp</span>
-              <input type="range" id="whatIfTempSlider" min="-2" max="1" step="0.5" value="-0.5" aria-label="What-If schedule temperature offset" />
-              <span class="flow-sim-badge" id="whatIfTempVal" style="font-size:13px;">-0.5°C</span>
-            </div>
-            <div class="flow-sim-slider-row">
-              <span class="muted" style="min-width:92px;font-size:12px;">Flow Temp</span>
-              <input type="range" id="whatIfFlowSlider" min="40" max="75" step="1" value="55" aria-label="What-If boiler flow temperature" />
-              <span class="flow-sim-badge" id="whatIfFlowVal" style="font-size:13px;">55°C</span>
-            </div>
-            <div class="flow-sim-slider-row">
-              <span class="muted" style="min-width:92px;font-size:12px;">Away Setback</span>
-              <input type="range" id="whatIfAwaySlider" min="12" max="19" step="0.5" value="15.5" aria-label="What-If away setback temperature" />
-              <span class="flow-sim-badge" id="whatIfAwayVal" style="font-size:13px;">15.5°C</span>
-            </div>
-            <div class="info-strip" id="whatIfSummaryStrip">Adjust sliders to replay your last 30 days of actual telemetry.</div>
+          <div class="day-nav-bar energy-day-bar" id="energyDayNavBar" role="group" aria-label="Select date to compare energy and smart meter data">
+            <button type="button" class="day-nav-btn" id="btnEnergyPrevDay" aria-label="Previous day">‹</button>
+            <button type="button" class="day-nav-label" id="energyDayNavLabel" title="Jump to Today">Today</button>
+            <button type="button" class="day-nav-btn" id="btnEnergyNextDay" aria-label="Next day" disabled>›</button>
+            <input type="date" class="energy-date-input" id="energyDateInput" aria-label="Pick calendar date" />
           </div>
         </div>
 
-        <div class="card">
+        <div class="card" id="energyCostCard" data-insights-group="energy">
           <div class="card-head">
-            <span class="head-with-help">Climate &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Climate and Boiler Activity Chart">i</button></span>
-            <div class="range-pills" id="rangePills" role="group" aria-label="Chart range">
-              <button type="button" data-range="today" class="active">Today</button>
-              <button type="button" data-range="6">6h</button>
-              <button type="button" data-range="24">24h</button>
-              <button type="button" data-range="168">7d</button>
-            </div>
-          </div>
-          <div class="day-nav-bar" id="dayNavBar" role="group" aria-label="Select day">
-            <button type="button" class="day-nav-btn" id="btnPrevDay" aria-label="Previous day">‹</button>
-            <button type="button" class="day-nav-label" id="dayNavLabel" title="Jump to Today">Today</button>
-            <button type="button" class="day-nav-btn" id="btnNextDay" aria-label="Next day" disabled>›</button>
-          </div>
-          <div class="series-toggles" id="chartSeriesToggles" role="group" aria-label="Toggle chart series">
-            <button type="button" class="series-btn active" data-series="indoor"><i class="dot amber"></i>Indoor</button>
-            <button type="button" class="series-btn active" data-series="target"><i class="dot white"></i>Target</button>
-            <button type="button" class="series-btn active" data-series="outdoor"><i class="dot blue"></i>Outdoor</button>
-            <button type="button" class="series-btn active" data-series="humidity"><i class="dot green"></i><span id="humToggleLabel">Humidity</span></button>
-            <button type="button" class="series-btn active" data-series="heating"><i class="dot heat"></i>Heating</button>
-          </div>
-          <div class="chart-box">
-            <canvas id="tempChart" height="245" role="img" aria-label="Indoor, target, outdoor temperature, humidity, and heating chart"></canvas>
-            <div id="chartTooltip" class="chart-tooltip hidden"></div>
-          </div>
-          <div class="btn-row" style="margin-top: 10px;">
-            <button type="button" class="btn-secondary" id="btnExportCsv">Export All Telemetry (CSV)</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="head-with-help"><span id="energyCardTitle">Estimated Heating Cost &amp; Savings</span> <button type="button" class="help-btn" data-help="energyCost" aria-label="About Heating Cost and Savings">i</button></span>
+            <h2 class="card-title head-with-help"><span id="energyCardTitle">Estimated Heating Cost &amp; Savings</span> <button type="button" class="help-btn" data-help="energyCost" aria-label="About Heating Cost and Savings">i</button></h2>
             <span class="muted" id="energyTariffBadge">Fixed tariff</span>
           </div>
           <div class="metrics-grid">
@@ -628,13 +692,14 @@
               <div class="metric-sub" id="kpiBoilerTotKwh">0.0 kWh · Heat + HW</div>
             </div>
           </div>
+          <div id="energyRegimeSavingsBox" class="regime-savings-box"></div>
           <div class="info-strip hidden" id="energyRegimeStrip"></div>
           <div class="info-strip" id="energyWeekStrip">7-day estimate: calculating...</div>
         </div>
 
-        <div class="card hidden" id="smartMeterCard">
+        <div class="card hidden" id="smartMeterCard" data-insights-group="energy">
           <div class="card-head">
-            <span class="head-with-help">Smart Meter (UK DCC / Bright) <button type="button" class="help-btn" data-help="smartMeter" aria-label="About Smart Meter Data">i</button></span>
+            <h2 class="card-title head-with-help">Smart Meter (UK DCC / Bright) <button type="button" class="help-btn" data-help="smartMeter" aria-label="About Smart Meter Data">i</button></h2>
             <div class="sm-head-actions">
               <button type="button" class="link-btn" id="btnSyncSmCard" title="Sync latest half-hourly readings from Glowmarkt Bright">Sync Now</button>
               <span class="pill pill-away" id="smSyncBadge">Pending</span>
@@ -681,9 +746,126 @@
           <div class="info-strip hidden" id="tariffReplayStrip"></div>
         </div>
 
-        <div class="card">
+        <!-- 14d / 30d Daily Stacked Energy & Outdoor Temp Chart -->
+        <div class="card insights-wide" id="dailyEnergyCard" data-insights-group="energy">
           <div class="card-head">
-            <span class="head-with-help">Learned Home Thermal Physics <button type="button" class="help-btn" data-help="learnedPhysics" aria-label="About Learned Thermal Physics">i</button></span>
+            <h2 class="card-title head-with-help">Daily Energy &amp; Outdoor Temp <button type="button" class="help-btn" data-help="dailyEnergy" aria-label="About Daily Energy and Outdoor Temperature Chart">i</button></h2>
+            <div class="analytics-toggle-group">
+              <div class="range-pills" id="dailyEnergyMetricSeg" role="group" aria-label="Daily chart metric">
+                <button type="button" data-daily-metric="cost" class="active" aria-pressed="true">£</button>
+                <button type="button" data-daily-metric="kwh" aria-pressed="false">kWh</button>
+              </div>
+              <div class="range-pills" id="dailyEnergyDaysSeg" role="group" aria-label="Daily chart window">
+                <button type="button" data-daily-days="14" class="active" aria-pressed="true">14d</button>
+                <button type="button" data-daily-days="30" aria-pressed="false">30d</button>
+              </div>
+            </div>
+          </div>
+          <div class="pred-legend" aria-label="Daily energy chart legend">
+            <span><i class="pred-swatch bar-heat"></i>Space Heat</span>
+            <span><i class="pred-swatch bar-dhw"></i>Hot Water</span>
+            <span><i class="pred-swatch bar-hob"></i>Hob / Other</span>
+            <span><i class="pred-swatch bar-live"></i>Live / awaiting DCC</span>
+            <span><i class="pred-swatch line-cond"></i>Outdoor °C</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="dailyEnergyCanvas" height="215" role="img" aria-label="Daily stacked heating, hot water, and cooking energy with outdoor temperature overlay" aria-describedby="dailyEnergySummary"></canvas>
+            <div id="dailyEnergyTooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div class="info-strip" id="dailyEnergySummary">Loading daily energy history…</div>
+        </div>
+
+        <!-- Visual Tariff Replay & 24-Hour Diurnal Electricity Profile -->
+        <div class="card insights-wide" id="tariffVisualCard" data-insights-group="energy">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">Tariff Benchmarks &amp; 24h Electricity Profile <button type="button" class="help-btn" data-help="tariffVisual" aria-label="About Tariff Benchmarks and 24-Hour Electricity Profile">i</button></h2>
+            <span class="pill pill-away" id="diurnalElecBadge">-- kWh/d</span>
+          </div>
+          <div id="tariffBenchmarksBox" class="tariff-benchmarks-box"></div>
+          <div class="diurnal-block">
+            <div class="pressure-head">
+              <strong>24-Hour Electricity &amp; Internal Heat Profile (kW)</strong>
+              <span class="muted" id="diurnalElecSource">Smart meter profile</span>
+            </div>
+            <div class="chart-box">
+              <canvas id="diurnalElecCanvas" height="155" role="img" aria-label="24-hour average electricity usage and internal heat gain by Time-of-Use tariff band" aria-describedby="diurnalElecSummary"></canvas>
+              <div id="diurnalElecTooltip" class="chart-tooltip hidden"></div>
+            </div>
+            <div class="muted" id="diurnalElecSummary" style="font-size:11.5px;margin-top:6px;">Appliance electricity warms the flat and feeds the 2R2C thermal twin.</div>
+          </div>
+        </div>
+
+        <!-- v3.1.0: Unified Optimal Settings Advisor (visible in Everyday Mode & Thermal Lab) -->
+        <div class="card" id="optimalAdvisorCard" data-insights-group="energy">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">Optimal Settings Advisor <button type="button" class="help-btn" data-help="optimalAdvisor" aria-label="About Optimal Settings Advisor">i</button></h2>
+            <span class="pill pill-home" id="advisorSavingsBadge">Optimised</span>
+          </div>
+          <div id="optimalAdvisorContent"></div>
+        </div>
+
+        <!-- v3.0.0 Pillar 8: 30-Day What-If Replay Coach -->
+        <div class="card" id="whatIfCard" data-insights-group="energy">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">30-Day What-If Savings Coach <button type="button" class="help-btn" data-help="whatIfCoach" aria-label="About 30-Day What-If Savings Coach">i</button></h2>
+            <span class="pill pill-away" id="whatIfDeltaBadge">--</span>
+          </div>
+          <div class="flow-sim-wrap">
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Schedule Temp</span>
+              <input type="range" id="whatIfTempSlider" min="-2" max="1" step="0.5" value="-0.5" aria-label="What-If schedule temperature offset" />
+              <span class="flow-sim-badge" id="whatIfTempVal" style="font-size:13px;">-0.5°C</span>
+            </div>
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Flow Temp</span>
+              <input type="range" id="whatIfFlowSlider" min="40" max="75" step="1" value="55" aria-label="What-If boiler flow temperature" />
+              <span class="flow-sim-badge" id="whatIfFlowVal" style="font-size:13px;">55°C</span>
+            </div>
+            <div class="flow-sim-slider-row">
+              <span class="muted" style="min-width:92px;font-size:12px;">Away Setback</span>
+              <input type="range" id="whatIfAwaySlider" min="12" max="19" step="0.5" value="15.5" aria-label="What-If away setback temperature" />
+              <span class="flow-sim-badge" id="whatIfAwayVal" style="font-size:13px;">15.5°C</span>
+            </div>
+            <div class="info-strip" id="whatIfSummaryStrip">Adjust sliders to replay your last 30 days of actual telemetry.</div>
+          </div>
+        </div>
+
+        <div class="card insights-wide" id="climateChartCard" data-insights-group="plan">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">Climate &amp; Boiler Activity <button type="button" class="help-btn" data-help="tempChart" aria-label="About Climate and Boiler Activity Chart">i</button></h2>
+            <div class="range-pills" id="rangePills" role="group" aria-label="Chart range">
+              <button type="button" data-range="today" class="active" aria-pressed="true">Today</button>
+              <button type="button" data-range="6" aria-pressed="false">6h</button>
+              <button type="button" data-range="24" aria-pressed="false">24h</button>
+              <button type="button" data-range="168" aria-pressed="false">7d</button>
+            </div>
+          </div>
+          <div class="day-nav-bar" id="dayNavBar" role="group" aria-label="Select day">
+            <button type="button" class="day-nav-btn" id="btnPrevDay" aria-label="Previous day">‹</button>
+            <button type="button" class="day-nav-label" id="dayNavLabel" title="Jump to Today">Today</button>
+            <button type="button" class="day-nav-btn" id="btnNextDay" aria-label="Next day" disabled>›</button>
+          </div>
+          <div class="series-toggles" id="chartSeriesToggles" role="group" aria-label="Toggle chart series">
+            <button type="button" class="series-btn active" data-series="indoor"><i class="dot amber"></i>Indoor</button>
+            <button type="button" class="series-btn active" data-series="target"><i class="dot white"></i>Target</button>
+            <button type="button" class="series-btn active" data-series="outdoor"><i class="dot blue"></i>Outdoor</button>
+            <button type="button" class="series-btn active" data-series="humidity"><i class="dot green"></i><span id="humToggleLabel">Humidity</span></button>
+            <button type="button" class="series-btn active" data-series="heating"><i class="dot heat"></i>Heating</button>
+            <button type="button" class="series-btn hidden" id="btnCompareRooms" aria-pressed="false"><i class="dot violet"></i>Compare Rooms</button>
+          </div>
+          <div class="chart-box">
+            <canvas id="tempChart" height="245" role="img" aria-label="Indoor, target, outdoor temperature, humidity, and heating chart" aria-describedby="tempChartSummary"></canvas>
+            <div id="chartTooltip" class="chart-tooltip hidden"></div>
+          </div>
+          <div id="tempChartSummary" class="sr-only">No telemetry loaded yet.</div>
+          <div class="btn-row" style="margin-top: 10px;">
+            <button type="button" class="btn-secondary" id="btnExportCsv">Export All Telemetry (CSV)</button>
+          </div>
+        </div>
+
+        <div class="card" data-insights-group="system">
+          <div class="card-head">
+            <h2 class="card-title head-with-help">Learned Home Thermal Physics <button type="button" class="help-btn" data-help="learnedPhysics" aria-label="About Learned Thermal Physics">i</button></h2>
             <div class="sm-head-actions">
               <button type="button" class="link-btn" id="btnRecalibratePhysics" title="Run recursive physics calibration from stored telemetry and smart-meter readings">Recalibrate</button>
               <span class="pill pill-away" id="physicsConfBadge">Prior</span>
@@ -716,9 +898,9 @@
           <div class="info-strip hidden lab-only" id="hydraulicStrip"></div>
         </div>
 
-        <div class="card lab-only" id="flowSimCard">
+        <div class="card lab-only" id="flowSimCard" data-insights-group="energy">
           <div class="card-head">
-            <span class="head-with-help">Boiler Flow Temp Simulator <button type="button" class="help-btn" data-help="flowSim" aria-label="About Boiler Flow Temperature Simulator">i</button></span>
+            <h2 class="card-title head-with-help">Boiler Flow Temp Simulator <button type="button" class="help-btn" data-help="flowSim" aria-label="About Boiler Flow Temperature Simulator">i</button></h2>
             <span class="muted" id="flowSimCurrentBadge">Current: --°C</span>
           </div>
           <div class="flow-sim-wrap">
@@ -749,9 +931,9 @@
           </div>
         </div>
 
-        <div class="card" id="gridCareCard">
+        <div class="card" id="gridCareCard" data-insights-group="system">
           <div class="card-head">
-            <span class="head-with-help">UK Grid Carbon &amp; Boiler Care <button type="button" class="help-btn" data-help="gridCare" aria-label="About UK Grid Carbon and Boiler Care">i</button></span>
+            <h2 class="card-title head-with-help">UK Grid Carbon &amp; Boiler Care <button type="button" class="help-btn" data-help="gridCare" aria-label="About UK Grid Carbon and Boiler Care">i</button></h2>
             <span class="pill pill-home" id="gridIndexBadge">--</span>
           </div>
           <div class="metrics-grid">
@@ -776,17 +958,17 @@
           <button type="button" class="btn-secondary full hidden" id="btnAckBleed" style="margin-top:8px;">Mark Boiler Pressure &amp; Radiators Checked</button>
         </div>
 
-        <div class="card">
+        <div class="card insights-wide" data-insights-group="plan">
           <div class="card-head">
-            <span>12-Hour Outdoor Forecast</span>
+            <h2 class="card-title">12-Hour Outdoor Forecast</h2>
             <span class="muted">Open-Meteo</span>
           </div>
           <div id="forecastStrip" class="forecast-strip"></div>
         </div>
 
-        <div class="card">
+        <div class="card insights-wide" id="activityLogCard" data-insights-group="system">
           <div class="card-head">
-            <span class="head-with-help">Decision &amp; Activity Log <button type="button" class="help-btn" data-help="activityLog" aria-label="About Activity Log">i</button></span>
+            <h2 class="card-title head-with-help">Decision &amp; Activity Log <button type="button" class="help-btn" data-help="activityLog" aria-label="About Activity Log">i</button></h2>
             <button type="button" class="link-btn" id="btnRefreshActivity">Refresh</button>
           </div>
           <div id="activityFeed" class="activity-feed"></div>
@@ -797,7 +979,7 @@
       <section id="tab-schedule" class="tab-panel" role="tabpanel" aria-label="Schedule">
         <div class="card hidden" id="suggestionsCard">
           <div class="card-head">
-            <span class="head-with-help">Smart Schedule Suggestions <button type="button" class="help-btn" data-help="suggestions" aria-label="About Smart Schedule Suggestions">i</button></span>
+            <h2 class="card-title head-with-help">Smart Schedule Suggestions <button type="button" class="help-btn" data-help="suggestions" aria-label="About Smart Schedule Suggestions">i</button></h2>
             <span class="badge-chip">Learned</span>
           </div>
           <div id="suggestionsList" class="watchdog-list"></div>
@@ -805,7 +987,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">Temperature Presets <button type="button" class="help-btn" data-help="presets" aria-label="About Temperature Presets">i</button></span>
+            <h2 class="card-title head-with-help">Temperature Presets <button type="button" class="help-btn" data-help="presets" aria-label="About Temperature Presets">i</button></h2>
           </div>
           <div class="form-grid">
             <label>Day / Return (°C)<input type="number" step="0.5" min="10" max="26" id="cfgDayC" /></label>
@@ -817,7 +999,7 @@
 
         <div class="card">
           <div class="card-head">
-            <span class="head-with-help">24-Hour Schedule <button type="button" class="help-btn" data-help="schedule24h" aria-label="About 24-Hour Schedule">i</button></span>
+            <h2 class="card-title head-with-help">24-Hour Schedule <button type="button" class="help-btn" data-help="schedule24h" aria-label="About 24-Hour Schedule">i</button></h2>
             <span class="muted" id="schedActiveLabel">Weekday</span>
           </div>
           <div class="segmented small" id="schedTypeTabs" role="tablist" aria-label="Schedule profile">
@@ -827,6 +1009,8 @@
           </div>
           <div id="timelineBar" class="timeline-bar"></div>
           <div class="timeline-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+          <div id="occupancyRibbonWrap" class="occupancy-ribbon-wrap hidden"></div>
+          <div id="occupancyTipStrip" class="info-strip hidden" style="margin-top:6px;"></div>
           <div id="scheduleEditor" class="schedule-editor"></div>
           <div class="btn-row">
             <button type="button" class="btn-secondary" id="btnAddBlock">+ Add Block</button>
@@ -837,9 +1021,17 @@
 
       <!-- TAB 4: SETTINGS -->
       <section id="tab-settings" class="tab-panel" role="tabpanel" aria-label="Settings">
-        <details class="card settings-section" open>
+        <div class="settings-filter-bar" id="settingsFilterBar">
+          <div class="guide-search-row">
+            <input type="search" id="settingsSearchInput" placeholder="Filter settings (e.g. boiler, tariff, frost, MQTT)…" aria-label="Filter settings sections" autocomplete="off" />
+            <button type="button" class="btn-icon hidden" id="btnSettingsSearchClear" title="Clear settings filter" aria-label="Clear settings filter">×</button>
+          </div>
+          <div class="muted hidden" id="settingsFilterMeta" aria-live="polite"></div>
+        </div>
+
+        <details class="card settings-section" data-settings-editable="1" open>
           <summary class="card-head">
-            <span>Rooms &amp; Matter Thermostats</span>
+            <h2 class="card-title">Rooms &amp; Matter Thermostats</h2>
             <span class="muted" id="roomsCountBadge">0 paired</span>
           </summary>
           <div class="settings-body">
@@ -893,9 +1085,9 @@
           </div>
         </details>
 
-        <details class="card settings-section" open>
+        <details class="card settings-section" data-settings-editable="1" open>
           <summary class="card-head">
-            <span>Wi-Fi Presence Phones</span>
+            <h2 class="card-title">Wi-Fi Presence Phones</h2>
             <span class="muted" id="presenceSummaryBadge">Auto</span>
           </summary>
           <div class="settings-body">
@@ -944,9 +1136,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Location &amp; Weather Station</span>
+            <h2 class="card-title">Location &amp; Weather Station</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="location" aria-label="About Location and Weather Station">i</button></div>
@@ -963,9 +1155,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Open Window &amp; Manual Hold</span>
+            <h2 class="card-title">Open Window &amp; Manual Hold</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="openWindow" aria-label="About Open Window Detection and Manual Hold">i</button></div>
@@ -984,9 +1176,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Home Thermal Profile &amp; Boiler</span>
+            <h2 class="card-title">Home Thermal Profile &amp; Boiler</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="thermalBoiler" aria-label="About Thermal Profile, Coast-In and Grid Shifting">i</button></div>
@@ -1021,7 +1213,7 @@
                 <option value="studio">Studio</option>
               </select>
             </label>
-            <label>Floor Area (m²)<input type="number" min="20" max="300" id="cfgAreaM2" /></label>
+            <label>Floor Area (m²)<input type="number" min="20" max="500" id="cfgAreaM2" /></label>
             <label>Boiler Flow Temp (°C)<input type="number" min="40" max="80" id="cfgBoilerFlow" /></label>
             <label>Storey / Floor<input type="number" min="0" max="80" id="cfgFloor" /></label>
             <label>Wall Construction
@@ -1041,9 +1233,9 @@
           </div>
         </details>
 
-        <details class="card settings-section" id="tariffSettingsSection">
+        <details class="card settings-section" id="tariffSettingsSection" data-settings-editable="1">
           <summary class="card-head">
-            <span>Boiler Specs, Tariff &amp; Watchdog</span>
+            <h2 class="card-title">Boiler Specs, Tariff &amp; Watchdog</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="tariffWatchdog" aria-label="About Boiler Specs, Gas Tariff, Watchdog and Maintenance">i</button></div>
@@ -1128,9 +1320,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Smart Meters (UK Bright / DCC)</span>
+            <h2 class="card-title">Smart Meters (UK Bright / DCC)</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="smartMeterSettings" aria-label="About UK Smart Meter Integration">i</button></div>
@@ -1163,9 +1355,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Local Hardware &amp; Ecosystem Bridges</span>
+            <h2 class="card-title">Local Hardware &amp; Ecosystem Bridges</h2>
             <span class="muted" id="bridgesSummaryBadge">Optional</span>
           </summary>
           <div class="settings-body">
@@ -1276,9 +1468,9 @@
           </div>
         </details>
 
-        <details class="card settings-section">
+        <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <span>Push Notifications</span>
+            <h2 class="card-title">Push Notifications</h2>
           </summary>
           <div class="settings-body">
           <div class="settings-help-row"><button type="button" class="help-btn" data-help="notifications" aria-label="About Push Notifications">i</button></div>
@@ -1349,14 +1541,14 @@
           </div>
         </details>
 
-        <div class="card settings-save-bar">
+        <div class="card settings-save-bar" id="settingsSaveBar">
           <span class="muted" style="font-size:12px;">Apply all changes across Settings</span>
           <button type="button" class="btn-primary" id="btnSaveSettings" style="flex:0 0 auto;min-width:165px;">Save All Settings</button>
         </div>
 
         <details class="card settings-section">
           <summary class="card-head">
-            <span>Data Backup &amp; Migration</span>
+            <h2 class="card-title">Data Backup &amp; Migration</h2>
             <span class="muted">Unlimited retention</span>
           </summary>
           <div class="settings-body">
@@ -1369,14 +1561,14 @@
             <button type="button" class="btn-secondary" id="btnExportEncryptedBackup">Export Encrypted (Secrets)</button>
             <button type="button" class="btn-secondary" id="btnImportBackup">Import Backup</button>
             <button type="button" class="btn-secondary" id="btnExportDiagnostics">Diagnostics</button>
-            <input type="file" id="importBackupFile" accept=".json,.uhbak,.gz,.ndjson,application/json,application/gzip,application/octet-stream" class="hidden" />
+            <input type="file" id="importBackupFile" accept=".json,.uhbak,.gz,.ndjson,application/json,application/gzip,application/octet-stream" class="hidden" aria-label="Import backup file" />
           </div>
           </div>
         </details>
 
         <details class="card settings-section">
           <summary class="card-head">
-            <span>User Guide &amp; Help Manual</span>
+            <h2 class="card-title">User Guide &amp; Help Manual</h2>
             <span class="muted">Everyday &amp; Thermal Lab</span>
           </summary>
           <div class="settings-body">
@@ -1392,7 +1584,7 @@
 
         <details class="card settings-section">
           <summary class="card-head">
-            <span>Appearance</span>
+            <h2 class="card-title">Appearance</h2>
             <span class="muted" id="themeStatusLabel">Follows device</span>
           </summary>
           <div class="settings-body">
@@ -1401,12 +1593,16 @@
             <button type="button" role="radio" aria-checked="false" data-theme-pref="light">Light</button>
             <button type="button" role="radio" aria-checked="false" data-theme-pref="dark">Dark</button>
           </div>
+          <label class="toggle-row" style="margin-top:10px;">
+            <span>Wall-Tablet Kiosk Mode (wide view &amp; night dim)</span>
+            <input type="checkbox" id="cfgKioskModeToggle" />
+          </label>
           </div>
         </details>
 
         <details class="card settings-section" id="installCard">
           <summary class="card-head">
-            <span>Install as Standalone App</span>
+            <h2 class="card-title">Install as Standalone App</h2>
             <span class="muted" id="pwaStateBadge">Browser</span>
           </summary>
           <div class="settings-body">
@@ -1418,7 +1614,7 @@
         </details>
 
         <details class="card muted-card settings-section">
-          <summary class="card-head"><span>tado° App Integration</span></summary>
+          <summary class="card-head"><h2 class="card-title">tado° App Integration</h2></summary>
           <div class="settings-body">
           <p class="tip-text">
             Keep tado°'s <em>Manual control on tado° device</em> set to <strong>Until ended by user</strong> so schedules stay unified.
@@ -1430,20 +1626,20 @@
           <span class="muted" id="appVersionText">Unbound Heat</span>
           <button type="button" class="link-btn hidden" id="btnReloadPwaVersion">Reload</button>
         </div>
-      <div class="sticky-save-bar hidden" id="stickySaveBar" role="status">
-        <span class="muted" id="stickySaveLabel">Unsaved changes</span>
-        <div class="sticky-save-actions">
-          <button type="button" class="btn-secondary" id="btnDiscardSettings">Discard</button>
-          <button type="button" class="btn-primary" id="btnSaveSettingsSticky">Save</button>
-        </div>
-      </div>
-
       </section>
     </main>
 
+    <div class="sticky-save-bar hidden" id="stickySaveBar" role="status" aria-live="polite">
+      <span class="muted" id="stickySaveLabel">Unsaved changes</span>
+      <div class="sticky-save-actions">
+        <button type="button" class="btn-secondary sm" id="btnDiscardSettings">Discard</button>
+        <button type="button" class="btn-primary sm" id="btnSaveSettingsSticky">Save</button>
+      </div>
+    </div>
+
     <nav class="bottom-nav" role="tablist" aria-label="Primary navigation">
       <button type="button" class="nav-btn active" role="tab" aria-selected="true" aria-controls="tab-home" data-tab="home">
-        <svg viewBox="0 0 24 24" class="nav-ico" aria-hidden="true"><path d="M12 2.5c2.6 3.5 5 6.4 5 10.2a5 5 0 1 1-10 0c0-2.1.9-4.1 2.1-5.8.2 1.7 1.1 2.7 1.8 2.9-.6-2.5.3-4.9 1.1-7.3z"/></svg>
+        <svg viewBox="0 0 24 24" class="nav-ico" aria-hidden="true"><path d="M12 2.8c2.6 3.4 5.2 6.2 5.2 10a5.2 5.2 0 1 1-10.4 0c0-2.1.9-4 2.1-5.6.3 1.5 1.1 2.4 1.9 2.6-.5-2.3.3-4.6 1.2-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <small>Control</small>
       </button>
       <button type="button" class="nav-btn" role="tab" aria-selected="false" aria-controls="tab-history" data-tab="history">
@@ -1455,7 +1651,7 @@
         <small>Schedule</small>
       </button>
       <button type="button" class="nav-btn" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings">
-        <svg viewBox="0 0 24 24" class="nav-ico" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+        <svg viewBox="0 0 24 24" class="nav-ico" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <small>Settings</small>
       </button>
     </nav>
@@ -1465,7 +1661,7 @@
     <div class="help-backdrop" id="helpBackdrop"></div>
     <div class="help-sheet">
       <div class="help-sheet-head">
-        <strong id="helpModalTitle">Information</strong>
+        <h2 class="modal-title" id="helpModalTitle">Information</h2>
         <button type="button" class="help-close" id="btnCloseHelp" aria-label="Close help">×</button>
       </div>
       <p class="help-body" id="helpModalBody"></p>
@@ -1483,7 +1679,7 @@
       <div class="guide-head">
         <div class="guide-head-left">
           <button type="button" class="guide-back-btn hidden" id="btnGuideBack" aria-label="Back to all topics">← Topics</button>
-          <strong id="guideModalTitle">User Guide</strong>
+          <h2 class="modal-title" id="guideModalTitle">User Guide</h2>
         </div>
         <div class="guide-head-right">
           <div class="segmented small guide-level-seg" id="guideLevelSeg" role="radiogroup" aria-label="Guide reading level">
@@ -1499,7 +1695,7 @@
           <button type="button" class="btn-icon hidden" id="btnGuideSearchClear" title="Clear search" aria-label="Clear search">×</button>
         </div>
         <div class="guide-pills" id="guideCategoryPills" role="tablist" aria-label="Guide categories"></div>
-        <div class="guide-search-meta muted hidden" id="guideSearchMeta"></div>
+        <div class="guide-search-meta muted hidden" id="guideSearchMeta" aria-live="polite"></div>
       </div>
       <div class="guide-body" id="guideBody"></div>
     </div>
@@ -1509,7 +1705,7 @@
     <div class="help-backdrop" id="whyBackdrop"></div>
     <div class="help-sheet">
       <div class="help-sheet-head">
-        <strong id="whyModalTitle">Why Is It Heating?</strong>
+        <h2 class="modal-title" id="whyModalTitle">Why Is It Heating?</h2>
         <button type="button" class="help-close" id="btnCloseWhy" aria-label="Close explanation">×</button>
       </div>
       <div class="why-steps-list" id="whyStepsList"></div>
@@ -1521,15 +1717,16 @@
     <div class="help-backdrop" id="dialogBackdrop"></div>
     <div class="help-sheet">
       <div class="help-sheet-head">
-        <strong id="dialogModalTitle">Confirm</strong>
+        <h2 class="modal-title" id="dialogModalTitle">Confirm</h2>
         <button type="button" class="help-close" id="btnCloseDialog" aria-label="Close dialog">×</button>
       </div>
       <p class="help-body" id="dialogModalBody"></p>
       <form id="dialogForm" autocomplete="off" style="margin-top:12px;">
         <div id="dialogInputWrap" class="hidden" style="margin-bottom:10px;">
-          <input type="password" id="dialogInput" placeholder="Enter passphrase" autocomplete="new-password" />
+          <label for="dialogInput" class="sr-only" id="dialogInputLabel">Passphrase</label>
+          <input type="password" id="dialogInput" placeholder="Enter passphrase" aria-label="Passphrase" autocomplete="new-password" />
         </div>
-        <p id="dialogError" class="tip-text hidden" style="color:var(--red);margin-bottom:10px;"></p>
+        <p id="dialogError" class="tip-text hidden" role="alert" aria-live="assertive" style="color:var(--red);margin-bottom:10px;"></p>
         <div class="btn-row" style="margin-top:4px;">
           <button type="button" class="btn-secondary" id="btnDialogCancel">Cancel</button>
           <button type="submit" class="btn-primary" id="btnDialogConfirm">Confirm</button>
@@ -1542,7 +1739,7 @@
     <div class="help-backdrop"></div>
     <div class="help-sheet">
       <div class="help-sheet-head">
-        <strong id="authModalTitle">Unlock Unbound Heat</strong>
+        <h2 class="modal-title" id="authModalTitle">Unlock Unbound Heat</h2>
       </div>
       <p class="help-body">This controller is protected by an access token. Enter it once to sign in on this device.</p>
       <form id="authForm" autocomplete="off">
@@ -1550,7 +1747,7 @@
           Access Token
           <input type="password" id="authTokenInput" placeholder="Enter UNBOUND_HEAT_TOKEN" required style="width:100%;margin-top:6px;" />
         </label>
-        <p id="authError" class="tip-text hidden" style="color:var(--red);margin-bottom:10px;"></p>
+        <p id="authError" class="tip-text hidden" role="alert" aria-live="assertive" style="color:var(--red);margin-bottom:10px;"></p>
         <button type="submit" class="btn-primary full" id="authSubmitBtn">Unlock</button>
       </form>
     </div>
@@ -1560,7 +1757,7 @@
     <div class="help-backdrop" id="qrScanBackdrop"></div>
     <div class="help-sheet">
       <div class="help-sheet-head">
-        <strong id="qrScanTitle">Scan Matter QR Code</strong>
+        <h2 class="modal-title" id="qrScanTitle">Scan Matter QR Code</h2>
         <button type="button" class="help-close" id="btnCloseQrScan" aria-label="Close QR scanner">×</button>
       </div>
       <div class="qr-video-wrap">

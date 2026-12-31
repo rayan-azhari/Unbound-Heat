@@ -1172,6 +1172,9 @@ export function createAppServer({
           ? engine.getEffectiveThermalRates()
           : null;
         const smartMeterData = smartMeterService?.getMeteredSummary?.({ sinceMs, untilMs, hours, nodeId, thermal }) || null;
+        const extras = typeof engine.getHistoryEnhancements === "function"
+          ? engine.getHistoryEnhancements({ sinceMs, untilMs, hours, nodeId })
+          : { boilerTelemetry: [], boilerPeriodStats: null, roomSeries: [] };
         return sendJson(res, 200, {
           range: responseRange,
           date: responseDate,
@@ -1183,7 +1186,21 @@ export function createAppServer({
           energy,
           smartMeter: smartMeterData,
           readings,
+          boilerTelemetry: extras.boilerTelemetry,
+          boilerPeriodStats: extras.boilerPeriodStats,
+          roomSeries: extras.roomSeries,
         });
+      }
+
+      if (req.method === "GET" && pathname === "/api/analytics") {
+        const rawDays = Number(url.searchParams.get("days") || 30);
+        const days = Number.isFinite(rawDays) ? Math.max(7, Math.min(30, Math.round(rawDays))) : 30;
+        const rawNode = Number(url.searchParams.get("nodeId") || engine.getPrimaryNodeId());
+        const nodeId = Number.isFinite(rawNode) && rawNode > 0 ? Math.floor(rawNode) : engine.getPrimaryNodeId();
+        const data = typeof engine.getAnalyticsDashboard === "function"
+          ? engine.getAnalyticsDashboard({ days, nodeId })
+          : { days, nodeId, dailyEnergy: [], pressureHistory: { points: [] }, energySignature: { available: false, points: [] }, empcScorecard: { runsCount: 0, runs: [] }, diurnalElec: { available: false, slots: [] }, occupancy: { distinctDays: 0, weekdayProb: null, weekendProb: null } };
+        return sendJson(res, 200, data);
       }
 
       if (req.method === "POST" && pathname === "/api/smart-meter/sync") {

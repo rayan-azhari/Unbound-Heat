@@ -13,7 +13,7 @@ import {
 } from "./js/time.mjs";
 import { tempColor, buildTimelineSegments } from "./js/timeline.mjs";
 import { polarPoint, pointerToDialTemp, createDialRequestGuard } from "./js/dial.mjs";
-import { findNearestReadingIndex, renderTempChartCanvas } from "./js/chart.mjs";
+import { findNearestReadingIndex, renderTempChartCanvas, computeChartTooltipSide } from "./js/chart.mjs";
 import {
   trapFocusInModal,
   openModalElement,
@@ -25,6 +25,8 @@ import {
 import {
   renderPredictiveTimelineCanvas,
   summarizePredictiveTimeline,
+  findPredictiveHoverPoint,
+  formatPredictiveTooltip,
 } from "./js/predictive-timeline.mjs";
 import {
   buildRoomCardsModel,
@@ -38,6 +40,8 @@ import {
   persistKioskMode,
   isNightDimHour,
   applyExperienceClasses,
+  resolveInsightsGroup,
+  persistInsightsGroup,
 } from "./js/kiosk.mjs";
 import {
   isBarcodeDetectorSupported,
@@ -51,11 +55,37 @@ import {
   extractEverydaySummary,
   extractLabPanelsViewModel,
   buildAdaptiveBoostPresets,
+  buildDialMicroSignals,
   buildAppVersionDisplay,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
 } from "./js/status-adapter.mjs";
-import { bindRovingKeyNavigation } from "./js/roving-a11y.mjs";
+import {
+  BOILER_CHART_PAD,
+  PRESSURE_CHART_PAD,
+  DAILY_ENERGY_PAD,
+  DIURNAL_PAD,
+  SCORECARD_PAD,
+  findNearestBoilerIndex,
+  formatBoilerTooltip,
+  renderBoilerTimelineCanvas,
+  formatPressureTooltip,
+  renderPressureSparklineCanvas,
+  findDailyBarIndex,
+  formatDailyEnergyTooltip,
+  renderDailyEnergyChartCanvas,
+  formatDiurnalElecTooltip,
+  renderDiurnalElecCanvas,
+  findNearestSignatureIndex,
+  formatEnergySignatureTooltip,
+  renderEnergySignatureCanvas,
+  formatEmpcScorecardTooltip,
+  renderEmpcScorecardCanvas,
+  renderOccupancyRibbonHtml,
+  renderTariffBenchmarksHtml,
+  renderRegimeAndSavingsHtml,
+} from "./js/analytics-charts.mjs";
+import { bindRovingKeyNavigation, syncRovingTabindex } from "./js/roving-a11y.mjs";
 import {
   GUIDE_CATEGORIES,
   GUIDE_CHAPTERS,
@@ -68,7 +98,18 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v58";
+const CLIENT_PWA_CACHE = "unbound-heat-v65";
+
+let lastBoilerTelemetry = [];
+let lastBoilerPeriodStats = null;
+let lastRoomSeries = [];
+let showRoomCompare = false;
+let lastAnalyticsData = null;
+let lastAnalyticsKey = null;
+let lastAnalyticsFetchedAt = 0;
+let analyticsFetchSeq = 0;
+let dailyEnergyMetric = "cost";
+let dailyEnergyDays = 14;
 
 let state = null;
 let activeSwCacheName = null;
@@ -99,6 +140,10 @@ let authBlocked = false;
 let serverAuthRequired = null;
 let flowSimDebounce = null;
 let whatIfInitialized = false;
+let activeModeDurationChoice = null;
+let lastRenderedFddHtml = "";
+let lastRenderedAdvisorHtml = "";
+let lastRenderedSuggestionsHtml = "";
 
 // Explicit clear-secret flags (so blank input keeps secret unless user clicks Clear)
 const clearSecretFlags = {
@@ -133,15 +178,36 @@ function escapeHtml(str) {
 }
 
 function syncDayNavBar() {
-  const bar = $("dayNavBar");
-  if (!bar) return;
   const show = historyRange === "today";
-  bar.classList.toggle("hidden", !show);
-  if (!show) return;
   const today = getLocalTodayDateStr();
   if (!selectedDayDate || selectedDayDate > today) selectedDayDate = today;
-  if ($("dayNavLabel")) $("dayNavLabel").textContent = formatDayNavLabel(selectedDayDate, today);
-  if ($("btnNextDay")) $("btnNextDay").disabled = selectedDayDate >= today;
+  const label = formatDayNavLabel(selectedDayDate, today);
+  const atToday = selectedDayDate >= today;
+
+  $("dayNavBar")?.classList.toggle("hidden", !show);
+  $("energyDayNavBar")?.classList.toggle("hidden", !show);
+  $("boilerDayNavBar")?.classList.toggle("hidden", !show);
+
+  document.querySelectorAll("#rangePills button, #energyRangePills button, #boilerRangePills button").forEach((b) => {
+    const on = (b.dataset.range || "today") === historyRange;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+
+  if (!show) return;
+  if ($("dayNavLabel")) $("dayNavLabel").textContent = label;
+  if ($("btnNextDay")) $("btnNextDay").disabled = atToday;
+  if ($("energyDayNavLabel")) $("energyDayNavLabel").textContent = label;
+  if ($("btnEnergyNextDay")) $("btnEnergyNextDay").disabled = atToday;
+  if ($("boilerDayNavLabel")) $("boilerDayNavLabel").textContent = label;
+  if ($("btnBoilerNextDay")) $("btnBoilerNextDay").disabled = atToday;
+  for (const inpId of ["energyDateInput", "boilerDateInput"]) {
+    const dateInp = $(inpId);
+    if (dateInp) {
+      dateInp.max = today;
+      if (dateInp.value !== selectedDayDate) dateInp.value = selectedDayDate;
+    }
+  }
 }
 
 function updateStickySaveBar() {
@@ -149,6 +215,7 @@ function updateStickySaveBar() {
   if (!bar) return;
   const hasDirty = dirtySections.size > 0;
   bar.classList.toggle("hidden", !hasDirty);
+  document.body.classList.toggle("has-sticky-save", hasDirty);
   const lbl = $("stickySaveLabel");
   if (lbl && hasDirty) {
     lbl.textContent = `Unsaved changes (${[...dirtySections].join(", ")})`;
@@ -308,18 +375,47 @@ function syncSeriesToggleButtons() {
   });
 }
 
-function drawTempChart(readings, hoverIdx = -1) {
+function updateTempChartSummary(readings, emptyMessage = "") {
+  const el = $("tempChartSummary");
+  if (!el) return;
+  if (!Array.isArray(readings) || readings.length === 0) {
+    el.textContent = emptyMessage || "No telemetry recorded for this period.";
+    return;
+  }
+  let minIn = Infinity;
+  let maxIn = -Infinity;
+  let heatPts = 0;
+  for (const r of readings) {
+    if (r.indoor_c != null && Number.isFinite(Number(r.indoor_c))) {
+      const v = Number(r.indoor_c);
+      if (v < minIn) minIn = v;
+      if (v > maxIn) maxIn = v;
+    }
+    if (r.heating_inferred) heatPts += 1;
+  }
+  const latest = readings[readings.length - 1];
+  const latestStr = latest?.indoor_c != null ? `latest ${Number(latest.indoor_c).toFixed(1)}°C` : "";
+  const rangeStr = Number.isFinite(minIn) ? `indoor ${minIn.toFixed(1)} to ${maxIn.toFixed(1)}°C` : "";
+  const parts = [`${readings.length} telemetry points`, rangeStr, latestStr, `${heatPts} heating intervals`].filter(Boolean);
+  el.textContent = parts.join(", ") + ".";
+}
+
+function drawTempChart(readings, hoverIdx = -1, { emptyMessage = "" } = {}) {
   renderTempChartCanvas($("tempChart"), readings, {
     chartSeries,
     hoverIdx,
     isLight: document.documentElement.dataset.theme === "light",
     timezone: getHomeTz(),
+    emptyMessage,
+    roomSeries: lastRoomSeries,
+    showRoomCompare,
   });
+  updateTempChartSummary(readings, emptyMessage);
 }
 
 function initChartSeriesToggles() {
   syncSeriesToggleButtons();
-  document.querySelectorAll("#chartSeriesToggles .series-btn").forEach((btn) => {
+  document.querySelectorAll("#chartSeriesToggles .series-btn[data-series]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.series;
       chartSeries[key] = !chartSeries[key];
@@ -327,6 +423,15 @@ function initChartSeriesToggles() {
       syncSeriesToggleButtons();
       drawTempChart(lastReadings);
     });
+  });
+  $("btnCompareRooms")?.addEventListener("click", () => {
+    showRoomCompare = !showRoomCompare;
+    const btn = $("btnCompareRooms");
+    if (btn) {
+      btn.classList.toggle("active", showRoomCompare);
+      btn.setAttribute("aria-pressed", String(showRoomCompare));
+    }
+    drawTempChart(lastReadings);
   });
 }
 
@@ -340,6 +445,12 @@ function resolveTheme(pref) {
   return colorSchemeMedia.matches ? "light" : "dark";
 }
 
+function isCanvasVisible(el) {
+  if (!el || el.offsetParent === null) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+
 function applyTheme(pref, { toast = false } = {}) {
   const valid = ["system", "light", "dark"].includes(pref) ? pref : "system";
   safeSetStorage(THEME_STORAGE_KEY, valid);
@@ -350,23 +461,36 @@ function applyTheme(pref, { toast = false } = {}) {
   const meta = $("metaThemeColor");
   if (meta) meta.setAttribute("content", resolved === "light" ? "#f3f6fb" : "#090c12");
 
-  const icons = { system: "◐", light: "☀", dark: "☾" };
   const labels = {
     system: `Follows device (${resolved})`,
     light: "Light mode",
     dark: "Dark mode",
   };
-  if ($("themeQuickIcon")) $("themeQuickIcon").textContent = icons[valid];
   if ($("themeStatusLabel")) $("themeStatusLabel").textContent = labels[valid];
+  const quickBtn = $("btnThemeQuick");
+  if (quickBtn) {
+    quickBtn.setAttribute("aria-label", `Switch theme (currently ${labels[valid]})`);
+    quickBtn.title = `Switch theme (currently ${labels[valid]})`;
+  }
   document.querySelectorAll("#themeSegmented button").forEach((b) => {
     const active = b.dataset.themePref === valid;
     b.classList.toggle("active", active);
     b.setAttribute("aria-checked", String(active));
   });
+  syncRovingTabindex($("themeSegmented"));
 
-  if (lastReadings.length) {
-    drawTempChart(lastReadings);
+  $("chartTooltip")?.classList.add("hidden");
+  $("predictiveTooltip")?.classList.add("hidden");
+  for (const tid of ["boilerTimelineTooltip", "pressureTooltip", "dailyEnergyTooltip", "diurnalElecTooltip", "energySignatureTooltip", "empcScorecardTooltip"]) {
+    $(tid)?.classList.add("hidden");
   }
+  if (isCanvasVisible($("tempChart"))) {
+    drawTempChart(lastReadings, -1);
+  }
+  if (isCanvasVisible($("predictiveCanvas"))) {
+    drawPredictiveTimeline(null);
+  }
+  redrawVisibleAnalyticsCanvases();
   if (toast) showToast(`Theme: ${labels[valid]}`);
 }
 
@@ -497,11 +621,13 @@ function renderRoomTabs(s) {
       pendingTarget = null;
       if (roomChanged) {
         lastHistoryFetchedAt = 0;
+        lastAnalyticsFetchedAt = 0;
         invalidateEmpcForecastCache({ clearHistory: true });
       }
       if (state) renderStatus(state);
       if (document.querySelector(".nav-btn[data-tab='history']")?.classList.contains("active")) {
         loadHistory();
+        fetchAnalyticsIfNeeded(false);
       }
     });
   }
@@ -522,6 +648,7 @@ function renderRoomTabs(s) {
       if (nameSpan && nameSpan.textContent !== String(r.name ?? "")) nameSpan.textContent = r.name ?? "";
       if (tempSmall && tempSmall.textContent !== t) tempSmall.textContent = t;
     });
+    syncRovingTabindex(bar);
     return;
   }
 
@@ -532,6 +659,7 @@ function renderRoomTabs(s) {
       <span>${escapeHtml(r.name)}</span><small>${escapeHtml(t)}</small>
     </button>`;
   }).join("");
+  syncRovingTabindex(bar);
 }
 
 function renderSensorChecklists(s) {
@@ -597,7 +725,7 @@ function renderRoomsEditor(s) {
       <div class="phone-edit-card" data-rnode="${nid}">
         <div class="phone-edit-top">
           <strong>Node ${nid} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${escapeHtml(t)})</strong>
-          <div style="display:flex;gap:10px;align-items:center;">
+          <div class="room-edit-actions">
             <button type="button" class="link-btn" data-save-room="${nid}">Save</button>
             <button type="button" class="link-btn" style="color:var(--red);" data-remove-room="${nid}" data-rname="${escapeHtml(r.name)}">Unpair</button>
           </div>
@@ -610,24 +738,32 @@ function renderRoomsEditor(s) {
       </div>`;
   }).join("");
 
-  container.querySelectorAll('[data-rfield="offsetC"]').forEach((inp) => {
+  container.querySelectorAll("[data-rfield]").forEach((inp) => {
+    if (inp.tagName !== "INPUT") return;
     inp.addEventListener("input", () => {
-      const hint = inp.closest(".phone-edit-card")?.querySelector('[data-rfield="offsetHint"]');
-      if (hint) hint.textContent = describeRoomOffset(inp.value);
+      const card = inp.closest(".phone-edit-card");
+      if (card) card.dataset.roomDirty = "1";
+      if (inp.dataset.rfield === "offsetC") {
+        const hint = card?.querySelector('[data-rfield="offsetHint"]');
+        if (hint) hint.textContent = describeRoomOffset(inp.value);
+      }
     });
   });
 
   container.querySelectorAll("[data-save-room]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const nodeId = Number(btn.dataset.saveRoom);
-      const card = btn.closest(".phone-edit-card");
-      const name = card.querySelector('[data-rfield="name"]').value.trim();
-      const offsetC = Number(card.querySelector('[data-rfield="offsetC"]').value);
-      try {
-        const res = await api("POST", `/api/rooms/${nodeId}`, { name, offsetC: Number.isFinite(offsetC) ? offsetC : 0 });
-        renderStatus(res.status);
-        showToast(`Saved ${res.room.name}`);
-      } catch (e) { showToast(e.message); }
+      await withPendingButton(btn, async () => {
+        const nodeId = Number(btn.dataset.saveRoom);
+        const card = btn.closest(".phone-edit-card");
+        const name = card.querySelector('[data-rfield="name"]').value.trim();
+        const offsetC = Number(card.querySelector('[data-rfield="offsetC"]').value);
+        try {
+          const res = await api("POST", `/api/rooms/${nodeId}`, { name, offsetC: Number.isFinite(offsetC) ? offsetC : 0 });
+          if (card) delete card.dataset.roomDirty;
+          renderStatus(res.status);
+          showToast(`Saved ${res.room.name}`);
+        } catch (e) { showToast(e.message); }
+      });
     });
   });
 
@@ -642,12 +778,16 @@ function renderRoomsEditor(s) {
         danger: true,
       });
       if (!confirmed) return;
-      try {
-        const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000);
-        if (selectedNodeId === nodeId) selectedNodeId = null;
-        renderStatus(res.status);
-        showToast(`Unpaired ${rname}`);
-      } catch (e) { showToast(e.message); }
+      await withPendingButton(btn, async () => {
+        try {
+          const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000);
+          if (selectedNodeId === nodeId) selectedNodeId = null;
+          const card = btn.closest(".phone-edit-card");
+          if (card) delete card.dataset.roomDirty;
+          renderStatus(res.status);
+          showToast(`Unpaired ${rname}`);
+        } catch (e) { showToast(e.message); }
+      });
     });
   });
 }
@@ -831,6 +971,9 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     } else {
       regStrip.classList.add("hidden");
     }
+  }
+  if ($("energyRegimeSavingsBox")) {
+    $("energyRegimeSavingsBox").innerHTML = renderRegimeAndSavingsHtml(energy, energy7d);
   }
   if ($("energyWeekStrip") && energy7d) {
     const c7 = energy7d.currency || cur;
@@ -1154,7 +1297,14 @@ async function requestFlowSimulation(simFlow) {
         warnStrip.classList.add("hidden");
       }
     }
-  } catch {}
+  } catch (err) {
+    if ($("simGasDelta")) $("simGasDelta").textContent = "Unavailable";
+    const warnStrip = $("simUnderpoweredStrip");
+    if (warnStrip) {
+      warnStrip.textContent = `Could not simulate flow temperature (${err?.message || "offline"}).`;
+      warnStrip.classList.remove("hidden");
+    }
+  }
 }
 
 function scheduleFlowSimulation(immediate = false) {
@@ -1223,9 +1373,15 @@ function renderSuggestions(s) {
   if (!card || !list) return;
   const items = s.suggestions || [];
   card.classList.toggle("hidden", items.length === 0);
-  if (!items.length) return;
+  if (!items.length) {
+    if (lastRenderedSuggestionsHtml) {
+      list.innerHTML = "";
+      lastRenderedSuggestionsHtml = "";
+    }
+    return;
+  }
 
-  list.innerHTML = items.map((sg) => `
+  const nextHtml = items.map((sg) => `
     <div class="suggestion-item">
       <div>${escapeHtml(sg.reason)}</div>
       <div class="btn-row" style="margin-top:0;">
@@ -1235,27 +1391,79 @@ function renderSuggestions(s) {
     </div>
   `).join("");
 
-  list.querySelectorAll("[data-apply-sug]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        const res = await api("POST", "/api/suggestions/apply", { id: btn.dataset.applySug });
-        editConfig = structuredClone(res.status.config);
-        renderStatus(res.status);
-        populateForms();
-        showToast("Schedule updated from learned suggestion");
-      } catch (e) { showToast(e.message); }
-    });
-  });
+  if (nextHtml === lastRenderedSuggestionsHtml || list.querySelector(".is-pending")) return;
+  const focusedEl = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focusedEl?.dataset?.applySug
+    ? `[data-apply-sug="${CSS.escape(focusedEl.dataset.applySug)}"]`
+    : (focusedEl?.dataset?.dismissSug ? `[data-dismiss-sug="${CSS.escape(focusedEl.dataset.dismissSug)}"]` : null);
 
-  list.querySelectorAll("[data-dismiss-sug]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        const res = await api("POST", "/api/suggestions/dismiss", { id: btn.dataset.dismissSug });
-        renderStatus(res.status);
-        showToast("Suggestion dismissed");
-      } catch (e) { showToast(e.message); }
+  list.innerHTML = nextHtml;
+  lastRenderedSuggestionsHtml = nextHtml;
+
+  if (!list.dataset.boundClick) {
+    list.dataset.boundClick = "1";
+    list.addEventListener("click", async (e) => {
+      const applyBtn = e.target.closest?.("[data-apply-sug]");
+      if (applyBtn) {
+        let res = null;
+        let err = null;
+        await withPendingButton(applyBtn, async () => {
+          try {
+            res = await api("POST", "/api/suggestions/apply", { id: applyBtn.dataset.applySug });
+          } catch (ex) { err = ex; }
+        });
+        if (err) {
+          showToast(err.message);
+        } else if (res) {
+          editConfig = structuredClone(res.status.config);
+          lastRenderedSuggestionsHtml = "";
+          renderStatus(res.status);
+          populateForms();
+          showToast("Schedule updated from learned suggestion");
+        }
+        return;
+      }
+      const dismissBtn = e.target.closest?.("[data-dismiss-sug]");
+      if (dismissBtn) {
+        let res = null;
+        let err = null;
+        await withPendingButton(dismissBtn, async () => {
+          try {
+            res = await api("POST", "/api/suggestions/dismiss", { id: dismissBtn.dataset.dismissSug });
+          } catch (ex) { err = ex; }
+        });
+        if (err) {
+          showToast(err.message);
+        } else if (res) {
+          lastRenderedSuggestionsHtml = "";
+          renderStatus(res.status);
+          showToast("Suggestion dismissed");
+        }
+      }
     });
-  });
+  }
+
+  if (focusKey) {
+    list.querySelector(focusKey)?.focus();
+  }
+}
+
+function renderWeatherConditionHtml(condition) {
+  const text = String(condition || "").trim();
+  const low = text.toLowerCase();
+  let paths = '<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.5v2M12 19.5v2M4.8 4.8l1.5 1.5M17.7 17.7l1.5 1.5M2.5 12h2M19.5 12h2M4.8 19.2l1.5-1.5M17.7 6.3l1.5-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>';
+  if (/thunder|storm|hail/.test(low)) {
+    paths = '<path d="M6.5 15h10.5a3.5 3.5 0 0 0 .5-6.95A5.5 5.5 0 0 0 6.8 6.5 4 4 0 0 0 6.5 15z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 15l-2 4h3l-1.5 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>';
+  } else if (/snow/.test(low)) {
+    paths = '<path d="M6.5 14h10.5a3.5 3.5 0 0 0 .5-6.95A5.5 5.5 0 0 0 6.8 5.5 4 4 0 0 0 6.5 14z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.5 18h.01M12 19h.01M15.5 18h.01" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>';
+  } else if (/rain|drizzle|shower/.test(low)) {
+    paths = '<path d="M6.5 14h10.5a3.5 3.5 0 0 0 .5-6.95A5.5 5.5 0 0 0 6.8 5.5 4 4 0 0 0 6.5 14z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.5 17l-1 3M12.5 17l-1 3M16.5 17l-1 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>';
+  } else if (/fog|mist/.test(low)) {
+    paths = '<path d="M4 9h16M3 13h18M5 17h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>';
+  } else if (/cloud|overcast/.test(low)) {
+    paths = '<path d="M6.5 17h10.5a3.5 3.5 0 0 0 .5-6.95A5.5 5.5 0 0 0 6.8 8.5 4 4 0 0 0 6.5 17z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>';
+  }
+  return `<svg viewBox="0 0 24 24" class="weather-ico" aria-hidden="true">${paths}</svg><span>${escapeHtml(text || "-")}</span>`;
 }
 
 // --- Render Live Status ---
@@ -1367,11 +1575,35 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
           : activeModeNow.toUpperCase();
   $("humidityChip").textContent = th.humidityPct != null ? `Humidity ${Number(th.humidityPct).toFixed(0)}%` : "Humidity --%";
 
+  const dialSignals = buildDialMicroSignals(s, activeRoom);
+  const dialBoilerChip = $("dialBoilerChip");
+  if (dialBoilerChip) {
+    if (dialSignals.burnerChipText) {
+      dialBoilerChip.textContent = dialSignals.burnerChipText;
+      dialBoilerChip.className = `badge-chip dial-boiler-chip${dialSignals.burnerChipTone === "dhw" ? " dhw" : ""}`;
+    } else {
+      dialBoilerChip.classList.add("hidden");
+    }
+  }
+  const dialEtaLine = $("dialEtaLine");
+  if (dialEtaLine) {
+    if (dialSignals.etaText) {
+      dialEtaLine.textContent = dialSignals.etaText;
+      dialEtaLine.classList.remove("hidden");
+    } else {
+      dialEtaLine.textContent = "";
+      dialEtaLine.classList.add("hidden");
+    }
+  }
+
+  const dialGap = (indoor != null && displayTarget != null) ? (Number(displayTarget) - Number(indoor)) : 0;
   $("dialState").textContent = isOff
     ? (activeRoom.openWindow ? "WINDOW PAUSE" : "HEATING OFF")
     : th.heatingInferred
       ? "HEATING"
-      : "AT TARGET";
+      : dialGap >= 0.25
+        ? "CALLING"
+        : "AT TARGET";
   $("indoorTemp").textContent = indoor != null ? Number(indoor).toFixed(1) : "--.-";
   $("targetTemp").textContent = isOff ? "Off" : `${Number(displayTarget).toFixed(1)}°C`;
 
@@ -1531,6 +1763,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-checked", String(active));
   });
+  syncRovingTabindex($("modeSegmented"));
   const timerBox = $("modeTimerBox");
   if (timerBox) {
     const showTimer = activeMode === "eco" || activeMode === "off";
@@ -1547,8 +1780,25 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       if ($("modeDurNextBtn")) {
         $("modeDurNextBtn").textContent = nextBlkStart ? `Until ${nextBlkStart}` : "Next block";
       }
+      if (!modeTimerActive) {
+        activeModeDurationChoice = null;
+      } else if (activeModeDurationChoice && activeModeDurationChoice.untilRaw && activeModeDurationChoice.untilRaw !== modeUntilRaw) {
+        activeModeDurationChoice = null;
+      }
+      let matchedDurKey = !modeTimerActive ? "0" : (activeModeDurationChoice?.key || null);
+      if (modeTimerActive && !matchedDurKey) {
+        if (nextBlkStart && formatHomeTime(modeUntilMs, tz) === nextBlkStart) {
+          matchedDurKey = "next";
+        } else if (modeRemMin != null) {
+          const presetMins = [60, 120, 180, 360];
+          const hit = presetMins.find((m) => Math.abs(modeRemMin - m) <= 2);
+          if (hit) matchedDurKey = String(hit);
+        }
+      }
       document.querySelectorAll("#modeDurationRow .mode-dur-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.modeDur === "0" && !modeTimerActive);
+        const isActive = matchedDurKey != null && b.dataset.modeDur === matchedDurKey;
+        b.classList.toggle("active", isActive);
+        b.setAttribute("aria-pressed", String(isActive));
       });
       const untilInp = $("modeUntilInput");
       if (untilInp && document.activeElement !== untilInp) {
@@ -1596,7 +1846,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
 
   $("weatherCardTitle").textContent = `${loc.postcode || loc.city || "Local"} Weather · Thermal Model`;
   if (w?.current) {
-    $("weatherCond").textContent = `${w.current.icon} ${w.current.condition}`;
+    $("weatherCond").innerHTML = renderWeatherConditionHtml(w.current.condition);
     $("outTemp").textContent = `${w.current.tempC != null ? Number(w.current.tempC).toFixed(1) : "--"}°C`;
     $("outFeels").textContent = `Feels ${w.current.apparentC != null ? Number(w.current.apparentC).toFixed(1) : "--"}°`;
     $("outWind").textContent = `${Math.round(w.current.windKmh || 0)} km/h ${w.current.windCompass || ""}`;
@@ -1605,7 +1855,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     $("outSolar").textContent = `${Math.round(solVal)} W/m²`;
     $("solarStatus").textContent = w.exposure?.solarGainActive ? "Facade solar active" : "No solar trim";
 
-    if (Array.isArray(w.upcoming)) {
+    if (Array.isArray(w.upcoming) && w.upcoming.length > 0) {
       $("forecastStrip").innerHTML = w.upcoming.slice(0, 12).map((u) => {
         const hh = u.ts ? formatHomeTime(u.ts, tz) : (u.time || "").slice(11, 16);
         const tOut = u.temp_c != null ? `${Math.round(u.temp_c)}°` : "--°";
@@ -1617,7 +1867,11 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
             <div class="fc-meta">${Math.round(u.direct_radiation || 0)} W</div>
           </div>`;
       }).join("");
+    } else if ($("forecastStrip")) {
+      $("forecastStrip").innerHTML = `<div class="muted" style="font-size:12px;">Waiting for 12-hour forecast… Check Location in Settings if this persists.</div>`;
     }
+  } else if ($("forecastStrip")) {
+    $("forecastStrip").innerHTML = `<div class="muted" style="font-size:12px;">Waiting for local weather forecast… Set your postcode or city in Settings → Location.</div>`;
   }
 
   const sched = dec.details?.sched;
@@ -1633,25 +1887,28 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       `Next: ${sched.nextBlock.label} (${sched.nextBlock.targetC}°C at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;
   }
 
-  $("presenceList").innerHTML = (p.devices || []).map((d) => {
-    const dotClass = (d.online || d.withinGrace) ? "online" : "offline";
-    const statusLabel = d.online
-      ? `Connected (${d.method || "Wi-Fi"})`
-      : d.withinGrace
-        ? `Grace period · seen ${timeAgo(d.lastSeenAt)}`
-        : `Away · last seen ${timeAgo(d.lastSeenAt)}`;
-    return `
-      <div class="phone-row">
-        <div class="phone-left">
-          <span class="status-dot ${dotClass}" aria-hidden="true"></span>
-          <div>
-            <div><strong>${escapeHtml(d.name)}</strong></div>
-            <div class="phone-meta">${escapeHtml(statusLabel)}</div>
+  const presenceDevices = p.devices || [];
+  $("presenceList").innerHTML = presenceDevices.length > 0
+    ? presenceDevices.map((d) => {
+      const dotClass = (d.online || d.withinGrace) ? "online" : "offline";
+      const statusLabel = d.online
+        ? `Connected (${d.method || "Wi-Fi"})`
+        : d.withinGrace
+          ? `Grace period · seen ${timeAgo(d.lastSeenAt)}`
+          : `Away · last seen ${timeAgo(d.lastSeenAt)}`;
+      return `
+        <div class="phone-row">
+          <div class="phone-left">
+            <span class="status-dot ${dotClass}" aria-hidden="true"></span>
+            <div>
+              <div><strong>${escapeHtml(d.name)}</strong></div>
+              <div class="phone-meta">${escapeHtml(statusLabel)}</div>
+            </div>
           </div>
-        </div>
-        <div class="phone-meta">${escapeHtml(d.lastIp || d.ip || d.mdnsMatch || "Unset")}</div>
-      </div>`;
-  }).join("");
+          <div class="phone-meta">${escapeHtml(d.lastIp || d.ip || d.mdnsMatch || "Unset")}</div>
+        </div>`;
+    }).join("")
+    : `<div class="muted" style="font-size:12px;">No Wi-Fi phones configured yet. Add a phone in Settings → Wi-Fi Presence Phones.</div>`;
 
   const forceVal = p.forced || "auto";
   document.querySelectorAll("#presenceSegmented button").forEach((b) => {
@@ -1659,6 +1916,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     b.classList.toggle("active", active);
     b.setAttribute("aria-checked", String(active));
   });
+  syncRovingTabindex($("presenceSegmented"));
 
   const activeInput = document.activeElement;
   if (s.config) {
@@ -1670,7 +1928,8 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       populateForms();
     }
   }
-  if (!activeInput?.closest("#roomsEditor")) {
+  const hasDirtyRoomCard = Boolean($("roomsEditor")?.querySelector('[data-room-dirty="1"]'));
+  if (!activeInput?.closest("#roomsEditor") && !hasDirtyRoomCard) {
     renderRoomsEditor(s);
   }
   if (!dirtySections.has("settings") && !activeInput?.closest("#daySensorsChecklist, #nightSensorsChecklist")) {
@@ -1766,6 +2025,7 @@ function updateDialFromPointer(evt) {
 const dialEl = $("dialInteract");
 if (dialEl) {
   dialEl.addEventListener("pointerdown", (e) => {
+    if (e.button != null && e.button !== 0) return;
     if (dialPointerStart) return;
     dialPointerStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
     draggingDial = false;
@@ -1834,26 +2094,41 @@ function invalidateEmpcForecastCache({ clearHistory = false } = {}) {
   }
 }
 
+async function withPendingButton(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.classList.add("is-pending");
+  try {
+    return await fn();
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove("is-pending");
+  }
+}
+
 $("btnMinus")?.addEventListener("click", () => adjustTarget(-0.5));
 $("btnPlus")?.addEventListener("click", () => adjustTarget(+0.5));
 $("btnResume")?.addEventListener("click", async () => {
-  try {
-    const curRoom = state ? getActiveRoom(state) : null;
-    const hasRoomOv = Boolean(curRoom?.boost || curRoom?.manualHold || curRoom?.openWindow);
-    const activeMode = state?.config?.mode?.activeMode || "auto";
-    const modeUntil = state?.config?.mode?.modeUntil || null;
-    const hasTimedMode = activeMode !== "auto" && modeUntil && Date.parse(modeUntil) > Date.now();
-    let latest = null;
-    if (hasRoomOv) {
-      latest = await api("POST", "/api/resume", { nodeId: selectedNodeId });
-    }
-    if (hasTimedMode || !hasRoomOv) {
-      latest = await api("POST", "/api/mode", { mode: "auto" });
-    }
-    if (latest) renderStatus(latest);
-    invalidateEmpcForecastCache();
-    showToast("Resumed automatic schedule");
-  } catch (e) { showToast(e.message); }
+  const btn = $("btnResume");
+  await withPendingButton(btn, async () => {
+    try {
+      const curRoom = state ? getActiveRoom(state) : null;
+      const hasRoomOv = Boolean(curRoom?.boost || curRoom?.manualHold || curRoom?.openWindow);
+      const activeMode = state?.config?.mode?.activeMode || "auto";
+      const modeUntil = state?.config?.mode?.modeUntil || null;
+      const hasTimedMode = activeMode !== "auto" && modeUntil && Date.parse(modeUntil) > Date.now();
+      let latest = null;
+      if (hasRoomOv) {
+        latest = await api("POST", "/api/resume", { nodeId: selectedNodeId });
+      }
+      if (hasTimedMode || !hasRoomOv) {
+        latest = await api("POST", "/api/mode", { mode: "auto" });
+      }
+      if (latest) renderStatus(latest);
+      invalidateEmpcForecastCache();
+      showToast("Resumed automatic schedule");
+    } catch (e) { showToast(e.message); }
+  });
 });
 
 $("boostChipRow")?.addEventListener("click", async (e) => {
@@ -1862,20 +2137,24 @@ $("boostChipRow")?.addEventListener("click", async (e) => {
   const payload = { minutes: Number(btn.dataset.boostMin), nodeId: selectedNodeId };
   if (btn.dataset.boostTarget) payload.targetC = Number(btn.dataset.boostTarget);
   else if (btn.dataset.boostDelta) payload.deltaC = Number(btn.dataset.boostDelta);
-  try {
-    renderStatus(await api("POST", "/api/boost", payload));
-    invalidateEmpcForecastCache();
-    showToast(btn.dataset.boostToast || `Boost active for ${payload.minutes}m`);
-  } catch (err) { showToast(err.message); }
+  await withPendingButton(btn, async () => {
+    try {
+      renderStatus(await api("POST", "/api/boost", payload));
+      invalidateEmpcForecastCache();
+      showToast(btn.dataset.boostToast || `Boost active for ${payload.minutes}m`);
+    } catch (err) { showToast(err.message); }
+  });
 });
 
 document.querySelectorAll("#modeSegmented button").forEach((btn) => {
   btn.addEventListener("click", async () => {
-    try {
-      renderStatus(await api("POST", "/api/mode", { mode: btn.dataset.mode }));
-      invalidateEmpcForecastCache();
-      showToast(`Mode: ${btn.dataset.mode.toUpperCase()}`);
-    } catch (e) { showToast(e.message); }
+    await withPendingButton(btn, async () => {
+      try {
+        renderStatus(await api("POST", "/api/mode", { mode: btn.dataset.mode }));
+        invalidateEmpcForecastCache();
+        showToast(`Mode: ${btn.dataset.mode.toUpperCase()}`);
+      } catch (e) { showToast(e.message); }
+    });
   });
 });
 
@@ -1895,11 +2174,15 @@ $("modeDurationRow")?.addEventListener("click", async (e) => {
     const hrs = Number(dur) / 60;
     toast = `${mode.toUpperCase()} for ${hrs >= 1 ? `${hrs}h` : `${dur}m`}, then Auto`;
   }
-  try {
-    renderStatus(await api("POST", "/api/mode", payload));
-    invalidateEmpcForecastCache();
-    showToast(toast);
-  } catch (err) { showToast(err.message); }
+  await withPendingButton(btn, async () => {
+    try {
+      const updated = await api("POST", "/api/mode", payload);
+      activeModeDurationChoice = dur === "0" ? null : { key: dur, untilRaw: updated?.config?.mode?.modeUntil || null };
+      renderStatus(updated);
+      invalidateEmpcForecastCache();
+      showToast(toast);
+    } catch (err) { showToast(err.message); }
+  });
 });
 
 $("btnSetModeUntil")?.addEventListener("click", async () => {
@@ -2050,7 +2333,14 @@ async function loadHistory() {
     if (seq !== historyFetchSeq || reqNodeId !== getEffectiveNodeId()) return;
     lastHistoryNodeId = reqNodeId;
     lastReadings = data.readings || [];
+    lastBoilerTelemetry = Array.isArray(data.boilerTelemetry) ? data.boilerTelemetry : [];
+    lastBoilerPeriodStats = data.boilerPeriodStats || null;
+    lastRoomSeries = Array.isArray(data.roomSeries) ? data.roomSeries : [];
     lastHistoryFetchedAt = Date.now();
+    if ($("btnCompareRooms")) {
+      $("btnCompareRooms").classList.toggle("hidden", lastRoomSeries.length === 0);
+      if (lastRoomSeries.length === 0) showRoomCompare = false;
+    }
     if (data.summary?.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(data.summary.avgHumidityPct)}%`;
     } else if ($("humToggleLabel")) {
@@ -2058,13 +2348,23 @@ async function loadHistory() {
     }
     drawTempChart(lastReadings);
     drawPredictiveTimeline();
+    drawBoilerTimeline();
     if (data.energy) {
       renderEnergyCard(data.energy, state?.energy7d, lbl, state?.hddPerformance);
     }
     if (data.smartMeter) {
       renderSmartMeterCard(data.smartMeter, lbl);
     }
-  } catch {}
+  } catch (err) {
+    if (seq !== historyFetchSeq) return;
+    const msg = `Could not load history (${err?.message || "offline"})`;
+    if (lastReadings.length === 0) {
+      drawTempChart([], -1, { emptyMessage: msg });
+    } else {
+      updateTempChartSummary(lastReadings, msg);
+      showToast(msg);
+    }
+  }
 }
 
 async function loadActivity() {
@@ -2080,7 +2380,11 @@ async function loadActivity() {
           ${ev.detail ? `<div class="act-detail">${escapeHtml(ev.detail)}</div>` : ""}
         </div>`;
     }).join("") || `<div class="muted">No events logged yet.</div>`;
-  } catch {}
+  } catch (err) {
+    if ($("activityFeed")) {
+      $("activityFeed").innerHTML = `<div class="muted">Could not load activity log (${escapeHtml(err?.message || "offline")}). Tap Refresh to retry.</div>`;
+    }
+  }
 }
 
 const tempCanvas = $("tempChart");
@@ -2100,6 +2404,7 @@ if (tempCanvas) {
     drawTempChart(lastReadings, idx);
     const tip = $("chartTooltip");
     tip.classList.remove("hidden");
+    tip.classList.toggle("align-right", computeChartTooltipSide(relX) === "right");
     const tz = getHomeTz();
     const spanT = maxT - minT;
     const t = spanT > 30 * 3600 * 1000 ? formatHomeDateTime(r.ts, tz) : formatHomeTime(r.ts, tz);
@@ -2112,10 +2417,24 @@ if (tempCanvas) {
     if (chartSeries.heating && r.heating_inferred) parts2.push("Heating");
     tip.innerHTML = parts2.length ? `${parts1.join(" · ")}<br>${parts2.join(" · ")}` : parts1.join(" · ");
   }
-  tempCanvas.addEventListener("pointermove", (e) => handleChartHover(e.clientX));
-  tempCanvas.addEventListener("pointerleave", () => {
+  function clearChartHover() {
     $("chartTooltip")?.classList.add("hidden");
     drawTempChart(lastReadings, -1);
+  }
+  tempCanvas.addEventListener("pointerdown", (e) => handleChartHover(e.clientX));
+  tempCanvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "mouse" || e.buttons > 0 || e.pressure > 0) {
+      handleChartHover(e.clientX);
+    }
+  });
+  tempCanvas.addEventListener("pointerleave", (e) => {
+    if (e.pointerType === "mouse") clearChartHover();
+  });
+  tempCanvas.addEventListener("pointercancel", () => clearChartHover());
+  document.addEventListener("pointerdown", (e) => {
+    if (e.target !== tempCanvas && !$("chartTooltip")?.classList.contains("hidden")) {
+      clearChartHover();
+    }
   });
   if (typeof ResizeObserver === "function") {
     const ro = new ResizeObserver(() => {
@@ -2127,36 +2446,63 @@ if (tempCanvas) {
   }
 }
 
-document.querySelectorAll("#rangePills button").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("#rangePills button").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    historyRange = btn.dataset.range || "today";
-    if (historyRange === "today") {
-      selectedDayDate = getLocalTodayDateStr();
-    }
-    syncDayNavBar();
-    loadHistory();
-  });
-});
-$("btnPrevDay")?.addEventListener("click", () => {
-  selectedDayDate = shiftDateStr(selectedDayDate || getLocalTodayDateStr(), -1);
+function selectHistoryRange(nextRange) {
+  historyRange = nextRange || "today";
+  if (historyRange === "today") {
+    selectedDayDate = getLocalTodayDateStr();
+  }
   syncDayNavBar();
   loadHistory();
-});
-$("btnNextDay")?.addEventListener("click", () => {
+}
+
+function stepHistoryDay(deltaDays) {
   const today = getLocalTodayDateStr();
-  const next = shiftDateStr(selectedDayDate || today, 1);
-  selectedDayDate = next > today ? today : next;
+  const shifted = shiftDateStr(selectedDayDate || today, deltaDays);
+  selectedDayDate = shifted > today ? today : shifted;
+  historyRange = "today";
   syncDayNavBar();
   loadHistory();
+}
+
+function selectHistoryDate(dateStr) {
+  const clean = String(dateStr || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return;
+  const today = getLocalTodayDateStr();
+  selectedDayDate = clean > today ? today : clean;
+  historyRange = "today";
+  syncDayNavBar();
+  loadHistory();
+}
+
+document.querySelectorAll("#rangePills button, #energyRangePills button, #boilerRangePills button").forEach((btn) => {
+  btn.addEventListener("click", () => selectHistoryRange(btn.dataset.range || "today"));
 });
+$("btnPrevDay")?.addEventListener("click", () => stepHistoryDay(-1));
+$("btnEnergyPrevDay")?.addEventListener("click", () => stepHistoryDay(-1));
+$("btnBoilerPrevDay")?.addEventListener("click", () => stepHistoryDay(-1));
+$("btnNextDay")?.addEventListener("click", () => stepHistoryDay(1));
+$("btnEnergyNextDay")?.addEventListener("click", () => stepHistoryDay(1));
+$("btnBoilerNextDay")?.addEventListener("click", () => stepHistoryDay(1));
 $("dayNavLabel")?.addEventListener("click", () => {
   const today = getLocalTodayDateStr();
   if (selectedDayDate === today) return;
-  selectedDayDate = today;
-  syncDayNavBar();
-  loadHistory();
+  selectHistoryDate(today);
+});
+$("energyDayNavLabel")?.addEventListener("click", () => {
+  const today = getLocalTodayDateStr();
+  if (selectedDayDate === today) return;
+  selectHistoryDate(today);
+});
+$("boilerDayNavLabel")?.addEventListener("click", () => {
+  const today = getLocalTodayDateStr();
+  if (selectedDayDate === today) return;
+  selectHistoryDate(today);
+});
+$("energyDateInput")?.addEventListener("change", (e) => {
+  selectHistoryDate(e.target.value);
+});
+$("boilerDateInput")?.addEventListener("change", (e) => {
+  selectHistoryDate(e.target.value);
 });
 $("btnRefreshActivity")?.addEventListener("click", loadActivity);
 $("btnExportCsv")?.addEventListener("click", async () => {
@@ -2278,16 +2624,22 @@ $("importBackupFile")?.addEventListener("change", async (e) => {
 
 // --- Schedule & 24h Timeline (with midnight wrap segment + home TZ now marker) ---
 function renderScheduleTimeline() {
+  const bar = $("timelineBar");
+  const lbl = $("schedActiveLabel");
+  if (lbl) lbl.textContent = activeSchedKey.toUpperCase();
   const segments = buildTimelineSegments(editConfig?.schedules?.[activeSchedKey] || []);
-  if (!segments.length) return;
+  if (!segments.length) {
+    if (bar) bar.innerHTML = "";
+    return;
+  }
 
   const segsHtml = segments.map((seg) =>
     `<div class="tl-seg" style="width:${seg.widthPct.toFixed(2)}%;background:${tempColor(seg.targetC)}" title="${escapeHtml(seg.label)} ${seg.targetC}°C">${seg.widthPct > 11 ? `${seg.targetC}°` : ""}</div>`
   );
   const nowMin = getHomeMinutesOfDay(getHomeTz());
   const nowPct = (nowMin / 1440) * 100;
-  $("timelineBar").innerHTML = segsHtml.join("") + `<div class="tl-now" style="left:${nowPct.toFixed(2)}%"></div>`;
-  $("schedActiveLabel").textContent = activeSchedKey.toUpperCase();
+  if (bar) bar.innerHTML = segsHtml.join("") + `<div class="tl-now" style="left:${nowPct.toFixed(2)}%"></div>`;
+  renderOccupancyRibbon();
 }
 
 function toggleClearButton(btnId, hasSaved) {
@@ -2509,13 +2861,14 @@ bindClearSecretButton("btnClearHaToken", "cfgHaToken", "haToken", "Home Assistan
 
 function renderScheduleEditor() {
   const blocks = editConfig.schedules[activeSchedKey] || [];
+  const onlyOne = blocks.length <= 1;
   renderScheduleTimeline();
   $("scheduleEditor").innerHTML = blocks.map((b, i) => `
     <div class="block-row" data-idx="${i}">
       <input type="time" value="${escapeHtml(b.start)}" data-field="start" aria-label="Block start time" />
       <input type="text" value="${escapeHtml(b.label)}" data-field="label" placeholder="Label" aria-label="Block label" />
       <input type="number" step="0.5" min="8" max="26" value="${Number(b.targetC)}" data-field="targetC" aria-label="Target temperature" />
-      <button type="button" class="btn-icon" data-del-block="${i}" title="Remove block" aria-label="Remove block">×</button>
+      <button type="button" class="btn-icon" data-del-block="${i}" ${onlyOne ? "disabled" : ""} title="${onlyOne ? "At least one schedule block is required" : "Remove block"}" aria-label="Remove block">×</button>
     </div>
   `).join("");
 
@@ -2548,6 +2901,7 @@ document.querySelectorAll("#schedTypeTabs button").forEach((btn) => {
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
     });
+    syncRovingTabindex($("schedTypeTabs"));
     activeSchedKey = btn.dataset.sched;
     renderScheduleEditor();
   });
@@ -2573,20 +2927,27 @@ function collectScheduleIntoEditConfig() {
   editConfig.temperatures.holidayC = numOr("cfgHolidayC", editConfig.temperatures.holidayC);
 }
 
-$("btnSaveSchedule")?.addEventListener("click", async () => {
+async function saveScheduleChanges() {
   collectScheduleIntoEditConfig();
-  try {
-    const res = await api("PUT", "/api/config", {
-      temperatures: editConfig.temperatures,
-      schedules: editConfig.schedules,
-    });
-    editConfig = structuredClone(res.config);
-    lastServerConfig = structuredClone(res.config);
-    dirtySections.delete("schedule");
-    updateStickySaveBar();
-    renderStatus(res.status);
-    showToast("Schedules & presets saved");
-  } catch (e) { showToast(e.message); }
+  const res = await api("PUT", "/api/config", {
+    temperatures: editConfig.temperatures,
+    schedules: editConfig.schedules,
+  });
+  editConfig = structuredClone(res.config);
+  lastServerConfig = structuredClone(res.config);
+  dirtySections.delete("schedule");
+  updateStickySaveBar();
+  renderStatus(res.status);
+  showToast("Schedules & presets saved");
+  return res;
+}
+
+$("btnSaveSchedule")?.addEventListener("click", async () => {
+  await withPendingButton($("btnSaveSchedule"), async () => {
+    try {
+      await saveScheduleChanges();
+    } catch (e) { showToast(e.message); }
+  });
 });
 
 function renderPhonesEditor() {
@@ -2641,76 +3002,80 @@ $("btnAddPhone")?.addEventListener("click", () => {
 $("btnLookupLoc")?.addEventListener("click", async () => {
   const q = $("cfgLocQuery").value.trim();
   if (!q) return showToast("Enter a postcode or city");
-  try {
-    const loc = await api("POST", "/api/location/lookup", { query: q });
-    $("cfgCity").value = loc.city;
-    $("cfgPostcode").value = loc.postcode;
-    $("cfgLat").value = loc.latitude;
-    $("cfgLon").value = loc.longitude;
-    editConfig.location = { ...editConfig.location, ...loc };
-    markSectionDirty("settings");
-    showToast(`Found ${loc.city} (${loc.postcode}). Tap Save`);
-  } catch (e) {
-    showToast(e.message);
-  }
+  await withPendingButton($("btnLookupLoc"), async () => {
+    try {
+      const loc = await api("POST", "/api/location/lookup", { query: q });
+      $("cfgCity").value = loc.city;
+      $("cfgPostcode").value = loc.postcode;
+      $("cfgLat").value = loc.latitude;
+      $("cfgLon").value = loc.longitude;
+      editConfig.location = { ...editConfig.location, ...loc };
+      markSectionDirty("settings");
+      showToast(`Found ${loc.city} (${loc.postcode}). Tap Save`);
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
 });
 
 // Dynamic Phone N+ LAN scanner assignment
 $("btnScanLan")?.addEventListener("click", async () => {
-  const box = $("lanScanResults");
-  box.classList.remove("hidden");
-  box.innerHTML = `<div class="muted">Scanning Wi-Fi devices…</div>`;
-  try {
-    const { devices } = await api("POST", "/api/presence/scan");
-    const phoneSlots = (editConfig?.presence?.devices || []).length
-      ? editConfig.presence.devices
-      : [{ name: "Phone 1" }, { name: "Phone 2" }];
-    const slotOpts = phoneSlots.map((p, idx) => `<option value="${idx}">${escapeHtml(p.name || `Phone ${idx + 1}`)}</option>`).join("")
-      + `<option value="new">+ New Phone</option>`;
+  await withPendingButton($("btnScanLan"), async () => {
+    const box = $("lanScanResults");
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="muted">Scanning Wi-Fi devices…</div>`;
+    try {
+      const { devices } = await api("POST", "/api/presence/scan");
+      const phoneSlots = (editConfig?.presence?.devices || []).length
+        ? editConfig.presence.devices
+        : [{ name: "Phone 1" }, { name: "Phone 2" }];
+      const slotOpts = phoneSlots.map((p, idx) => `<option value="${idx}">${escapeHtml(p.name || `Phone ${idx + 1}`)}</option>`).join("")
+        + `<option value="new">+ New Phone</option>`;
 
-    box.innerHTML = `<div class="muted">Choose a phone slot and tap Assign:</div>` +
-      devices.map((d) => {
-        const title = d.names?.length ? d.names.join(", ") : (d.ip || "Unknown");
-        return `
-          <div class="lan-item">
-            <div>
-              <div><strong>${escapeHtml(title)}</strong></div>
-              <div class="phone-meta">${escapeHtml(d.ip || "-")} · ${escapeHtml(d.mac || d.state)}</div>
-            </div>
-            <div class="lan-btns">
-              <select class="lan-slot-sel" aria-label="Target phone slot" style="width:auto;padding:4px 6px;font-size:12px;">${slotOpts}</select>
-              <button type="button" data-assign-lan data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Assign</button>
-            </div>
-          </div>`;
-      }).join("");
+      box.innerHTML = `<div class="muted">Choose a phone slot and tap Assign:</div>` +
+        devices.map((d) => {
+          const title = d.names?.length ? d.names.join(", ") : (d.ip || "Unknown");
+          return `
+            <div class="lan-item">
+              <div>
+                <div><strong>${escapeHtml(title)}</strong></div>
+                <div class="phone-meta">${escapeHtml(d.ip || "-")} · ${escapeHtml(d.mac || d.state)}</div>
+              </div>
+              <div class="lan-btns">
+                <select class="lan-slot-sel" aria-label="Target phone slot">${slotOpts}</select>
+                <button type="button" data-assign-lan data-ip="${escapeHtml(d.ip)}" data-mac="${escapeHtml(d.mac)}" data-name="${escapeHtml(d.names?.[0] || "")}">Assign</button>
+              </div>
+            </div>`;
+        }).join("");
 
-    box.querySelectorAll("[data-assign-lan]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const sel = btn.closest(".lan-btns")?.querySelector(".lan-slot-sel");
-        const choice = sel?.value || "0";
-        let dev;
-        if (choice === "new") {
-          const n = editConfig.presence.devices.length + 1;
-          dev = { id: `phone-${Date.now()}`, name: btn.dataset.name || `Phone ${n}`, ip: "", mac: "", mdnsMatch: "", enabled: true };
-          editConfig.presence.devices.push(dev);
-        } else {
-          const idx = Number(choice);
-          while (editConfig.presence.devices.length <= idx) {
-            editConfig.presence.devices.push({ id: `phone-${idx + 1}`, name: `Phone ${idx + 1}`, ip: "", mac: "", mdnsMatch: "", enabled: true });
+      box.querySelectorAll("[data-assign-lan]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const sel = btn.closest(".lan-btns")?.querySelector(".lan-slot-sel");
+          const choice = sel?.value || "0";
+          let dev;
+          if (choice === "new") {
+            const n = editConfig.presence.devices.length + 1;
+            dev = { id: `phone-${Date.now()}`, name: btn.dataset.name || `Phone ${n}`, ip: "", mac: "", mdnsMatch: "", enabled: true };
+            editConfig.presence.devices.push(dev);
+          } else {
+            const idx = Number(choice);
+            while (editConfig.presence.devices.length <= idx) {
+              editConfig.presence.devices.push({ id: `phone-${idx + 1}`, name: `Phone ${idx + 1}`, ip: "", mac: "", mdnsMatch: "", enabled: true });
+            }
+            dev = editConfig.presence.devices[idx];
           }
-          dev = editConfig.presence.devices[idx];
-        }
-        if (btn.dataset.ip) dev.ip = btn.dataset.ip;
-        if (btn.dataset.mac) dev.mac = btn.dataset.mac;
-        if (btn.dataset.name) dev.mdnsMatch = btn.dataset.name;
-        markSectionDirty("settings");
-        renderPhonesEditor();
-        showToast(`Assigned to ${dev.name}. Tap Save`);
+          if (btn.dataset.ip) dev.ip = btn.dataset.ip;
+          if (btn.dataset.mac) dev.mac = btn.dataset.mac;
+          if (btn.dataset.name) dev.mdnsMatch = btn.dataset.name;
+          markSectionDirty("settings");
+          renderPhonesEditor();
+          showToast(`Assigned to ${dev.name}. Tap Save`);
+        });
       });
-    });
-  } catch (e) {
-    box.innerHTML = `<div class="muted">Scan failed: ${escapeHtml(e.message)}</div>`;
-  }
+    } catch (e) {
+      box.innerHTML = `<div class="muted">Scan failed: ${escapeHtml(e.message)}</div>`;
+    }
+  });
 });
 
 function parseIdList(str) {
@@ -2963,15 +3328,31 @@ async function persistAllSettings({ silent = false, includeScheduleIfDirty = tru
 }
 
 $("btnSaveSettings")?.addEventListener("click", async () => {
-  try {
-    await persistAllSettings();
-  } catch (e) { showToast(e.message); }
+  await withPendingButton($("btnSaveSettings"), async () => {
+    try {
+      await persistAllSettings();
+    } catch (e) { showToast(e.message); }
+  });
 });
 
 $("btnSaveSettingsSticky")?.addEventListener("click", async () => {
-  try {
-    await persistAllSettings({ includeScheduleIfDirty: true });
-  } catch (e) { showToast(e.message); }
+  const btn = $("btnSaveSettingsSticky");
+  await withPendingButton(btn, async () => {
+    try {
+      if (dirtySections.has("settings")) {
+        await persistAllSettings({ includeScheduleIfDirty: true });
+      } else if (dirtySections.has("schedule")) {
+        await saveScheduleChanges();
+      }
+    } catch (e) { showToast(e.message); }
+  });
+});
+
+window.addEventListener("beforeunload", (e) => {
+  if (dirtySections.size > 0) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
 });
 
 $("btnDiscardSettings")?.addEventListener("click", () => {
@@ -2992,11 +3373,22 @@ $("cfgBoilerPreset")?.addEventListener("change", (e) => {
   markSectionDirty("settings");
 });
 
+const NON_CONFIG_SETTINGS_SELECTOR =
+  "#settingsSearchInput, #cfgLocQuery, #addRoomName, #addMatterCode, #importBackupFile, #cfgKioskModeToggle, #arrivalWebhookUrl, .lan-slot-sel";
+
+function isSettingsConfigControl(target) {
+  const ctrl = target?.closest?.("input, select, textarea");
+  if (!ctrl) return false;
+  if (ctrl.readOnly || ctrl.matches(NON_CONFIG_SETTINGS_SELECTOR)) return false;
+  if (ctrl.closest("#roomsEditor")) return false;
+  return true;
+}
+
 $("tab-settings")?.addEventListener("input", (e) => {
-  if (e.target.closest?.("input, select, textarea")) markSectionDirty("settings");
+  if (isSettingsConfigControl(e.target)) markSectionDirty("settings");
 });
 $("tab-settings")?.addEventListener("change", (e) => {
-  if (e.target.closest?.("input, select, textarea")) markSectionDirty("settings");
+  if (isSettingsConfigControl(e.target)) markSectionDirty("settings");
 });
 $("tab-schedule")?.addEventListener("input", (e) => {
   if (e.target.closest?.("input, select, textarea")) markSectionDirty("schedule");
@@ -3080,29 +3472,41 @@ $("btnTestNotif")?.addEventListener("click", async () => {
   }
 });
 
-// --- Tabs Navigation (with ARIA selected states & automatic flow-sim refresh) ---
-document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const tab = btn.dataset.tab;
-    document.querySelectorAll(".nav-btn").forEach((b) => {
-      const active = b === btn;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    });
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
-    if (tab === "history") {
-      const historyStale = !lastHistoryFetchedAt || (Date.now() - lastHistoryFetchedAt >= 60000);
-      if (lastHistoryNodeId !== getEffectiveNodeId() || lastReadings.length === 0 || historyStale) {
-        loadHistory();
-      } else {
-        drawTempChart(lastReadings);
-      }
-      loadActivity();
-      scheduleFlowSimulation(true);
-    } else if (tab === "schedule") {
-      renderScheduleTimeline();
-    }
+// --- Tabs Navigation (with ARIA selected states, scroll reset & automatic flow-sim refresh) ---
+function switchTab(tab, { scrollTop = true } = {}) {
+  const btn = document.querySelector(`.nav-btn[data-tab="${tab}"]`);
+  if (!btn) return;
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    const active = b === btn;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
   });
+  syncRovingTabindex(document.querySelector(".bottom-nav"));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  if (scrollTop) {
+    try { window.scrollTo({ top: 0, behavior: "instant" }); } catch { window.scrollTo(0, 0); }
+  }
+  if (tab === "history") {
+    const historyStale = !lastHistoryFetchedAt || (Date.now() - lastHistoryFetchedAt >= 60000);
+    if (lastHistoryNodeId !== getEffectiveNodeId() || lastReadings.length === 0 || historyStale) {
+      loadHistory();
+    } else {
+      drawTempChart(lastReadings);
+    }
+    loadActivity();
+    scheduleFlowSimulation(true);
+    fetchEmpcPlanIfNeeded(false);
+    fetchAnalyticsIfNeeded(false);
+    runWhatIfReplay();
+    requestAnimationFrame(() => redrawVisibleAnalyticsCanvases());
+  } else if (tab === "schedule") {
+    renderScheduleTimeline();
+    fetchAnalyticsIfNeeded(false);
+  }
+}
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
 // --- Live SSE Connection (battery-friendly background pause + bfcache + mobile handoff recovery) ---
@@ -3538,6 +3942,38 @@ const HELP_TOPICS = {
     labBody: "Opt-in pure-JS MQTT 3.1.1, EMS-ESP/OpenTherm Inverse-EN442 flow modulation (60s keep-alive, 30s DB throttle, active stale fail-safe reset), Glow CAD 10s MQTT, Octopus GraphQL sync, Solar PV mass-dump, and Home Assistant 0s WebSocket window/person bridge.",
     labTip: "Enforces RFC 1918 / loopback / .local / supervisor allowlist (allowRemote: false) with DNS-pinned HTTP and secret redaction.",
   },
+  dailyEnergy: {
+    title: "Daily Energy & Outdoor Temp",
+    body: "Shows day-by-day Space Heating, Hot Water, and Cooking gas use (in £ or kWh) alongside daily outdoor temperature. Days awaiting UK smart-meter publication seamlessly show live boiler telemetry with a dashed border.",
+    tip: "Tap or drag across any bar to inspect the exact split and outdoor temperature for that date.",
+    labTitle: "14d / 30d Hybrid Disaggregated Daily Energy",
+    labBody: "Combines filterPublishedMeterRows() DCC gas totals with aggregateBoilerTelemetrySlots() CH/DHW splits; unsettled days fall back cleanly to live EMS-ESP boiler_telemetry or thermal runtime estimate.",
+    labTip: "Toggle £ vs kWh and 14d vs 30d to spot weather-driven spikes versus DHW/hob variance.",
+  },
+  tariffVisual: {
+    title: "Tariff Benchmarks & 24h Electricity",
+    body: "Compares what you actually paid for electricity and gas against UK benchmark tariffs (including the Ofgem Price Cap), and charts your home's typical 24-hour electricity use by Time-of-Use band.",
+    tip: "Appliance electricity also warms your home — the controller accounts for those free internal gains when planning heating.",
+    labTitle: "Tariff Replay Benchmarks & Diurnal Internal Gains",
+    labBody: "Renders computeTariffReplay() electricity benchmarks & gas vs Price Cap deltas alongside the learned 24h SMETS2 diurnal electricity profile Q_sched(t) tagged by active Green/Amber/Red ToU bands.",
+    labTip: "On gas_boiler homes, Q_sched(t) feeds the 2R2C EKF without double-counting heat-pump electricity.",
+  },
+  energySignature: {
+    title: "Home Energy Signature",
+    body: "Plots daily heating energy against outdoor temperature. Cooler days naturally sit higher on the left; the fitted line shows your home's real heat-loss rate and the outdoor temperature where heating drops to zero.",
+    tip: "Red outlier dots highlight unusually windy days, open windows, or extra guests.",
+    labTitle: "Building Energy Signature (Daily kWh vs Outdoor °C)",
+    labBody: "Ordinary least-squares fit of daily space heating kWh against mean outdoor temperature, reporting slope (W/K), R² fit quality, balance-point temperature, and >2σ residual outliers.",
+    labTip: "Compare the empirical slope W/K directly against the 2R2C EKF calm HTC.",
+  },
+  empcScorecard: {
+    title: "eMPC Savings & Comfort Scorecard",
+    body: "Tracks how much the predictive controller has saved over time compared to standard on/off rules, alongside how closely indoor temperature stayed on target.",
+    tip: "Run in Shadow Mode first to verify counterfactual savings before promoting Active eMPC.",
+    labTitle: "Counterfactual eMPC Scorecard (mpc_shadow_runs)",
+    labBody: "Chronological cumulative savings (baseline minus eMPC cost) and comfort RMSE (°C) logged in SQLite across receding-horizon shadow and active runs.",
+    labTip: "Promotion readiness requires >= 48 logged runs with average comfort RMSE <= 0.35°C.",
+  },
 };
 
 let activeHelpTopicKey = null;
@@ -3565,6 +4001,7 @@ function renderGuideCategoryPills() {
       class="guide-pill ${guideState.category === cat.id ? "active" : ""}"
       data-guide-cat="${escapeHtml(cat.id)}">${escapeHtml(cat.label)}</button>
   `).join("");
+  syncRovingTabindex(host);
 }
 
 function syncGuideLevelUi() {
@@ -3575,6 +4012,7 @@ function syncGuideLevelUi() {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-checked", active ? "true" : "false");
   });
+  syncRovingTabindex(seg);
 }
 
 function renderGuideArticleView(article) {
@@ -3643,9 +4081,10 @@ function renderGuideArticleView(article) {
     const srcs = article.lab.sourceFiles?.length
       ? `<div class="guide-src-row">${article.lab.sourceFiles.map((s) => `<span class="guide-src-pill">${escapeHtml(s)}</span>`).join("")}</div>`
       : "";
+    const verLabel = lastVersionStatusMeta.serverVersion ? `v${lastVersionStatusMeta.serverVersion}` : "v3.6.0";
     labHtml = `
       <div class="guide-lab-box">
-        <div class="guide-lab-head"><span>Thermal Lab Technical Deep-Dive</span><span>v3.3.0</span></div>
+        <div class="guide-lab-head"><span>Thermal Lab Technical Deep-Dive</span><span>${escapeHtml(verLabel)}</span></div>
         ${mech}${eqs}${thresh}${srcs}
       </div>`;
   }
@@ -3907,6 +4346,7 @@ function initUserGuide() {
     if (!getGuideArticleById(id)) return;
     guideState.articleId = id;
     renderUserGuide();
+    $("btnGuideBack")?.focus();
   });
 }
 
@@ -3930,7 +4370,18 @@ function initHelpSystem() {
     const top = getTopModal();
     if (!top) return;
     if (e.key === "Escape") {
-      if (top.id === "helpModal" || top.id === "whyModal" || top.id === "guideModal") {
+      if (top.id === "guideModal") {
+        const searchInp = $("guideSearchInput");
+        if (searchInp && document.activeElement === searchInp && (searchInp.value || "").length > 0) {
+          e.preventDefault();
+          searchInp.value = "";
+          guideState.query = "";
+          renderUserGuide();
+          searchInp.focus();
+          return;
+        }
+        closeModalElement(top);
+      } else if (top.id === "helpModal" || top.id === "whyModal") {
         closeModalElement(top);
       } else if (top.id === "qrScanModal") {
         closeQrScanModal();
@@ -4012,6 +4463,9 @@ function syncExperienceUi() {
   if ($("btnKioskToggle")) {
     $("btnKioskToggle").setAttribute("aria-pressed", uiExperience.kiosk ? "true" : "false");
   }
+  if ($("cfgKioskModeToggle")) {
+    $("cfgKioskModeToggle").checked = Boolean(uiExperience.kiosk);
+  }
 }
 
 async function fetchEmpcPlanIfNeeded(force = false) {
@@ -4045,7 +4499,15 @@ async function fetchEmpcPlanIfNeeded(force = false) {
       last12hFetchedAt = fetchedAt;
     }
     drawPredictiveTimeline();
-  } catch {}
+  } catch (err) {
+    if (seq !== empcFetchSeq) return;
+    const msg = `Could not load 24h predictive plan (${err?.message || "offline"}).`;
+    if (!lastEmpcPlanData && $("predSummaryStrip")) {
+      $("predSummaryStrip").textContent = msg;
+    } else if (force) {
+      showToast(msg);
+    }
+  }
 }
 
 function applyEmpcStrategyResponse(res) {
@@ -4064,9 +4526,7 @@ function applyEmpcStrategyResponse(res) {
   }
 }
 
-function drawPredictiveTimeline() {
-  const canvas = $("predictiveCanvas");
-  if (!canvas) return;
+function getPredictiveRenderContext() {
   const reqNodeId = getEffectiveNodeId();
   const isPrimary = reqNodeId == null || state?.primaryNodeId == null || Number(reqNodeId) === Number(state.primaryNodeId);
   const cachedPlan = lastEmpcPlanData && lastEmpcPlanNodeId === reqNodeId ? lastEmpcPlanData : null;
@@ -4075,12 +4535,21 @@ function drawPredictiveTimeline() {
   const cached12h = last12hNodeId === reqNodeId && last12hReadings.length >= 2 ? last12hReadings : null;
   const fallbackHist = lastHistoryNodeId === reqNodeId ? lastReadings : [];
   const histSource = cached12h || fallbackHist;
+  const nowMs = state?.now || Date.now();
+  return { plan, isDark, histSource, nowMs };
+}
+
+function drawPredictiveTimeline(hoverTs = null) {
+  const canvas = $("predictiveCanvas");
+  if (!canvas) return;
+  const { plan, isDark, histSource, nowMs } = getPredictiveRenderContext();
   renderPredictiveTimelineCanvas(canvas, {
     historyReadings: histSource,
     trajectory: plan?.trajectory || [],
-    nowMs: state?.now || Date.now(),
+    nowMs,
     isDark,
     tz: getHomeTz(),
+    hoverTs,
   });
   const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
   const sum = summarizePredictiveTimeline(plan, cur, getHomeTz());
@@ -4166,10 +4635,14 @@ function renderV3Panels(s) {
           pendingTarget = null;
           if (roomChanged) {
             lastHistoryFetchedAt = 0;
+            lastAnalyticsFetchedAt = 0;
             invalidateEmpcForecastCache({ clearHistory: true });
           }
           if (state) renderStatus(state);
-          if ($("tab-history")?.classList.contains("active")) loadHistory();
+          if ($("tab-history")?.classList.contains("active")) {
+            loadHistory();
+            fetchAnalyticsIfNeeded(false);
+          }
         }
       });
     }
@@ -4217,6 +4690,7 @@ function renderV3Panels(s) {
       b.classList.toggle("active", on);
       b.setAttribute("aria-checked", on ? "true" : "false");
     });
+    syncRovingTabindex($("empcPresetSeg"));
     if ($("empcPresetHint")) {
       $("empcPresetHint").textContent = EMPC_PRESET_HINTS[presetKey] || EMPC_PRESET_HINTS.balanced;
     }
@@ -4251,6 +4725,18 @@ function renderV3Panels(s) {
     if ($("ekfHtcVal")) $("ekfHtcVal").textContent = labVm.ekfHtcValText;
     if ($("ekfHtcCi")) $("ekfHtcCi").textContent = labVm.ekfHtcCiText;
     if ($("ekfIntGainSub")) $("ekfIntGainSub").textContent = labVm.ekfIntGainText;
+    const hm = labVm.ekfHealthMeter;
+    if ($("ekfHealthBarWrap")) {
+      $("ekfHealthBarWrap").classList.toggle("hidden", !hm?.available);
+      if (hm?.available) {
+        if ($("ekfHealthLabel")) $("ekfHealthLabel").textContent = `EKF Innovation |z| ${hm.zAbs.toFixed(2)} / 4.00`;
+        if ($("ekfHealthRmse")) $("ekfHealthRmse").textContent = hm.rmseText || "Healthy";
+        if ($("ekfHealthFill")) {
+          $("ekfHealthFill").style.width = `${hm.zPctOfLimit}%`;
+          $("ekfHealthFill").className = `ekf-safety-fill ${hm.statusTone}`;
+        }
+      }
+    }
   }
   if (labVm.hasHygro && $("vttIndexVal")) {
     $("vttIndexVal").textContent = labVm.vttIndexText;
@@ -4275,19 +4761,36 @@ function renderV3Panels(s) {
     $("occToggleLabel").textContent = labVm.occToggleText;
   }
 
-  // 5. FDD & Multi-Fuel Disaggregation Card
+  // 5. FDD & Multi-Fuel Disaggregation Card (diff-guarded so SSE ticks don't drop focus)
   if (fdd && $("fddContent")) {
-    $("fddContent").innerHTML = renderFddDisaggHtml(fdd);
+    const fddEl = $("fddContent");
+    const nextFddHtml = renderFddDisaggHtml(fdd);
+    if (nextFddHtml !== lastRenderedFddHtml) {
+      fddEl.innerHTML = nextFddHtml;
+      lastRenderedFddHtml = nextFddHtml;
+    }
     if ($("fddHealthBadge")) {
       $("fddHealthBadge").textContent = fdd.healthy ? "Healthy" : `${fdd.incidentCount} Notice${fdd.incidentCount === 1 ? "" : "s"}`;
       $("fddHealthBadge").className = `pill ${fdd.healthy ? "pill-home" : "pill-warn"}`;
     }
   }
 
-  // 5b. Unified Optimal Settings Advisor Card
+  // 5b. Unified Optimal Settings Advisor Card (diff-guarded + preserves focus & in-flight pending buttons)
   const adv = s.optimalAdvisor;
   if (adv && $("optimalAdvisorContent")) {
-    $("optimalAdvisorContent").innerHTML = renderOptimalAdvisorHtml(adv);
+    const advEl = $("optimalAdvisorContent");
+    const nextAdvHtml = renderOptimalAdvisorHtml(adv);
+    if (nextAdvHtml !== lastRenderedAdvisorHtml && !advEl.querySelector(".is-pending")) {
+      const focused = advEl.contains(document.activeElement) ? document.activeElement : null;
+      let focusSelector = null;
+      if (focused?.dataset?.advisorApply) focusSelector = `[data-advisor-apply="${CSS.escape(focused.dataset.advisorApply)}"]`;
+      else if (focused?.dataset?.advisorJump) focusSelector = `[data-advisor-jump="${CSS.escape(focused.dataset.advisorJump)}"]`;
+      else if (focused?.dataset?.advisorSnooze) focusSelector = `[data-advisor-snooze="${CSS.escape(focused.dataset.advisorSnooze)}"]`;
+      else if (focused?.dataset?.advisorResetSnooze) focusSelector = "[data-advisor-reset-snooze]";
+      advEl.innerHTML = nextAdvHtml;
+      lastRenderedAdvisorHtml = nextAdvHtml;
+      if (focusSelector) advEl.querySelector(focusSelector)?.focus();
+    }
     if ($("advisorSavingsBadge")) {
       const sav = Number(adv.combinedMonthlySavingsGbp || 0);
       const recs = adv.recommendations || [];
@@ -4355,12 +4858,281 @@ function renderV3Panels(s) {
     if ($("labBoilerModeSub")) {
       $("labBoilerModeSub").textContent = bbRaw?.protocol === "opentherm" ? "OpenTherm" : "EMS-ESP";
     }
+    if ($("labBoilerPumpMod")) $("labBoilerPumpMod").textContent = bbVm.pumpModText;
+    if ($("labBoilerPumpSub")) $("labBoilerPumpSub").textContent = bbVm.pumpSubText;
+    if ($("labBoilerStarts")) $("labBoilerStarts").textContent = bbVm.startsRateText;
+    if ($("labBoilerStartsSub")) $("labBoilerStartsSub").textContent = bbVm.startsSubText;
+    if ($("labBoilerCond24h")) $("labBoilerCond24h").textContent = bbVm.condensing24hText;
+    if ($("labBoilerCond24hSub")) $("labBoilerCond24hSub").textContent = bbVm.condensing24hSubText;
     if ($("labBoilerSummary")) $("labBoilerSummary").textContent = bbVm.summaryLine;
+  }
+
+  if ($("tariffBenchmarksBox")) {
+    $("tariffBenchmarksBox").innerHTML = renderTariffBenchmarksHtml(s.tariffReplay);
   }
 
   // Redraw predictive canvas if Insights tab is visible
   if ($("tab-history")?.classList.contains("active")) {
     drawPredictiveTimeline();
+  }
+}
+
+function showTooltipFormatted(tipEl, fmt, relX) {
+  if (!tipEl || !fmt) return;
+  tipEl.classList.remove("hidden");
+  tipEl.classList.toggle("align-right", computeChartTooltipSide(relX) === "right");
+  const lines = [`<strong>${escapeHtml(fmt.title)}</strong>`];
+  if (fmt.line1) lines.push(escapeHtml(fmt.line1));
+  if (fmt.line2) lines.push(escapeHtml(fmt.line2));
+  tipEl.innerHTML = lines.join("<br>");
+}
+
+function drawBoilerTimeline(hoverIdx = -1) {
+  const cv = $("boilerTimelineCanvas");
+  if (!cv) return;
+  const isLight = document.documentElement.dataset.theme === "light";
+  renderBoilerTimelineCanvas(cv, lastBoilerTelemetry, { isLight, tz: getHomeTz(), hoverIdx });
+  const sumEl = $("boilerTimelineSummary");
+  if (sumEl) {
+    const st = lastBoilerPeriodStats;
+    if (st && st.sampleCount > 0) {
+      const parts = [];
+      if (st.condensingPct != null) parts.push(`Condensing ${st.condensingPct}%`);
+      if (st.avgFlowC != null) parts.push(`Avg flow ${st.avgFlowC}°C`);
+      if (st.avgModPct != null) parts.push(`Avg mod ${st.avgModPct}%`);
+      parts.push(`${st.heatStartsDelta} starts${st.startsPerHour != null ? ` (${st.startsPerHour}/hr)` : ""}`);
+      if (st.dhwMinutes > 0) parts.push(`HW ${st.dhwMinutes}m`);
+      sumEl.textContent = parts.join(" · ");
+    } else {
+      sumEl.textContent = "No direct boiler firing telemetry recorded in this window.";
+    }
+  }
+}
+
+function drawPressureSparkline(hoverIdx = -1) {
+  const cv = $("pressureSparklineCanvas");
+  if (!cv) return;
+  const ph = lastAnalyticsData?.pressureHistory || null;
+  const pts = Array.isArray(ph?.points) ? ph.points : [];
+  renderPressureSparklineCanvas(cv, pts, {
+    isLight: document.documentElement.dataset.theme === "light",
+    hoverIdx,
+  });
+  const badge = $("pressureTrendBadge");
+  if (badge && ph) {
+    if (ph.latestBar != null) {
+      const trend = ph.barPer30d != null ? ` (${ph.barPer30d >= 0 ? "+" : ""}${ph.barPer30d.toFixed(2)}/30d)` : "";
+      badge.textContent = `${ph.latestBar.toFixed(2)} bar${trend}`;
+      badge.className = `pill ${ph.status === "low" || ph.status === "high" ? "pill-danger" : (ph.status === "falling" ? "pill-warn" : "pill-home")}`;
+    } else {
+      badge.textContent = "--";
+      badge.className = "pill pill-away";
+    }
+  }
+  if ($("pressureSummary") && ph) {
+    $("pressureSummary").textContent = ph.status === "falling"
+      ? `Pressure trending down (${ph.barPer30d} bar/30d) — check radiator bleed valves and filling loop.`
+      : (ph.status === "low"
+        ? "Pressure below 0.8 bar — top up filling loop to ~1.2–1.5 bar."
+        : `30-day pressure ${ph.status === "stable" ? "stable" : "monitoring"} · Safe band 1.0–2.0 bar (${pts.length} days logged).`);
+  }
+}
+
+function getVisibleDailyEnergySlice() {
+  const all = Array.isArray(lastAnalyticsData?.dailyEnergy) ? lastAnalyticsData.dailyEnergy : [];
+  return dailyEnergyDays < all.length ? all.slice(-dailyEnergyDays) : all;
+}
+
+function drawDailyEnergyChart(hoverIdx = -1) {
+  const cv = $("dailyEnergyCanvas");
+  if (!cv) return;
+  const slice = getVisibleDailyEnergySlice();
+  const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+  renderDailyEnergyChartCanvas(cv, slice, {
+    metric: dailyEnergyMetric,
+    currency: cur,
+    isLight: document.documentElement.dataset.theme === "light",
+    hoverIdx,
+  });
+  const sumEl = $("dailyEnergySummary");
+  if (sumEl) {
+    const active = slice.filter((d) => d.source !== "empty");
+    if (active.length === 0) {
+      sumEl.textContent = "No daily energy history available yet.";
+    } else {
+      const completed = active.filter((d) => !d.isPartialDay);
+      const avgDays = completed.length > 0 ? completed : active;
+      const totCost = active.reduce((a, d) => a + Number(d.totalCostGbp || 0), 0);
+      const totKwh = active.reduce((a, d) => a + Number(d.totalGasKwh || 0), 0);
+      const avgCost = avgDays.reduce((a, d) => a + Number(d.totalCostGbp || 0), 0) / avgDays.length;
+      const liveCount = active.filter((d) => d.source === "boiler_live" || d.source === "estimated").length;
+      const liveTag = liveCount > 0 ? ` · ${liveCount}d live/est awaiting DCC` : "";
+      sumEl.textContent = `${active.length}d total: ${cur}${totCost.toFixed(2)} (${totKwh.toFixed(1)} kWh) · Avg ${cur}${avgCost.toFixed(2)}/day${liveTag}`;
+    }
+  }
+}
+
+function drawDiurnalElecChart(hoverIdx = -1) {
+  const cv = $("diurnalElecCanvas");
+  if (!cv) return;
+  const di = lastAnalyticsData?.diurnalElec || null;
+  renderDiurnalElecCanvas(cv, di, {
+    isLight: document.documentElement.dataset.theme === "light",
+    hoverIdx,
+  });
+  if ($("diurnalElecBadge")) {
+    $("diurnalElecBadge").textContent = di?.available ? `${di.totalDailyKwh.toFixed(1)} kWh/d` : "-- kWh/d";
+  }
+  if ($("diurnalElecSource")) {
+    $("diurnalElecSource").textContent = di?.source === "metered"
+      ? "14d median smart meter"
+      : (di?.source === "learned" ? "Learned SMETS2 profile" : "Awaiting smart meter");
+  }
+  if ($("diurnalElecSummary") && di?.available) {
+    const peak = di.slots.reduce((best, slot) => (slot.kw > best.kw ? slot : best), di.slots[0]);
+    const heatDay = di.totalDailyHeatGainKwh != null
+      ? Number(di.totalDailyHeatGainKwh)
+      : Number(di.totalDailyKwh) * 0.85;
+    $("diurnalElecSummary").textContent = `Typical ${di.totalDailyKwh.toFixed(1)} kWh/day elec (~${heatDay.toFixed(1)} kWh/d internal heat gain) · Peak ${String(peak.hour).padStart(2, "0")}:00 (${peak.kw.toFixed(2)} kW).`;
+  }
+}
+
+function drawEnergySignatureChart(hoverIdx = -1) {
+  const cv = $("energySignatureCanvas");
+  if (!cv) return;
+  const sig = lastAnalyticsData?.energySignature || null;
+  renderEnergySignatureCanvas(cv, sig, {
+    isLight: document.documentElement.dataset.theme === "light",
+    hoverIdx,
+  });
+  if ($("energySignatureBadge")) {
+    $("energySignatureBadge").textContent = sig?.available ? `${sig.slopeWPerK} W/K` : "--";
+    $("energySignatureBadge").className = `pill ${sig?.available ? "pill-home" : "pill-away"}`;
+  }
+  if ($("energySignatureSummary")) {
+    if (sig?.available) {
+      const ekfNote = sig.ekfHtcWPerK != null ? ` · EKF calm HTC ${Math.round(sig.ekfHtcWPerK)} W/K` : "";
+      $("energySignatureSummary").textContent = `Empirical slope ${sig.slopeWPerK} W/K (R²=${sig.r2}) · Balance point ${sig.balancePointC}°C${ekfNote}.`;
+    } else {
+      $("energySignatureSummary").textContent = `Collected ${sig?.points?.length || 0} heating day(s) — need >= 3 days across varied outdoor temperatures.`;
+    }
+  }
+}
+
+function drawEmpcScorecardChart(hoverIdx = -1) {
+  const cv = $("empcScorecardCanvas");
+  if (!cv) return;
+  const sc = lastAnalyticsData?.empcScorecard || null;
+  const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+  renderEmpcScorecardCanvas(cv, sc, {
+    currency: cur,
+    isLight: document.documentElement.dataset.theme === "light",
+    hoverIdx,
+  });
+  if ($("empcScorecardBadge")) {
+    if (sc && sc.runsCount >= 2) {
+      const sign = sc.totalSavingsP >= 0 ? "+" : "-";
+      const gbp = Math.abs(sc.totalSavingsP / 100).toFixed(2);
+      $("empcScorecardBadge").textContent = `${sign}${cur}${gbp}`;
+      $("empcScorecardBadge").className = `pill ${sc.totalSavingsP >= 0 ? "pill-home" : "pill-warn"}`;
+    } else {
+      $("empcScorecardBadge").textContent = "--";
+      $("empcScorecardBadge").className = "pill pill-away";
+    }
+  }
+  if ($("empcScorecardSummary")) {
+    if (sc && sc.runsCount >= 2) {
+      const rmseTxt = sc.avgShadowRmseC != null ? ` · Avg RMSE ${sc.avgShadowRmseC.toFixed(2)}°C` : "";
+      $("empcScorecardSummary").textContent = `${sc.runsCount} logged runs · Avg ${sc.avgSavingsPct}% vs rules${rmseTxt}.`;
+    } else {
+      $("empcScorecardSummary").textContent = "Enable eMPC Shadow or Active mode to track cumulative counterfactual savings.";
+    }
+  }
+}
+
+function renderOccupancyRibbon() {
+  const wrap = $("occupancyRibbonWrap");
+  if (!wrap) return;
+  const occHist = lastAnalyticsData?.occupancy || null;
+  if (!occHist || (!occHist.weekdayProb && !occHist.weekendProb && !occHist.distinctDays)) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  const blocks = editConfig?.schedules?.[activeSchedKey] || state?.config?.schedules?.[activeSchedKey] || [];
+  wrap.innerHTML = renderOccupancyRibbonHtml(occHist, activeSchedKey, blocks);
+  wrap.classList.remove("hidden");
+}
+
+function redrawVisibleAnalyticsCanvases() {
+  if (isCanvasVisible($("boilerTimelineCanvas"))) drawBoilerTimeline(-1);
+  if (isCanvasVisible($("pressureSparklineCanvas"))) drawPressureSparkline(-1);
+  if (isCanvasVisible($("dailyEnergyCanvas"))) drawDailyEnergyChart(-1);
+  if (isCanvasVisible($("diurnalElecCanvas"))) drawDiurnalElecChart(-1);
+  if (isCanvasVisible($("energySignatureCanvas"))) drawEnergySignatureChart(-1);
+  if (isCanvasVisible($("empcScorecardCanvas"))) drawEmpcScorecardChart(-1);
+}
+
+async function fetchAnalyticsIfNeeded(force = false) {
+  if (authBlocked) return;
+  const reqNodeId = getEffectiveNodeId();
+  const key = `30:${reqNodeId ?? "primary"}`;
+  const fresh = lastAnalyticsData && lastAnalyticsKey === key && (Date.now() - lastAnalyticsFetchedAt < 300_000);
+  if (!force && fresh) {
+    redrawVisibleAnalyticsCanvases();
+    renderOccupancyRibbon();
+    return;
+  }
+  const seq = ++analyticsFetchSeq;
+  try {
+    const qNode = reqNodeId != null ? `&nodeId=${reqNodeId}` : "";
+    const data = await api("GET", `/api/analytics?days=30${qNode}`);
+    if (seq !== analyticsFetchSeq || reqNodeId !== getEffectiveNodeId()) return;
+    lastAnalyticsData = data;
+    lastAnalyticsKey = key;
+    lastAnalyticsFetchedAt = Date.now();
+    redrawVisibleAnalyticsCanvases();
+    renderOccupancyRibbon();
+  } catch (err) {
+    if (seq !== analyticsFetchSeq) return;
+    if (!lastAnalyticsData && $("dailyEnergySummary")) {
+      $("dailyEnergySummary").textContent = `Could not load multi-day analytics (${err?.message || "offline"}).`;
+    }
+  }
+}
+
+function bindInteractiveCanvas(canvasId, tooltipId, { onPointer, onClear, onResize }) {
+  const cv = $(canvasId);
+  const tip = $(tooltipId);
+  if (!cv) return;
+  const clear = () => {
+    tip?.classList.add("hidden");
+    onClear();
+  };
+  cv.addEventListener("pointerdown", (e) => onPointer(e, cv, tip));
+  cv.addEventListener("pointermove", (e) => {
+    if (e.pointerType === "mouse" || e.buttons > 0 || e.pressure > 0) {
+      onPointer(e, cv, tip);
+    }
+  });
+  cv.addEventListener("pointerleave", (e) => {
+    if (e.pointerType === "mouse") clear();
+  });
+  cv.addEventListener("pointercancel", clear);
+  document.addEventListener("pointerdown", (e) => {
+    if (e.target !== cv && tip && !tip.classList.contains("hidden")) {
+      clear();
+    }
+  });
+  if (typeof ResizeObserver === "function") {
+    let lastObservedW = 0;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries?.[0]?.contentRect?.width || cv.clientWidth || 0);
+      if (w > 10 && w !== lastObservedW && isCanvasVisible(cv)) {
+        lastObservedW = w;
+        onResize();
+      }
+    });
+    ro.observe(cv);
   }
 }
 
@@ -4382,7 +5154,15 @@ async function runWhatIfReplay() {
         : "--";
       $("whatIfDeltaBadge").className = `pill ${m < -0.2 ? "pill-home" : (m > 0.2 ? "pill-warn" : "pill-away")}`;
     }
-  } catch {}
+  } catch (err) {
+    if ($("whatIfSummaryStrip")) {
+      $("whatIfSummaryStrip").textContent = `Could not run 30-day replay (${err?.message || "offline"}). Adjust any slider to retry.`;
+    }
+    if ($("whatIfDeltaBadge")) {
+      $("whatIfDeltaBadge").textContent = "--";
+      $("whatIfDeltaBadge").className = "pill pill-away";
+    }
+  }
 }
 
 function scheduleWhatIfReplay() {
@@ -4429,25 +5209,344 @@ function initV3Experience() {
     uiExperience.mode = persistUiMode(uiExperience.mode === "lab" ? "everyday" : "lab");
     syncExperienceUi();
     if (state) renderV3Panels(state);
-    if ($("tab-history")?.classList.contains("active")) drawPredictiveTimeline();
+    if ($("settingsSearchInput")?.value) applySettingsFilter($("settingsSearchInput").value);
+    if (isCanvasVisible($("predictiveCanvas"))) drawPredictiveTimeline(null);
+    requestAnimationFrame(() => redrawVisibleAnalyticsCanvases());
+    if (uiExperience.mode === "lab") fetchAnalyticsIfNeeded(false);
     showToast(uiExperience.mode === "lab" ? "Thermal Lab enabled" : "Calm Everyday Mode enabled");
   });
 
-  $("btnKioskToggle")?.addEventListener("click", () => {
-    uiExperience.kiosk = persistKioskMode(!uiExperience.kiosk);
-    syncExperienceUi();
-    if ($("tab-history")?.classList.contains("active")) drawPredictiveTimeline();
-    showToast(uiExperience.kiosk ? "Wall-Tablet Kiosk Mode on" : "Kiosk Mode off");
+  let activeInsightsGroup = resolveInsightsGroup();
+  function applyInsightsGroup(group, { persist = false, scrollTop = false } = {}) {
+    activeInsightsGroup = persist ? persistInsightsGroup(group) : group;
+    const panel = $("tab-history");
+    if (panel) panel.dataset.insightsActive = activeInsightsGroup;
+    document.querySelectorAll("#insightsSubNav .insights-sub-btn").forEach((b) => {
+      const on = b.dataset.insightsTab === activeInsightsGroup;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    syncRovingTabindex($("insightsSubNav"));
+    if (scrollTop && window.scrollY > 20) {
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+      try {
+        window.scrollTo({ top: 0, behavior: reduced ? "instant" : "smooth" });
+      } catch {
+        window.scrollTo(0, 0);
+      }
+    }
+    if (activeInsightsGroup === "plan" || activeInsightsGroup === "all") {
+      requestAnimationFrame(() => {
+        if (isCanvasVisible($("predictiveCanvas"))) drawPredictiveTimeline(null);
+        if (isCanvasVisible($("tempChart"))) drawTempChart(lastReadings, -1);
+      });
+    }
+    requestAnimationFrame(() => redrawVisibleAnalyticsCanvases());
+  }
+  applyInsightsGroup(activeInsightsGroup);
+  $("insightsSubNav")?.addEventListener("click", (e) => {
+    const btn = e.target.closest?.(".insights-sub-btn[data-insights-tab]");
+    if (!btn) return;
+    applyInsightsGroup(btn.dataset.insightsTab, { persist: true, scrollTop: true });
   });
+
+  // Daily Energy £/kWh and 14d/30d controls
+  $("dailyEnergyMetricSeg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("button[data-daily-metric]");
+    if (!btn) return;
+    dailyEnergyMetric = btn.dataset.dailyMetric === "kwh" ? "kwh" : "cost";
+    document.querySelectorAll("#dailyEnergyMetricSeg button").forEach((b) => {
+      const on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    drawDailyEnergyChart(-1);
+  });
+  $("dailyEnergyDaysSeg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("button[data-daily-days]");
+    if (!btn) return;
+    dailyEnergyDays = Number(btn.dataset.dailyDays) === 30 ? 30 : 14;
+    document.querySelectorAll("#dailyEnergyDaysSeg button").forEach((b) => {
+      const on = b === btn;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    drawDailyEnergyChart(-1);
+  });
+
+  // Occupancy Ribbon tap/click tooltip readout on Schedule tab
+  $("occupancyRibbonWrap")?.addEventListener("click", (e) => {
+    const cell = e.target.closest?.(".occ-cell[data-occ-tip]");
+    if (!cell || !$("occupancyTipStrip")) return;
+    $("occupancyTipStrip").textContent = cell.dataset.occTip;
+    $("occupancyTipStrip").classList.remove("hidden");
+  });
+
+  // Interactive scrubbing + ResizeObserver across all 6 new analytics canvases
+  bindInteractiveCanvas("boilerTimelineCanvas", "boilerTimelineTooltip", {
+    onPointer(e, cv, tip) {
+      if (!lastBoilerTelemetry.length) return;
+      const rect = cv.getBoundingClientRect();
+      const plotW = Math.max(1, rect.width - BOILER_CHART_PAD.left - BOILER_CHART_PAD.right);
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - BOILER_CHART_PAD.left) / plotW));
+      const ts0 = lastBoilerTelemetry[0].ts;
+      const ts1 = Math.max(lastBoilerTelemetry[lastBoilerTelemetry.length - 1].ts, ts0 + 60000);
+      const idx = findNearestBoilerIndex(lastBoilerTelemetry, ts0 + relX * (ts1 - ts0));
+      if (idx < 0) return;
+      drawBoilerTimeline(idx);
+      showTooltipFormatted(tip, formatBoilerTooltip(lastBoilerTelemetry[idx], getHomeTz()), relX);
+    },
+    onClear() { drawBoilerTimeline(-1); },
+    onResize() { drawBoilerTimeline(-1); },
+  });
+
+  bindInteractiveCanvas("pressureSparklineCanvas", "pressureTooltip", {
+    onPointer(e, cv, tip) {
+      const pts = lastAnalyticsData?.pressureHistory?.points || [];
+      if (!pts.length) return;
+      const rect = cv.getBoundingClientRect();
+      const plotW = Math.max(1, rect.width - PRESSURE_CHART_PAD.left - PRESSURE_CHART_PAD.right);
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - PRESSURE_CHART_PAD.left) / plotW));
+      const idx = Math.max(0, Math.min(pts.length - 1, Math.round(relX * (pts.length - 1))));
+      drawPressureSparkline(idx);
+      showTooltipFormatted(tip, formatPressureTooltip(pts[idx]), relX);
+    },
+    onClear() { drawPressureSparkline(-1); },
+    onResize() { drawPressureSparkline(-1); },
+  });
+
+  bindInteractiveCanvas("dailyEnergyCanvas", "dailyEnergyTooltip", {
+    onPointer(e, cv, tip) {
+      const slice = getVisibleDailyEnergySlice();
+      if (!slice.length) return;
+      const rect = cv.getBoundingClientRect();
+      const plotW = Math.max(1, rect.width - DAILY_ENERGY_PAD.left - DAILY_ENERGY_PAD.right);
+      const relX = Math.max(0, Math.min(0.999, (e.clientX - rect.left - DAILY_ENERGY_PAD.left) / plotW));
+      const idx = findDailyBarIndex(slice, relX);
+      if (idx < 0) return;
+      const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+      drawDailyEnergyChart(idx);
+      showTooltipFormatted(tip, formatDailyEnergyTooltip(slice[idx], { metric: dailyEnergyMetric, currency: cur }), relX);
+    },
+    onClear() { drawDailyEnergyChart(-1); },
+    onResize() { drawDailyEnergyChart(-1); },
+  });
+
+  bindInteractiveCanvas("diurnalElecCanvas", "diurnalElecTooltip", {
+    onPointer(e, cv, tip) {
+      const slots = lastAnalyticsData?.diurnalElec?.slots || [];
+      if (slots.length !== 24) return;
+      const rect = cv.getBoundingClientRect();
+      const plotW = Math.max(1, rect.width - DIURNAL_PAD.left - DIURNAL_PAD.right);
+      const relX = Math.max(0, Math.min(0.999, (e.clientX - rect.left - DIURNAL_PAD.left) / plotW));
+      const idx = Math.max(0, Math.min(23, Math.floor(relX * 24)));
+      drawDiurnalElecChart(idx);
+      showTooltipFormatted(tip, formatDiurnalElecTooltip(slots[idx]), relX);
+    },
+    onClear() { drawDiurnalElecChart(-1); },
+    onResize() { drawDiurnalElecChart(-1); },
+  });
+
+  bindInteractiveCanvas("energySignatureCanvas", "energySignatureTooltip", {
+    onPointer(e, cv, tip) {
+      const sig = lastAnalyticsData?.energySignature;
+      const pts = sig?.points || [];
+      if (pts.length < 3) return;
+      const rect = cv.getBoundingClientRect();
+      const idx = findNearestSignatureIndex(pts, e.clientX, e.clientY, rect, { balancePointC: sig?.balancePointC });
+      if (idx < 0) return;
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      drawEnergySignatureChart(idx);
+      showTooltipFormatted(tip, formatEnergySignatureTooltip(pts[idx]), relX);
+    },
+    onClear() { drawEnergySignatureChart(-1); },
+    onResize() { drawEnergySignatureChart(-1); },
+  });
+
+  bindInteractiveCanvas("empcScorecardCanvas", "empcScorecardTooltip", {
+    onPointer(e, cv, tip) {
+      const runs = lastAnalyticsData?.empcScorecard?.runs || [];
+      if (runs.length < 2) return;
+      const rect = cv.getBoundingClientRect();
+      const plotW = Math.max(1, rect.width - SCORECARD_PAD.left - SCORECARD_PAD.right);
+      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - SCORECARD_PAD.left) / plotW));
+      const idx = Math.max(0, Math.min(runs.length - 1, Math.round(relX * (runs.length - 1))));
+      const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+      drawEmpcScorecardChart(idx);
+      showTooltipFormatted(tip, formatEmpcScorecardTooltip(runs[idx], cur, getHomeTz()), relX);
+    },
+    onClear() { drawEmpcScorecardChart(-1); },
+    onResize() { drawEmpcScorecardChart(-1); },
+  });
+
+  // Interactive Predictive Timeline scrub tooltip + ResizeObserver
+  const predCanvas = $("predictiveCanvas");
+  if (predCanvas) {
+    function handlePredictiveHover(clientX) {
+      const { plan, histSource, nowMs } = getPredictiveRenderContext();
+      const hit = findPredictiveHoverPoint({
+        clientX,
+        rect: predCanvas.getBoundingClientRect(),
+        historyReadings: histSource,
+        trajectory: plan?.trajectory || [],
+        nowMs,
+      });
+      const tip = $("predictiveTooltip");
+      if (!hit || !tip) return;
+      const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
+      const fmt = formatPredictiveTooltip(hit, { tz: getHomeTz(), currency: cur });
+      if (!fmt) return;
+      drawPredictiveTimeline(hit.ts);
+      tip.classList.remove("hidden");
+      tip.classList.toggle("align-right", computeChartTooltipSide(hit.relX) === "right");
+      const lines = [`<strong>${escapeHtml(fmt.title)}</strong>`];
+      if (fmt.line1) lines.push(escapeHtml(fmt.line1));
+      if (fmt.line2) lines.push(escapeHtml(fmt.line2));
+      tip.innerHTML = lines.join("<br>");
+    }
+    function clearPredictiveHover() {
+      $("predictiveTooltip")?.classList.add("hidden");
+      drawPredictiveTimeline(null);
+    }
+    predCanvas.addEventListener("pointerdown", (e) => handlePredictiveHover(e.clientX));
+    predCanvas.addEventListener("pointermove", (e) => {
+      if (e.pointerType === "mouse" || e.buttons > 0 || e.pressure > 0) {
+        handlePredictiveHover(e.clientX);
+      }
+    });
+    predCanvas.addEventListener("pointerleave", (e) => {
+      if (e.pointerType === "mouse") clearPredictiveHover();
+    });
+    predCanvas.addEventListener("pointercancel", () => clearPredictiveHover());
+    document.addEventListener("pointerdown", (e) => {
+      if (e.target !== predCanvas && !$("predictiveTooltip")?.classList.contains("hidden")) {
+        clearPredictiveHover();
+      }
+    });
+    if (typeof ResizeObserver === "function") {
+      const predRo = new ResizeObserver(() => {
+        if ($("tab-history")?.classList.contains("active") || uiExperience.kiosk) {
+          drawPredictiveTimeline(null);
+        }
+      });
+      predRo.observe(predCanvas);
+    }
+  }
+
+  // Settings live accordion filter (matches visible content only, skips hidden buttons & hidden mode elements)
+  const settingsSavedOpen = new WeakMap();
+  let settingsFilterActive = false;
+  function getVisibleSearchText(root) {
+    const isEveryday = document.body.classList.contains("ui-everyday");
+    const isLab = document.body.classList.contains("ui-lab");
+    const parts = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const t = node.nodeValue?.trim();
+        if (t) parts.push(t);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const cl = node.classList;
+      if (cl?.contains("hidden") || (node !== root && cl?.contains("filter-hidden"))) return;
+      if (isEveryday && cl?.contains("lab-only")) return;
+      if (isLab && cl?.contains("everyday-only")) return;
+      if (node.style?.display === "none") return;
+      if (node.tagName === "INPUT" && node.placeholder) parts.push(node.placeholder);
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return parts.join(" ").toLowerCase();
+  }
+  function applySettingsFilter(rawQuery = "") {
+    const q = String(rawQuery || "").trim().toLowerCase();
+    const sections = [...document.querySelectorAll("#tab-settings details.settings-section")];
+    const clearBtn = $("btnSettingsSearchClear");
+    const meta = $("settingsFilterMeta");
+    const saveBar = $("settingsSaveBar");
+    if (clearBtn) clearBtn.classList.toggle("hidden", !q);
+    if (!q) {
+      if (settingsFilterActive) {
+        sections.forEach((sec) => {
+          sec.classList.remove("filter-hidden");
+          if (settingsSavedOpen.has(sec)) sec.open = settingsSavedOpen.get(sec);
+        });
+        settingsFilterActive = false;
+      }
+      saveBar?.classList.remove("hidden");
+      if (meta) {
+        meta.textContent = "";
+        meta.classList.add("hidden");
+      }
+      return;
+    }
+    if (!settingsFilterActive) {
+      sections.forEach((sec) => settingsSavedOpen.set(sec, sec.open));
+      settingsFilterActive = true;
+    }
+    let matched = 0;
+    let matchedEditable = 0;
+    sections.forEach((sec) => {
+      const hay = getVisibleSearchText(sec);
+      const ok = hay.includes(q);
+      sec.classList.toggle("filter-hidden", !ok);
+      if (ok) {
+        sec.open = true;
+        matched += 1;
+        if (sec.dataset.settingsEditable === "1") matchedEditable += 1;
+      }
+    });
+    saveBar?.classList.toggle("hidden", matchedEditable === 0);
+    if (meta) {
+      meta.textContent = matched > 0
+        ? `Showing ${matched} of ${sections.length} settings sections`
+        : "No matching settings sections";
+      meta.classList.remove("hidden");
+    }
+  }
+  function clearSettingsFilter() {
+    const inp = $("settingsSearchInput");
+    if (inp) inp.value = "";
+    applySettingsFilter("");
+  }
+  $("settingsSearchInput")?.addEventListener("input", (e) => applySettingsFilter(e.target.value));
+  $("settingsSearchInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && (e.target.value || "").length > 0) {
+      e.preventDefault();
+      clearSettingsFilter();
+    }
+  });
+  $("btnSettingsSearchClear")?.addEventListener("click", () => {
+    clearSettingsFilter();
+    $("settingsSearchInput")?.focus();
+  });
+
+  function setKioskEnabled(enabled) {
+    uiExperience.kiosk = persistKioskMode(Boolean(enabled));
+    syncExperienceUi();
+    if ($("tab-history")?.classList.contains("active")) {
+      requestAnimationFrame(() => {
+        if (isCanvasVisible($("predictiveCanvas"))) drawPredictiveTimeline(null);
+        if (isCanvasVisible($("tempChart"))) drawTempChart(lastReadings, -1);
+        redrawVisibleAnalyticsCanvases();
+      });
+    }
+    showToast(uiExperience.kiosk ? "Wall-Tablet Kiosk Mode on" : "Kiosk Mode off");
+  }
+  $("btnKioskToggle")?.addEventListener("click", () => setKioskEnabled(!uiExperience.kiosk));
+  $("cfgKioskModeToggle")?.addEventListener("change", (e) => setKioskEnabled(e.target.checked));
 
   // eMPC strategy & preset controls
   document.querySelectorAll("#empcPresetSeg button").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      try {
-        const res = await api("POST", "/api/empc/strategy", { empcPreset: btn.dataset.empcPreset });
-        applyEmpcStrategyResponse(res);
-        showToast(`eMPC preset: ${btn.textContent}`);
-      } catch (e) { showToast(e.message); }
+      await withPendingButton(btn, async () => {
+        try {
+          const res = await api("POST", "/api/empc/strategy", { empcPreset: btn.dataset.empcPreset });
+          applyEmpcStrategyResponse(res);
+          showToast(`eMPC preset: ${btn.textContent}`);
+        } catch (e) { showToast(e.message); }
+      });
     });
   });
 
@@ -4463,21 +5562,25 @@ function initV3Experience() {
   });
 
   $("btnEmpcShadow")?.addEventListener("click", async () => {
-    try {
-      const res = await api("POST", "/api/empc/strategy", { strategy: "empc_shadow" });
-      applyEmpcStrategyResponse(res);
-      showToast("eMPC running in Shadow Mode");
-    } catch (e) { showToast(e.message); }
+    await withPendingButton($("btnEmpcShadow"), async () => {
+      try {
+        const res = await api("POST", "/api/empc/strategy", { strategy: "empc_shadow" });
+        applyEmpcStrategyResponse(res);
+        showToast("eMPC running in Shadow Mode");
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   $("btnEmpcPromote")?.addEventListener("click", async () => {
     const cur = state?.empc?.strategy || "priority_rules";
     const next = cur === "empc_active" ? "priority_rules" : "empc_active";
-    try {
-      const res = await api("POST", "/api/empc/strategy", { strategy: next });
-      applyEmpcStrategyResponse(res);
-      showToast(next === "empc_active" ? "eMPC Active optimization enabled" : "Reverted to Priority Rules");
-    } catch (e) { showToast(e.message); }
+    await withPendingButton($("btnEmpcPromote"), async () => {
+      try {
+        const res = await api("POST", "/api/empc/strategy", { strategy: next });
+        applyEmpcStrategyResponse(res);
+        showToast(next === "empc_active" ? "eMPC Active optimization enabled" : "Reverted to Priority Rules");
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   // Lab toggles: Operative Cold-Wall Boost & Predictive Occupancy Pre-Heat
@@ -4516,10 +5619,20 @@ function initV3Experience() {
         });
         if (!ok) return;
       }
-      applyBtn.disabled = true;
-      try {
-        const res = await api("POST", "/api/advisor/apply", { id });
+      let res = null;
+      let err = null;
+      await withPendingButton(applyBtn, async () => {
+        try {
+          res = await api("POST", "/api/advisor/apply", { id });
+        } catch (ex) {
+          err = ex;
+        }
+      });
+      if (err) {
+        showToast(err.message || "Could not apply setting");
+      } else if (res) {
         if (res.status) {
+          lastRenderedAdvisorHtml = "";
           renderStatus(res.status);
           editConfig = structuredClone(res.status.config);
           lastServerConfig = structuredClone(res.status.config);
@@ -4527,17 +5640,14 @@ function initV3Experience() {
           invalidateEmpcForecastCache();
         }
         showToast(`Applied: ${res.applied?.title || id}`);
-      } catch (err) {
-        showToast(err.message || "Could not apply setting");
-      } finally {
-        applyBtn.disabled = false;
       }
       return;
     }
 
     const jumpBtn = e.target.closest?.("[data-advisor-jump]");
     if (jumpBtn) {
-      document.querySelector('.nav-btn[data-tab="settings"]')?.click();
+      clearSettingsFilter();
+      switchTab("settings", { scrollTop: false });
       const targetSec = $("tariffSettingsSection");
       if (targetSec) {
         targetSec.open = true;
@@ -4548,30 +5658,46 @@ function initV3Experience() {
 
     const snoozeBtn = e.target.closest?.("[data-advisor-snooze]");
     if (snoozeBtn) {
-      snoozeBtn.disabled = true;
-      try {
-        const res = await api("POST", "/api/advisor/snooze", { id: snoozeBtn.dataset.advisorSnooze, days: 14 });
-        if (res.status) renderStatus(res.status);
-        showToast("Snoozed for 14 days");
-      } catch (err) {
+      let res = null;
+      let err = null;
+      await withPendingButton(snoozeBtn, async () => {
+        try {
+          res = await api("POST", "/api/advisor/snooze", { id: snoozeBtn.dataset.advisorSnooze, days: 14 });
+        } catch (ex) {
+          err = ex;
+        }
+      });
+      if (err) {
         showToast(err.message || "Could not snooze");
-      } finally {
-        snoozeBtn.disabled = false;
+      } else if (res) {
+        if (res.status) {
+          lastRenderedAdvisorHtml = "";
+          renderStatus(res.status);
+        }
+        showToast("Snoozed for 14 days");
       }
       return;
     }
 
     const resetBtn = e.target.closest?.("[data-advisor-reset-snooze]");
     if (resetBtn) {
-      resetBtn.disabled = true;
-      try {
-        const res = await api("POST", "/api/advisor/reset-snooze", {});
-        if (res.status) renderStatus(res.status);
-        showToast("Snoozed suggestions restored");
-      } catch (err) {
+      let res = null;
+      let err = null;
+      await withPendingButton(resetBtn, async () => {
+        try {
+          res = await api("POST", "/api/advisor/reset-snooze", {});
+        } catch (ex) {
+          err = ex;
+        }
+      });
+      if (err) {
         showToast(err.message || "Could not restore snoozed suggestions");
-      } finally {
-        resetBtn.disabled = false;
+      } else if (res) {
+        if (res.status) {
+          lastRenderedAdvisorHtml = "";
+          renderStatus(res.status);
+        }
+        showToast("Snoozed suggestions restored");
       }
     }
   });
@@ -4586,12 +5712,6 @@ function initV3Experience() {
   $("btnCloseQrScan")?.addEventListener("click", closeQrScanModal);
   $("btnCancelQrScan")?.addEventListener("click", closeQrScanModal);
   $("qrScanBackdrop")?.addEventListener("click", closeQrScanModal);
-
-  // Trigger eMPC plan + What-If replay when switching to Insights tab
-  document.querySelector('.nav-btn[data-tab="history"]')?.addEventListener("click", () => {
-    fetchEmpcPlanIfNeeded(false);
-    runWhatIfReplay();
-  });
 }
 
 // --- App Bootstrap ---

@@ -46,6 +46,13 @@ import {
   computeOverheatingAdvisor,
   computeHydraulicBalance,
   computeOptimalSettingsAdvisor,
+  downsampleBoilerTelemetry,
+  computeBoilerPeriodStats,
+  buildDailyEnergySeries,
+  buildPressureHistorySeries,
+  computeEnergySignature,
+  buildEmpcScorecardSeries,
+  buildDiurnalElectricityProfile,
 } from "./insights.mjs";
 import {
   computeForecastWindowWeather,
@@ -1155,6 +1162,24 @@ export class HeatingAutomationEngine extends EventEmitter {
       const mode = burnerOn
         ? (bbLatest.dhwActive ? "dhw" : (bbLatest.heatingActive ? "heating" : "burner"))
         : (bbLatest.heatingActive ? "pump_purge" : "standby");
+      const nowTs = Date.now();
+      if (!this._boilerLiveRollup || (nowTs - this._boilerLiveRollup.at) >= 60_000) {
+        try {
+          const bbProto = bbCfg.protocol || "ems_esp";
+          const rows24h = this.db.getBoilerTelemetrySince?.(nowTs - 86400_000, 5000) || [];
+          const stats24h = computeBoilerPeriodStats(rows24h, { protocol: bbProto });
+          const rows1h = rows24h.filter((r) => Number(r.ts) >= nowTs - 3600_000);
+          const stats1h = computeBoilerPeriodStats(rows1h, { protocol: bbProto });
+          this._boilerLiveRollup = {
+            at: nowTs,
+            condensingPct24h: stats24h.condensingPct,
+            startsLastHour: rows1h.length >= 2 ? stats1h.heatStartsDelta : null,
+            startsPerHour24h: stats24h.startsPerHour,
+          };
+        } catch {
+          this._boilerLiveRollup = { at: nowTs, condensingPct24h: null, startsLastHour: null, startsPerHour24h: null };
+        }
+      }
       liveMetrics = {
         burnerOn,
         flowTempC: flowC,
@@ -1189,6 +1214,9 @@ export class HeatingAutomationEngine extends EventEmitter {
         heatStarts: bbLatest.heatStarts != null && Number.isFinite(Number(bbLatest.heatStarts))
           ? Math.round(Number(bbLatest.heatStarts))
           : null,
+        startsLastHour: this._boilerLiveRollup?.startsLastHour ?? null,
+        startsPerHour24h: this._boilerLiveRollup?.startsPerHour24h ?? null,
+        condensingPct24h: this._boilerLiveRollup?.condensingPct24h ?? null,
         updatedAt: bbLatest.ts || null,
       };
     }
@@ -6300,5 +6328,206 @@ export class HeatingAutomationEngine extends EventEmitter {
       summary24h: analytics.summary24h,
       config: this.getPublicConfig(),
     };
+  }
+
+  /**
+   * Read-only per-period enrichments for GET /api/history:
+   * - Downsampled direct boiler telemetry + period stats (when boilerBus enabled)
+   * - Compact multi-room indoor series (when > 1 Matter room is paired)
+   */
+  getHistoryEnhancements({ sinceMs, untilMs = null, hours = 24, nodeId = null } = {}) {
+    const bbEnabled = Boolean(this.config.bridges?.boilerBus?.enabled);
+    const boilerProtocol = this.config.bridges?.boilerBus?.protocol || "ems_esp";
+    let boilerTelemetry = [];
+    let boilerPeriodStats = null;
+    if (bbEnabled) {
+      const limit = hours > 48 ? 30000 : 10000;
+      const rawBt = this.db.getBoilerTelemetrySince?.(sinceMs, limit, untilMs) || [];
+      boilerTelemetry = downsampleBoilerTelemetry(rawBt, 360);
+      boilerPeriodStats = computeBoilerPeriodStats(rawBt, { protocol: boilerProtocol });
+    }
+
+    const roomsCfg = Array.isArray(this.config.rooms) ? this.config.rooms : [];
+    const matterNodes = typeof this.matter?.getAllNodes === "function" ? this.matter.getAllNodes() : [];
+    const roomIds = new Map();
+    for (const r of roomsCfg) {
+      if (r?.nodeId != null) roomIds.set(Number(r.nodeId), r.name || `Room ${r.nodeId}`);
+    }
+    for (const n of matterNodes) {
+      const id = Number(n.nodeId);
+      if (Number.isFinite(id) && !roomIds.has(id)) {
+        roomIds.set(id, `Room ${id}`);
+      }
+    }
+    const activeId = Number(nodeId ?? this.getPrimaryNodeId());
+    const roomSeries = [];
+    if (roomIds.size > 1) {
+      for (const [rid, name] of roomIds.entries()) {
+        if (rid === activeId) continue;
+        const pts = (this.db.getReadingsSince?.(sinceMs, 200, rid, untilMs) || [])
+          .filter((p) => p && Number.isFinite(p.ts) && p.indoor_c != null)
+          .map((p) => ({ ts: p.ts, indoor_c: Number(Number(p.indoor_c).toFixed(2)) }));
+        if (pts.length > 0) {
+          roomSeries.push({ nodeId: rid, name, points: pts });
+        }
+      }
+    }
+    return { boilerTelemetry, boilerPeriodStats, roomSeries };
+  }
+
+  /**
+   * Read-only multi-day analytics dashboard for GET /api/analytics (cached 60s per key).
+   */
+  getAnalyticsDashboard({ days = 30, nodeId = null } = {}) {
+    const nDays = Math.max(7, Math.min(30, Math.round(Number(days) || 30)));
+    const primaryId = this.getPrimaryNodeId();
+    const knownIds = new Set([primaryId]);
+    for (const r of (Array.isArray(this.config.rooms) ? this.config.rooms : [])) {
+      if (r?.nodeId != null && Number.isFinite(Number(r.nodeId))) knownIds.add(Number(r.nodeId));
+    }
+    if (typeof this.matter?.getAllNodes === "function") {
+      for (const n of this.matter.getAllNodes()) {
+        if (n?.nodeId != null && Number.isFinite(Number(n.nodeId))) knownIds.add(Number(n.nodeId));
+      }
+    }
+    const parsedNid = nodeId != null ? Number(nodeId) : primaryId;
+    const nid = Number.isFinite(parsedNid) && knownIds.has(parsedNid) ? parsedNid : primaryId;
+    const now = Date.now();
+    const cacheKey = `${nDays}:${nid}:${this.configRevision || 0}`;
+    if (!this._analyticsDashCache) this._analyticsDashCache = new Map();
+    const cached = this._analyticsDashCache.get(cacheKey);
+    if (cached && (now - cached.at) < 60_000) {
+      return cached.data;
+    }
+
+    const tz = this.config.location?.timezone || "Europe/London";
+    const currency = this.config.energy?.currencySymbol || "£";
+    const sinceMs = now - nDays * 86400_000;
+    const readings = this.db.getReadingsSince?.(sinceMs, 15000, nid) || [];
+
+    const smCfg = this.config.smartMeter || {};
+    const gasBounds = resolveFuelWatermarkBounds(this.db, smCfg, "gas");
+    const elecBounds = resolveFuelWatermarkBounds(this.db, smCfg, "electricity");
+    const gasRows = filterPublishedMeterRows(
+      this.db.getMeterReadingsSince?.("gas", sinceMs) || [],
+      gasBounds
+    );
+    const elecRows = filterPublishedMeterRows(
+      this.db.getMeterReadingsSince?.("electricity", sinceMs) || [],
+      elecBounds
+    );
+    const elecRows14d = elecRows.filter((r) => r && Number(r.ts) >= now - 14 * 86400_000);
+
+    const bbEnabled = Boolean(this.config.bridges?.boilerBus?.enabled);
+    const boilerProtocol = this.config.bridges?.boilerBus?.protocol || "ems_esp";
+    const flatProfile = this.getEffectiveFlatProfile();
+    const boilerRows = bbEnabled
+      ? (this.db.getBoilerTelemetrySince?.(sinceMs, 60000) || [])
+      : [];
+    const boilerSlots = boilerRows.length > 0
+      ? aggregateBoilerTelemetrySlots(boilerRows, {
+          energyCfg: this.config.energy,
+          protocol: boilerProtocol,
+          flatProfile,
+        })
+      : null;
+
+    // Single-source expected 30m space-heat simulation shared with FDD disaggregation
+    let expectedSpaceBySlot = null;
+    let simEfficiency = null;
+    const rawAllReadings = typeof this.db.getAllNodesReadingsSince === "function"
+      ? this.db.getAllNodesReadingsSince(sinceMs)
+      : readings;
+    const mergedReadings = mergeMultiRoomTelemetry(rawAllReadings, primaryId);
+    if (mergedReadings.length >= 2) {
+      const sim = simulateModulatingBoiler({
+        readings: mergedReadings,
+        flatProfile,
+        energyCfg: this.config.energy,
+        thermal: this.getEffectiveThermalRates(now),
+      });
+      if (sim?.estBySlot instanceof Map) {
+        expectedSpaceBySlot = sim.estBySlot;
+      }
+      if (Number.isFinite(Number(sim?.effectiveEfficiencyPct)) && Number(sim.effectiveEfficiencyPct) > 50) {
+        simEfficiency = Number(sim.effectiveEfficiencyPct) / 100;
+      }
+    }
+
+    const dailyEnergy = buildDailyEnergySeries({
+      days: nDays,
+      timezone: tz,
+      readings,
+      gasRows,
+      elecRows,
+      boilerSlots,
+      expectedSpaceBySlot,
+      energyCfg: this.config.energy,
+      energyService: this.energy,
+      now,
+    });
+
+    const pressureHistory = bbEnabled
+      ? buildPressureHistorySeries(boilerRows, { days: nDays, timezone: tz, now })
+      : { points: [], latestBar: null, barPer30d: null, status: "disabled" };
+
+    const ekfNid = nid ?? primaryId ?? 1;
+    const ekfState = this.ekfStates?.get?.(ekfNid) || this.db.getEkfState?.(ekfNid) || null;
+    const ekfHtcWPerK = ekfState?.params?.gEa != null && ekfState?.params?.gIe != null
+      ? Number(ekfParamsToPhysicalMetrics(ekfState.params).htcWPerK)
+      : (this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.boiler?.calibratedHtcWPerK ?? this.config.energy?.learned?.htcWPerK ?? null);
+
+    const energySignature = computeEnergySignature(dailyEnergy, {
+      ekfHtcWPerK,
+      avgEfficiency: simEfficiency,
+      heatingSource: this.config.energy?.heatingSource || "gas_boiler",
+    });
+    const shadowRuns = typeof this.db.getMpcShadowRunsSince === "function"
+      ? (this.db.getMpcShadowRunsSince(sinceMs, 3000) || [])
+      : (this.db.getRecentMpcShadowRuns?.(500) || []);
+    const empcScorecard = buildEmpcScorecardSeries(shadowRuns);
+    const diurnalElec = buildDiurnalElectricityProfile({
+      elecRows: elecRows14d,
+      learnedDiurnalKw: this.config.energy?.learned?.diurnalElecKw || null,
+      energyCfg: this.config.energy,
+      timezone: tz,
+    });
+
+    const occHist = this.occupancyHistogram || this.db.getOccupancyHistogram?.("default") || null;
+    const occupancy = occHist
+      ? {
+          distinctDays: Number(occHist.distinctDays || 0),
+          minHistoryDays: Number(this.config.occupancy?.minHistoryDays ?? 14),
+          weekdayProb: Array.isArray(occHist.weekdayProb) ? occHist.weekdayProb : null,
+          weekendProb: Array.isArray(occHist.weekendProb) ? occHist.weekendProb : null,
+          updatedAt: occHist.updatedAt || null,
+        }
+      : {
+          distinctDays: 0,
+          minHistoryDays: Number(this.config.occupancy?.minHistoryDays ?? 14),
+          weekdayProb: null,
+          weekendProb: null,
+          updatedAt: null,
+        };
+
+    const data = {
+      days: nDays,
+      nodeId: nid,
+      currency,
+      timezone: tz,
+      dailyEnergy,
+      pressureHistory,
+      energySignature,
+      empcScorecard,
+      diurnalElec,
+      occupancy,
+      generatedAt: now,
+    };
+    if (this._analyticsDashCache.size >= 12) {
+      const oldestKey = this._analyticsDashCache.keys().next().value;
+      if (oldestKey !== undefined) this._analyticsDashCache.delete(oldestKey);
+    }
+    this._analyticsDashCache.set(cacheKey, { at: now, data });
+    return data;
   }
 }

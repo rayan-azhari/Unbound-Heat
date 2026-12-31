@@ -1555,18 +1555,18 @@ export class ThermostatDB {
   getBoilerTelemetrySince(sinceTs, limit = 2000, untilTs = null) {
     const safeLimit = Math.max(1, Math.min(60000, Number(limit) || 2000));
     const since = Math.round(Number(sinceTs || 0));
-    if (untilTs != null && Number.isFinite(Number(untilTs))) {
-      return this.db.prepare(`
-        SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
-               sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
-        FROM boiler_telemetry WHERE ts >= ? AND ts < ? ORDER BY ts ASC LIMIT ?
-      `).all(since, Math.round(Number(untilTs)), safeLimit);
-    }
-    return this.db.prepare(`
-      SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
-             sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
-      FROM boiler_telemetry WHERE ts >= ? ORDER BY ts ASC LIMIT ?
-    `).all(since, safeLimit);
+    const rows = (untilTs != null && Number.isFinite(Number(untilTs)))
+      ? this.db.prepare(`
+          SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+                 sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+          FROM boiler_telemetry WHERE ts >= ? AND ts < ? ORDER BY ts DESC LIMIT ?
+        `).all(since, Math.round(Number(untilTs)), safeLimit)
+      : this.db.prepare(`
+          SELECT ts, flow_c, return_c, mod_pct, pressure_bar, dhw_active, heating_active, fault_code,
+                 sel_flow_c, exhaust_c, pump_mod_pct, gas_heat_kwh, gas_dhw_kwh, nrg_heat_kwh, nrg_dhw_kwh, heat_starts
+          FROM boiler_telemetry WHERE ts >= ? ORDER BY ts DESC LIMIT ?
+        `).all(since, safeLimit);
+    return rows.reverse();
   }
 
   insertMpcShadowRun({ ts = Date.now(), horizon = [], shadowCostP = null, actualCostP = null, shadowComfortErr = null, actualComfortErr = null } = {}) {
@@ -1588,6 +1588,16 @@ export class ThermostatDB {
       SELECT id, ts, horizon_json, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err
       FROM mpc_shadow_runs ORDER BY ts DESC LIMIT ?
     `).all(Math.max(1, Math.min(500, Math.round(Number(limit || 48)))));
+  }
+
+  getMpcShadowRunsSince(sinceTs = 0, limit = 3000) {
+    const safeLimit = Math.max(1, Math.min(3000, Math.round(Number(limit || 3000))));
+    const since = Math.round(Number(sinceTs || 0));
+    const rows = this.db.prepare(`
+      SELECT id, ts, shadow_cost_p, actual_cost_p, shadow_comfort_err, actual_comfort_err
+      FROM mpc_shadow_runs WHERE ts >= ? ORDER BY ts DESC LIMIT ?
+    `).all(since, safeLimit);
+    return rows.reverse();
   }
 
   upsertFddIncident({ id, kind, nodeId = 1, severity = "info", score = 0, ts = Date.now(), detail = "" }) {
