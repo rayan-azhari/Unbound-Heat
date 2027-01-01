@@ -1571,4 +1571,132 @@ describe("Layer 2D: Real Vendor Fixture Contract Tests", () => {
     assert.equal(pSetback.ok, true);
     assert.equal(pSetback.desiredTargetC, 17.5, "Schedule block drop (21.5 -> 17.5°C) must bypass hysteresis and emit 17.5°C immediately");
   });
+
+  it("applies live wind compensation and continuous thermal-mass glide-slope on boiler-bus flow modulation", async () => {
+    // 1. computeOptimalFlowTempC wind monotonicity & backwards-compatible default (windMult=1.0)
+    const calmSteady = computeOptimalFlowTempC({
+      roomTempC: 20.96,
+      outdoorTempC: 3.2,
+      demandRatio: 0.35,
+      htcWPerK: 135.6,
+      radiatorRatedKwAtDt50: 10.22,
+      minFlowC: 38,
+      maxFlowC: 60,
+    });
+    const windySteady = computeOptimalFlowTempC({
+      roomTempC: 20.96,
+      outdoorTempC: 3.2,
+      demandRatio: 0.35,
+      htcWPerK: 135.6,
+      windMult: 1.3,
+      radiatorRatedKwAtDt50: 10.22,
+      minFlowC: 38,
+      maxFlowC: 60,
+    });
+    assert.equal(calmSteady.windMult, 1.0);
+    assert.equal(windySteady.windMult, 1.3);
+    assert.ok(windySteady.requiredKw > calmSteady.requiredKw * 1.25, "1.30x wind must scale steady requiredKw by ~1.30x");
+    assert.ok(windySteady.flowTempC >= calmSteady.flowTempC + 3, `Windy steady flow (${windySteady.flowTempC}°C) must exceed calm (${calmSteady.flowTempC}°C)`);
+    assert.equal(windySteady.condensing, true, "Windy steady cruise must remain condensing");
+
+    // 2. End-to-end engine continuous glide-slope across manual_hold, schedule, mild weather, and heat pump
+    const { db, cleanup } = makeTempDb("uh-boiler-wind-ramp-");
+    try {
+      const now = Date.now();
+      const primary = { nodeId: 1, connected: true, available: true, temperatureC: 20.96, targetC: 22.5, humidityPct: 45, mode: "heat", lastReportAt: now, lastTempReportAt: now };
+      const matter = Object.assign(new EventEmitter(), {
+        connected: true,
+        getState: () => primary,
+        getAllNodes: () => [primary],
+        getAllSensors: () => [primary],
+        async setSystemMode(m) { primary.mode = m; return { ok: true }; },
+        async setTargetTemperature(t) { primary.targetC = t; return { ok: true }; },
+      });
+      let weatherData = {
+        current: { tempC: 3.2, windKmh: 21.2, windDir: 5, directWm2: 0, tiltedWm2: 0 },
+        exposure: { windHeatLossMultiplier: 1.3, currentTiltedWm2: 0 },
+        upcoming: [],
+      };
+      const engine = new HeatingAutomationEngine({
+        db,
+        matter,
+        weather: Object.assign(new EventEmitter(), { getData: () => weatherData, refresh() {} }),
+        presence: Object.assign(new EventEmitter(), { getState: () => ({ isHome: true }), poll() {} }),
+      });
+      engine.updateConfig({
+        flatProfile: { floorAreaM2: 60, boilerFlowTempC: 55, wallConstruction: "uninsulated_concrete", windLossSensitivity: 0.212 },
+        energy: {
+          heatingSource: "gas_boiler",
+          boilerOutputKw: 5.5,
+          boiler: { preset: "worcester_greenstar_4000_25", controlType: "relay_tpi", minChKw: 3.0, maxChKw: 24.0 },
+          learned: { ekfHtcWPerK: 135.6, windSensitivity: 0.212 },
+        },
+        bridges: {
+          boilerBus: { enabled: true, autoModulateFlow: true, transport: "http", baseUrl: "http://192.168.1.99", minFlowC: 38, maxFlowC: 60 },
+        },
+      });
+      const writes = [];
+      engine.boilerBus.fetchImpl = async (_url, opts) => {
+        if (opts?.method === "POST") {
+          writes.push(JSON.parse(opts.body).value);
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ curflowtemp: 48, curburnpow: 17, burngas: "on", heatingactive: "on" }) };
+      };
+      engine.boilerBus._ingest({ curflowtemp: 48, curburnpow: 17, burngas: "on", heatingactive: "on" }, now);
+
+      // Check monotonicity & smooth transition across 0.39 -> 0.41°C (zero step discontinuity)
+      const gaps = [0.0, 0.15, 0.25, 0.39, 0.41, 0.55, 1.0, 1.55, 3.0];
+      const holdFlows = [];
+      for (const gap of gaps) {
+        const dec = {
+          desiredMode: "heat",
+          desiredTargetC: 20.96 + gap,
+          reasonCode: "manual_hold",
+          details: { thermal: { thermalCapKwhPerK: 3.0 } },
+        };
+        const { opt } = engine._computeLiveBoilerBusFlow(dec, { temperatureC: 20.96, mode: "heat" });
+        holdFlows.push(opt.flowTempC);
+      }
+      for (let i = 1; i < holdFlows.length; i++) {
+        assert.ok(holdFlows[i] >= holdFlows[i - 1], `Flow must be monotonic in gap: ${JSON.stringify(holdFlows)}`);
+      }
+      assert.ok(
+        Math.abs(holdFlows[4] - holdFlows[3]) <= 2,
+        `No step jump allowed across 0.39->0.41°C (got ${holdFlows[3]}°C -> ${holdFlows[4]}°C)`
+      );
+      assert.ok(holdFlows[7] >= 57 && holdFlows[7] <= 60, `Windy +1.55°C manual_hold must command 57-60°C sprint, got ${holdFlows[7]}°C`);
+
+      // Manual hold sprint > preheat normal ramp > heat_pump gentle ramp
+      const decHold = { desiredMode: "heat", desiredTargetC: 22.0, reasonCode: "manual_hold", details: { thermal: { thermalCapKwhPerK: 3.0 } } };
+      const decPre = { desiredMode: "heat", desiredTargetC: 22.0, reasonCode: "preheat", details: { thermal: { thermalCapKwhPerK: 3.0 } } };
+      const holdDem = engine._resolveBoilerBusDemand(decHold, 20.5, 3.2, 135.6, { windMult: 1.3, thermalCapKwhPerK: 3.0, heatingSource: "gas_boiler" });
+      const preDem = engine._resolveBoilerBusDemand(decPre, 20.5, 3.2, 135.6, { windMult: 1.3, thermalCapKwhPerK: 3.0, heatingSource: "gas_boiler" });
+      const hpDem = engine._resolveBoilerBusDemand(decHold, 20.5, 3.2, 135.6, { windMult: 1.3, thermalCapKwhPerK: 3.0, heatingSource: "heat_pump" });
+      assert.ok(holdDem.requiredKw > preDem.requiredKw + 0.5, "manual_hold sprint must provide more warm-up headroom than preheat");
+      assert.ok(holdDem.requiredKw > hpDem.requiredKw + 0.4, "heat_pump must apply gentler COP-protective ramp gain than gas_boiler");
+
+      // Mild calm weather (+1.55°C manual hold at 12°C outside) must NOT stall at 38°C minFlowC
+      weatherData = { current: { tempC: 12.0, windKmh: 2 }, exposure: { windHeatLossMultiplier: 1.0 }, upcoming: [] };
+      const mildHold = engine._computeLiveBoilerBusFlow(
+        { desiredMode: "heat", desiredTargetC: 21.55, reasonCode: "manual_hold", details: { thermal: { thermalCapKwhPerK: 3.0 } } },
+        { temperatureC: 20.0, mode: "heat" }
+      );
+      assert.ok(mildHold.opt.flowTempC >= 46 && mildHold.opt.condensing, `Mild +1.55°C boost must rise cleanly above 38°C (got ${mildHold.opt.flowTempC}°C)`);
+
+      // Live evaluateAndApply() parity with getBridgesStatus() under manual_hold in windy weather
+      weatherData = { current: { tempC: 3.2, windKmh: 21.2 }, exposure: { windHeatLossMultiplier: 1.3 }, upcoming: [] };
+      primary.temperatureC = 20.96;
+      primary.targetC = 22.5;
+      engine.manualHold = { targetC: 22.5, mode: "heat", startedAt: now, expiresAt: now + 120 * 60000, source: "Dashboard" };
+      const decLive = await engine.evaluateAndApply("manual_hold_wind_test");
+      assert.equal(decLive.reasonCode, "manual_hold");
+      const apiRec = engine.getBridgesStatus().boilerBus.recommendedFlow;
+      assert.equal(writes.at(-1), apiRec.flowTempC, "Commanded boiler flow must match /api/status recommendedFlow exactly");
+      assert.equal(apiRec.windMult, 1.3);
+      assert.ok(writes.at(-1) >= 57, `Live windy 22.5°C manual_hold must command >= 57°C, got ${writes.at(-1)}°C`);
+    } finally {
+      cleanup();
+    }
+  });
 });

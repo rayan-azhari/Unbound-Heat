@@ -143,11 +143,14 @@ for (const file of files) {
         errors.push(`[arch] ${rel}:${ln}: Volatile metric interpolated into Advisor snooze fingerprint`);
       }
     }
-    // Explicit EN 442 radiatorRatedKwAtDt50 on every computeOptimalFlowTempC() call in src/automation.mjs
+    // Explicit EN 442 radiatorRatedKwAtDt50 and live windMult on every computeOptimalFlowTempC() call in src/automation.mjs
     if (rel === "src/automation.mjs" && /computeOptimalFlowTempC\s*\(\s*\{/.test(line)) {
       const callBlock = lines.slice(idx, Math.min(lines.length, idx + 16)).join("\n");
       if (!/\bradiatorRatedKwAtDt50\b/.test(callBlock)) {
         errors.push(`[arch] ${rel}:${ln}: computeOptimalFlowTempC() must pass derived radiatorRatedKwAtDt50 (do not fall back to hardcoded 6.5 kW)`);
+      }
+      if (!/\bwindMult\b/.test(callBlock)) {
+        errors.push(`[arch] ${rel}:${ln}: computeOptimalFlowTempC() must pass live windMult for wind-compensated flow modulation`);
       }
     }
     // Forbid EnergyCostService options-wrapper calls (must pass positional (getConfig, db))

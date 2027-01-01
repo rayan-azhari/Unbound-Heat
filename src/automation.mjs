@@ -988,7 +988,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     return base;
   }
 
-  _resolveBoilerBusDemand(primaryDecision, indoorNow, outdoorTempC, htcWPerK) {
+  _resolveBoilerBusDemand(primaryDecision, indoorNow, outdoorTempC, htcWPerK, opts = {}) {
     if (!primaryDecision) {
       const u0 = this.lastEmpcPlan?.u0 ?? 0;
       const hasEmpc = Boolean(this.lastEmpcPlan?.ok && this.config.control?.strategy === "empc_active");
@@ -1006,6 +1006,34 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (isIdleOrOff) {
       return { isActiveCh: false, demandRatio: 0, requiredKw: 0 };
     }
+
+    const rawWind = Number(opts?.windMult);
+    const wMult = Number.isFinite(rawWind) ? Math.max(0.85, Math.min(2.0, rawWind)) : 1.0;
+    const areaDefaultCap = Math.max(1.2, Math.min(12.0, (Number(this.config?.flatProfile?.floorAreaM2 ?? 60) / 60) * 2.6));
+    const rawCap = Number(opts?.thermalCapKwhPerK ?? primaryDecision?.details?.thermal?.thermalCapKwhPerK);
+    const capKwhPerK = Number.isFinite(rawCap) && rawCap >= 0.5 ? Math.min(20.0, rawCap) : areaDefaultCap;
+    const heatingSource = opts?.heatingSource || this.config?.energy?.heatingSource || "gas_boiler";
+    const deltaHome = Math.max(2, Number(indoorNow) - Number(outdoorTempC));
+    const steadyWindLossKw = (Math.max(30, Number(htcWPerK)) * wMult * deltaHome) / 1000;
+
+    // Continuous proportional glide-slope above +0.15°C deadband:
+    // covers wind-adjusted steady heat loss plus thermal-mass-scaled ramp surplus (zero step jump at 0.40°C).
+    const computeRampDemand = (gapC, { sprint = false } = {}) => {
+      const effGap = Math.max(0, gapC - 0.15);
+      const isHeatPump = heatingSource === "heat_pump";
+      const kRamp = sprint
+        ? (isHeatPump ? 0.50 : 0.72)
+        : (isHeatPump ? 0.35 : 0.48);
+      const maxSurplusCapMult = sprint
+        ? (isHeatPump ? 0.85 : 1.15)
+        : (isHeatPump ? 0.65 : 0.85);
+      const maxSurplusKw = Math.max(1.8, capKwhPerK * maxSurplusCapMult);
+      const surplusKw = Math.min(maxSurplusKw, effGap * capKwhPerK * kRamp);
+      const reqKw = steadyWindLossKw * 1.02 + surplusKw;
+      const demandRatio = Math.min(1.0, Math.max(0.35, 0.35 + effGap / 1.4));
+      return { isActiveCh: true, demandRatio, requiredKw: reqKw };
+    };
+
     if (primaryDecision.reasonCode === "empc_active") {
       const plan = this.lastEmpcPlan;
       const empcU0 = plan?.ok && Number.isFinite(plan.u0) ? plan.u0 : 0;
@@ -1022,11 +1050,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       // (Follow-Me remote room, load batching, dwell hold, or operative boost), never starve radiators at 38°C!
       if (!plan?.ok || empcU0 <= 0.04) {
         if (gap >= 0.4) {
-          return {
-            isActiveCh: true,
-            demandRatio: Math.min(1.0, Math.max(0.45, 0.45 + gap / 1.5)),
-            requiredKw: null,
-          };
+          return computeRampDemand(gap, { sprint: false });
         }
         if (gap >= 0.15) {
           return { isActiveCh: true, demandRatio: 0.35, requiredKw: null };
@@ -1036,14 +1060,11 @@ export class HeatingAutomationEngine extends EventEmitter {
 
       // Active eMPC modulation (empcU0 > 0.04) with external Follow-Me / multi-zone / dwell demand boost
       if (gap >= 0.4 && externalDemandElevated) {
-        const fmDemandRatio = Math.min(1.0, Math.max(0.45, 0.45 + gap / 1.5));
-        const deltaHome = Math.max(2, Number(indoorNow) - Number(outdoorTempC));
-        const steadyLossKw = (Math.max(30, Number(htcWPerK)) * deltaHome) / 1000;
-        const fmKw = steadyLossKw * (0.70 + 0.90 * fmDemandRatio);
+        const fmRamp = computeRampDemand(gap, { sprint: false });
         return {
           isActiveCh: true,
-          demandRatio: Math.max(empcU0, fmDemandRatio),
-          requiredKw: Math.max(empcKw, fmKw),
+          demandRatio: Math.max(empcU0, fmRamp.demandRatio),
+          requiredKw: Math.max(empcKw, fmRamp.requiredKw),
         };
       }
       return {
@@ -1052,27 +1073,32 @@ export class HeatingAutomationEngine extends EventEmitter {
         requiredKw: empcKw,
       };
     }
-    if (gap >= 0.4) {
-      return {
-        isActiveCh: true,
-        demandRatio: Math.min(1.0, Math.max(0.45, 0.45 + gap / 1.5)),
-        requiredKw: null,
-      };
+
+    if (gap > 0.15) {
+      const isSprint = ["manual_hold", "boost", "frost_guard"].includes(primaryDecision.reasonCode);
+      return computeRampDemand(gap, { sprint: isSprint });
     }
-    // Steady-state TPI maintenance (-0.45 < gap < 0.4): hold weather-compensated condensing flow + 60s keep-alive
+    // Steady-state TPI maintenance (-0.45 < gap <= 0.15): hold wind-compensated condensing flow + 60s keep-alive
     return { isActiveCh: true, demandRatio: 0.35, requiredKw: null };
   }
 
-  getBridgesStatus() {
-    const primaryId = this.getPrimaryNodeId();
-    const pState = this.getRoomState(primaryId);
-    const wOut = this.weather?.getData?.()?.current?.tempC ?? 7.0;
+  _computeLiveBoilerBusFlow(primaryDecision, pState) {
+    const wData = this.weather?.getData?.();
+    const wOut = wData?.current?.tempC ?? 7.0;
+    const rawWindMult = Number(wData?.exposure?.windHeatLossMultiplier);
+    const windMult = Number.isFinite(rawWindMult) ? Math.max(0.85, Math.min(2.0, rawWindMult)) : 1.0;
     const htc = this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.boiler?.calibratedHtcWPerK ?? this.config.energy?.learned?.htcWPerK ?? 115;
     const indoorNow = pState?.temperatureC ?? 20;
-    const pDec = this.roomDecisions.get(primaryId) || (this.lastDecision?.reasonCode !== "init" ? this.lastDecision : null);
-    const busDemand = pDec
-      ? this._resolveBoilerBusDemand(pDec, indoorNow, wOut, htc)
+    const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
+    const thermalCapKwhPerK = primaryDecision?.details?.thermal?.thermalCapKwhPerK ?? null;
+    const busDemand = primaryDecision
+      ? this._resolveBoilerBusDemand(primaryDecision, indoorNow, wOut, htc, {
+          windMult,
+          thermalCapKwhPerK,
+          heatingSource,
+        })
       : {
+          isActiveCh: (this.lastEmpcPlan?.u0 ?? 0) > 0.04 || pState?.mode === "heat",
           demandRatio: this.lastEmpcPlan?.u0 ?? (pState?.mode === "heat" ? 0.5 : 0),
           requiredKw: this.lastEmpcPlan?.ok && this.config.control?.strategy === "empc_active" && this.lastEmpcPlan.pMaxNetKw
             ? (this.lastEmpcPlan.u0 ?? 0) * this.lastEmpcPlan.pMaxNetKw
@@ -1082,16 +1108,26 @@ export class HeatingAutomationEngine extends EventEmitter {
       flatProfile: this.getEffectiveFlatProfile(),
       energyCfg: this.config.energy,
     });
-    const recommendedFlow = computeOptimalFlowTempC({
+    const opt = computeOptimalFlowTempC({
       roomTempC: indoorNow,
       outdoorTempC: wOut,
       demandRatio: busDemand.demandRatio,
       requiredKw: busDemand.requiredKw,
       htcWPerK: htc,
+      windMult,
       radiatorRatedKwAtDt50,
       minFlowC: this.config.bridges?.boilerBus?.minFlowC ?? 38,
       maxFlowC: this.config.bridges?.boilerBus?.maxFlowC ?? 68,
     });
+    return { ...busDemand, windMult, opt };
+  }
+
+  getBridgesStatus() {
+    const primaryId = this.getPrimaryNodeId();
+    const pState = this.getRoomState(primaryId);
+    const indoorNow = pState?.temperatureC ?? 20;
+    const pDec = this.roomDecisions.get(primaryId) || (this.lastDecision?.reasonCode !== "init" ? this.lastDecision : null);
+    const { opt: recommendedFlow } = this._computeLiveBoilerBusFlow(pDec, pState);
     const heatingSource = this.config.energy?.heatingSource || "gas_boiler";
     const solarDump = evaluateSolarPvDump({
       exportWatts: this.localMeter?.latestExportWatts ?? 0,
@@ -5211,30 +5247,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       const fs = this.boilerBus.checkFailSafe(now);
       if (fs.healthy) {
         const pState = this.getRoomState(primaryId);
-        const wOut = this.weather?.getData?.()?.current?.tempC ?? 7.0;
-        const htc = this.config.energy?.learned?.ekfHtcWPerK ?? this.config.energy?.boiler?.calibratedHtcWPerK ?? this.config.energy?.learned?.htcWPerK ?? 115;
-        const radiatorRatedKwAtDt50 = deriveRadiatorRatedKwAtDt50({
-          flatProfile: this.getEffectiveFlatProfile(),
-          energyCfg: this.config.energy,
-        });
-        const indoorNow = pState?.temperatureC ?? 20;
-        const { isActiveCh, demandRatio, requiredKw } = this._resolveBoilerBusDemand(
-          primaryDecision,
-          indoorNow,
-          wOut,
-          htc
-        );
-
-        const opt = computeOptimalFlowTempC({
-          roomTempC: indoorNow,
-          outdoorTempC: wOut,
-          demandRatio,
-          requiredKw,
-          htcWPerK: htc,
-          radiatorRatedKwAtDt50,
-          minFlowC: bbCfg.minFlowC ?? 38,
-          maxFlowC: bbCfg.maxFlowC ?? 68,
-        });
+        const { isActiveCh, opt } = this._computeLiveBoilerBusFlow(primaryDecision, pState);
         const flowDelta = this._lastAutoFlowC == null ? 99 : Math.abs(opt.flowTempC - this._lastAutoFlowC);
         const keepAliveDue = isActiveCh && (now - this._lastAutoFlowCommandAt >= 60 * 1000);
         if (flowDelta >= 1 || keepAliveDue) {

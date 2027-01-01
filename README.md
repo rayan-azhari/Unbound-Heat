@@ -143,7 +143,7 @@ Unbound-Heat/
 │   ├── fdd.mjs               # Multi-fuel gas disaggregation (Space/DHW/Hob/Standby) & 5 CUSUM fault detectors
 │   ├── occupancy-learner.mjs # 96-slot weekday/weekend occupancy histograms & opt-in predictive arrival pre-heat
 │   ├── mqtt-client.mjs       # Lean zero-dependency pure-JS MQTT 3.1.1 client over node:net/node:tls
-│   ├── boiler-bus.mjs        # EMS-ESP / OpenTherm bridge, hydronic lag buffer, single-source 30m slot aggregator, Inverse-EN442 flow control & bus disconnect alerts
+│   ├── boiler-bus.mjs        # EMS-ESP / OpenTherm bridge, hydronic lag buffer, single-source 30m slot aggregator, wind-compensated Inverse-EN442 flow control & bus disconnect alerts
 │   ├── local-meter.mjs       # Glow CAD 10s MQTT, Octopus Account GraphQL sync, Solar PV dump & HP Legionella
 │   ├── ha-bridge.mjs         # Home Assistant bridge (SUPERVISOR_TOKEN/LLAT) for 0s binary window shutoff & presence
 │   ├── smart-meter.mjs       # UK Bright / Glowmarkt DCC sync, auto-healing 3-7d gap lookback, watermark bounds, DHW split & slot-aligned reconciliation
@@ -164,7 +164,7 @@ Unbound-Heat/
 │   └── audit-live.mjs        # Read-only 13-check live runtime, physics, eMPC, FDD, smart-meter & API-UI contract auditor
 ├── tests/
 │   ├── fixtures/             # Sanitized real-world EMS-ESP Greenstar 4000 & Glowmarkt DCC edge-case fixtures
-│   └── *.test.mjs            # Native node:test unit, physics, adjoint, eMPC, FDD, bridges, API-UI contract, UX & security suite (234 tests)
+│   └── *.test.mjs            # Native node:test unit, physics, adjoint, eMPC, FDD, bridges, API-UI contract, UX & security suite (235 tests)
 ├── docs/
 │   ├── USER_GUIDE.md         # Plain-English everyday homeowner manual (synced with in-app Guide)
 │   ├── THERMAL_LAB_GUIDE.md  # Thermal Lab feature-by-feature physics, equations & thresholds guide
@@ -191,7 +191,7 @@ Unbound-Heat/
 Run all checks locally:
 ```bash
 npm run lint          # Syntax checks, JSON/SW/help/DOM/API/guide/tz parity, bash -n, secret-hygiene & 7 architectural lint rules
-npm test              # Unit, physics-invariant, adjoint, API-UI contract & integration tests (node:test, 234 tests)
+npm test              # Unit, physics-invariant, adjoint, API-UI contract & integration tests (node:test, 235 tests)
 npm run test:coverage # Full test suite enforcing >= 80% line & >= 70% branch coverage across src/*.mjs + public/js/*.mjs
 npm run audit:live    # Read-only 13-check live host runtime, physics & API-UI contract audit against http://127.0.0.1:8080
 npm run check         # Both lint and test

@@ -158,7 +158,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `GET` | `/api/empc/plan` | `?hours=4..24&nodeId=1` | Computes mode- and override-aware 4–24h (default `24h`) 2R2C Receding-Horizon eMPC plan, `forecastMode`/`forecastModeUntil`, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
 | `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + thermostat-aligned 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
-| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. Inverse-EN442 flow rec, `busDisconnected`, and `liveMetrics` with `flowTempC`, `estReturnTempC`, `condensing`, `efficiencyPct`, `exhaustTempC`, `selFlowTempC`, `pumpModPct`, `gasMeterHeatKwh`, `nrgHeatKwh`, `heatStarts`), Glow CAD, Solar PV, and HA Bridge |
+| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. wind-compensated Inverse-EN442 flow rec & thermal-mass glide-slope, `busDisconnected`, and `liveMetrics` with `flowTempC`, `estReturnTempC`, `condensing`, `efficiencyPct`, `exhaustTempC`, `selFlowTempC`, `pumpModPct`, `gasMeterHeatKwh`, `nrgHeatKwh`, `heatStarts`), Glow CAD, Solar PV, and HA Bridge |
 | `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over EMS-ESP / OpenTherm (30–80 °C) |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
 | `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |

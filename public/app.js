@@ -98,7 +98,7 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v65";
+const CLIENT_PWA_CACHE = "unbound-heat-v66";
 
 let lastBoilerTelemetry = [];
 let lastBoilerPeriodStats = null;

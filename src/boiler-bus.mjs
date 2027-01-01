@@ -328,9 +328,9 @@ const EMS_NORMAL_SERVICE_CODES = new Set([
  * Closed-loop Inverse-EN442 Optimal Boiler Flow Temperature Calculator.
  *
  * Given target indoor temp, outdoor temp, heat demand ratio u in [0, 1], building HTC,
- * and rated radiator output at ΔT=50K, computes the lowest condensing-safe flow temperature
- * sufficient to meet the required heat output using LMTD inversion:
- *   Q_req = HTC * max(0, T_room - T_out) * (0.70 + 0.90 * u)   (covers >= 1.0 * steadyLoss at u >= 0.34)
+ * wind heat-loss multiplier, and rated radiator output at ΔT=50K, computes the lowest
+ * condensing-safe flow temperature sufficient to meet the required heat output using LMTD inversion:
+ *   Q_req = HTC * windMult * max(2, T_room - T_out) * (0.70 + 0.90 * u)   (covers >= 1.0 * steadyLoss at u >= 0.34)
  *   ΔT_ln = 50 * (Q_req / Q_rad50)^(1 / 1.3)
  */
 export function computeOptimalFlowTempC({
@@ -339,12 +339,14 @@ export function computeOptimalFlowTempC({
   demandRatio = 0.5,
   requiredKw = null,
   htcWPerK = 115,
+  windMult = 1.0,
   radiatorRatedKwAtDt50 = 6.5,
   minFlowC = 38,
   maxFlowC = 68,
   radDeltaTC = 11,
 } = {}) {
   const hasDirectKw = requiredKw != null && Number.isFinite(Number(requiredKw));
+  const wMult = clamp(Number.isFinite(Number(windMult)) ? Number(windMult) : 1.0, 0.85, 2.0);
   const u = clamp(Number(demandRatio ?? 0), 0, 1);
   if ((hasDirectKw && Number(requiredKw) <= 0.05) || (!hasDirectKw && u <= 0.02)) {
     const idleFlow = Math.round(safeClampFlow(minFlowC, minFlowC, maxFlowC));
@@ -353,11 +355,12 @@ export function computeOptimalFlowTempC({
       estReturnTempC: Math.round(Math.max(Number(roomTempC) + 0.5, idleFlow - radDeltaTC * 0.4)),
       condensing: true,
       requiredKw: 0,
+      windMult: Number(wMult.toFixed(2)),
     };
   }
   const deltaHome = Math.max(2, Number(roomTempC) - Number(outdoorTempC));
-  const steadyLossKw = (Math.max(30, Number(htcWPerK)) * deltaHome) / 1000;
-  // Direct net kW from eMPC (avoids double-counting steadyLossKw) OR weather-compensated demandRatio
+  const steadyLossKw = (Math.max(30, Number(htcWPerK)) * wMult * deltaHome) / 1000;
+  // Direct net kW from eMPC or thermal-mass ramp (avoids double-counting steadyLossKw) OR wind/weather-compensated demandRatio
   const reqKw = hasDirectKw ? Math.max(0.1, Number(requiredKw)) : steadyLossKw * (0.70 + 0.90 * u);
   const ratio = clamp(reqKw / Math.max(1.5, Number(radiatorRatedKwAtDt50)), 0.08, 1.35);
   const dtLmtd = 50 * Math.pow(ratio, 1 / 1.3);
@@ -374,6 +377,7 @@ export function computeOptimalFlowTempC({
     estReturnTempC,
     condensing: estReturnTempC < 54.0,
     requiredKw: Number(reqKw.toFixed(2)),
+    windMult: Number(wMult.toFixed(2)),
   };
 }
 
