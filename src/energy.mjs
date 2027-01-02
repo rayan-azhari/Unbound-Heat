@@ -184,7 +184,7 @@ export function resolveBoilerSpecs(energyCfg = {}) {
     controlType,
     heatingSource: ["gas_boiler", "heat_pump", "electric_direct"].includes(energyCfg?.heatingSource)
       ? energyCfg.heatingSource
-      : "gas_boiler",
+      : (preset.heatingSource || "gas_boiler"),
     minChKw: Number(minChKw.toFixed(1)),
     maxChKw: Number(maxChKw.toFixed(1)),
     maxDhwKw: Number(maxDhwKw.toFixed(1)),

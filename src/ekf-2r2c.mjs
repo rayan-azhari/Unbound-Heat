@@ -846,16 +846,37 @@ export function estimateNetHeatingPowerKw(reading, {
     : 1.0);
   const maxWarmupNetKw = _cached ? _cached.maxWarmupNetKw : Math.min(specs.maxChKw, Math.max(1.2, specs.warmupGasKw * nomEff));
 
-  // Prefer live ground-truth EMS-ESP / OpenTherm boiler telemetry when healthy
+  // Prefer live ground-truth boiler / heat-pump bus telemetry when healthy
   let activeBusChFlame = false;
   let busMinNetKw = 0;
   if (boilerTelemetry && typeof boilerTelemetry === "object") {
     if (boilerTelemetry.dhwActive || boilerTelemetry.heatingActive === false || !boilerTelemetry.burnerOn) {
       return 0;
     }
-    const measFlow = Number.isFinite(Number(boilerTelemetry.flowTempC))
+    const measFlow = boilerTelemetry.flowTempC != null && Number.isFinite(Number(boilerTelemetry.flowTempC))
       ? Number(boilerTelemetry.flowTempC)
-      : (Number.isFinite(Number(boilerTelemetry.returnTempC)) ? Number(boilerTelemetry.returnTempC) + 11 : flowC);
+      : (boilerTelemetry.returnTempC != null && Number.isFinite(Number(boilerTelemetry.returnTempC)) ? Number(boilerTelemetry.returnTempC) + 11 : flowC);
+    if (boilerTelemetry.thermalKw != null && Number.isFinite(Number(boilerTelemetry.thermalKw)) && Number(boilerTelemetry.thermalKw) > 0) {
+      return clamp(Number(boilerTelemetry.thermalKw), 0, Math.max(specs.maxChKw, 45));
+    }
+    if (
+      specs.heatingSource === "heat_pump" &&
+      boilerTelemetry.elecKw != null &&
+      Number.isFinite(Number(boilerTelemetry.elecKw)) &&
+      Number(boilerTelemetry.elecKw) > 0
+    ) {
+      const outC = finiteOr(reading.outdoor_c, 7);
+      const cop = computeHeatPumpCop(outC, measFlow);
+      return clamp(Number(boilerTelemetry.elecKw) * cop, 0, Math.max(specs.maxChKw, 45));
+    }
+    if (
+      specs.heatingSource === "electric_direct" &&
+      boilerTelemetry.elecKw != null &&
+      Number.isFinite(Number(boilerTelemetry.elecKw)) &&
+      Number(boilerTelemetry.elecKw) > 0
+    ) {
+      return clamp(Number(boilerTelemetry.elecKw), 0, Math.max(specs.maxChKw, 45));
+    }
     if (boilerTelemetry.modulationPct != null && Number.isFinite(Number(boilerTelemetry.modulationPct))) {
       const pct = clamp(Number(boilerTelemetry.modulationPct), 0, 100);
       const isOt = boilerTelemetry.protocol === "opentherm";

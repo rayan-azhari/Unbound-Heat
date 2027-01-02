@@ -410,9 +410,11 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     // v3.0.0+ opt-in local hardware & ecosystem bridges (disabled by default)
     this.mqttClient = null;
+    this.haBridge = haBridge || new HomeAssistantBridge({ getConfig: () => this.config });
     this.boilerBus = new BoilerBusService({
       getConfig: () => this.config,
       db: this.db,
+      haBridge: this.haBridge,
       onPersistCommandedFlow: () => this.persistRuntime(),
     });
     this.boilerBus.on("telemetry", (norm) => this._onBoilerBusTelemetry(norm));
@@ -424,7 +426,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     this.boilerBus.on("failsafe", ({ reason, busDisconnected } = {}) => {
       this._lastAutoFlowC = null;
-      const title = busDisconnected ? "Boiler EMS Bus Disconnected" : "Boiler Controller Disconnected";
+      const isEms = (this.config.bridges?.boilerBus?.protocol || "ems_esp") === "ems_esp";
+      const title = busDisconnected
+        ? (isEms ? "Boiler EMS Bus Disconnected" : "Heat-Source Bus Disconnected")
+        : "Boiler Controller Disconnected";
       const detail = reason || "Direct boiler bus telemetry lost; reverted to safe local baseline.";
       this.db.logEvent("alert", title, detail);
       this.notifications?.notify({
@@ -457,7 +462,15 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.evaluateAndApply("solar_pv");
       }
     });
-    this.haBridge = haBridge || new HomeAssistantBridge({ getConfig: () => this.config });
+    this.haBridge.on("connected", () => {
+      if (
+        this.config.bridges?.boilerBus?.protocol === "ha_heat_source" &&
+        this.boilerBus.pendingFailSafeReset &&
+        this.boilerBus.lastCommandedFlowC != null
+      ) {
+        this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {});
+      }
+    });
     this.haBridge.on("window_contact", () => {
       this._invalidateEmpcPlanCache({ resetHistory: true });
       this.thermalTracker = null;
@@ -841,7 +854,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       });
       this.mqttClient.on("error", () => {});
       this.mqttClient.on("connect", () => {
-        if (this.boilerBus.pendingFailSafeReset && this.boilerBus.lastCommandedFlowC != null) {
+        const bb = this.config.bridges?.boilerBus;
+        if (
+          bb?.protocol !== "ha_heat_source" &&
+          (bb?.transport || "http") === "mqtt" &&
+          this.boilerBus.pendingFailSafeReset &&
+          this.boilerBus.lastCommandedFlowC != null
+        ) {
           this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {});
         }
       });
@@ -855,16 +874,18 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.matter?.attachBridges?.({ haBridge: this.haBridge, mqttClient: null });
     }
     this.matter?.reconcileConfig?.(this.config);
+    this.boilerBus.haBridge = this.haBridge;
     this.boilerBus.start();
+    this.localMeter.start();
+    this.haBridge.start();
+    const bbUsesMqtt = br.boilerBus?.protocol !== "ha_heat_source" && (br.boilerBus?.transport || "http") === "mqtt";
     if (
       this.boilerBus.pendingFailSafeReset &&
       this.boilerBus.lastCommandedFlowC != null &&
-      ((br.boilerBus?.transport || "http") !== "mqtt" || this.mqttClient?.connected)
+      (!bbUsesMqtt || this.mqttClient?.connected)
     ) {
       this.boilerBus.revertToFailSafeFlow(this.config.flatProfile?.boilerFlowTempC ?? 55, { allowDisabled: true }).catch(() => {});
     }
-    this.localMeter.start();
-    this.haBridge.start();
   }
 
   stopBridges() {
@@ -1213,21 +1234,67 @@ export class HeatingAutomationEngine extends EventEmitter {
       const designDeltaTC = (flowC != null && estReturnC != null)
         ? Math.max(2, flowC - estReturnC)
         : 11;
-      const efficiencyPct = (burnerOn && flowC != null)
-        ? computeBoilerCondensingEfficiency(flowC, {
-            controlType: bbCfg.autoModulateFlow ? "modulating" : (specs.controlType || "relay_tpi"),
-            regime: "nominal",
-            loadRatio,
-            designDeltaTC,
-          })
+      const rawElecKw = bbLatest.elecKw != null && Number.isFinite(Number(bbLatest.elecKw)) && Number(bbLatest.elecKw) >= 0
+        ? Number(bbLatest.elecKw)
         : null;
+      const rawThermalKw = bbLatest.thermalKw != null && Number.isFinite(Number(bbLatest.thermalKw)) && Number(bbLatest.thermalKw) >= 0
+        ? Number(bbLatest.thermalKw)
+        : null;
+      const elecKw = rawElecKw != null ? Number(rawElecKw.toFixed(2)) : null;
+      const thermalKw = rawThermalKw != null ? Number(rawThermalKw.toFixed(2)) : null;
       const maxChKw = Number(specs.maxChKw || 24);
-      const grossKw = (burnerOn && modPct != null)
-        ? Number(((modPct / 100) * maxChKw).toFixed(2))
-        : 0;
-      const netKw = (grossKw > 0 && efficiencyPct != null)
-        ? Number((grossKw * (efficiencyPct / 100)).toFixed(2))
-        : 0;
+      let efficiencyPct = null;
+      let grossKw = 0;
+      let netKw = 0;
+      let liveCop = null;
+      let liveCopSource = null;
+      let condensing = null;
+
+      if (heatingSource === "heat_pump") {
+        const wOut = this.weather?.getData?.()?.current?.tempC ?? 7;
+        const copFlowC = flowC ?? this.getEffectiveFlatProfile()?.boilerFlowTempC ?? 45;
+        if (rawThermalKw != null && rawElecKw != null && rawElecKw >= 0.05 && rawThermalKw > 0) {
+          liveCop = Number(Math.max(0.5, Math.min(10.0, rawThermalKw / rawElecKw)).toFixed(2));
+          liveCopSource = "measured";
+        } else {
+          liveCop = computeHeatPumpCop(wOut, copFlowC);
+          liveCopSource = "carnot_model";
+        }
+        if (thermalKw != null) {
+          netKw = burnerOn || thermalKw > 0 ? thermalKw : 0;
+        } else if (elecKw != null && burnerOn) {
+          netKw = Number((elecKw * liveCop).toFixed(2));
+        } else if (burnerOn && modPct != null) {
+          netKw = Number(((modPct / 100) * maxChKw).toFixed(2));
+        }
+        if (elecKw != null) {
+          grossKw = elecKw;
+        } else if (netKw > 0 && liveCop > 0) {
+          grossKw = Number((netKw / liveCop).toFixed(2));
+        }
+      } else if (heatingSource === "electric_direct") {
+        efficiencyPct = burnerOn ? 100 : null;
+        grossKw = elecKw != null
+          ? elecKw
+          : ((burnerOn && modPct != null) ? Number(((modPct / 100) * maxChKw).toFixed(2)) : 0);
+        netKw = thermalKw != null ? thermalKw : grossKw;
+      } else {
+        efficiencyPct = (burnerOn && flowC != null)
+          ? computeBoilerCondensingEfficiency(flowC, {
+              controlType: bbCfg.autoModulateFlow ? "modulating" : (specs.controlType || "relay_tpi"),
+              regime: "nominal",
+              loadRatio,
+              designDeltaTC,
+            })
+          : null;
+        grossKw = (burnerOn && modPct != null)
+          ? Number(((modPct / 100) * maxChKw).toFixed(2))
+          : 0;
+        netKw = (grossKw > 0 && efficiencyPct != null)
+          ? Number((grossKw * (efficiencyPct / 100)).toFixed(2))
+          : (burnerOn && thermalKw != null ? thermalKw : 0);
+        condensing = (burnerOn && estReturnC != null) ? estReturnC < 54.0 : null;
+      }
       const mode = burnerOn
         ? (bbLatest.dhwActive ? "dhw" : (bbLatest.heatingActive ? "heating" : "burner"))
         : (bbLatest.heatingActive ? "pump_purge" : "standby");
@@ -1255,8 +1322,12 @@ export class HeatingAutomationEngine extends EventEmitter {
         returnTempC: measuredRetC,
         estReturnTempC: estReturnC,
         returnIsEstimated: measuredRetC == null && estReturnC != null,
-        condensing: (burnerOn && estReturnC != null) ? estReturnC < 54.0 : null,
+        condensing,
         efficiencyPct,
+        liveCop,
+        liveCopSource,
+        elecKw,
+        thermalKw,
         modulationPct: modPct,
         grossKw,
         netKw,
@@ -1285,7 +1356,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           : null,
         startsLastHour: this._boilerLiveRollup?.startsLastHour ?? null,
         startsPerHour24h: this._boilerLiveRollup?.startsPerHour24h ?? null,
-        condensingPct24h: this._boilerLiveRollup?.condensingPct24h ?? null,
+        condensingPct24h: heatingSource === "gas_boiler" ? (this._boilerLiveRollup?.condensingPct24h ?? null) : null,
         updatedAt: bbLatest.ts || null,
       };
     }
@@ -2423,7 +2494,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       (n?.mode === "heat" && n?.targetC != null && n?.temperatureC != null && n.targetC > n.temperatureC + 0.2)
     ));
     const boilerActive = busTel
-      ? Boolean(busTel.heatingActive || (busTel.burnerOn && !busTel.dhwActive))
+      ? Boolean(busTel.heatingActive === true || (busTel.heatingActive == null && busTel.burnerOn && !busTel.dhwActive))
       : anyRoomCalling;
     const rooms = matterNodes.map((n) => ({
       nodeId: n.nodeId,
@@ -2657,17 +2728,76 @@ export class HeatingAutomationEngine extends EventEmitter {
     // Preserve or explicitly clear v3.0.0+ bridge secrets (clearing automatically if target host/port/tls/origin/account changes or blanks!)
     let bridgesChanged = false;
     let shouldRevertBoilerFlowBeforeDisable = false;
+    let boilerTargetSwitched = false;
+    let boilerTelemetryResetNeeded = false;
     const fallbackFlowBeforeDisable = cleanPatch.flatProfile?.boilerFlowTempC ?? this.config.flatProfile?.boilerFlowTempC ?? 55;
     if (cleanPatch.bridges && typeof cleanPatch.bridges === "object") {
       bridgesChanged = true;
       const prevB = this.config.bridges || {};
+      const prevBb = prevB.boilerBus || {};
+      const nextBb = cleanPatch.bridges.boilerBus || {};
+      const prevProto = prevBb.protocol || "ems_esp";
+      const prevTransport = prevBb.transport || "http";
+      const protoChanged = Boolean(nextBb.protocol && nextBb.protocol !== prevProto);
+      const transportChanged = Boolean(prevProto !== "ha_heat_source" && nextBb.transport && nextBb.transport !== prevTransport);
+      const baseUrlChanged = Boolean(
+        prevProto !== "ha_heat_source" &&
+        prevTransport !== "mqtt" &&
+        "baseUrl" in nextBb &&
+        String(nextBb.baseUrl || "").trim() !== String(prevBb.baseUrl || "").trim()
+      );
+      const ebusdTargetChanged = Boolean(
+        prevProto === "ebusd" &&
+        (
+          ("ebusdCircuit" in nextBb && String(nextBb.ebusdCircuit || "bai").trim() !== String(prevBb.ebusdCircuit || "bai").trim()) ||
+          ("ebusdTopicPrefix" in nextBb && String(nextBb.ebusdTopicPrefix || "ebusd").trim() !== String(prevBb.ebusdTopicPrefix || "ebusd").trim())
+        )
+      );
+      const haTargetFlowChanged = Boolean(
+        prevProto === "ha_heat_source" &&
+        nextBb.haEntities &&
+        "targetFlowEntity" in nextBb.haEntities &&
+        String(nextBb.haEntities.targetFlowEntity || "").trim().toLowerCase() !== String(prevBb.haEntities?.targetFlowEntity || "").trim().toLowerCase()
+      );
+      const haEndpointChanged = Boolean(
+        prevProto === "ha_heat_source" &&
+        cleanPatch.bridges.ha &&
+        (
+          Boolean(cleanPatch.bridges.ha.clearToken) ||
+          ("baseUrl" in cleanPatch.bridges.ha && String(cleanPatch.bridges.ha.baseUrl || "").trim() !== String(prevB.ha?.baseUrl || "").trim())
+        )
+      );
+      const mqttCmdTopicChanged = Boolean(
+        prevProto !== "ha_heat_source" &&
+        prevTransport === "mqtt" &&
+        "mqttCommandTopic" in nextBb &&
+        String(nextBb.mqttCommandTopic || "").trim() !== String(prevBb.mqttCommandTopic || "").trim()
+      );
+      const genericCmdPathChanged = Boolean(
+        prevProto === "generic_json" &&
+        prevTransport !== "mqtt" &&
+        nextBb.fieldMap &&
+        "commandPath" in nextBb.fieldMap &&
+        String(nextBb.fieldMap.commandPath || "").trim() !== String(prevBb.fieldMap?.commandPath || "").trim()
+      );
+      boilerTargetSwitched = Boolean(
+        protoChanged || transportChanged || baseUrlChanged || ebusdTargetChanged ||
+        haTargetFlowChanged || haEndpointChanged || mqttCmdTopicChanged || genericCmdPathChanged
+      );
+      boilerTelemetryResetNeeded = Boolean(
+        protoChanged || transportChanged || baseUrlChanged || ebusdTargetChanged || haEndpointChanged ||
+        ("mqttTelemetryTopic" in nextBb && String(nextBb.mqttTelemetryTopic || "").trim() !== String(prevBb.mqttTelemetryTopic || "").trim()) ||
+        (prevProto === "generic_json" && nextBb.fieldMap && "telemetryPath" in nextBb.fieldMap && String(nextBb.fieldMap.telemetryPath || "").trim() !== String(prevBb.fieldMap?.telemetryPath || "").trim())
+      );
       if (
         this.boilerBus?.lastCommandedFlowC != null &&
-        prevB.boilerBus?.enabled &&
+        prevBb.enabled &&
         (
-          cleanPatch.bridges.boilerBus?.enabled === false ||
-          cleanPatch.bridges.boilerBus?.autoModulateFlow === false ||
-          (prevB.boilerBus?.transport === "mqtt" && prevB.mqtt?.enabled && cleanPatch.bridges.mqtt?.enabled === false)
+          nextBb.enabled === false ||
+          nextBb.autoModulateFlow === false ||
+          boilerTargetSwitched ||
+          (prevProto !== "ha_heat_source" && prevTransport === "mqtt" && prevB.mqtt?.enabled && cleanPatch.bridges.mqtt?.enabled === false) ||
+          (prevProto === "ha_heat_source" && prevB.ha?.enabled && cleanPatch.bridges.ha?.enabled === false)
         )
       ) {
         shouldRevertBoilerFlowBeforeDisable = true;
@@ -2724,10 +2854,17 @@ export class HeatingAutomationEngine extends EventEmitter {
 
     if (shouldRevertBoilerFlowBeforeDisable) {
       this._lastAutoFlowC = null;
-      this.boilerBus.revertToFailSafeFlow(fallbackFlowBeforeDisable, { allowDisabled: true }).catch(() => {});
+      this.boilerBus.revertToFailSafeFlow(fallbackFlowBeforeDisable, {
+        allowDisabled: true,
+        retryOnFailure: !boilerTargetSwitched,
+      }).catch(() => {});
     }
 
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
+    if (boilerTelemetryResetNeeded) {
+      this.boilerBus.resetTelemetryState();
+      this._boilerLiveRollup = null;
+    }
     const thermostatChanged = Boolean(cleanPatch && "thermostat" in cleanPatch);
     if (bridgesChanged || thermostatChanged) {
       this.haBridge?.pruneConfiguredEntities?.();
@@ -6030,7 +6167,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       const bbStatus = this.boilerBus.getStatus();
       if (bbStatus.healthy) {
         const tel = bbStatus.latest;
-        const chBurning = Boolean(tel?.burnerOn && (tel?.heatingActive || !tel?.dhwActive));
+        const chBurning = Boolean(tel?.burnerOn && (tel?.heatingActive === true || (tel?.heatingActive == null && !tel?.dhwActive)));
         const roomIds = this.getRoomIds();
         if (roomIds.length <= 1) return chBurning;
         if (!chBurning) return false;

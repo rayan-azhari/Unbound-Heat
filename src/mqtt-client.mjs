@@ -291,6 +291,17 @@ export function buildSubscribePacket(packetId, topics = []) {
   return Buffer.concat([Buffer.from([0x82]), encodeRemainingLength(body.length), body]);
 }
 
+export function buildUnsubscribePacket(packetId, topics = []) {
+  const pid = Buffer.allocUnsafe(2);
+  pid.writeUInt16BE(packetId & 0xffff, 0);
+  const parts = [pid];
+  for (const t of topics) {
+    parts.push(encodeUtf8String(t));
+  }
+  const body = Buffer.concat(parts);
+  return Buffer.concat([Buffer.from([0xa2]), encodeRemainingLength(body.length), body]);
+}
+
 export function buildPublishPacket(topic, payload, { qos = 0, retain = false, packetId = 1 } = {}) {
   const flags = ((qos & 0x03) << 1) | (retain ? 0x01 : 0x00);
   const headerByte = 0x30 | flags;
@@ -556,6 +567,16 @@ export class MqttClient extends EventEmitter {
       this.socket.write(buildSubscribePacket(this._allocPacketId(), [t]));
     }
     return true;
+  }
+
+  unsubscribe(topic) {
+    const t = String(topic || "").trim();
+    if (!t) return false;
+    const existed = this.subscriptions.delete(t);
+    if (existed && this.connected && this.socket) {
+      this.socket.write(buildUnsubscribePacket(this._allocPacketId(), [t]));
+    }
+    return existed;
   }
 
   publish(topic, payload, opts = {}) {

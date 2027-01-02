@@ -119,6 +119,66 @@ export const BOILER_PRESETS = {
     pumpWatts: 40,
     standbyWatts: 2,
   },
+  generic_combi_24: {
+    label: "Generic Condensing Combi Boiler (24kW)",
+    heatingSource: "gas_boiler",
+    minChKw: 3.0,
+    maxChKw: 24.0,
+    maxDhwKw: 24.0,
+    modulationRatio: "1:8",
+    pumpWatts: 40,
+    standbyWatts: 2,
+  },
+  generic_combi_30: {
+    label: "Generic Condensing Combi Boiler (30kW)",
+    heatingSource: "gas_boiler",
+    minChKw: 3.5,
+    maxChKw: 28.0,
+    maxDhwKw: 30.0,
+    modulationRatio: "1:8",
+    pumpWatts: 42,
+    standbyWatts: 2,
+  },
+  generic_system_18: {
+    label: "Generic Condensing System / Regular Boiler (18kW)",
+    heatingSource: "gas_boiler",
+    minChKw: 3.0,
+    maxChKw: 18.0,
+    maxDhwKw: 18.0,
+    modulationRatio: "1:6",
+    pumpWatts: 38,
+    standbyWatts: 2,
+  },
+  generic_ashp_7: {
+    label: "Generic Air-Source Heat Pump (7kW)",
+    heatingSource: "heat_pump",
+    minChKw: 1.8,
+    maxChKw: 7.0,
+    maxDhwKw: 7.0,
+    modulationRatio: "1:4",
+    pumpWatts: 45,
+    standbyWatts: 8,
+  },
+  generic_ashp_12: {
+    label: "Generic Air-Source Heat Pump (12kW)",
+    heatingSource: "heat_pump",
+    minChKw: 3.0,
+    maxChKw: 12.0,
+    maxDhwKw: 12.0,
+    modulationRatio: "1:4",
+    pumpWatts: 55,
+    standbyWatts: 10,
+  },
+  generic_electric_panel: {
+    label: "Generic Direct Electric / Panel Heater",
+    heatingSource: "electric_direct",
+    minChKw: 1.5,
+    maxChKw: 6.0,
+    maxDhwKw: 0.0,
+    modulationRatio: "1:4",
+    pumpWatts: 0,
+    standbyWatts: 1,
+  },
   custom: {
     label: "Custom Condensing Boiler",
     minChKw: 3.0,
@@ -394,12 +454,54 @@ export const DEFAULT_CONFIG = {
     },
     boilerBus: {
       enabled: false,
-      protocol: "ems_esp",          // "ems_esp" | "opentherm"
-      transport: "http",            // "http" | "mqtt"
+      protocol: "ems_esp",          // "ems_esp" | "opentherm" | "ebusd" | "ha_heat_source" | "generic_json"
+      transport: "http",            // "http" | "mqtt" | "ha"
       baseUrl: "",                  // e.g. "http://192.168.1.50"
       apiToken: "",
       mqttTelemetryTopic: "ems-esp/boiler_data",
       mqttCommandTopic: "ems-esp/boiler/selflowtemp",
+      ebusdCircuit: "bai",          // ebusd circuit prefix (default "bai" for Vaillant / Saunier Duval / Glow-worm)
+      ebusdTopicPrefix: "ebusd",    // ebusd MQTT root prefix ("ebusd" -> "ebusd/bai/#")
+      haEntities: {
+        flowTempEntity: "",
+        returnTempEntity: "",
+        modulationEntity: "",
+        powerKwEntity: "",
+        thermalKwEntity: "",
+        heatingActiveEntity: "",
+        dhwActiveEntity: "",
+        pressureEntity: "",
+        faultEntity: "",
+        targetFlowEntity: "",
+        exhaustTempEntity: "",
+        pumpModEntity: "",
+        heatStartsEntity: "",
+      },
+      fieldMap: {
+        telemetryPath: "",
+        commandPath: "",
+        commandMethod: "POST",
+        commandTemplate: "",
+        commandKey: "",
+        flowTempPath: "",
+        returnTempPath: "",
+        selFlowTempPath: "",
+        exhaustTempPath: "",
+        pumpModPath: "",
+        modulationPath: "",
+        burnerOnPath: "",
+        heatingActivePath: "",
+        dhwActivePath: "",
+        pressurePath: "",
+        faultCodePath: "",
+        heatStartsPath: "",
+        powerKwPath: "",
+        thermalKwPath: "",
+        nrgHeatKwhPath: "",
+        nrgDhwKwhPath: "",
+        gasMeterHeatKwhPath: "",
+        gasMeterDhwKwhPath: "",
+      },
       autoModulateFlow: false,
       minFlowC: 38,
       maxFlowC: 68,
@@ -488,6 +590,22 @@ const ALLOWED_FIELDMAP_KEYS = new Set([
   "tempPath", "targetPath", "modePath", "actionPath", "humidityPath",
   "batteryPath", "unitPath", "commandTargetKey", "commandModeKey", "commandFormat",
 ]);
+const BOILER_BUS_PROTOCOLS = new Set(["ems_esp", "opentherm", "ebusd", "ha_heat_source", "generic_json"]);
+const BOILER_BUS_TRANSPORTS = new Set(["http", "mqtt", "ha"]);
+const ALLOWED_BOILER_HA_ENTITY_KEYS = new Set([
+  "flowTempEntity", "returnTempEntity", "modulationEntity", "powerKwEntity",
+  "thermalKwEntity", "heatingActiveEntity", "dhwActiveEntity", "pressureEntity",
+  "faultEntity", "targetFlowEntity", "exhaustTempEntity", "pumpModEntity", "heatStartsEntity",
+]);
+const ALLOWED_BOILER_TARGET_FLOW_DOMAINS = new Set(["number", "input_number", "climate"]);
+const ALLOWED_BOILER_FIELDMAP_PATH_KEYS = new Set([
+  "flowTempPath", "returnTempPath", "selFlowTempPath", "exhaustTempPath",
+  "pumpModPath", "modulationPath", "burnerOnPath", "heatingActivePath",
+  "dhwActivePath", "pressurePath", "faultCodePath", "heatStartsPath",
+  "powerKwPath", "thermalKwPath", "nrgHeatKwhPath", "nrgDhwKwhPath",
+  "gasMeterHeatKwhPath", "gasMeterDhwKwhPath", "commandKey",
+]);
+const ALLOWED_BOILER_FIELDMAP_HTTP_KEYS = new Set(["telemetryPath", "commandPath"]);
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
@@ -1324,16 +1442,122 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("enabled" in br.boilerBus) br.boilerBus.enabled = Boolean(br.boilerBus.enabled);
       if ("autoModulateFlow" in br.boilerBus) br.boilerBus.autoModulateFlow = Boolean(br.boilerBus.autoModulateFlow);
       if ("allowRemote" in br.boilerBus) br.boilerBus.allowRemote = Boolean(br.boilerBus.allowRemote);
-      if ("protocol" in br.boilerBus && !["ems_esp", "opentherm"].includes(br.boilerBus.protocol)) {
-        throw new Error("Invalid config: bridges.boilerBus.protocol must be ems_esp or opentherm");
+      if ("protocol" in br.boilerBus) {
+        const proto = String(br.boilerBus.protocol || "ems_esp").trim().toLowerCase();
+        if (!BOILER_BUS_PROTOCOLS.has(proto)) {
+          throw new Error("Invalid config: bridges.boilerBus.protocol must be ems_esp, opentherm, ebusd, ha_heat_source, or generic_json");
+        }
+        br.boilerBus.protocol = proto;
       }
-      if ("transport" in br.boilerBus && !["http", "mqtt"].includes(br.boilerBus.transport)) {
-        throw new Error("Invalid config: bridges.boilerBus.transport must be http or mqtt");
+      if ("transport" in br.boilerBus) {
+        const tr = String(br.boilerBus.transport || "http").trim().toLowerCase();
+        if (!BOILER_BUS_TRANSPORTS.has(tr)) {
+          throw new Error("Invalid config: bridges.boilerBus.transport must be http, mqtt, or ha");
+        }
+        br.boilerBus.transport = tr;
       }
       if ("baseUrl" in br.boilerBus) br.boilerBus.baseUrl = String(br.boilerBus.baseUrl || "").trim().slice(0, 256);
       if ("apiToken" in br.boilerBus) br.boilerBus.apiToken = String(br.boilerBus.apiToken || "").trim().slice(0, 256);
-      if ("mqttTelemetryTopic" in br.boilerBus) br.boilerBus.mqttTelemetryTopic = String(br.boilerBus.mqttTelemetryTopic || "").trim().slice(0, 128);
-      if ("mqttCommandTopic" in br.boilerBus) br.boilerBus.mqttCommandTopic = String(br.boilerBus.mqttCommandTopic || "").trim().slice(0, 128);
+      if ("mqttTelemetryTopic" in br.boilerBus) {
+        const topic = String(br.boilerBus.mqttTelemetryTopic || "").trim().slice(0, 128);
+        if (/[\r\n\0]/.test(topic)) {
+          throw new Error("Invalid config: bridges.boilerBus.mqttTelemetryTopic contains invalid characters");
+        }
+        br.boilerBus.mqttTelemetryTopic = topic;
+      }
+      if ("mqttCommandTopic" in br.boilerBus) {
+        const topic = String(br.boilerBus.mqttCommandTopic || "").trim().slice(0, 128);
+        if (/[\r\n\0+#]/.test(topic)) {
+          throw new Error("Invalid config: bridges.boilerBus.mqttCommandTopic contains invalid characters or MQTT wildcards");
+        }
+        br.boilerBus.mqttCommandTopic = topic;
+      }
+      if ("ebusdCircuit" in br.boilerBus) {
+        const circuit = String(br.boilerBus.ebusdCircuit || "").trim().slice(0, 32);
+        if (circuit && !/^[a-zA-Z0-9_-]+$/.test(circuit)) {
+          throw new Error("Invalid config: bridges.boilerBus.ebusdCircuit must be alphanumeric (a-z, 0-9, _, -)");
+        }
+        br.boilerBus.ebusdCircuit = circuit || "bai";
+      }
+      if ("ebusdTopicPrefix" in br.boilerBus) {
+        const pfx = String(br.boilerBus.ebusdTopicPrefix || "").trim().slice(0, 64);
+        if (/[\r\n\0+#]/.test(pfx)) {
+          throw new Error("Invalid config: bridges.boilerBus.ebusdTopicPrefix contains invalid characters or MQTT wildcards");
+        }
+        br.boilerBus.ebusdTopicPrefix = pfx || "ebusd";
+      }
+      if ("haEntities" in br.boilerBus) {
+        if (!isPlainObject(br.boilerBus.haEntities)) {
+          throw new Error("Invalid config: bridges.boilerBus.haEntities must be an object");
+        }
+        const cleanHa = {};
+        for (const [hk, hv] of Object.entries(br.boilerBus.haEntities)) {
+          if (!ALLOWED_BOILER_HA_ENTITY_KEYS.has(hk)) continue;
+          if (hv === null || hv === undefined || String(hv).trim() === "") {
+            cleanHa[hk] = "";
+            continue;
+          }
+          const ent = String(hv).trim().toLowerCase().slice(0, 128);
+          if (!HA_ENTITY_RE.test(ent)) {
+            throw new Error(`Invalid config: bridges.boilerBus.haEntities.${hk} must be a valid HA entity_id (domain.object_id)`);
+          }
+          if (hk === "targetFlowEntity") {
+            const dom = ent.slice(0, ent.indexOf("."));
+            if (!ALLOWED_BOILER_TARGET_FLOW_DOMAINS.has(dom)) {
+              throw new Error("Invalid config: bridges.boilerBus.haEntities.targetFlowEntity must be a number, input_number, or climate entity");
+            }
+          }
+          cleanHa[hk] = ent;
+        }
+        br.boilerBus.haEntities = cleanHa;
+      }
+      if ("fieldMap" in br.boilerBus) {
+        if (!isPlainObject(br.boilerBus.fieldMap)) {
+          throw new Error("Invalid config: bridges.boilerBus.fieldMap must be an object");
+        }
+        const cleanFm = {};
+        for (const [fk, fv] of Object.entries(br.boilerBus.fieldMap)) {
+          if (ALLOWED_BOILER_FIELDMAP_PATH_KEYS.has(fk)) {
+            if (fv === null || fv === undefined || String(fv).trim() === "") {
+              cleanFm[fk] = "";
+              continue;
+            }
+            const s = String(fv).trim().slice(0, 128);
+            const segs = s.split(".");
+            if (segs.some((seg) => !seg || FORBIDDEN_KEYS.has(seg) || !/^[a-zA-Z0-9_-]+$/.test(seg))) {
+              throw new Error(`Invalid config: bridges.boilerBus.fieldMap.${fk} contains unsafe path segment`);
+            }
+            cleanFm[fk] = s;
+          } else if (ALLOWED_BOILER_FIELDMAP_HTTP_KEYS.has(fk)) {
+            if (fv === null || fv === undefined || String(fv).trim() === "") {
+              cleanFm[fk] = "";
+              continue;
+            }
+            const s = String(fv).trim().slice(0, 160);
+            if (!s.startsWith("/") || s.startsWith("//") || s.includes("\\") || s.includes("..") || /%2e%2e/i.test(s) || /[\r\n\0]/.test(s)) {
+              throw new Error(`Invalid config: bridges.boilerBus.fieldMap.${fk} must be a safe relative HTTP path starting with /`);
+            }
+            cleanFm[fk] = s;
+          } else if (fk === "commandMethod") {
+            const m = String(fv || "POST").trim().toUpperCase();
+            if (m !== "POST" && m !== "PUT") {
+              throw new Error("Invalid config: bridges.boilerBus.fieldMap.commandMethod must be POST or PUT");
+            }
+            cleanFm[fk] = m;
+          } else if (fk === "commandTemplate") {
+            if (fv === null || fv === undefined || fv === "") {
+              cleanFm[fk] = "";
+              continue;
+            }
+            const s = String(fv).slice(0, 256);
+            if (/[\r\n\0]/.test(s)) {
+              throw new Error("Invalid config: bridges.boilerBus.fieldMap.commandTemplate contains invalid control characters");
+            }
+            cleanFm[fk] = s;
+          }
+        }
+        br.boilerBus.fieldMap = cleanFm;
+      }
       if ("minFlowC" in br.boilerBus) br.boilerBus.minFlowC = Math.round(clampFinite(br.boilerBus.minFlowC, 30, 55, "bridges.boilerBus.minFlowC"));
       if ("maxFlowC" in br.boilerBus) br.boilerBus.maxFlowC = Math.round(clampFinite(br.boilerBus.maxFlowC, 45, 80, "bridges.boilerBus.maxFlowC"));
       const effMinFlow = "minFlowC" in br.boilerBus ? br.boilerBus.minFlowC : Number(currentConfig?.bridges?.boilerBus?.minFlowC ?? 38);
