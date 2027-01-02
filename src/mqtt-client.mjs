@@ -16,7 +16,8 @@ import tls from "node:tls";
 import { EventEmitter } from "node:events";
 
 const MAX_MQTT_PACKET_BYTES = 262144; // 256 KiB cap against broker OOM / quadratic concat DoS
-const MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB cap for local HTTP bridge responses
+const MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB default cap for local HTTP bridge responses
+const MAX_BRIDGE_DISCOVERY_BYTES = 16 * 1024 * 1024; // 16 MiB ceiling for large HA /api/states discovery payloads
 
 export function isLocalLanIp(rawIp) {
   const ip = String(rawIp || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -138,6 +139,7 @@ export async function pinnedLocalHttpRequest(rawUrl, {
   headers = {},
   body = null,
   timeoutMs = 5000,
+  maxBytes = MAX_BRIDGE_RESPONSE_BYTES,
   allowRemote = false,
   lookupImpl = dns.promises.lookup,
 } = {}) {
@@ -145,6 +147,10 @@ export async function pinnedLocalHttpRequest(rawUrl, {
   if (!["http:", "https:"].includes(url.protocol)) {
     throw new Error("Bridge URL must use http or https");
   }
+  const effectiveMaxBytes = Math.max(
+    65536,
+    Math.min(MAX_BRIDGE_DISCOVERY_BYTES, Number(maxBytes) || MAX_BRIDGE_RESPONSE_BYTES)
+  );
   const { hostname, lookup } = await resolvePinnedLocalHost(url.hostname, { allowRemote, lookupImpl });
 
   const isHttps = url.protocol === "https:";
@@ -181,7 +187,7 @@ export async function pinnedLocalHttpRequest(rawUrl, {
         let total = 0;
         res.on("data", (chunk) => {
           total += chunk.length;
-          if (total > MAX_BRIDGE_RESPONSE_BYTES) {
+          if (total > effectiveMaxBytes) {
             res.destroy(new Error("Bridge response too large"));
             return;
           }

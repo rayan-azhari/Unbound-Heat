@@ -13,7 +13,7 @@ import {
   createEncryptedNdjsonStream,
   decryptNdjsonStreamBuffer,
 } from "./db.mjs";
-import { MatterThermostatClient } from "./matter-client.mjs";
+import { ThermostatHub } from "./thermostat-hub.mjs";
 import { WeatherService } from "./weather.mjs";
 import { PresenceService } from "./presence.mjs";
 import { NotificationService } from "./notifications.mjs";
@@ -479,13 +479,20 @@ export function getLocalDayBoundsMs(dateStr, timeZone = "Europe/London") {
 
 function formatPrometheusMetrics({ engine, matter, db }) {
   const status = engine.getFullStatus();
+  const thermostatConnected = Boolean(matter?.connected);
+  const matterConnected = typeof matter?.isMatterConnected === "function"
+    ? matter.isMatterConnected()
+    : thermostatConnected;
   const lines = [
     "# HELP unbound_heat_uptime_seconds Process uptime in seconds.",
     "# TYPE unbound_heat_uptime_seconds gauge",
     `unbound_heat_uptime_seconds ${Math.floor(process.uptime())}`,
+    "# HELP unbound_heat_thermostat_connected Whether the active thermostat driver is connected (1/0).",
+    "# TYPE unbound_heat_thermostat_connected gauge",
+    `unbound_heat_thermostat_connected ${thermostatConnected ? 1 : 0}`,
     "# HELP unbound_heat_matter_connected Whether the Matter WS client is connected (1/0).",
     "# TYPE unbound_heat_matter_connected gauge",
-    `unbound_heat_matter_connected ${matter?.connected ? 1 : 0}`,
+    `unbound_heat_matter_connected ${matterConnected ? 1 : 0}`,
     "# HELP unbound_heat_presence_home Whether household presence is Home (1/0).",
     "# TYPE unbound_heat_presence_home gauge",
     `unbound_heat_presence_home ${status.presence?.isHome ? 1 : 0}`,
@@ -824,10 +831,17 @@ export function createAppServer({
       // Unauthenticated liveness probe (zero DB scan; returns 503 if SQLite integrity check failed)
       if (req.method === "GET" && pathname === "/healthz") {
         const dbOk = engine.dbIntegrity?.ok !== false;
+        const thermostatDriver = engine.getConfig?.()?.thermostat?.driver || "matter";
+        const thermostatConnected = Boolean(matter?.connected);
+        const matterConnected = typeof matter?.isMatterConnected === "function"
+          ? matter.isMatterConnected()
+          : thermostatConnected;
         return sendJson(res, dbOk ? 200 : 503, {
           ok: dbOk,
           uptimeSec: Math.floor(process.uptime()),
-          matterConnected: Boolean(matter?.connected),
+          thermostatDriver,
+          thermostatConnected,
+          matterConnected,
           dbIntegrity: dbOk,
         });
       }
@@ -980,6 +994,11 @@ export function createAppServer({
             return "unknown";
           }
         })();
+        const thermostatDriver = engine.getConfig?.()?.thermostat?.driver || "matter";
+        const thermostatConnected = Boolean(matter?.connected);
+        const matterConnected = typeof matter?.isMatterConnected === "function"
+          ? matter.isMatterConnected()
+          : thermostatConnected;
         return sendJson(res, 200, {
           generatedAt: new Date().toISOString(),
           version: pkgVersion,
@@ -988,7 +1007,9 @@ export function createAppServer({
           platform: process.platform,
           uptimeSec: Math.floor(process.uptime()),
           memory: process.memoryUsage(),
-          matterConnected: Boolean(matter?.connected),
+          thermostatDriver,
+          thermostatConnected,
+          matterConnected,
           dbStats,
           dbIntegrity: engine.dbIntegrity,
           watchdog: status.watchdog,
@@ -1258,6 +1279,25 @@ export function createAppServer({
 
       if (req.method === "GET" && pathname === "/api/bridges/status") {
         return sendJson(res, 200, engine.getBridgesStatus());
+      }
+
+      if (req.method === "GET" && pathname === "/api/bridges/ha/entities") {
+        const rawDomains = String(url.searchParams.get("domains") || "").trim();
+        const domains = rawDomains
+          ? rawDomains.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 10)
+          : undefined;
+        try {
+          const entities = await engine.haBridge.listEntities(domains);
+          return sendJson(res, 200, { ok: true, entities });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/api/thermostat/bindings") {
+        const body = await readJsonBody(req);
+        const out = await engine.saveThermostatBindings(body);
+        return sendJson(res, 200, { ...out, status: engine.getFullStatus() });
       }
 
       if (req.method === "POST" && pathname === "/api/bridges/boiler/flow") {
@@ -1798,9 +1838,9 @@ if (isMain) {
     wsUrl: process.env.MATTER_WS_URL || haOptions.matter_ws_url || initialConfig.matter.wsUrl,
   };
 
-  const matter = new MatterThermostatClient(matterConfig);
   let engine = null;
   const getConfig = () => (engine ? engine.getConfig() : db.getConfig());
+  const matter = new ThermostatHub({ getConfig, matterConfig });
 
   const weather = new WeatherService(getConfig);
   const presence = new PresenceService(getConfig, { db });
@@ -1815,8 +1855,8 @@ if (isMain) {
   });
   engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy, grid, smartMeter });
 
-  matter.on("log", (m) => console.log(`[matter] ${m}`));
-  matter.on("error_log", (m) => console.error(`[matter] ${m}`));
+  matter.on("log", (m) => console.log(`[thermostat] ${m}`));
+  matter.on("error_log", (m) => console.error(`[thermostat] ${m}`));
   weather.on("error_log", (m) => console.error(`[weather] ${m}`));
   grid.on("error_log", (m) => console.error(`[grid] ${m}`));
   smartMeter.on("error_log", (m) => console.error(`[smart-meter] ${m}`));

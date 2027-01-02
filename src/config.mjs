@@ -452,11 +452,17 @@ export const DEFAULT_CONFIG = {
     lastValveExerciseAt: null,
   },
   dismissedSuggestions: [],
+  thermostat: {
+    driver: "matter",              // "matter" | "ha_climate" | "mqtt_climate" | "hybrid" | "simulated"
+    bindings: [],                  // Stable integer nodeId bindings for external / hybrid thermostats & sensors
+    defaultControlStyle: "relay_tpi", // "relay_tpi" | "relay_hysteresis" | "modulating"
+    defaultDeadbandC: 0.3,         // Default deadband (°C) for relay_hysteresis thermostats
+  },
   matter: {
     wsUrl: process.env.MATTER_WS_URL || "ws://127.0.0.1:5580/ws",
     nodeId: Number(process.env.MATTER_NODE_ID || 1),
   },
-  // Per-room overrides keyed by Matter nodeId string: { "1": { name: "Living Room", offsetC: 0 } }
+  // Per-room overrides keyed by thermostat nodeId string: { "1": { name: "Living Room", offsetC: 0 } }
   rooms: {},
 };
 
@@ -466,12 +472,22 @@ const OBJECT_SECTIONS = new Set([
   "location", "flatProfile", "temperatures", "mode", "schedules",
   "presence", "openWindow", "watchdog", "energy", "smartMeter",
   "notifications", "sensorControl", "multiRoom", "control", "comfort",
-  "occupancy", "bridges", "gridOpt", "maintenance", "matter", "rooms",
+  "occupancy", "bridges", "gridOpt", "maintenance", "thermostat", "matter", "rooms",
 ]);
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
+const HA_ENTITY_RE = /^[a-z0-9_]+\.[a-z0-9_]+$/i;
+const THERMOSTAT_DRIVERS = new Set(["matter", "ha_climate", "mqtt_climate", "hybrid", "simulated"]);
+const BINDING_DRIVERS = new Set(["matter", "ha_climate", "mqtt_climate", "simulated"]);
+const CONTROL_STYLES = new Set(["relay_tpi", "relay_hysteresis", "modulating"]);
+const OVERRIDE_MODES = new Set(["manual_hold", "enforce"]);
+const MQTT_PRESETS = new Set(["zigbee2mqtt_trv", "esphome_climate", "shelly_trv", "generic_json"]);
+const ALLOWED_FIELDMAP_KEYS = new Set([
+  "tempPath", "targetPath", "modePath", "actionPath", "humidityPath",
+  "batteryPath", "unitPath", "commandTargetKey", "commandModeKey", "commandFormat",
+]);
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
@@ -564,6 +580,170 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if (!allowWsUrl) delete clean.matter.wsUrl;
     if ("nodeId" in clean.matter) {
       clean.matter.nodeId = Math.round(clampFinite(clean.matter.nodeId, 1, 65535, "matter.nodeId"));
+    }
+  }
+
+  if (isPlainObject(clean.thermostat)) {
+    const th = clean.thermostat;
+    if ("driver" in th) {
+      const drv = String(th.driver || "matter").trim().toLowerCase();
+      if (!THERMOSTAT_DRIVERS.has(drv)) {
+        throw new Error("Invalid config: thermostat.driver must be matter, ha_climate, mqtt_climate, hybrid, or simulated");
+      }
+      th.driver = drv;
+    }
+    if ("defaultControlStyle" in th) {
+      const cs = String(th.defaultControlStyle || "relay_tpi").trim().toLowerCase();
+      if (!CONTROL_STYLES.has(cs)) {
+        throw new Error("Invalid config: thermostat.defaultControlStyle must be relay_tpi, relay_hysteresis, or modulating");
+      }
+      th.defaultControlStyle = cs;
+    }
+    if ("defaultDeadbandC" in th) {
+      th.defaultDeadbandC = Number(clampFinite(th.defaultDeadbandC, 0.1, 2.0, "thermostat.defaultDeadbandC").toFixed(2));
+    }
+    if ("primaryNodeId" in th) {
+      th.primaryNodeId = th.primaryNodeId === null || th.primaryNodeId === ""
+        ? null
+        : Math.round(clampFinite(th.primaryNodeId, 1, 65535, "thermostat.primaryNodeId"));
+    }
+    if ("bindings" in th) {
+      if (!Array.isArray(th.bindings)) {
+        throw new Error("Invalid config: thermostat.bindings must be an array");
+      }
+      const seenNodeIds = new Set();
+      const seenExt = new Set();
+      th.bindings = th.bindings.slice(0, 64).map((raw, idx) => {
+        if (!isPlainObject(raw)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}] must be an object`);
+        }
+        const nodeId = Math.round(clampFinite(raw.nodeId, 1, 65535, `thermostat.bindings[${idx}].nodeId`));
+        if (seenNodeIds.has(nodeId)) {
+          throw new Error(`Invalid config: duplicate thermostat binding nodeId ${nodeId}`);
+        }
+        seenNodeIds.add(nodeId);
+
+        const bDriver = String(raw.driver || "").trim().toLowerCase();
+        if (!BINDING_DRIVERS.has(bDriver)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].driver must be matter, ha_climate, mqtt_climate, or simulated`);
+        }
+        const rawExternalId = String(raw.externalId || "").trim().slice(0, 160);
+        if (!rawExternalId || /[\r\n\0]/.test(rawExternalId)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].externalId is required`);
+        }
+        if (bDriver === "ha_climate" && !HA_ENTITY_RE.test(rawExternalId)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].externalId must be a valid HA entity_id (domain.object_id)`);
+        }
+        if (bDriver === "mqtt_climate" && /[+#]/.test(rawExternalId)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].externalId must not contain MQTT wildcards (+ or #)`);
+        }
+        const externalId = bDriver === "ha_climate" ? rawExternalId.toLowerCase() : rawExternalId;
+        const extKey = `${bDriver}:${externalId.toLowerCase()}`;
+        if (seenExt.has(extKey)) {
+          throw new Error(`Invalid config: duplicate thermostat binding "${externalId}" for driver "${bDriver}"`);
+        }
+        seenExt.add(extKey);
+
+        const role = raw.role == null || raw.role === "" ? "thermostat" : String(raw.role).trim().toLowerCase();
+        if (role !== "thermostat" && role !== "sensor") {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].role must be thermostat or sensor`);
+        }
+        const name = String(raw.name || externalId).trim().slice(0, 64) || `Room ${nodeId}`;
+        const out = {
+          nodeId,
+          driver: bDriver,
+          externalId,
+          name,
+          role,
+        };
+
+        if (raw.controlStyle != null && raw.controlStyle !== "") {
+          const cs = String(raw.controlStyle).trim().toLowerCase();
+          if (!CONTROL_STYLES.has(cs)) {
+            throw new Error(`Invalid config: thermostat.bindings[${idx}].controlStyle must be relay_tpi, relay_hysteresis, or modulating`);
+          }
+          out.controlStyle = cs;
+        }
+        if (raw.deadbandC != null && raw.deadbandC !== "") {
+          out.deadbandC = Number(clampFinite(raw.deadbandC, 0.1, 2.0, `thermostat.bindings[${idx}].deadbandC`).toFixed(2));
+        }
+        if (raw.setpointStepC != null && raw.setpointStepC !== "") {
+          const st = Number(raw.setpointStepC);
+          if (![0.1, 0.5, 1].includes(st)) {
+            throw new Error(`Invalid config: thermostat.bindings[${idx}].setpointStepC must be 0.1, 0.5, or 1.0`);
+          }
+          out.setpointStepC = st;
+        }
+        const ovMode = raw.externalOverrideMode == null || raw.externalOverrideMode === ""
+          ? "manual_hold"
+          : String(raw.externalOverrideMode).trim().toLowerCase();
+        if (!OVERRIDE_MODES.has(ovMode)) {
+          throw new Error(`Invalid config: thermostat.bindings[${idx}].externalOverrideMode must be manual_hold or enforce`);
+        }
+        out.externalOverrideMode = ovMode;
+
+        if (raw.temperatureUnit != null && raw.temperatureUnit !== "") {
+          const tu = String(raw.temperatureUnit).trim().toUpperCase();
+          if (tu !== "C" && tu !== "F") {
+            throw new Error(`Invalid config: thermostat.bindings[${idx}].temperatureUnit must be C or F`);
+          }
+          out.temperatureUnit = tu;
+        }
+
+        if (bDriver === "ha_climate") {
+          for (const entKey of ["humidityEntity", "temperatureEntity"]) {
+            if (raw[entKey] != null && String(raw[entKey]).trim() !== "") {
+              const ent = String(raw[entKey]).trim().toLowerCase().slice(0, 128);
+              if (!HA_ENTITY_RE.test(ent)) {
+                throw new Error(`Invalid config: thermostat.bindings[${idx}].${entKey} must be a valid HA entity_id`);
+              }
+              out[entKey] = ent;
+            }
+          }
+        }
+
+        if (bDriver === "mqtt_climate") {
+          const preset = raw.preset == null || raw.preset === "" ? "zigbee2mqtt_trv" : String(raw.preset).trim().toLowerCase();
+          if (!MQTT_PRESETS.has(preset)) {
+            throw new Error(`Invalid config: thermostat.bindings[${idx}].preset must be zigbee2mqtt_trv, esphome_climate, shelly_trv, or generic_json`);
+          }
+          out.preset = preset;
+          for (const tKey of ["baseTopic", "stateTopic", "commandTopic", "modeCommandTopic", "humidityTopic", "availabilityTopic"]) {
+            if (raw[tKey] != null && String(raw[tKey]).trim() !== "") {
+              const topic = String(raw[tKey]).trim().slice(0, 160);
+              if (/[\r\n\0+#]/.test(topic)) {
+                throw new Error(`Invalid config: thermostat.bindings[${idx}].${tKey} contains invalid characters or MQTT wildcards`);
+              }
+              out[tKey] = topic;
+            }
+          }
+          if (raw.fieldMap != null) {
+            if (!isPlainObject(raw.fieldMap)) {
+              throw new Error(`Invalid config: thermostat.bindings[${idx}].fieldMap must be an object`);
+            }
+            const cleanFm = {};
+            for (const [fk, fv] of Object.entries(raw.fieldMap)) {
+              if (!ALLOWED_FIELDMAP_KEYS.has(fk) || fv == null || String(fv).trim() === "") continue;
+              const s = String(fv).trim().slice(0, 128);
+              if (fk === "commandFormat") {
+                if (s !== "json" && s !== "scalar") {
+                  throw new Error(`Invalid config: thermostat.bindings[${idx}].fieldMap.commandFormat must be json or scalar`);
+                }
+                cleanFm[fk] = s;
+              } else {
+                const segs = s.split(".");
+                if (segs.some((seg) => !seg || FORBIDDEN_KEYS.has(seg) || !/^[a-zA-Z0-9_-]+$/.test(seg))) {
+                  throw new Error(`Invalid config: thermostat.bindings[${idx}].fieldMap.${fk} contains unsafe path segment`);
+                }
+                cleanFm[fk] = s;
+              }
+            }
+            if (Object.keys(cleanFm).length > 0) out.fieldMap = cleanFm;
+          }
+        }
+
+        return out;
+      });
     }
   }
 

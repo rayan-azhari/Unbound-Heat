@@ -92,8 +92,10 @@ import {
   solveRecedingHorizonEmpc,
   shouldFallbackToPriorityRules,
   batchMultiZoneDemand,
+  roundToStep,
   EMPC_PRESETS,
 } from "./empc.mjs";
+import { allocateStableNodeId } from "./thermostat-hub.mjs";
 import {
   disaggregateMultiFuelUsage,
   evaluateCusumFdd,
@@ -304,7 +306,7 @@ function extractOriginSafe(rawUrl) {
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
-  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null, smartMeter = null }) {
+  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null, smartMeter = null, haBridge = null }) {
     super();
     this.db = db;
     this.matter = matter;
@@ -455,7 +457,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         this.evaluateAndApply("solar_pv");
       }
     });
-    this.haBridge = new HomeAssistantBridge({ getConfig: () => this.config });
+    this.haBridge = haBridge || new HomeAssistantBridge({ getConfig: () => this.config });
     this.haBridge.on("window_contact", () => {
       this._invalidateEmpcPlanCache({ resetHistory: true });
       this.thermalTracker = null;
@@ -475,6 +477,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       );
       this.evaluateAndApply("ha_stale_expired");
     });
+    this.matter?.attachBridges?.({ haBridge: this.haBridge, mqttClient: this.mqttClient });
     this.valveExercise = new Map();
     if (savedRuntime.valveExercise && typeof savedRuntime.valveExercise === "object") {
       for (const [k, v] of Object.entries(savedRuntime.valveExercise)) {
@@ -564,10 +567,11 @@ export class HeatingAutomationEngine extends EventEmitter {
   getRoomConfig(nodeId) {
     const id = Number(nodeId ?? this.getPrimaryNodeId());
     const saved = this.config.rooms?.[String(id)] || {};
+    const binding = (this.config.thermostat?.bindings || []).find((b) => Number(b.nodeId) === id);
     const isPrimary = id === this.getPrimaryNodeId();
     return {
       nodeId: id,
-      name: saved.name || (isPrimary ? (this.config.flatProfile?.roomName || "Living Room") : `Room ${id}`),
+      name: saved.name || binding?.name || (isPrimary ? (this.config.flatProfile?.roomName || "Living Room") : `Room ${id}`),
       offsetC: Number(saved.offsetC || 0),
     };
   }
@@ -703,12 +707,17 @@ export class HeatingAutomationEngine extends EventEmitter {
         ov.openWindow = null;
         this.openWindowClearedAt.set(nodeId, Date.now());
       }
+      const sourceLabel = evt.driver === "ha_climate"
+        ? "Home Assistant / wall thermostat"
+        : evt.driver === "mqtt_climate"
+          ? "MQTT / wall thermostat"
+          : "Wall thermostat / vendor app";
       ov.manualHold = {
         targetC: mState.targetC,
         mode: mState.mode,
         startedAt: Date.now(),
         expiresAt: Date.now() + holdMin * 60 * 1000,
-        source: "Wall thermostat / vendor app",
+        source: sourceLabel,
       };
       this.persistRuntime();
       this._invalidateEmpcPlanCache({ resetHistory: true });
@@ -718,6 +727,20 @@ export class HeatingAutomationEngine extends EventEmitter {
         `Holding for ${holdMin} min (changed externally from ${evt.prev} to ${evt.value})`
       );
       this.evaluateAndApply("external_override");
+    });
+
+    this._bind(this.matter, "external_drift", (evt) => {
+      const nodeId = Number(evt.nodeId ?? this.getPrimaryNodeId());
+      const room = this.getRoomConfig(nodeId);
+      const suffix = evt.rateLimited ? " (rate-limited)" : " — re-asserting schedule target";
+      this.db.logEvent(
+        "info",
+        `${room.name}: External change overridden (enforce)`,
+        `Detected ${evt.kind || "state"} drift from ${evt.prev} to ${evt.value}${suffix}`
+      );
+      if (!evt.rateLimited) {
+        this.evaluateAndApply("external_drift");
+      }
     });
 
     this._bind(this.presence, "changed", (pState) => {
@@ -801,7 +824,13 @@ export class HeatingAutomationEngine extends EventEmitter {
   startBridges() {
     this.stopBridges();
     const br = this.config.bridges || {};
-    if (br.mqtt?.enabled) {
+    const thCfg = this.config.thermostat || {};
+    const needsMqttThermostat =
+      (thCfg.driver === "mqtt_climate" ||
+        (thCfg.driver === "hybrid" && (thCfg.bindings || []).some((b) => b.driver === "mqtt_climate"))) &&
+      Boolean(String(br.mqtt?.host || "").trim());
+
+    if (br.mqtt?.enabled || needsMqttThermostat) {
       this.mqttClient = new MqttClient({
         host: br.mqtt.host,
         port: br.mqtt.port,
@@ -818,11 +847,14 @@ export class HeatingAutomationEngine extends EventEmitter {
       });
       this.boilerBus.mqtt = this.mqttClient;
       this.localMeter.mqtt = this.mqttClient;
+      this.matter?.attachBridges?.({ haBridge: this.haBridge, mqttClient: this.mqttClient });
       this.mqttClient.connect();
     } else {
       this.boilerBus.mqtt = null;
       this.localMeter.mqtt = null;
+      this.matter?.attachBridges?.({ haBridge: this.haBridge, mqttClient: null });
     }
+    this.matter?.reconcileConfig?.(this.config);
     this.boilerBus.start();
     if (
       this.boilerBus.pendingFailSafeReset &&
@@ -839,6 +871,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.boilerBus?.stop();
     this.localMeter?.stop();
     this.haBridge?.stop();
+    this.matter?.attachBridges?.({ haBridge: this.haBridge, mqttClient: null });
     if (this.mqttClient) {
       this.mqttClient.disconnect();
       this.mqttClient = null;
@@ -2695,13 +2728,15 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
-    if (bridgesChanged) {
+    const thermostatChanged = Boolean(cleanPatch && "thermostat" in cleanPatch);
+    if (bridgesChanged || thermostatChanged) {
       this.haBridge?.pruneConfiguredEntities?.();
+      this.matter?.reconcileConfig?.(this.config);
       if (this.timer) {
         this.startBridges();
       }
     }
-    const empcAffectingKeys = ["schedules", "temperatures", "mode", "control", "flatProfile", "energy", "rooms", "presence", "location"];
+    const empcAffectingKeys = ["schedules", "temperatures", "mode", "control", "flatProfile", "energy", "rooms", "presence", "location", "thermostat"];
     const bridgesAffectEmpc = Boolean(
       cleanPatch?.bridges &&
       typeof cleanPatch.bridges === "object" &&
@@ -2817,6 +2852,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.lastHeatupInfo = null;
       this.smartMeter?.invalidateToken?.();
       this.seedTempBuffersFromDb(now);
+      this.matter?.reconcileConfig?.(this.config);
       if (this.timer) {
         this.startBridges();
       }
@@ -2910,6 +2946,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (nextCfg.rooms && typeof nextCfg.rooms === "object") {
       delete nextCfg.rooms[String(id)];
     }
+    if (nextCfg.thermostat && Array.isArray(nextCfg.thermostat.bindings)) {
+      nextCfg.thermostat.bindings = nextCfg.thermostat.bindings.filter((b) => Number(b?.nodeId) !== id);
+    }
     if (nextCfg.sensorControl && typeof nextCfg.sensorControl === "object") {
       if (Array.isArray(nextCfg.sensorControl.daySensorIds)) {
         nextCfg.sensorControl.daySensorIds = nextCfg.sensorControl.daySensorIds.filter((x) => Number(x) !== id);
@@ -2919,14 +2958,166 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     }
     this.config = this.db.saveConfig(nextCfg);
+    this.matter?.reconcileConfig?.(this.config);
     this.configRevision++;
     this._invalidateEmpcPlanCache();
     this._invalidateAnalyticsCache();
 
     this.persistRuntime();
-    this.db.logEvent("config", `Unpaired Matter node ${id}`, "Removed from local Matter fabric");
+    this.db.logEvent("config", `Removed thermostat node ${id}`, "Removed room and binding configuration");
     await this.evaluateAndApply("node_removed");
     return res;
+  }
+
+  /**
+   * Persist thermostat driver selection and stable integer nodeId bindings.
+   * Supports replacing `bindings[]`, upserting a single `binding` (auto-allocating `nodeId`
+   * if omitted), or removing a binding via `removeNodeId`.
+   */
+  async saveThermostatBindings(input = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid config: JSON object required");
+    }
+    const curTh = this.config.thermostat || {};
+    const curBindings = Array.isArray(curTh.bindings) ? curTh.bindings.map((b) => ({ ...b })) : [];
+    const nextDriver = input.driver != null && input.driver !== ""
+      ? String(input.driver).trim().toLowerCase()
+      : (curTh.driver || "matter");
+
+    const liveIds = [
+      ...(typeof this.matter?.getAllNodes === "function" ? this.matter.getAllNodes().map((n) => n.nodeId) : []),
+      ...(typeof this.matter?.getAllSensors === "function" ? this.matter.getAllSensors().map((s) => s.nodeId) : []),
+    ];
+
+    let nextBindings;
+    const allocatedNodeIds = [];
+    let removedNodeId = null;
+
+    if (input.removeNodeId != null) {
+      const remId = Number(input.removeNodeId);
+      if (!Number.isInteger(remId) || remId <= 0) {
+        throw new Error("Invalid config: removeNodeId must be a positive integer");
+      }
+      removedNodeId = remId;
+      nextBindings = curBindings.filter((b) => Number(b.nodeId) !== remId);
+    } else if (Array.isArray(input.bindings)) {
+      const explicitIds = input.bindings
+        .map((raw) => (raw && typeof raw === "object" && raw.nodeId != null && raw.nodeId !== "" ? Number(raw.nodeId) : null))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      const reservedIds = [...liveIds, ...explicitIds];
+      nextBindings = [];
+      for (const raw of input.bindings) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new Error("Invalid config: each binding must be an object");
+        }
+        const entry = { ...raw };
+        const normDrv = String(entry.driver || "").trim().toLowerCase();
+        if (normDrv) entry.driver = normDrv;
+        if (entry.nodeId == null || entry.nodeId === "") {
+          // Reuse existing nodeId if matching (driver, externalId) and not explicitly claimed by another row
+          const existing = curBindings.find(
+            (b) =>
+              b.driver === entry.driver &&
+              String(b.externalId || "").toLowerCase() === String(entry.externalId || "").toLowerCase() &&
+              !explicitIds.includes(Number(b.nodeId))
+          );
+          if (existing) {
+            entry.nodeId = existing.nodeId;
+          } else {
+            entry.nodeId = allocateStableNodeId([...curBindings, ...nextBindings], {
+              bindingDriver: entry.driver,
+              hubDriver: nextDriver,
+              extraUsedIds: reservedIds,
+            });
+            allocatedNodeIds.push(entry.nodeId);
+          }
+        }
+        nextBindings.push(entry);
+      }
+    } else if (input.binding != null || input.externalId != null) {
+      const single = input.binding && typeof input.binding === "object" ? { ...input.binding } : { ...input };
+      delete single.driver;
+      const validBindingDrivers = ["matter", "ha_climate", "mqtt_climate", "simulated"];
+      if (input.binding?.driver) single.driver = String(input.binding.driver).trim().toLowerCase();
+      else if (input.bindingDriver) single.driver = String(input.bindingDriver).trim().toLowerCase();
+      else if (input.driver && validBindingDrivers.includes(String(input.driver).trim().toLowerCase())) {
+        single.driver = String(input.driver).trim().toLowerCase();
+      } else if (validBindingDrivers.includes(nextDriver)) {
+        single.driver = nextDriver;
+      }
+      if (!single.externalId) {
+        throw new Error("Invalid config: binding externalId or bindings[] array required");
+      }
+      nextBindings = [...curBindings];
+      const matchIdx = nextBindings.findIndex(
+        (b) =>
+          (single.nodeId != null && Number(b.nodeId) === Number(single.nodeId)) ||
+          (b.driver === single.driver && String(b.externalId || "").toLowerCase() === String(single.externalId || "").toLowerCase())
+      );
+      if (matchIdx >= 0) {
+        single.nodeId = Number(single.nodeId ?? nextBindings[matchIdx].nodeId);
+        nextBindings[matchIdx] = { ...nextBindings[matchIdx], ...single };
+      } else {
+        if (single.nodeId == null || single.nodeId === "") {
+          single.nodeId = allocateStableNodeId(nextBindings, {
+            bindingDriver: single.driver,
+            hubDriver: nextDriver,
+            extraUsedIds: liveIds,
+          });
+          allocatedNodeIds.push(single.nodeId);
+        }
+        nextBindings.push(single);
+      }
+    } else if (
+      (input.driver != null && input.driver !== "") ||
+      input.defaultControlStyle != null ||
+      input.defaultDeadbandC != null ||
+      "primaryNodeId" in input
+    ) {
+      // Allow driver / defaults / primaryNodeId-only updates without touching existing bindings
+      nextBindings = curBindings;
+    } else {
+      throw new Error("Invalid config: binding externalId, bindings[] array, removeNodeId, or driver required");
+    }
+
+    const thermostatPatch = { bindings: nextBindings };
+    if (input.driver != null && input.driver !== "") thermostatPatch.driver = nextDriver;
+    if (input.defaultControlStyle != null) thermostatPatch.defaultControlStyle = input.defaultControlStyle;
+    if (input.defaultDeadbandC != null) thermostatPatch.defaultDeadbandC = input.defaultDeadbandC;
+    if ("primaryNodeId" in input) thermostatPatch.primaryNodeId = input.primaryNodeId;
+    else if (removedNodeId != null && Number(curTh.primaryNodeId) === removedNodeId) {
+      thermostatPatch.primaryNodeId = null;
+    }
+
+    const roomsPatch = {};
+    for (const b of nextBindings) {
+      if (!b.nodeId || !b.name) continue;
+      const prevBinding = curBindings.find((pb) => Number(pb.nodeId) === Number(b.nodeId));
+      const curRoomName = this.config.rooms?.[String(b.nodeId)]?.name;
+      if (!curRoomName || (prevBinding?.name && curRoomName === prevBinding.name)) {
+        roomsPatch[String(b.nodeId)] = { name: String(b.name).trim().slice(0, 64) };
+      }
+    }
+    const patch = { thermostat: thermostatPatch };
+    if (Object.keys(roomsPatch).length > 0) patch.rooms = roomsPatch;
+    if (removedNodeId != null && this.config.sensorControl && typeof this.config.sensorControl === "object") {
+      const scPatch = {};
+      if (Array.isArray(this.config.sensorControl.daySensorIds) && this.config.sensorControl.daySensorIds.includes(removedNodeId)) {
+        scPatch.daySensorIds = this.config.sensorControl.daySensorIds.filter((x) => Number(x) !== removedNodeId);
+      }
+      if (Array.isArray(this.config.sensorControl.nightSensorIds) && this.config.sensorControl.nightSensorIds.includes(removedNodeId)) {
+        scPatch.nightSensorIds = this.config.sensorControl.nightSensorIds.filter((x) => Number(x) !== removedNodeId);
+      }
+      if (Object.keys(scPatch).length > 0) patch.sensorControl = scPatch;
+    }
+
+    this.updateConfig(patch);
+    return {
+      ok: true,
+      driver: this.config.thermostat?.driver || "matter",
+      bindings: this.config.thermostat?.bindings || [],
+      allocatedNodeIds,
+    };
   }
 
   // --- User Actions from Dashboard ---
@@ -2937,7 +3128,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     const rawMins = holdMinutes ?? this.config.mode?.manualHoldMinutes ?? 120;
     const mins = Math.max(5, Math.min(1440, Math.round(Number(rawMins) || 120)));
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
-    const clamped = Math.max(frostC, Math.min(30.0, Math.round(targetC * 2) / 2));
+    const mState = this.getRoomState(id);
+    const stepC = mState?.setpointStepC ?? 0.5;
+    const clamped = Math.max(frostC, Math.min(30.0, roundToStep(targetC, stepC)));
     const ov = this.getRoomOverrides(id);
     const room = this.getRoomConfig(id);
 
@@ -2977,7 +3170,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     const indoorC = followMe.controlTempC ?? mState.temperatureC ?? uncompTargetC;
     const base = Math.max(indoorC, uncompTargetC);
     const desired = targetC != null ? targetC : base + (deltaC ?? 1.5);
-    const clamped = Math.max(frostC, Math.min(26.0, roundHalf(desired)));
+    const stepC = mState?.setpointStepC ?? 0.5;
+    const clamped = Math.max(frostC, Math.min(26.0, roundToStep(desired, stepC)));
 
     const ov = this.getRoomOverrides(id);
     if (ov.openWindow) {
@@ -3465,8 +3659,9 @@ export class HeatingAutomationEngine extends EventEmitter {
         }
       }
     }
-    const adjusted = Math.max(frostC, Math.min(26.0, roundHalf(baseTargetC + comp)));
-    return { targetC: adjusted, appliedC: Number((adjusted - baseTargetC).toFixed(1)), ceilingCapped };
+    const stepC = mState?.setpointStepC ?? 0.5;
+    const adjusted = Math.max(frostC, Math.min(26.0, roundToStep(baseTargetC + comp, stepC)));
+    return { targetC: adjusted, appliedC: Number((adjusted - baseTargetC).toFixed(2)), ceilingCapped };
   }
 
   // Ordinary Least Squares linear slope over recent buffer (immune to single-sample 0.1°C quantization noise)
@@ -4958,7 +5153,8 @@ export class HeatingAutomationEngine extends EventEmitter {
           // post-solve on top of plan.desiredTargetC (which would override u0=0 coast shutoff or stack ramps).
           const planOpBoostC = Number(plan.step0OperativeBoostC ?? 0);
           operativeBoostC = planOpBoostC;
-          targetC = Math.max(frostC, Math.min(26.0, roundHalf(plan.desiredTargetC)));
+          const stepC = mState?.setpointStepC ?? 0.5;
+          targetC = Math.max(frostC, Math.min(26.0, roundToStep(plan.desiredTargetC, stepC)));
           reasonCode = "empc_active";
           const opTag = planOpBoostC > 0 ? ` · Operative cold-wall boost +${planOpBoostC.toFixed(1)}°C` : "";
           reasonText = `eMPC (${plan.presetLabel}) · optimal target ${targetC.toFixed(1)}°C (est. 24h ${plan.projectedCostPence.toFixed(0)}p)${opTag}`;
@@ -4999,10 +5195,11 @@ export class HeatingAutomationEngine extends EventEmitter {
       reasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
     }
 
+    const finalStepC = mState?.setpointStepC ?? 0.5;
     return finalizeWithFrostFloor({
       nodeId: id,
       desiredMode: "heat",
-      desiredTargetC: roundHalf(targetC),
+      desiredTargetC: roundToStep(targetC, finalStepC),
       reasonCode,
       reasonText,
       details: {
@@ -5034,6 +5231,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       "window_closed_early",
       "ha_window_contact",
       "external_override",
+      "external_drift",
       "backup_restore",
     ]);
     const isFrostDecision = (d) =>
@@ -5214,7 +5412,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         if (
           !overrideArrivedMidFlight &&
           decision.desiredMode === "heat" &&
-          (mState.targetC == null || Math.abs(mState.targetC - decision.desiredTargetC) >= 0.1)
+          (mState.targetC == null || Math.abs(mState.targetC - decision.desiredTargetC) >= 0.05)
         ) {
           const res = await this.matter.setTargetTemperature(decision.desiredTargetC, { nodeId: id, source: `auto:${trigger}` });
           if (!res?.skipped) {
@@ -5223,7 +5421,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           }
         }
       } catch (err) {
-        this.db.logEvent("error", `${prefix}Matter command failed`, err.message);
+        this.db.logEvent("error", `${prefix}Thermostat command failed`, err.message);
       }
 
       if (!held && mState.temperatureC != null) {
@@ -5353,7 +5551,12 @@ export class HeatingAutomationEngine extends EventEmitter {
               : Math.max(0, (monoNow - entry.sinceMono) / 60000);
             if (!entry.alerted && downMin >= offlineMin) {
               entry.alerted = true;
-              const msg = `${room.name} has been unreachable over Matter/Thread for ${Math.round(downMin)} minutes.`;
+              const transportLabel = mState.driver === "ha_climate"
+                ? "Home Assistant"
+                : mState.driver === "mqtt_climate"
+                  ? "MQTT"
+                  : "Matter/Thread";
+              const msg = `${room.name} has been unreachable over ${transportLabel} for ${Math.round(downMin)} minutes.`;
               this.db.logEvent("alert", `${room.name}: Thermostat offline`, msg);
               Promise.resolve(
                 this.notifications?.notify({
@@ -5717,7 +5920,7 @@ export class HeatingAutomationEngine extends EventEmitter {
 
   getBoilerModulationState(mState, nodeId = null, thermal = null) {
     const specs = resolveBoilerSpecs(this.config.energy);
-    if (!mState || mState.mode !== "heat" || mState.temperatureC == null || mState.targetC == null) {
+    if (!mState || (mState.mode !== "heat" && mState.mode !== "auto") || mState.temperatureC == null || mState.targetC == null) {
       return {
         regime: "off",
         regimeLabel: "Idle",
@@ -5817,7 +6020,7 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   isHeatingInferred(mState, nodeId = null) {
-    if (!mState || mState.mode !== "heat") return false;
+    if (!mState || (mState.mode !== "heat" && mState.mode !== "auto")) return false;
     // Prefer native Matter Thermostat demand/running-state telemetry (clusters 513/8 and 513/41) when available
     if (mState.heatingActive != null) return Boolean(mState.heatingActive);
     if (mState.piHeatingDemand != null) return Number(mState.piHeatingDemand) > 0;
@@ -6295,10 +6498,19 @@ export class HeatingAutomationEngine extends EventEmitter {
       bridges,
     });
 
+    const thermostatDriver = this.config.thermostat?.driver || "matter";
+    const thermostatConnected = Boolean(this.matter?.connected);
+    const matterConnected = typeof this.matter?.isMatterConnected === "function"
+      ? this.matter.isMatterConnected()
+      : thermostatConnected;
+
     return {
       now,
       appVersion: APP_VERSION_META.appVersion,
       pwaCache: APP_VERSION_META.pwaCache,
+      thermostatDriver,
+      thermostatConnected,
+      matterConnected,
       needsSetup: matterNodes.length === 0,
       primaryNodeId: primaryId,
       thermostat: {

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { quantizeSetpoint } from "./thermostat-utils.mjs";
 
 const SYSTEM_MODES = {
   0: "off",
@@ -121,11 +122,6 @@ function computeEffectiveLimits(st) {
 
 function isHalfDegree(v) {
   return Math.abs(Math.round(v * 2) / 2 - v) < 0.02;
-}
-
-function quantizeSetpoint(celsius, stepC = 0.5) {
-  const step = stepC === 0.1 ? 0.1 : 0.5;
-  return Number((Math.round(celsius / step) * step).toFixed(1));
 }
 
 function isStale(st, now = Date.now()) {
