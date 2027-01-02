@@ -7,6 +7,14 @@
 import { simulateFlowTemperature, computeHeatPumpCop } from "./energy.mjs";
 import { disaggregateMultiFuelUsage } from "./fdd.mjs";
 import { isBoilerSlotCovered } from "./boiler-bus.mjs";
+import {
+  resolveLocale,
+  formatCurrency,
+  formatMinorRate,
+  formatTemp,
+  formatDeltaTemp,
+  isUkLocale,
+} from "./units.mjs";
 
 function localParts(ts, timezone = "Europe/London") {
   let parts;
@@ -84,7 +92,8 @@ function scheduledTargetAt(blocks, minutesOfDay) {
   return active.targetC;
 }
 
-export function computeScheduleSuggestions({ events = [], schedules = {}, dismissedIds = [], timezone = "Europe/London" }) {
+export function computeScheduleSuggestions({ events = [], schedules = {}, dismissedIds = [], timezone = "Europe/London", locale = null }) {
+  const loc = resolveLocale(locale);
   const dismissed = new Set(Array.isArray(dismissedIds) ? dismissedIds : []);
   const relevant = events.filter((e) => ["manual", "boost", "override"].includes(e.category));
 
@@ -129,7 +138,7 @@ export function computeScheduleSuggestions({ events = [], schedules = {}, dismis
       count: items.length,
       distinctDays,
       label: periodLabel,
-      reason: `You ${verb} heating to ${medianTarget.toFixed(1)}°C around ${startHHMM} (${items.length} times across ${distinctDays} days on ${scheduleKey}s). Update ${scheduleKey} schedule?`,
+      reason: `You ${verb} heating to ${formatTemp(medianTarget, loc)} around ${startHHMM} (${items.length} times across ${distinctDays} days on ${scheduleKey}s). Update ${scheduleKey} schedule?`,
     });
   }
 
@@ -402,7 +411,8 @@ export function computeHddPerformance({
   };
 }
 
-// Replay metered consumption against benchmark tariffs (honoring live Agile/Cosy/ToU & historical Tracker)
+// Replay metered consumption against benchmark tariffs (honoring live Agile/Cosy/ToU/HA & historical Tracker;
+// UK Ofgem Price Cap & UK Flat/Off-Peak benchmarks strictly gated to GBP + Great Britain locations).
 export function computeTariffReplay({
   gasKwh = 0,
   gasReadings = [],
@@ -411,6 +421,8 @@ export function computeTariffReplay({
   elecDays = null,
   energyCfg = {},
   energyService = null,
+  locale = null,
+  location = null,
 } = {}) {
   const inferredElecDays = Array.isArray(elecReadings) && elecReadings.length > 0
     ? (elecReadings.length * 0.5) / 24
@@ -427,13 +439,27 @@ export function computeTariffReplay({
   const fallbackRatePence = (isElectricHeat && isFixedMode && hasExplicitUnitRate)
     ? Number(energyCfg.unitRatePence)
     : Number(tou.amberRatePence ?? 25.0);
-  const currentElecStanding = Math.max(0, Number(tou.standingChargePence ?? 36.0));
-  const tz = energyCfg?.timezone || "Europe/London";
-  const currency = energyCfg?.currencySymbol || "£";
+  const haElecStanding =
+    energyCfg?.tariffMode === "ha_tariff_sensor" &&
+    energyCfg?.haTariff?.entityId &&
+    energyCfg?.haTariff?.standingChargePence != null
+      ? Number(energyCfg.haTariff.standingChargePence)
+      : null;
+  const currentElecStanding = Math.max(0, Number(haElecStanding ?? tou.standingChargePence ?? 36.0));
+  const tz = energyCfg?.timezone || location?.timezone || "Europe/London";
+  const loc = resolveLocale({ locale: locale || energyCfg?.locale, energy: energyCfg });
+  const currency = loc.symbol;
+  const locForUkCheck = location || energyCfg?.location || null;
+  const hasExplicitLocaleOrLocation = Boolean(locale || energyCfg?.locale || locForUkCheck);
+  const ukBenchmarksApplicable = locForUkCheck
+    ? isUkLocale({ locale: loc, location: locForUkCheck })
+    : (hasExplicitLocaleOrLocation ? loc.currency === "GBP" : true);
 
   let elecResult = {
     available: false,
     currency,
+    currencyCode: loc.currency,
+    ukBenchmarksApplicable,
     currentGbp: null,
     benchmarks: [],
     bestOption: null,
@@ -475,20 +501,27 @@ export function computeTariffReplay({
     }
 
     const currentGbp = Number(((curUnitPence + currentElecStanding * eDays) / 100).toFixed(2));
-    const flatGbp = Number(((totalKwh * 24.5 + 60.0 * eDays) / 100).toFixed(2));
-    const offPeakGbp = Number(((nightKwh * 14.0 + dayKwh * 27.5 + 50.0 * eDays) / 100).toFixed(2));
-
     const benchmarks = [
       { id: "current", name: currentLabel, periodGbp: currentGbp, annualGbp: Math.round((currentGbp / eDays) * 365) },
-      { id: "uk_flat", name: "UK Standard Flat (24.5p)", periodGbp: flatGbp, annualGbp: Math.round((flatGbp / eDays) * 365) },
-      { id: "uk_offpeak", name: "Off-Peak Night (14p/27.5p)", periodGbp: offPeakGbp, annualGbp: Math.round((offPeakGbp / eDays) * 365) },
     ];
+    if (ukBenchmarksApplicable) {
+      const flatGbp = Number(((totalKwh * 24.5 + 60.0 * eDays) / 100).toFixed(2));
+      const offPeakGbp = Number(((nightKwh * 14.0 + dayKwh * 27.5 + 50.0 * eDays) / 100).toFixed(2));
+      benchmarks.push(
+        { id: "uk_flat", name: "UK Standard Flat (24.5p)", periodGbp: flatGbp, annualGbp: Math.round((flatGbp / eDays) * 365) },
+        { id: "uk_offpeak", name: "Off-Peak Night (14p/27.5p)", periodGbp: offPeakGbp, annualGbp: Math.round((offPeakGbp / eDays) * 365) }
+      );
+    }
     const best = [...benchmarks].sort((a, b) => a.periodGbp - b.periodGbp)[0];
-    const potentialAnnualSavingGbp = Math.max(0, Math.round(((currentGbp - best.periodGbp) / eDays) * 365));
+    const potentialAnnualSavingGbp = ukBenchmarksApplicable
+      ? Math.max(0, Math.round(((currentGbp - best.periodGbp) / eDays) * 365))
+      : 0;
 
     elecResult = {
       available: true,
       currency,
+      currencyCode: loc.currency,
+      ukBenchmarksApplicable,
       currentGbp,
       benchmarks,
       bestOption: best.name,
@@ -499,6 +532,8 @@ export function computeTariffReplay({
   let gasResult = {
     available: false,
     currency,
+    currencyCode: loc.currency,
+    ukBenchmarksApplicable,
     currentGbp: null,
     priceCapGbp: null,
     diffGbp: null,
@@ -521,18 +556,22 @@ export function computeTariffReplay({
       curGasUnitPence = gasKwh * gasRate;
     }
     const currentGbp = Number(((curGasUnitPence + gasStanding * gDays) / 100).toFixed(2));
-    const priceCapGbp = Number(((gasKwh * 6.34 + 31.65 * gDays) / 100).toFixed(2));
+    const priceCapGbp = ukBenchmarksApplicable
+      ? Number(((gasKwh * 6.34 + 31.65 * gDays) / 100).toFixed(2))
+      : null;
     gasResult = {
       available: true,
       currency,
+      currencyCode: loc.currency,
+      ukBenchmarksApplicable,
       days: Number(gDays.toFixed(2)),
       currentGbp,
       priceCapGbp,
-      diffGbp: Number((currentGbp - priceCapGbp).toFixed(2)),
+      diffGbp: priceCapGbp != null ? Number((currentGbp - priceCapGbp).toFixed(2)) : null,
     };
   }
 
-  return { currency, electricity: elecResult, gas: gasResult };
+  return { currency, currencyCode: loc.currency, ukBenchmarksApplicable, electricity: elecResult, gas: gasResult };
 }
 
 // Summer overheating and night-purge ventilation advisor (CIBSE TM59 adaptive limits)
@@ -545,10 +584,12 @@ export function computeOverheatingAdvisor({
   weather = null,
   flatProfile = {},
   activeMode = "auto",
+  locale = null,
 } = {}) {
   if (!Number.isFinite(indoorC)) {
     return { active: false, level: "normal", headline: "", advice: "" };
   }
+  const loc = resolveLocale(locale);
 
   const directWm2 = Number(weather?.exposure?.currentDirectWm2 || 0);
   const next2hWm2 = Number(weather?.exposure?.next2hMaxDirectWm2 || 0);
@@ -568,7 +609,7 @@ export function computeOverheatingAdvisor({
       active: true,
       level: "night_purge",
       headline: "Cooler outside: ventilate now",
-      advice: `Indoor is ${indoorC.toFixed(1)}°C while outdoor is ${outdoorC.toFixed(1)}°C. Open windows for cross-ventilation to purge heat naturally.`,
+      advice: `Indoor is ${formatTemp(indoorC, loc)} while outdoor is ${formatTemp(outdoorC, loc)}. Open windows for cross-ventilation to purge heat naturally.`,
     };
   }
 
@@ -591,7 +632,7 @@ export function computeOverheatingAdvisor({
       active: true,
       level: "overheating",
       headline: "Peak heat: keep blinds & windows shut",
-      advice: `Indoor has reached ${indoorC.toFixed(1)}°C (CIBSE TM59 threshold ${adaptiveMaxC.toFixed(1)}°C). Keep windows and blinds closed until outdoor air drops below indoor temperature.${modeNote}`,
+      advice: `Indoor has reached ${formatTemp(indoorC, loc)} (CIBSE TM59 threshold ${formatTemp(adaptiveMaxC, loc)}). Keep windows and blinds closed until outdoor air drops below indoor temperature.${modeNote}`,
     };
   }
 
@@ -608,7 +649,8 @@ export function computeOverheatingAdvisor({
 }
 
 // Multi-room hydraulic balance hint comparing room warm-up speeds, stalled/airlocked radiators, and lagging zones
-export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map() } = {}) {
+export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map(), locale = null } = {}) {
+  const loc = resolveLocale(locale);
   if (!Array.isArray(rooms) || rooms.length <= 1) {
     return {
       status: "single_zone",
@@ -645,16 +687,16 @@ export function computeHydraulicBalance({ rooms = [], riseRatesByNode = new Map(
     if (e.gapC >= 1.0 && e.riseRateCPerHr <= 0.15 && (anySatisfied || fastestCallingRate >= 0.6)) {
       e.flagged = true;
       e.note = e.riseRateCPerHr <= 0
-        ? `Not warming (${e.riseRateCPerHr}°C/h with ${e.gapC.toFixed(1)}°C gap) — check airlock, stuck TRV pin, or boiler call`
-        : `Lagging ${e.gapC.toFixed(1)}°C behind target (+${e.riseRateCPerHr}°C/h)`;
+        ? `Not warming (${formatDeltaTemp(e.riseRateCPerHr, loc, { decimals: 2, signed: false, suffix: "/h" })} with ${formatDeltaTemp(e.gapC, loc, { signed: false })} gap) — check airlock, stuck TRV pin, or boiler call`
+        : `Lagging ${formatDeltaTemp(e.gapC, loc, { signed: false })} behind target (${formatDeltaTemp(e.riseRateCPerHr, loc, { decimals: 2, signed: true, suffix: "/h" })})`;
       flaggedCount++;
     } else if (fastestCallingRate >= 0.8 && e.riseRateCPerHr < fastestCallingRate * 0.45) {
       e.flagged = true;
-      e.note = `Warming slowly (${e.riseRateCPerHr}°C/h vs ${fastestCallingRate.toFixed(2)}°C/h fastest room)`;
+      e.note = `Warming slowly (${formatDeltaTemp(e.riseRateCPerHr, loc, { decimals: 2, signed: false, suffix: "/h" })} vs ${formatDeltaTemp(fastestCallingRate, loc, { decimals: 2, signed: false, suffix: "/h" })} fastest room)`;
       flaggedCount++;
     } else if (e.gapC >= 1.0 && anySatisfied && e.riseRateCPerHr < 0.5) {
       e.flagged = true;
-      e.note = `Lagging ${e.gapC.toFixed(1)}°C behind target while another zone is satisfied`;
+      e.note = `Lagging ${formatDeltaTemp(e.gapC, loc, { signed: false })} behind target while another zone is satisfied`;
       flaggedCount++;
     }
   }
@@ -680,6 +722,7 @@ export function computeWhatIfReplay({
   deltaTargetC = 0,
   simFlowTempC = null,
   awaySetbackC = null,
+  locale = null,
 } = {}) {
   const list = Array.isArray(readings) ? readings : [];
   const dTarget = Math.max(-3.0, Math.min(2.0, Number(deltaTargetC) || 0));
@@ -704,7 +747,8 @@ export function computeWhatIfReplay({
       ? (hasUnitRate ? energyCfg.unitRatePence : (energyCfg?.tou?.amberRatePence ?? 24.5))
       : (hasUnitRate ? energyCfg.unitRatePence : 6.24))
   );
-  const currency = energyCfg?.currencySymbol || energyCfg?.currency || "£";
+  const loc = resolveLocale({ locale: locale || energyCfg?.locale, energy: energyCfg });
+  const currency = loc.symbol;
   const htcWPerK = Math.max(30, Number(energyCfg?.learned?.ekfHtcWPerK ?? energyCfg?.boiler?.calibratedHtcWPerK ?? energyCfg?.learned?.htcWPerK ?? 115));
   const cTotalKwhPerK = Math.max(0.8, Number(energyCfg?.learned?.ekfParams ? (energyCfg.learned.ekfParams.cI + energyCfg.learned.ekfParams.cE) : (Number(flatProfile?.floorAreaM2 ?? 60) * 0.045)));
 
@@ -822,10 +866,10 @@ export function computeWhatIfReplay({
     : (isElec ? 100 : Math.round(effAt(flowC) * 100));
 
   const verb = deltaMonthlyGbp <= -0.2
-    ? `Save ~${currency}${Math.abs(deltaMonthlyGbp).toFixed(2)}/mo (${Math.abs(deltaPct).toFixed(1)}%)`
+    ? `Save ~${formatCurrency(Math.abs(deltaMonthlyGbp), loc)}/mo (${Math.abs(deltaPct).toFixed(1)}%)`
     : deltaMonthlyGbp >= 0.2
-      ? `Add ~${currency}${deltaMonthlyGbp.toFixed(2)}/mo (+${deltaPct.toFixed(1)}%)`
-      : "Roughly cost-neutral (~£0/mo)";
+      ? `Add ~${formatCurrency(deltaMonthlyGbp, loc)}/mo (+${deltaPct.toFixed(1)}%)`
+      : `Roughly cost-neutral (~${formatCurrency(0, loc, { decimals: 0 })}/mo)`;
 
   const effSuffix = isHp
     ? `${simSeasonalCop.toFixed(2)} est. seasonal COP`
@@ -836,6 +880,7 @@ export function computeWhatIfReplay({
     heatingSource,
     daysCovered: Number(daysCovered.toFixed(1)),
     currency,
+    currencyCode: loc.currency,
     deltaTargetC: dTarget,
     simFlowTempC: flowC,
     awaySetbackC: simAwayC,
@@ -876,7 +921,9 @@ export function computeOptimalSettingsAdvisor({
   const temps = config?.temperatures || {};
   const ctrl = config?.control || {};
   const pres = config?.presence || {};
-  const currency = en.currencySymbol || en.currency || "£";
+  const loc = resolveLocale(config);
+  const currency = loc.symbol;
+  const ukEligible = isUkLocale(config) && tariffReplay?.ukBenchmarksApplicable !== false;
   const heatingSource = en.heatingSource || "gas_boiler";
   const currentFlowC = Number(fp.boilerFlowTempC ?? thermal?.boilerFlowTempC ?? 58);
   const currentAwayC = Number(temps.awayC ?? 16);
@@ -971,20 +1018,20 @@ export function computeOptimalSettingsAdvisor({
             id: "boiler_flow",
             category: "boiler",
             kind: "dial_sync",
-            title: `Lower boiler CH flow dial to ${best.flowC}°C`,
-            detail: `Raises condensing efficiency from ${best.sim.currentEffPct.toFixed(1)}% to ${best.sim.efficiencyPct.toFixed(1)}% HHV (${best.sim.estReturnC}°C return) while keeping ${best.sim.heatUpRateCPerHr.toFixed(2)}°C/hr warm-up (${best.designNetRise.toFixed(2)}°C/hr at 0°C outside).`,
-            actionLabel: `I've set dial to ${best.flowC}°C`,
-            confirmTitle: `Sync Boiler Flow Temp to ${best.flowC}°C`,
-            confirmBody: `First turn your physical boiler central-heating flow dial from ${currentFlowC}°C to ${best.flowC}°C, then confirm to update Unbound Heat's physics model.`,
+            title: `Lower boiler CH flow dial to ${formatTemp(best.flowC, loc, { decimals: 0 })}`,
+            detail: `Raises condensing efficiency from ${best.sim.currentEffPct.toFixed(1)}% to ${best.sim.efficiencyPct.toFixed(1)}% HHV (${formatTemp(best.sim.estReturnC, loc)} return) while keeping ${formatDeltaTemp(best.sim.heatUpRateCPerHr, loc, { decimals: 2, signed: false, suffix: "/hr" })} warm-up (${formatDeltaTemp(best.designNetRise, loc, { decimals: 2, signed: false, suffix: "/hr" })} at ${formatTemp(0, loc, { decimals: 0 })} outside).`,
+            actionLabel: `I've set dial to ${formatTemp(best.flowC, loc, { decimals: 0 })}`,
+            confirmTitle: `Sync Boiler Flow Temp to ${formatTemp(best.flowC, loc, { decimals: 0 })}`,
+            confirmBody: `First turn your physical boiler central-heating flow dial from ${formatTemp(currentFlowC, loc, { decimals: 0 })} to ${formatTemp(best.flowC, loc, { decimals: 0 })}, then confirm to update Unbound Heat's physics model.`,
             monthlySavingsGbp,
             fingerprint: `flow:${currentFlowC}->${best.flowC}`,
             applyPatch: { flatProfile: { boilerFlowTempC: best.flowC } },
           });
         } else {
-          alreadyOptimal.push(`Boiler flow ${currentFlowC}°C already near peak condensing`);
+          alreadyOptimal.push(`Boiler flow ${formatTemp(currentFlowC, loc, { decimals: 0 })} already near peak condensing`);
         }
       } else {
-        alreadyOptimal.push(`Boiler flow ${currentFlowC}°C optimal for 0°C morning warm-up`);
+        alreadyOptimal.push(`Boiler flow ${formatTemp(currentFlowC, loc, { decimals: 0 })} optimal for ${formatTemp(0, loc, { decimals: 0 })} morning warm-up`);
       }
     }
   } else {
@@ -1017,7 +1064,7 @@ export function computeOptimalSettingsAdvisor({
       category: "control",
       kind: "software",
       title: `Promote Active eMPC (${presetName})`,
-      detail: `Your 2R2C thermal twin is converged (RMSE ${Number(ekf.rmseC).toFixed(2)}°C, HTC ${ekf.htcWPerK} W/K). Shadow mode projects ~${empcDailySavP.toFixed(0)}p/day cheaper than reactive rules with automatic fail-safe fallback.`,
+      detail: `Your 2R2C thermal twin is converged (RMSE ${formatDeltaTemp(Number(ekf.rmseC), loc, { decimals: 2, signed: false })}, HTC ${ekf.htcWPerK} W/K). Shadow mode projects ~${formatMinorRate(empcDailySavP, loc, { decimals: 0, unit: "/day" })} cheaper than reactive rules with automatic fail-safe fallback.`,
       actionLabel: "Promote Active eMPC",
       monthlySavingsGbp,
       fingerprint: `empc:${strategy}:${targetPreset}`,
@@ -1027,9 +1074,9 @@ export function computeOptimalSettingsAdvisor({
     if (distinctDays < 3) {
       learningNotes.push(`eMPC Shadow warming up (${distinctDays}/3 days telemetry needed before recommending Active promotion).`);
     } else if (!ekfHealthy) {
-      learningNotes.push("eMPC Shadow waiting for 2R2C EKF twin convergence (RMSE ≤ 0.35°C) before recommending promotion.");
+      learningNotes.push(`eMPC Shadow waiting for 2R2C EKF twin convergence (RMSE ≤ ${formatDeltaTemp(0.35, loc, { decimals: 2, signed: false })}) before recommending promotion.`);
     } else if (empcPlan?.ok && !empcComfortOk) {
-      learningNotes.push(`eMPC Shadow tracking RMSE (${Number(empcPlan.comfortRmseC).toFixed(2)}°C) exceeds ${targetPreset} comfort bound (≤ ${maxComfortRmseC.toFixed(2)}°C); withholding Active promotion.`);
+      learningNotes.push(`eMPC Shadow tracking RMSE (${formatDeltaTemp(Number(empcPlan.comfortRmseC), loc, { decimals: 2, signed: false })}) exceeds ${targetPreset} comfort bound (≤ ${formatDeltaTemp(maxComfortRmseC, loc, { decimals: 2, signed: false })}); withholding Active promotion.`);
     }
   }
 
@@ -1047,7 +1094,7 @@ export function computeOptimalSettingsAdvisor({
         category: "control",
         kind: "software",
         title: "Enable Optimal Stop (pre-setback coast)",
-        detail: "Stops firing 15–30 min before night setback so passive cooling coasts gently (~0.4°C) without wasting a late boiler cycle.",
+        detail: `Stops firing 15–30 min before night setback so passive cooling coasts gently (~${formatDeltaTemp(0.4, loc, { signed: false })}) without wasting a late boiler cycle.`,
         actionLabel: "Enable Optimal Stop",
         monthlySavingsGbp: Number(Math.max(0.8, estMonthlySpendGbp * 0.025).toFixed(2)),
         fingerprint: "optstop:off",
@@ -1073,7 +1120,7 @@ export function computeOptimalSettingsAdvisor({
         category: "control",
         kind: "software",
         title: "Enable Facade Solar Trim",
-        detail: "Trims target by 0.5°C on bright sunny afternoons so free solar gain finishes warming the room instead of the boiler.",
+        detail: `Trims target by ${formatDeltaTemp(0.5, loc, { signed: false })} on bright sunny afternoons so free solar gain finishes warming the room instead of the boiler.`,
         actionLabel: "Enable Solar Trim",
         monthlySavingsGbp: Number(Math.max(0.5, estMonthlySpendGbp * 0.015).toFixed(2)),
         fingerprint: "solar:off",
@@ -1089,7 +1136,7 @@ export function computeOptimalSettingsAdvisor({
       category: "presence",
       kind: "software",
       title: "Enable Local Wi-Fi Auto-Away",
-      detail: `Automatically drops to ${currentAwayC.toFixed(1)}°C when all tracked household phones leave Wi-Fi, with overnight Sleep Lock protection.`,
+      detail: `Automatically drops to ${formatTemp(currentAwayC, loc)} when all tracked household phones leave Wi-Fi, with overnight Sleep Lock protection.`,
       actionLabel: "Enable Auto-Away",
       monthlySavingsGbp: Number(Math.max(2.0, estMonthlySpendGbp * 0.06).toFixed(2)),
       fingerprint: "presence:off",
@@ -1106,8 +1153,8 @@ export function computeOptimalSettingsAdvisor({
         id: "setback_moisture_guard",
         category: "health",
         kind: "info",
-        title: "Keep night setback ≥ 17.5°C for cold-wall moisture safety",
-        detail: `Cold-wall moisture is elevated (VTT ${vttIdx.toFixed(2)}). Avoid lowering setbacks below 17.5°C to prevent condensation on external walls.`,
+        title: `Keep night setback ≥ ${formatTemp(17.5, loc)} for cold-wall moisture safety`,
+        detail: `Cold-wall moisture is elevated (VTT ${vttIdx.toFixed(2)}). Avoid lowering setbacks below ${formatTemp(17.5, loc)} to prevent condensation on external walls.`,
         actionLabel: null,
         monthlySavingsGbp: 0,
         fingerprint: `vtt:${nightSchedC}:${hygrothermal?.mouldRiskLevel || "watch"}`,
@@ -1123,6 +1170,7 @@ export function computeOptimalSettingsAdvisor({
       deltaTargetC: 0,
       simFlowTempC: currentFlowC,
       awaySetbackC: 16.0,
+      locale: loc,
     });
     const awaySav = awayReplay.available ? Math.max(0, -awayReplay.deltaMonthlyGbp) : 0;
     if (awaySav >= 1.0) {
@@ -1131,22 +1179,22 @@ export function computeOptimalSettingsAdvisor({
         id: "setback_away",
         category: "setback",
         kind: "software",
-        title: "Lower Away setback to 16.0°C",
-        detail: `Replaying your telemetry shows dropping Away from ${currentAwayC.toFixed(1)}°C to 16.0°C saves ~${currency}${awaySav.toFixed(2)}/mo after recovery reheat.`,
-        actionLabel: "Set Away to 16.0°C",
+        title: `Lower Away setback to ${formatTemp(16.0, loc)}`,
+        detail: `Replaying your telemetry shows dropping Away from ${formatTemp(currentAwayC, loc)} to ${formatTemp(16.0, loc)} saves ~${formatCurrency(awaySav, loc)}/mo after recovery reheat.`,
+        actionLabel: `Set Away to ${formatTemp(16.0, loc)}`,
         monthlySavingsGbp: Number(awaySav.toFixed(2)),
         fingerprint: `away:${currentAwayC}->16`,
         applyPatch: { temperatures: { awayC: 16.0 } },
       });
     } else {
-      alreadyOptimal.push(`Away (${currentAwayC.toFixed(1)}°C) & Night (${nightSchedC.toFixed(1)}°C) setbacks well-tuned`);
+      alreadyOptimal.push(`Away (${formatTemp(currentAwayC, loc)}) & Night (${formatTemp(nightSchedC, loc)}) setbacks well-tuned`);
     }
   } else {
-    alreadyOptimal.push(`Night (${nightSchedC.toFixed(1)}°C) & Away (${currentAwayC.toFixed(1)}°C) setbacks optimal for ${rCoolCur.toFixed(2)}°C/hr cooldown`);
+    alreadyOptimal.push(`Night (${formatTemp(nightSchedC, loc)}) & Away (${formatTemp(currentAwayC, loc)}) setbacks optimal for ${formatDeltaTemp(rCoolCur, loc, { decimals: 2, signed: false, suffix: "/hr" })} cooldown`);
   }
 
-  // 5. Tariff Rate Check (from shared Tariff Replay)
-  if (tariffReplay?.gas?.available && tariffReplay.gas.currentGbp > 0 && tariffReplay.gas.priceCapGbp > 0) {
+  // 5. Tariff Rate Check (from shared Tariff Replay — UK Price Cap / UK benchmarks strictly gated to GBP + GB)
+  if (ukEligible && tariffReplay?.gas?.available && tariffReplay.gas.currentGbp > 0 && tariffReplay.gas.priceCapGbp > 0) {
     const excessRatio = (tariffReplay.gas.currentGbp - tariffReplay.gas.priceCapGbp) / tariffReplay.gas.priceCapGbp;
     const gasDays = Math.max(1, Number(tariffReplay.gas.days ?? 7));
     const monthlyGasExcess = ((tariffReplay.gas.currentGbp - tariffReplay.gas.priceCapGbp) / gasDays) * 30;
@@ -1156,15 +1204,15 @@ export function computeOptimalSettingsAdvisor({
         category: "tariff",
         kind: "settings_link",
         settingsTarget: "tariff",
-        title: `Review gas tariff (${gasRatePence.toFixed(2)}p/kWh is ${Math.round(excessRatio * 100)}% above UK cap)`,
-        detail: `Configured gas rate costs ~${currency}${monthlyGasExcess.toFixed(2)}/mo more than the UK Price Cap benchmark. Update your rate in Settings if outdated, or compare UK Price Cap / Octopus Tracker.`,
+        title: `Review gas tariff (${formatMinorRate(gasRatePence, loc, { decimals: 2 })} is ${Math.round(excessRatio * 100)}% above UK cap)`,
+        detail: `Configured gas rate costs ~${formatCurrency(monthlyGasExcess, loc)}/mo more than the UK Price Cap benchmark. Update your rate in Settings if outdated, or compare UK Price Cap / Octopus Tracker.`,
         actionLabel: "Open Tariff Settings",
         monthlySavingsGbp: Number(monthlyGasExcess.toFixed(2)),
         fingerprint: `gas_tariff:${gasRatePence.toFixed(2)}`,
       });
     }
   }
-  if (tariffReplay?.electricity?.available && Number(tariffReplay.electricity.potentialAnnualSavingGbp || 0) >= 24) {
+  if (ukEligible && tariffReplay?.electricity?.available && Number(tariffReplay.electricity.potentialAnnualSavingGbp || 0) >= 24) {
     const monthlyElecSav = Number((Number(tariffReplay.electricity.potentialAnnualSavingGbp) / 12).toFixed(2));
     rawItems.push({
       id: "tariff_elec",
@@ -1172,7 +1220,7 @@ export function computeOptimalSettingsAdvisor({
       kind: "settings_link",
       settingsTarget: "tariff",
       title: `Electricity tariff opportunity (${tariffReplay.electricity.bestOption})`,
-      detail: `Tariff Replay estimates ~${currency}${monthlyElecSav.toFixed(2)}/mo savings by switching electricity to ${tariffReplay.electricity.bestOption}.`,
+      detail: `Tariff Replay estimates ~${formatCurrency(monthlyElecSav, loc)}/mo savings by switching electricity to ${tariffReplay.electricity.bestOption}.`,
       actionLabel: "Open Tariff Settings",
       monthlySavingsGbp: monthlyElecSav,
       fingerprint: `elec_tariff:${tariffReplay.electricity.bestOption}`,
@@ -1236,9 +1284,10 @@ export function computeOptimalSettingsAdvisor({
   return {
     available: true,
     currency,
+    currencyCode: loc.currency,
     dataReadiness: distinctDays >= 3 ? "ready" : "warming_up",
     daysAnalysed: distinctDays,
-    scheduleSummary: `${peakSchedC.toFixed(1)}°C Day / ${nightSchedC.toFixed(1)}°C Night`,
+    scheduleSummary: `${formatTemp(peakSchedC, loc)} Day / ${formatTemp(nightSchedC, loc)} Night`,
     combinedMonthlySavingsGbp,
     recommendations: activeItems,
     allRecommendations: rawItems,
@@ -1249,12 +1298,12 @@ export function computeOptimalSettingsAdvisor({
       ? {
           deltaTargetC: -0.5,
           monthlySavingsGbp: optionalTrimSavingsGbp,
-          text: `Optional comfort trade-off: trimming daytime target by -0.5°C would save an extra ~${currency}${optionalTrimSavingsGbp.toFixed(2)}/mo.`,
+          text: `Optional comfort trade-off: trimming daytime target by ${formatDeltaTemp(-0.5, loc)} would save an extra ~${formatCurrency(optionalTrimSavingsGbp, loc)}/mo.`,
         }
       : null,
     summary: activeItems.length > 0
-      ? `${activeItems.length} optimisation${activeItems.length === 1 ? "" : "s"} found (~${currency}${combinedMonthlySavingsGbp.toFixed(2)}/mo) keeping your ${peakSchedC.toFixed(1)}°C schedule.`
-      : `Your settings are already near-optimal for your ${peakSchedC.toFixed(1)}°C schedule.`,
+      ? `${activeItems.length} optimisation${activeItems.length === 1 ? "" : "s"} found (~${formatCurrency(combinedMonthlySavingsGbp, loc)}/mo) keeping your ${formatTemp(peakSchedC, loc)} schedule.`
+      : `Your settings are already near-optimal for your ${formatTemp(peakSchedC, loc)} schedule.`,
   };
 }
 

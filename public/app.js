@@ -12,8 +12,16 @@ import {
   timeAgo,
 } from "./js/time.mjs";
 import { tempColor, buildTimelineSegments } from "./js/timeline.mjs";
-import { polarPoint, pointerToDialTemp, createDialRequestGuard } from "./js/dial.mjs";
+import { polarPoint, pointerToDialTemp, stepDialTemp, createDialRequestGuard } from "./js/dial.mjs";
 import { findNearestReadingIndex, renderTempChartCanvas, computeChartTooltipSide } from "./js/chart.mjs";
+import {
+  resolveLocale,
+  formatCurrency,
+  formatMinorRate,
+  formatTemp,
+  formatDeltaTemp,
+  formatTempRange,
+} from "./js/units.mjs";
 import {
   trapFocusInModal,
   openModalElement,
@@ -98,7 +106,16 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v66";
+const CLIENT_PWA_CACHE = "unbound-heat-v67";
+
+function getAppLocale(cfgOrStatus = state) {
+  return resolveLocale(cfgOrStatus?.config || cfgOrStatus);
+}
+
+function getRoomStepC(room) {
+  const s = Number(room?.thermostat?.setpointStepC);
+  return Number.isFinite(s) && s > 0 ? s : 0.5;
+}
 
 let lastBoilerTelemetry = [];
 let lastBoilerPeriodStats = null;
@@ -393,9 +410,10 @@ function updateTempChartSummary(readings, emptyMessage = "") {
     }
     if (r.heating_inferred) heatPts += 1;
   }
+  const appLoc = getAppLocale();
   const latest = readings[readings.length - 1];
-  const latestStr = latest?.indoor_c != null ? `latest ${Number(latest.indoor_c).toFixed(1)}°C` : "";
-  const rangeStr = Number.isFinite(minIn) ? `indoor ${minIn.toFixed(1)} to ${maxIn.toFixed(1)}°C` : "";
+  const latestStr = latest?.indoor_c != null ? `latest ${formatTemp(latest.indoor_c, appLoc)}` : "";
+  const rangeStr = Number.isFinite(minIn) ? `indoor ${formatTempRange(minIn, maxIn, appLoc)}` : "";
   const parts = [`${readings.length} telemetry points`, rangeStr, latestStr, `${heatPts} heating intervals`].filter(Boolean);
   el.textContent = parts.join(", ") + ".";
 }
@@ -409,6 +427,7 @@ function drawTempChart(readings, hoverIdx = -1, { emptyMessage = "" } = {}) {
     emptyMessage,
     roomSeries: lastRoomSeries,
     showRoomCompare,
+    tempUnit: getAppLocale().tempUnit,
   });
   updateTempChartSummary(readings, emptyMessage);
 }
@@ -632,6 +651,7 @@ function renderRoomTabs(s) {
     });
   }
 
+  const appLoc = getAppLocale(s);
   const nextIds = rooms.map((r) => String(Number(r.nodeId))).join(",");
   const existingBtns = [...bar.querySelectorAll("[data-room-id]")];
   const existingIds = existingBtns.map((b) => b.dataset.roomId).join(",");
@@ -639,7 +659,7 @@ function renderRoomTabs(s) {
   if (existingIds === nextIds && existingBtns.length === rooms.length) {
     rooms.forEach((r, idx) => {
       const btn = existingBtns[idx];
-      const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
+      const t = r.thermostat?.temperatureC != null ? formatTemp(r.thermostat.temperatureC, appLoc, { withUnit: false }) : "--°";
       const active = r.nodeId === selectedNodeId;
       btn.setAttribute("aria-selected", String(active));
       btn.classList.toggle("active", active);
@@ -653,7 +673,7 @@ function renderRoomTabs(s) {
   }
 
   bar.innerHTML = rooms.map((r) => {
-    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°` : "--°";
+    const t = r.thermostat?.temperatureC != null ? formatTemp(r.thermostat.temperatureC, appLoc, { withUnit: false }) : "--°";
     const active = r.nodeId === selectedNodeId;
     return `<button type="button" role="tab" aria-selected="${active}" class="room-pill ${active ? "active" : ""}" data-room-id="${Number(r.nodeId)}">
       <span>${escapeHtml(r.name)}</span><small>${escapeHtml(t)}</small>
@@ -717,9 +737,10 @@ function renderRoomsEditor(s) {
       : `Targets ${n.toFixed(1)}°C cooler than your global schedule (e.g. 21° → ${(21 + n).toFixed(1)}°). Does not alter measured sensor temp.`;
   };
 
+  const appLoc = getAppLocale();
   container.innerHTML = rooms.map((r) => {
     const nid = Number(r.nodeId);
-    const t = r.thermostat?.temperatureC != null ? `${Number(r.thermostat.temperatureC).toFixed(1)}°C` : "Offline";
+    const t = r.thermostat?.temperatureC != null ? formatTemp(r.thermostat.temperatureC, appLoc) : "Offline";
     const offVal = Number.isFinite(Number(r.offsetC)) ? Number(r.offsetC) : 0;
     return `
       <div class="phone-edit-card" data-rnode="${nid}">
@@ -802,15 +823,16 @@ function renderWatchdogBanner(s) {
     return;
   }
 
+  const appLoc = getAppLocale(s);
   const items = [];
   for (const f of wd.boilerFaults || []) {
     const riseStr = f.riseC != null && Number.isFinite(Number(f.riseC))
-      ? `${Number(f.riseC) >= 0 ? "+" : ""}${Number(f.riseC).toFixed(2)}°C`
+      ? formatDeltaTemp(f.riseC, appLoc, { decimals: 2 })
       : "--";
-    const curStr = f.currentTempC != null ? Number(f.currentTempC).toFixed(1) : "--";
-    const tgtStr = f.targetC != null ? Number(f.targetC).toFixed(1) : "--";
+    const curStr = f.currentTempC != null ? formatTemp(f.currentTempC, appLoc) : "--";
+    const tgtStr = f.targetC != null ? formatTemp(f.targetC, appLoc) : "--";
     items.push(
-      `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${Number(f.elapsedMinutes) || 0}m (${escapeHtml(curStr)}°C toward ${escapeHtml(tgtStr)}°C) with ${escapeHtml(riseStr)} change. Check boiler pressure or pilot.</div>`
+      `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${Number(f.elapsedMinutes) || 0}m (${escapeHtml(curStr)} toward ${escapeHtml(tgtStr)}) with ${escapeHtml(riseStr)} change. Check boiler pressure or pilot.</div>`
     );
   }
   for (const n of wd.offlineNodes || []) {
@@ -853,12 +875,13 @@ function renderAirHealth(air) {
     badge.className = "pill pill-away";
     return;
   }
+  const appLoc = getAppLocale();
   badge.textContent = air.riskLabel;
   badge.className = `pill ${air.riskLevel === "high" ? "pill-danger" : air.riskLevel === "moderate" ? "pill-warn" : "pill-home"}`;
-  $("airDewPoint").textContent = `${Number(air.dewPointC).toFixed(1)}°C`;
+  $("airDewPoint").textContent = formatTemp(air.dewPointC, appLoc);
   const m = Number(air.marginToDewC);
-  $("airMargin").textContent = `Margin ${m >= 0 ? "+" : ""}${m.toFixed(1)}°`;
-  $("airWallTemp").textContent = `${Number(air.estWallTempC).toFixed(1)}°C`;
+  $("airMargin").textContent = `Margin ${formatDeltaTemp(m, appLoc, { withUnit: false })}`;
+  $("airWallTemp").textContent = formatTemp(air.estWallTempC, appLoc);
   if ($("airWallSub")) {
     const lbl = air.wallLabel || "North / external";
     const estTag = air.outdoorEstimated ? " · est. out" : "";
@@ -880,7 +903,7 @@ const UI_BOILER_PRESETS = {
 
 function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
   if (!energy) return;
-  const cur = energy.currency || state?.config?.energy?.currencySymbol || "£";
+  const appLoc = state?.config ? getAppLocale() : resolveLocale(energy.currency);
   const consSrc = energy.consumptionSource || "estimated";
   const hasBoilerRow = energy.dhwKwh != null && consSrc !== "estimated";
   if ($("energyCardTitle")) {
@@ -892,10 +915,10 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     const srcTag = consSrc === "boiler_bus"
       ? " · Live Boiler"
       : (hasBoilerRow ? ` · ${Number(energy.boilerCoveragePct || 0)}% Boiler` : "");
-    $("energyTariffBadge").textContent = `${energy.unitRatePence}p/kWh · ${energy.tariffSource}${srcTag}`;
+    $("energyTariffBadge").textContent = `${formatMinorRate(energy.unitRatePence, appLoc, { decimals: 2 })} · ${energy.tariffSource}${srcTag}`;
   }
   if ($("energyRangeLabel")) $("energyRangeLabel").textContent = `${rangeLabel} Space Heat`;
-  if ($("kpiEstCost")) $("kpiEstCost").textContent = `${cur}${Number(energy.estCost || 0).toFixed(2)}`;
+  if ($("kpiEstCost")) $("kpiEstCost").textContent = formatCurrency(Number(energy.estCost || 0), appLoc);
   const avgKwLabel = energy.regimes?.avgModulatedGasKw != null
     ? `~${Number(energy.regimes.avgModulatedGasKw).toFixed(1)} kW mod`
     : `${energy.boilerOutputKw} kW`;
@@ -909,11 +932,11 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       $("kpiEstKwh").textContent = `${Number(energy.estKwh || 0).toFixed(1)} kWh (${avgKwLabel})`;
     }
   }
-  if ($("kpiCondSaved")) $("kpiCondSaved").textContent = `${cur}${Number(energy.condensingSavedGbp || 0).toFixed(2)}`;
-  if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = `${cur}${Number(energy.totalSavedGbp || 0).toFixed(2)}`;
+  if ($("kpiCondSaved")) $("kpiCondSaved").textContent = formatCurrency(Number(energy.condensingSavedGbp || 0), appLoc);
+  if ($("kpiTotalSaved")) $("kpiTotalSaved").textContent = formatCurrency(Number(energy.totalSavedGbp || 0), appLoc);
   if ($("kpiAutoSaved")) {
     $("kpiAutoSaved").textContent = energy.automationSavedGbp > 0
-      ? `incl. ${cur}${Number(energy.automationSavedGbp).toFixed(2)} Auto`
+      ? `incl. ${formatCurrency(Number(energy.automationSavedGbp), appLoc)} Auto`
       : "Condensing + Auto";
   }
 
@@ -922,7 +945,7 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     if (hasBoilerRow) {
       boilerRow.classList.remove("hidden");
       if ($("energyDhwLabel")) $("energyDhwLabel").textContent = `${rangeLabel} Hot Water`;
-      if ($("kpiDhwCost")) $("kpiDhwCost").textContent = `${cur}${Number(energy.dhwCost || 0).toFixed(2)}`;
+      if ($("kpiDhwCost")) $("kpiDhwCost").textContent = formatCurrency(Number(energy.dhwCost || 0), appLoc);
       if ($("kpiDhwKwh")) {
         const dm = Math.round(Number(energy.dhwMinutes || 0));
         const dmTag = dm > 0
@@ -933,7 +956,7 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       if ($("energyBoilerTotLabel")) $("energyBoilerTotLabel").textContent = `${rangeLabel} Total Boiler`;
       if ($("kpiBoilerTotCost")) {
         const totCost = energy.boilerTotalCost ?? ((energy.estCost || 0) + (energy.dhwCost || 0));
-        $("kpiBoilerTotCost").textContent = `${cur}${Number(totCost).toFixed(2)}`;
+        $("kpiBoilerTotCost").textContent = formatCurrency(Number(totCost), appLoc);
       }
       if ($("kpiBoilerTotKwh")) {
         const totKwh = energy.boilerTotalKwh ?? ((energy.estKwh || 0) + (energy.dhwKwh || 0));
@@ -951,7 +974,7 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     if (hasBoilerRow) {
       const effNote = energy.boilerAvgEfficiencyPct != null ? ` · ${energy.boilerAvgEfficiencyPct}% measured condensing eff` : "";
       const hobNote = bs?.hasGasHobOrOven && energy.estTotalHouseholdGasKwh != null
-        ? ` · Incl. est. gas hob: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${cur}${Number(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
+        ? ` · Incl. est. gas hob: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${formatCurrency(Number(energy.estTotalHouseholdGasCostGbp || 0), appLoc)})`
         : "";
       const htcPart = reg?.derivedHtcWPerK != null ? ` · HTC ${reg.derivedHtcWPerK} W/K` : "";
       const srcLead = consSrc === "boiler_bus"
@@ -963,7 +986,7 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
       const ctrlTag = bs.controlType === "modulating" ? "Modulating" : "Relay TPI";
       const nonHeatLbl = bs.hasGasHobOrOven ? "DHW/Hob" : "DHW";
       const totHouseStr = energy.estTotalHouseholdGasKwh != null
-        ? ` · Est. incl. ${nonHeatLbl}: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${cur}${Number(energy.estTotalHouseholdGasCostGbp || 0).toFixed(2)})`
+        ? ` · Est. incl. ${nonHeatLbl}: ${Number(energy.estTotalHouseholdGasKwh).toFixed(1)} kWh (${formatCurrency(Number(energy.estTotalHouseholdGasCostGbp || 0), appLoc)})`
         : "";
       regStrip.textContent =
         `${bs.label} (${bs.minChKw}–${bs.maxChKw} kW · ${ctrlTag}): Ramp ${Number(reg.rampKwh).toFixed(1)} · Warm-up ${Number(reg.heatupKwh).toFixed(1)} · Maint ${Number(reg.maintenanceKwh).toFixed(1)} kWh (HTC ${reg.derivedHtcWPerK} W/K)${totHouseStr}`;
@@ -973,22 +996,22 @@ function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) 
     }
   }
   if ($("energyRegimeSavingsBox")) {
-    $("energyRegimeSavingsBox").innerHTML = renderRegimeAndSavingsHtml(energy, energy7d);
+    $("energyRegimeSavingsBox").innerHTML = renderRegimeAndSavingsHtml(energy, energy7d, appLoc);
   }
   if ($("energyWeekStrip") && energy7d) {
-    const c7 = energy7d.currency || cur;
+    const loc7 = state?.config ? appLoc : resolveLocale(energy7d.currency || appLoc);
     const standStr = energy.standingChargeGbp != null
-      ? ` · ${rangeLabel} standing ${cur}${Number(energy.standingChargeGbp).toFixed(2)} (total ${cur}${Number(energy.totalWithStandingGbp).toFixed(2)}, aux elec ~${cur}${Number(energy.auxElecCostGbp || 0).toFixed(2)})`
+      ? ` · ${rangeLabel} standing ${formatCurrency(Number(energy.standingChargeGbp), appLoc)} (total ${formatCurrency(Number(energy.totalWithStandingGbp), appLoc)}, aux elec ~${formatCurrency(Number(energy.auxElecCostGbp || 0), appLoc)})`
       : "";
     const hddStr = hddPerf?.available && hddPerf.kwhPerHdd != null
       ? ` · ${Number(hddPerf.kwhPerHdd).toFixed(2)} kWh/HDD (${hddPerf.rating})`
       : "";
     const hw7Str = energy7d.dhwKwh != null && Number(energy7d.dhwKwh) > 0
-      ? ` + ${Number(energy7d.dhwKwh).toFixed(1)} kWh HW (${c7}${Number(energy7d.dhwCost || 0).toFixed(2)})`
+      ? ` + ${Number(energy7d.dhwKwh).toFixed(1)} kWh HW (${formatCurrency(Number(energy7d.dhwCost || 0), loc7)})`
       : "";
     const lbl7 = energy7d.consumptionSource === "boiler_bus" ? "7-day boiler heat" : "7-day space heat est";
     $("energyWeekStrip").textContent =
-      `${lbl7}: ${c7}${Number(energy7d.estCost || 0).toFixed(2)} (${Number(energy7d.estKwh || 0).toFixed(1)} kWh)${hw7Str} + ${c7}${Number(energy7d.standingChargeGbp || 0).toFixed(2)} standing · Saved ${c7}${Number(energy7d.totalSavedGbp || 0).toFixed(2)}${hddStr}${standStr}`;
+      `${lbl7}: ${formatCurrency(Number(energy7d.estCost || 0), loc7)} (${Number(energy7d.estKwh || 0).toFixed(1)} kWh)${hw7Str} + ${formatCurrency(Number(energy7d.standingChargeGbp || 0), loc7)} standing · Saved ${formatCurrency(Number(energy7d.totalSavedGbp || 0), loc7)}${hddStr}${standStr}`;
   }
 }
 
@@ -1002,7 +1025,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     return;
   }
   card.classList.remove("hidden");
-  const cur = sm.currency || state?.config?.energy?.currencySymbol || "£";
+  const appLoc = state?.config ? getAppLocale() : resolveLocale(sm.currency);
   const tz = getHomeTz();
   const badge = $("smSyncBadge");
   if (badge) {
@@ -1013,16 +1036,18 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       badge.textContent = "RETRYING";
       badge.className = "pill pill-warn";
     } else if (sm.awaitingDcc && hasAnyPublished) {
-      badge.textContent = "AWAITING DCC";
+      badge.textContent = sm.enabled ? "AWAITING DCC" : "AWAITING METER";
       badge.className = "pill pill-warn";
     } else if (sm.upstreamDelayed && hasData) {
       badge.textContent = "DCC DELAYED";
       badge.className = "pill pill-warn";
     } else if (hasData) {
-      badge.textContent = sm.lastSyncAt ? `SYNCED ${timeAgo(sm.lastSyncAt).toUpperCase()}` : "METERED";
+      badge.textContent = sm.lastSyncAt
+        ? `SYNCED ${timeAgo(sm.lastSyncAt).toUpperCase()}`
+        : (sm.provider === "ha_energy" ? "HA ENERGY" : (sm.provider === "generic_mqtt_meter" ? "MQTT METER" : "METERED"));
       badge.className = "pill pill-home";
     } else {
-      badge.textContent = sm.configured ? "WAITING DCC" : "SETUP";
+      badge.textContent = sm.configured ? (sm.enabled ? "WAITING DCC" : "WAITING METER") : "SETUP";
       badge.className = "pill pill-away";
     }
   }
@@ -1031,17 +1056,17 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
   if ($("smElecLabel")) $("smElecLabel").textContent = `${rangeLabel} Metered Elec`;
 
   if (sm.gas?.intervals > 0) {
-    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = `${cur}${Number(sm.gas.unitCostGbp).toFixed(2)}`;
+    if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = formatCurrency(Number(sm.gas.unitCostGbp), appLoc);
     const hrsTag = sm.gas.coveredHours != null ? `${sm.gas.coveredHours}h · ` : "";
-    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${hrsTag}${Number(sm.gas.kwh).toFixed(1)} kWh (+${cur}${Number(sm.gas.standingGbp).toFixed(2)} stand)`;
+    if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = `${hrsTag}${Number(sm.gas.kwh).toFixed(1)} kWh (+${formatCurrency(Number(sm.gas.standingGbp), appLoc)} stand)`;
   } else {
     if ($("kpiSmGasCost")) $("kpiSmGasCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
     if ($("kpiSmGasKwh")) $("kpiSmGasKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasGasResource ? "0 intervals" : "No gas meter");
   }
 
   if (sm.electricity?.intervals > 0) {
-    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = `${cur}${Number(sm.electricity.unitCostGbp).toFixed(2)}`;
-    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${Number(sm.electricity.kwh).toFixed(1)} kWh (${Number(sm.electricity.avgRatePence).toFixed(1)}p avg)`;
+    if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = formatCurrency(Number(sm.electricity.unitCostGbp), appLoc);
+    if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = `${Number(sm.electricity.kwh).toFixed(1)} kWh (${formatMinorRate(sm.electricity.avgRatePence, appLoc, { decimals: 1, unit: " avg" })})`;
   } else {
     if ($("kpiSmElecCost")) $("kpiSmElecCost").textContent = sm.awaitingDcc && hasAnyPublished ? "Pending" : "--";
     if ($("kpiSmElecKwh")) $("kpiSmElecKwh").textContent = sm.awaitingDcc && hasAnyPublished ? "Awaiting DCC batch" : (sm.hasElecResource ? "0 intervals" : "No elec meter");
@@ -1069,7 +1094,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
     } else if (sm.awaitingDcc && hasAnyPublished) {
       const fb = sm.boilerLiveFallback;
       if (fb && Number(fb.coveredHours || 0) >= 0.25) {
-        strip.textContent = `Awaiting DCC (${wmText || "pending"}). Live Boiler Bus (${rangeLabel}, ${fb.coveredHours}h): ${Number(fb.chKwh).toFixed(1)} kWh heat (${cur}${Number(fb.chCostGbp).toFixed(2)}) + ${Number(fb.dhwKwh).toFixed(1)} kWh hot water (${cur}${Number(fb.dhwCostGbp).toFixed(2)}).`;
+        strip.textContent = `Awaiting DCC (${wmText || "pending"}). Live Boiler Bus (${rangeLabel}, ${fb.coveredHours}h): ${Number(fb.chKwh).toFixed(1)} kWh heat (${formatCurrency(Number(fb.chCostGbp), appLoc)}) + ${Number(fb.dhwKwh).toFixed(1)} kWh hot water (${formatCurrency(Number(fb.dhwCostGbp), appLoc)}).`;
       } else {
         strip.textContent = `No published DCC readings in this window yet. ${wmText}.`;
       }
@@ -1078,7 +1103,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       const bandPart = b && (b.greenKwh > 0 || b.redKwh > 0 || (state?.config?.energy?.tou?.enabled && b.amberKwh > 0))
         ? `Elec bands: Off-Peak ${b.greenKwh} · Std ${b.amberKwh} · Peak ${b.redKwh} kWh`
         : `${sm.gas.intervals} gas & ${sm.electricity.intervals} elec 30m slots`;
-      const combined = (Number(sm.gas.totalGbp || 0) + Number(sm.electricity.totalGbp || 0)).toFixed(2);
+      const combined = Number(sm.gas.totalGbp || 0) + Number(sm.electricity.totalGbp || 0);
       const disagg = sm.disaggregation;
       const nonHeatTag = disagg?.includesGasHob ? "DHW/Hob" : "DHW";
       const dhwPart = disagg && disagg.coveredSlots >= 4
@@ -1087,9 +1112,9 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       const delayPrefix = sm.upstreamDelayed
         ? `Bright/DCC hasn't published new readings for ~${Math.round(sm.dccLagHours)}h (upstream delay, usually catches up within 1–3 days). `
         : "";
-      strip.textContent = `${delayPrefix}${rangeLabel} inc. standing (${wmText}): ${cur}${combined} · ${bandPart}${dhwPart}`;
+      strip.textContent = `${delayPrefix}${rangeLabel} inc. standing (${wmText}): ${formatCurrency(combined, appLoc)} · ${bandPart}${dhwPart}`;
     } else {
-      strip.textContent = "Waiting for half-hourly DCC readings from Hildebrand Bright.";
+      strip.textContent = "Waiting for half-hourly meter readings.";
     }
   }
 
@@ -1110,7 +1135,7 @@ function renderSmartMeterCard(sm, rangeLabel = "24h") {
       const gPct = Math.round((gKwh / totalBand) * 100);
       const rPct = Math.round((rKwh / totalBand) * 100);
       const aPct = Math.max(0, 100 - gPct - rPct);
-      touMeta.textContent = `${totalBand.toFixed(1)} kWh (${Number(sm.electricity.avgRatePence || 0).toFixed(1)}p avg)`;
+      touMeta.textContent = `${totalBand.toFixed(1)} kWh (${formatMinorRate(sm.electricity.avgRatePence || 0, appLoc, { decimals: 1, unit: " avg" })})`;
       const segs = [];
       if (gKwh > 0) segs.push(`<div class="tou-seg green" style="width:${((gKwh / totalBand) * 100).toFixed(1)}%" title="Off-Peak (Green): ${gKwh} kWh (${gPct}%)"></div>`);
       if (aKwh > 0) segs.push(`<div class="tou-seg amber" style="width:${((aKwh / totalBand) * 100).toFixed(1)}%" title="Standard (Amber): ${aKwh} kWh (${aPct}%)"></div>`);
@@ -1220,11 +1245,11 @@ function renderAdaptivePhysics(thermal) {
   const tauStr = thermal.tauEnvelopeHours != null ? `τ ${thermal.tauEnvelopeHours}h` : `C ${thermal.thermalCapKwhPerK} kWh/K`;
   const htcSrc = thermal.htcSource === "smart_meter_calibrated" ? "smart-meter calm" : thermal.htcSource === "rc_learned" ? "RC learned" : "prior";
 
-  const coastVal = thermal.initialCoolRateCPerHr != null
-    ? `-${thermal.initialCoolRateCPerHr}°/h`
-    : `-${thermal.coolDownRateCPerHour}°/h`;
+  const appLoc = getAppLocale();
+  const coastRateC = thermal.initialCoolRateCPerHr ?? thermal.coolDownRateCPerHour;
+  const coastVal = `${formatDeltaTemp(-Math.abs(Number(coastRateC || 0)), appLoc, { withUnit: false })}/h`;
   const coastSub = thermal.envelopeCoolRateCPerHr != null
-    ? `Air node · wall -${thermal.envelopeCoolRateCPerHr}°/h`
+    ? `Air node · wall ${formatDeltaTemp(-Math.abs(Number(thermal.envelopeCoolRateCPerHr)), appLoc, { withUnit: false })}/h`
     : "Optimal Stop rate";
 
   const rampSub = `${am.rampLearned ? "Learned" : "Prior"} ramp · ${am.tpiLearned ? "learned" : "prior"} TPI`;
@@ -1243,7 +1268,7 @@ function renderAdaptivePhysics(thermal) {
     { label: "Out-of-Sample Fidelity", val: accVal, sub: accSub, cls: am.accuracyPct >= 75 ? "accent-green" : "accent-amber" },
     { label: "Envelope Mass & HTC", val: `${thermal.derivedHtcWPerK} W/K`, sub: `${tauStr} · ${htcSrc}`, cls: "accent-blue" },
     { label: "2-Node Coast (Opt Stop)", val: coastVal, sub: coastSub, cls: "" },
-    { label: "Cold Ramp & TPI Band", val: `${am.rampMultiplier}× · ${am.tpiBandwidthC}°C`, sub: `${rampSub}${gainTag}`, cls: "" },
+    { label: "Cold Ramp & TPI Band", val: `${am.rampMultiplier}× · ${formatDeltaTemp(am.tpiBandwidthC, appLoc, { signed: false })}`, sub: `${rampSub}${gainTag}`, cls: "" },
     { label: "Wind Sensitivity", val: windVal, sub: windSub, cls: "" },
     { label: "Non-Heating Base", val: `${am.nonHeatingKwhPerDay} kWh/d`, sub: nonHeatSub, cls: "" },
   ];
@@ -1259,12 +1284,13 @@ function renderAdaptivePhysics(thermal) {
 
 // Authoritative Backend Flow Temperature Simulator (zero duplicated client physics!)
 async function requestFlowSimulation(simFlow) {
+  const appLoc = getAppLocale();
   const curFlow = Number(state?.thermal?.boilerFlowTempC || 58);
-  if ($("flowSimVal")) $("flowSimVal").textContent = `${simFlow}°C`;
-  if ($("flowSimCurrentBadge")) $("flowSimCurrentBadge").textContent = `Current: ${curFlow}°C`;
+  if ($("flowSimVal")) $("flowSimVal").textContent = formatTemp(simFlow, appLoc, { decimals: 0 });
+  if ($("flowSimCurrentBadge")) $("flowSimCurrentBadge").textContent = `Current: ${formatTemp(curFlow, appLoc, { decimals: 0 })}`;
   try {
     const sim = await api("POST", "/api/simulate/flow", { flowTempC: simFlow }, {}, 8000);
-    if ($("simReturnC")) $("simReturnC").textContent = `~${sim.estReturnC}°C`;
+    if ($("simReturnC")) $("simReturnC").textContent = `~${formatTemp(sim.estReturnC, appLoc, { decimals: 0 })}`;
     if ($("simCondenseStatus")) $("simCondenseStatus").textContent = sim.condensingStatus || "Condensing";
     if ($("simEffPct")) $("simEffPct").textContent = `${sim.efficiencyPct}%`;
     const sign = sim.pctGasDelta > 0 ? "+" : "";
@@ -1274,16 +1300,14 @@ async function requestFlowSimulation(simFlow) {
         : `${sign}${sim.pctGasDelta}% gas`;
     }
     if ($("simHeatRate")) {
-      $("simHeatRate").textContent = sim.heatUpRateCPerHr > 0
-        ? `+${sim.heatUpRateCPerHr}°/h`
-        : `${sim.heatUpRateCPerHr}°/h`;
+      const hr = Number(sim.heatUpRateCPerHr);
+      $("simHeatRate").textContent = `${formatDeltaTemp(hr, appLoc, { withUnit: false, signed: hr > 0 })}/h`;
     }
-    const cur = state?.energy7d?.currency || state?.config?.energy?.currencySymbol || "£";
+    const simLoc = state?.config ? appLoc : resolveLocale(state?.energy7d?.currency);
     if ($("simMonthlyDelta")) {
       if (Number.isFinite(sim.monthlySavingsGbp) && sim.simFlowC !== sim.currentFlowC) {
         const monthlyDelta = Number((-sim.monthlySavingsGbp).toFixed(2));
-        const mSign = monthlyDelta > 0 ? "+" : (monthlyDelta < 0 ? "-" : "");
-        $("simMonthlyDelta").textContent = `${mSign}${cur}${Math.abs(monthlyDelta).toFixed(2)}/mo`;
+        $("simMonthlyDelta").textContent = `${formatCurrency(monthlyDelta, simLoc, { signed: monthlyDelta !== 0 })}/mo`;
       } else {
         $("simMonthlyDelta").textContent = sim.simFlowC === sim.currentFlowC ? "Current setting" : "Est. / mo";
       }
@@ -1311,7 +1335,7 @@ function scheduleFlowSimulation(immediate = false) {
   const slider = $("flowSimSlider");
   if (!slider || !state?.thermal) return;
   const simFlow = Number(slider.value || state.thermal.boilerFlowTempC || 58);
-  if ($("flowSimVal")) $("flowSimVal").textContent = `${simFlow}°C`;
+  if ($("flowSimVal")) $("flowSimVal").textContent = formatTemp(simFlow, getAppLocale(), { decimals: 0 });
   clearTimeout(flowSimDebounce);
   if (immediate) {
     requestFlowSimulation(simFlow);
@@ -1321,11 +1345,12 @@ function scheduleFlowSimulation(immediate = false) {
 }
 
 function renderGridAndMaintenance(s) {
+  const appLoc = getAppLocale(s);
   const g = s.grid;
   const badge = $("gridIndexBadge");
   if (badge) {
     if (g && g.supported === false) {
-      badge.textContent = "GB ONLY";
+      badge.textContent = "NO FEED";
       badge.className = "pill pill-away";
       $("kpiGridGco2").textContent = "--";
       $("kpiGridRegion").textContent = g.regionName || "Outside GB";
@@ -1334,7 +1359,7 @@ function renderGridAndMaintenance(s) {
       badge.textContent = idx.toUpperCase();
       badge.className = `pill ${idx.includes("low") ? "pill-home" : idx.includes("high") ? "pill-danger" : "pill-warn"}`;
       $("kpiGridGco2").textContent = `${g.currentGco2} g`;
-      $("kpiGridRegion").textContent = `${g.regionName || "GB"} · gCO₂/kWh`;
+      $("kpiGridRegion").textContent = `${g.regionName || "Grid"} · gCO₂/kWh`;
     } else {
       badge.textContent = "LIVE";
       badge.className = "pill pill-away";
@@ -1346,7 +1371,7 @@ function renderGridAndMaintenance(s) {
     if (eb?.enabled) {
       const bandCol = eb.band === "green" ? "var(--green)" : eb.band === "red" ? "var(--red)" : "var(--amber)";
       ebEl.style.borderLeft = `3px solid ${bandCol}`;
-      ebEl.textContent = `${eb.tariffName}: ${eb.label} (${Number(eb.ratePence).toFixed(2)}p/kWh) · Next: ${eb.nextLabel}`;
+      ebEl.textContent = `${eb.tariffName}: ${eb.label} (${formatMinorRate(eb.ratePence, appLoc, { decimals: 2 })}) · Next: ${eb.nextLabel}`;
       ebEl.classList.remove("hidden");
     } else {
       ebEl.classList.add("hidden");
@@ -1368,6 +1393,7 @@ function renderGridAndMaintenance(s) {
 }
 
 function renderSuggestions(s) {
+  const appLoc = getAppLocale(s);
   const card = $("suggestionsCard");
   const list = $("suggestionsList");
   if (!card || !list) return;
@@ -1385,7 +1411,7 @@ function renderSuggestions(s) {
     <div class="suggestion-item">
       <div>${escapeHtml(sg.reason)}</div>
       <div class="btn-row" style="margin-top:0;">
-        <button type="button" class="btn-primary" data-apply-sug="${escapeHtml(sg.id)}">Apply (${Number(sg.suggestedTargetC).toFixed(1)}°C)</button>
+        <button type="button" class="btn-primary" data-apply-sug="${escapeHtml(sg.id)}">Apply (${escapeHtml(formatTemp(sg.suggestedTargetC, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1 }))})</button>
         <button type="button" class="btn-secondary" data-dismiss-sug="${escapeHtml(sg.id)}">Dismiss</button>
       </div>
     </div>
@@ -1501,7 +1527,11 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   const loc = s.config?.location || {};
   const fp = s.config?.flatProfile || {};
   const tz = getHomeTz();
-  const cur = s.config?.energy?.currencySymbol || s.energy24h?.currency || "£";
+  const appLoc = getAppLocale(s);
+  const dailyCostBtn = document.querySelector('#dailyEnergyMetricSeg button[data-daily-metric="cost"]');
+  if (dailyCostBtn && dailyCostBtn.textContent !== appLoc.symbol) {
+    dailyCostBtn.textContent = appLoc.symbol;
+  }
 
   $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
   lastVersionStatusMeta = {
@@ -1604,16 +1634,28 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       : dialGap >= 0.25
         ? "CALLING"
         : "AT TARGET";
-  $("indoorTemp").textContent = indoor != null ? Number(indoor).toFixed(1) : "--.-";
-  $("targetTemp").textContent = isOff ? "Off" : `${Number(displayTarget).toFixed(1)}°C`;
+  const tgtDecimals = appLoc.tempUnit === "F" ? 0 : 1;
+  $("indoorTemp").textContent = indoor != null ? formatTemp(indoor, appLoc, { withUnit: false, withSymbol: false }) : "--.-";
+  $("targetTemp").textContent = isOff ? "Off" : formatTemp(displayTarget, appLoc, { decimals: tgtDecimals });
 
+  const dialMinC = Number(th.minC) || 5;
+  const dialMaxC = Number(th.maxC) || 30;
+  const dialStepC = getRoomStepC(activeRoom);
   const dialWrap = $("dialInteract");
   if (dialWrap) {
-    dialWrap.setAttribute("aria-valuenow", String(Number(displayTarget).toFixed(1)));
-    dialWrap.setAttribute("aria-valuetext", isOff ? "Off" : `${Number(displayTarget).toFixed(1)} degrees Celsius`);
+    const dispVal = formatTemp(displayTarget, appLoc, { decimals: tgtDecimals, withUnit: false, withSymbol: false });
+    const dispMin = formatTemp(dialMinC, appLoc, { decimals: tgtDecimals, withUnit: false, withSymbol: false });
+    const dispMax = formatTemp(dialMaxC, appLoc, { decimals: tgtDecimals, withUnit: false, withSymbol: false });
+    dialWrap.setAttribute("aria-valuemin", dispMin);
+    dialWrap.setAttribute("aria-valuemax", dispMax);
+    dialWrap.setAttribute("aria-valuenow", dispVal);
+    dialWrap.setAttribute("aria-valuetext", isOff ? "Off" : `${dispVal} degrees ${appLoc.tempUnit === "F" ? "Fahrenheit" : "Celsius"}`);
   }
+  const stepAriaDesc = appLoc.tempUnit === "F" ? "1 degree Fahrenheit" : `${dialStepC} degrees Celsius`;
+  if ($("btnMinus")) $("btnMinus").setAttribute("aria-label", `Decrease target by ${stepAriaDesc}`);
+  if ($("btnPlus")) $("btnPlus").setAttribute("aria-label", `Increase target by ${stepAriaDesc}`);
 
-  const targetPt = polarPoint(displayTarget, 112);
+  const targetPt = polarPoint(displayTarget, 112, dialMinC, dialMaxC);
   const arcLen = isOff ? 0 : targetPt.pct * 527.8;
   const prog = $("dialProgress");
   prog.setAttribute("stroke-dasharray", `${arcLen.toFixed(1)} 704`);
@@ -1625,7 +1667,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   thumb.style.opacity = isOff ? "0.35" : "1";
 
   if (indoor != null) {
-    const inPt = polarPoint(indoor, 112);
+    const inPt = polarPoint(indoor, 112, dialMinC, dialMaxC);
     $("dialCurrentDot").setAttribute("cx", inPt.x.toFixed(1));
     $("dialCurrentDot").setAttribute("cy", inPt.y.toFixed(1));
   }
@@ -1635,13 +1677,14 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   $("btnResume").classList.toggle("hidden", !hasOverride);
 
   if (s.thermal) {
+    const ref70 = formatTemp(70, appLoc, { decimals: 0 });
     $("heroEff").textContent = `${s.thermal.estimatedEfficiencyPct ?? "--"}%`;
     $("heroSavings").textContent = s.thermal.estimatedSavingsPct > 0
-      ? `~${s.thermal.estimatedSavingsPct}% vs 70°C`
-      : "Baseline 70°C";
-    $("kpiHeatRate").textContent = `+${s.thermal.heatUpRateCPerHour}°/h`;
+      ? `~${s.thermal.estimatedSavingsPct}% vs ${ref70}`
+      : `Baseline ${ref70}`;
+    $("kpiHeatRate").textContent = `${formatDeltaTemp(s.thermal.heatUpRateCPerHour, appLoc, { withUnit: false })}/h`;
     $("kpiHeatN").textContent = `${s.thermal.heatupSamples} learned runs`;
-    $("kpiCoolRate").textContent = `-${s.thermal.coolDownRateCPerHour}°/h`;
+    $("kpiCoolRate").textContent = `${formatDeltaTemp(-Math.abs(Number(s.thermal.coolDownRateCPerHour || 0)), appLoc, { withUnit: false })}/h`;
     $("kpiCoolN").textContent = `${s.thermal.cooldownSamples} learned runs`;
     const bs = s.thermal.boilerSpecs;
     const mod = th.modulation;
@@ -1650,7 +1693,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       ? ` · Live: ${mod.regimeLabel} (~${Number(mod.estimatedGasKw).toFixed(1)} kW gas)`
       : "";
     $("boilerStrip").textContent =
-      `Boiler ${s.thermal.boilerFlowTempC}°C (return ~${s.thermal.estReturnC}°C · ${s.thermal.condensingStatus}${specPart})${modPart} · Suggested: ${s.thermal.recommendedFlowC}°C`;
+      `Boiler ${formatTemp(s.thermal.boilerFlowTempC, appLoc, { decimals: 0 })} (return ~${formatTemp(s.thermal.estReturnC, appLoc, { decimals: 0 })} · ${s.thermal.condensingStatus}${specPart})${modPart} · Suggested: ${formatTemp(s.thermal.recommendedFlowC, appLoc, { decimals: 0 })}`;
     renderAdaptivePhysics(s.thermal);
   }
   if (s.summary24h) {
@@ -1658,8 +1701,8 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     const hm = Math.round(s.energy24h?.effectiveBurnerMinutes ?? s.summary24h.heatingMinutes ?? 0);
     $("heroRuntime").textContent = hm >= 60 ? `${Math.floor(hm / 60)}h ${hm % 60}m` : `${hm}m`;
     if (s.summary24h.minIndoorC != null) {
-      $("kpiRange").textContent = `${Number(s.summary24h.minIndoorC).toFixed(1)}–${Number(s.summary24h.maxIndoorC).toFixed(1)}°`;
-      $("kpiAvg").textContent = `Avg ${Number(s.summary24h.avgIndoorC).toFixed(1)}°`;
+      $("kpiRange").textContent = formatTempRange(s.summary24h.minIndoorC, s.summary24h.maxIndoorC, appLoc, { withUnit: false });
+      $("kpiAvg").textContent = `Avg ${formatTemp(s.summary24h.avgIndoorC, appLoc, { withUnit: false })}`;
     }
     if (s.summary24h.avgHumidityPct != null && $("humToggleLabel")) {
       $("humToggleLabel").textContent = `Humidity ${Math.round(s.summary24h.avgHumidityPct)}%`;
@@ -1674,7 +1717,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
       const dhwSuffix = e24.dhwKwh != null && Number(e24.dhwKwh) > 0
         ? ` · +${Number(e24.dhwKwh).toFixed(1)} HW`
         : "";
-      $("heroCostSub").textContent = `${srcPrefix}${cur}${Number(e24.estCost).toFixed(2)} · ${Number(e24.estKwh).toFixed(1)} kWh${dhwSuffix}`;
+      $("heroCostSub").textContent = `${srcPrefix}${formatCurrency(Number(e24.estCost), appLoc)} · ${Number(e24.estKwh).toFixed(1)} kWh${dhwSuffix}`;
     }
     if (historyRange === "24") {
       renderEnergyCard(s.energy24h, s.energy7d, "24h", s.hddPerformance);
@@ -1691,14 +1734,15 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   const trStrip = $("tariffReplayStrip");
   if (trStrip) {
     const tr = s.tariffReplay;
-    const tCur = tr?.electricity?.currency || tr?.gas?.currency || cur;
     const parts = [];
     if (tr?.electricity?.available) {
-      parts.push(`Elec best: ${tr.electricity.bestOption}${tr.electricity.potentialAnnualSavingGbp > 0 ? ` (save ~${tCur}${tr.electricity.potentialAnnualSavingGbp}/yr)` : ""}`);
+      parts.push(`Elec best: ${tr.electricity.bestOption}${tr.electricity.potentialAnnualSavingGbp > 0 ? ` (save ~${formatCurrency(tr.electricity.potentialAnnualSavingGbp, appLoc, { decimals: 0 })}/yr)` : ""}`);
     }
-    if (tr?.gas?.available) {
+    if (tr?.gas?.available && tr.gas.diffGbp != null) {
       const diff = Number(tr.gas.diffGbp || 0);
-      parts.push(`Gas vs Price Cap: ${diff <= 0 ? `${tCur}${Math.abs(diff).toFixed(2)} below` : `${tCur}${diff.toFixed(2)} above`} (7d)`);
+      parts.push(`Gas vs Price Cap: ${diff <= 0 ? `${formatCurrency(Math.abs(diff), appLoc)} below` : `${formatCurrency(diff, appLoc)} above`} (7d)`);
+    } else if (tr?.gas?.available && tr.gas.currentGbp != null) {
+      parts.push(`Gas 7d: ${formatCurrency(tr.gas.currentGbp, appLoc)}`);
     }
     if (parts.length > 0) {
       trStrip.textContent = `Tariff replay: ${parts.join(" · ")}`;
@@ -1840,15 +1884,15 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   if ($("sensorsInventoryStrip")) {
     const sens = s.sensors || [];
     $("sensorsInventoryStrip").textContent = sens.length
-      ? `Discovered sensors: ${sens.map((x) => `Node ${x.nodeId} ${x.name} (${x.temperatureC != null ? `${Number(x.temperatureC).toFixed(1)}°C` : "offline"}${x.stale ? ", stale" : ""}${x.isPassiveSensor ? ", sensor" : ""})`).join(" · ")}`
+      ? `Discovered sensors: ${sens.map((x) => `Node ${x.nodeId} ${x.name} (${x.temperatureC != null ? formatTemp(x.temperatureC, appLoc) : "offline"}${x.stale ? ", stale" : ""}${x.isPassiveSensor ? ", sensor" : ""})`).join(" · ")}`
       : "Discovered sensors: none paired yet";
   }
 
   $("weatherCardTitle").textContent = `${loc.postcode || loc.city || "Local"} Weather · Thermal Model`;
   if (w?.current) {
     $("weatherCond").innerHTML = renderWeatherConditionHtml(w.current.condition);
-    $("outTemp").textContent = `${w.current.tempC != null ? Number(w.current.tempC).toFixed(1) : "--"}°C`;
-    $("outFeels").textContent = `Feels ${w.current.apparentC != null ? Number(w.current.apparentC).toFixed(1) : "--"}°`;
+    $("outTemp").textContent = w.current.tempC != null ? formatTemp(w.current.tempC, appLoc) : `--°${appLoc.tempUnit}`;
+    $("outFeels").textContent = `Feels ${w.current.apparentC != null ? formatTemp(w.current.apparentC, appLoc, { withUnit: false }) : "--°"}`;
     $("outWind").textContent = `${Math.round(w.current.windKmh || 0)} km/h ${w.current.windCompass || ""}`;
     $("windLoss").textContent = `Loss ×${w.exposure?.windHeatLossMultiplier ?? 1}`;
     const solVal = w.exposure?.currentTiltedWm2 ?? w.current.directWm2 ?? 0;
@@ -1858,7 +1902,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     if (Array.isArray(w.upcoming) && w.upcoming.length > 0) {
       $("forecastStrip").innerHTML = w.upcoming.slice(0, 12).map((u) => {
         const hh = u.ts ? formatHomeTime(u.ts, tz) : (u.time || "").slice(11, 16);
-        const tOut = u.temp_c != null ? `${Math.round(u.temp_c)}°` : "--°";
+        const tOut = u.temp_c != null ? formatTemp(u.temp_c, appLoc, { decimals: 0, withUnit: false }) : "--°";
         return `
           <div class="fc-item">
             <div class="fc-time">${escapeHtml(hh)}</div>
@@ -1878,13 +1922,13 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   const preheat = dec.details?.preheatInfo;
   if (preheat) {
     const fcNote = preheat.weatherSource === "forecast" && preheat.forecastTempC != null
-      ? ` · fcst ${Number(preheat.forecastTempC).toFixed(1)}°C`
+      ? ` · fcst ${formatTemp(preheat.forecastTempC, appLoc)}`
       : "";
     $("preheatStrip").textContent =
-      `Next: ${preheat.nextLabel} (${preheat.nextTargetC}°C at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${preheat.effectiveRateCPerHr}°C/h${fcNote})`;
+      `Next: ${preheat.nextLabel} (${formatTemp(preheat.nextTargetC, appLoc, { decimals: tgtDecimals })} at ${preheat.nextStart}) · Adaptive pre-heat ~${preheat.requiredLeadMin}m early (${formatDeltaTemp(preheat.effectiveRateCPerHr, appLoc, { signed: false })}/h${fcNote})`;
   } else if (sched?.nextBlock) {
     $("preheatStrip").textContent =
-      `Next: ${sched.nextBlock.label} (${sched.nextBlock.targetC}°C at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;
+      `Next: ${sched.nextBlock.label} (${formatTemp(sched.nextBlock.targetC, appLoc, { decimals: tgtDecimals })} at ${sched.nextBlock.start}, in ${Math.floor(sched.minutesUntilNext / 60)}h ${sched.minutesUntilNext % 60}m)`;
   }
 
   const presenceDevices = p.devices || [];
@@ -1986,7 +2030,8 @@ function commitTargetDebounced(val) {
       pendingTarget = null;
       renderStatus(updated);
       invalidateEmpcForecastCache();
-      showToast(`Target set to ${Number(sendVal).toFixed(1)}°C`);
+      const appLoc = getAppLocale(updated);
+      showToast(`Target set to ${formatTemp(sendVal, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1 })}`);
     } catch (err) {
       if (!dialReqGuard.isLatest(reqToken)) return;
       pendingTarget = null;
@@ -1996,23 +2041,32 @@ function commitTargetDebounced(val) {
   }, 500);
 }
 
-function adjustTarget(delta) {
+function adjustTarget(direction, { largeStep = false } = {}) {
   if (!state) return;
   const activeRoom = getActiveRoom(state);
   const base = pendingTarget ?? activeRoom.thermostat?.targetC ?? 21.0;
-  const next = Math.max(5, Math.min(30, Math.round((base + delta) * 2) / 2));
+  const next = stepDialTemp(base, direction, {
+    minC: Number(activeRoom.thermostat?.minC) || 5,
+    maxC: Number(activeRoom.thermostat?.maxC) || 30,
+    stepC: getRoomStepC(activeRoom),
+    tempUnit: getAppLocale().tempUnit,
+    largeStep,
+  });
   commitTargetDebounced(next);
 }
 
 function updateDialFromPointer(evt) {
   const wrap = $("dialInteract");
   if (!wrap) return null;
+  const activeRoom = state ? getActiveRoom(state) : null;
   const snapped = pointerToDialTemp({
     clientX: evt.clientX,
     clientY: evt.clientY,
     rect: wrap.getBoundingClientRect(),
-    minC: 5,
-    maxC: 30,
+    minC: Number(activeRoom?.thermostat?.minC) || 5,
+    maxC: Number(activeRoom?.thermostat?.maxC) || 30,
+    stepC: getRoomStepC(activeRoom),
+    tempUnit: getAppLocale().tempUnit,
     innerDeadRadius: 42,
   });
   if (snapped != null && snapped !== pendingTarget) {
@@ -2061,22 +2115,24 @@ if (dialEl) {
   dialEl.addEventListener("keydown", (e) => {
     if (e.key === "ArrowUp" || e.key === "ArrowRight") {
       e.preventDefault();
-      adjustTarget(0.5);
+      adjustTarget(1);
     } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
       e.preventDefault();
-      adjustTarget(-0.5);
+      adjustTarget(-1);
     } else if (e.key === "PageUp") {
       e.preventDefault();
-      adjustTarget(2.0);
+      adjustTarget(1, { largeStep: true });
     } else if (e.key === "PageDown") {
       e.preventDefault();
-      adjustTarget(-2.0);
+      adjustTarget(-1, { largeStep: true });
     } else if (e.key === "Home") {
       e.preventDefault();
-      commitTargetDebounced(5.0);
+      const activeRoom = state ? getActiveRoom(state) : null;
+      commitTargetDebounced(Number(activeRoom?.thermostat?.minC) || 5.0);
     } else if (e.key === "End") {
       e.preventDefault();
-      commitTargetDebounced(30.0);
+      const activeRoom = state ? getActiveRoom(state) : null;
+      commitTargetDebounced(Number(activeRoom?.thermostat?.maxC) || 30.0);
     }
   });
 }
@@ -2106,8 +2162,8 @@ async function withPendingButton(btn, fn) {
   }
 }
 
-$("btnMinus")?.addEventListener("click", () => adjustTarget(-0.5));
-$("btnPlus")?.addEventListener("click", () => adjustTarget(+0.5));
+$("btnMinus")?.addEventListener("click", () => adjustTarget(-1));
+$("btnPlus")?.addEventListener("click", () => adjustTarget(+1));
 $("btnResume")?.addEventListener("click", async () => {
   const btn = $("btnResume");
   await withPendingButton(btn, async () => {
@@ -2408,11 +2464,12 @@ if (tempCanvas) {
     const tz = getHomeTz();
     const spanT = maxT - minT;
     const t = spanT > 30 * 3600 * 1000 ? formatHomeDateTime(r.ts, tz) : formatHomeTime(r.ts, tz);
+    const appLoc = getAppLocale();
     const parts1 = [`<strong>${escapeHtml(t)}</strong>`];
-    if (chartSeries.indoor) parts1.push(`In ${r.indoor_c != null ? Number(r.indoor_c).toFixed(2) : "--"}°`);
-    if (chartSeries.target) parts1.push(`Target ${r.target_c != null ? Number(r.target_c).toFixed(1) : "--"}°`);
+    if (chartSeries.indoor) parts1.push(`In ${r.indoor_c != null ? formatTemp(r.indoor_c, appLoc, { decimals: appLoc.tempUnit === "F" ? 1 : 2, withUnit: false }) : "--°"}`);
+    if (chartSeries.target) parts1.push(`Target ${r.target_c != null ? formatTemp(r.target_c, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1, withUnit: false }) : "--°"}`);
     const parts2 = [];
-    if (chartSeries.outdoor) parts2.push(`Out ${r.outdoor_c != null ? Number(r.outdoor_c).toFixed(1) : "--"}°`);
+    if (chartSeries.outdoor) parts2.push(`Out ${r.outdoor_c != null ? formatTemp(r.outdoor_c, appLoc, { withUnit: false }) : "--°"}`);
     if (chartSeries.humidity) parts2.push(`Hum ${r.humidity_pct != null ? Number(r.humidity_pct).toFixed(0) : "--"}%`);
     if (chartSeries.heating && r.heating_inferred) parts2.push("Heating");
     tip.innerHTML = parts2.length ? `${parts1.join(" · ")}<br>${parts2.join(" · ")}` : parts1.join(" · ");
@@ -2633,8 +2690,10 @@ function renderScheduleTimeline() {
     return;
   }
 
+  const appLoc = getAppLocale();
+  const segDec = appLoc.tempUnit === "F" ? 0 : 1;
   const segsHtml = segments.map((seg) =>
-    `<div class="tl-seg" style="width:${seg.widthPct.toFixed(2)}%;background:${tempColor(seg.targetC)}" title="${escapeHtml(seg.label)} ${seg.targetC}°C">${seg.widthPct > 11 ? `${seg.targetC}°` : ""}</div>`
+    `<div class="tl-seg" style="width:${seg.widthPct.toFixed(2)}%;background:${tempColor(seg.targetC)}" title="${escapeHtml(seg.label)} ${escapeHtml(formatTemp(seg.targetC, appLoc, { decimals: segDec }))}">${seg.widthPct > 11 ? escapeHtml(formatTemp(seg.targetC, appLoc, { decimals: segDec, withUnit: false })) : ""}</div>`
   );
   const nowMin = getHomeMinutesOfDay(getHomeTz());
   const nowPct = (nowMin / 1440) * 100;
@@ -2716,7 +2775,7 @@ function populateForms() {
   const en = editConfig.energy || {};
   const bSpec = en.boiler || {};
   if ($("cfgHeatingSource")) $("cfgHeatingSource").value = en.heatingSource || "gas_boiler";
-  if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = en.currencySymbol || "£";
+  if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = en.currencySymbol || resolveLocale(editConfig).symbol;
   if ($("cfgBoilerPreset")) $("cfgBoilerPreset").value = bSpec.preset || "worcester_greenstar_4000_25";
   if ($("cfgBoilerControl")) $("cfgBoilerControl").value = bSpec.controlType || "relay_tpi";
   if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = bSpec.minChKw ?? 3.0;
@@ -3200,8 +3259,8 @@ function collectSettingsIntoEditConfig() {
     offlineAlertMinutes: numOr("cfgWdOffMin", editConfig.watchdog?.offlineAlertMinutes ?? 15),
   };
 
-  const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static"];
-  const selTariff = $("cfgTariffMode").value;
+  const validTariffs = ["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static", "ha_tariff_sensor"];
+  const selTariff = $("cfgTariffMode")?.value || "";
   const presetVal = $("cfgBoilerPreset")?.value || editConfig.energy?.boiler?.preset || "worcester_greenstar_4000_25";
   const presetDefaults = UI_BOILER_PRESETS[presetVal] || {};
   const minChKw = numOr("cfgBoilerMinKw", editConfig.energy?.boiler?.minChKw ?? presetDefaults.minChKw ?? 3.0);
@@ -3209,8 +3268,10 @@ function collectSettingsIntoEditConfig() {
   editConfig.energy = {
     ...(editConfig.energy || {}),
     heatingSource: $("cfgHeatingSource")?.value || editConfig.energy?.heatingSource || "gas_boiler",
-    currencySymbol: $("cfgCurrencySymbol")?.value.trim() || editConfig.energy?.currencySymbol || "£",
-    tariffMode: validTariffs.includes(selTariff) ? selTariff : "fixed",
+    currencySymbol: $("cfgCurrencySymbol")?.value.trim() || editConfig.energy?.currencySymbol || resolveLocale(editConfig).symbol,
+    tariffMode: validTariffs.includes(selTariff)
+      ? selTariff
+      : (validTariffs.includes(editConfig.energy?.tariffMode) ? editConfig.energy.tariffMode : "fixed"),
     unitRatePence: numOr("cfgUnitRate", editConfig.energy?.unitRatePence ?? 6.24),
     standingChargePence: numOr("cfgGasStanding", editConfig.energy?.standingChargePence ?? 31.6),
     boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
@@ -4542,6 +4603,7 @@ function getPredictiveRenderContext() {
 function drawPredictiveTimeline(hoverTs = null) {
   const canvas = $("predictiveCanvas");
   if (!canvas) return;
+  const appLoc = getAppLocale();
   const { plan, isDark, histSource, nowMs } = getPredictiveRenderContext();
   renderPredictiveTimelineCanvas(canvas, {
     historyReadings: histSource,
@@ -4550,9 +4612,9 @@ function drawPredictiveTimeline(hoverTs = null) {
     isDark,
     tz: getHomeTz(),
     hoverTs,
+    tempUnit: appLoc.tempUnit,
   });
-  const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
-  const sum = summarizePredictiveTimeline(plan, cur, getHomeTz());
+  const sum = summarizePredictiveTimeline(plan, appLoc.symbol, getHomeTz(), appLoc);
   if ($("predSummaryStrip")) {
     $("predSummaryStrip").textContent = sum.ready
       ? `${sum.headline} · ${sum.savingsText}`
@@ -4562,6 +4624,7 @@ function drawPredictiveTimeline(hoverTs = null) {
 
 function renderV3Panels(s) {
   if (!s) return;
+  const appLoc = getAppLocale(s);
   const activeRoom = getActiveRoom(s);
   const summary = extractEverydaySummary(s, activeRoom);
   const empc = s.empc;
@@ -4593,13 +4656,16 @@ function renderV3Panels(s) {
       flowSlider.value = String(clampedFlow);
       const effectiveFlow = Number(flowSlider.value);
       if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${effectiveFlow}°C`;
+      if (appLoc.tempUnit === "F" && $("whatIfFlowVal")) {
+        $("whatIfFlowVal").textContent = formatTemp(effectiveFlow, appLoc, { decimals: 0 });
+      }
     }
     if ($("whatIfAwaySlider") && Number.isFinite(away)) {
       const awaySlider = $("whatIfAwaySlider");
       const clampedAway = Math.max(12, Math.min(19, Math.round(away * 2) / 2));
       awaySlider.value = String(clampedAway);
       const effectiveAway = Number(awaySlider.value);
-      if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${effectiveAway.toFixed(1)}°C`;
+      if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = formatTemp(effectiveAway, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1 });
     }
   }
 
@@ -4661,10 +4727,10 @@ function renderV3Panels(s) {
           btn.setAttribute("aria-pressed", isActive ? "true" : "false");
           const nameEl = btn.querySelector(".rg-name");
           if (nameEl && nameEl.textContent !== c.name) nameEl.textContent = c.name;
-          const tempStr = c.temperatureC != null ? `${c.temperatureC.toFixed(1)}°` : "--.-°";
+          const tempStr = c.temperatureC != null ? formatTemp(c.temperatureC, appLoc, { withUnit: false }) : "--.-°";
           const tempEl = btn.querySelector(".rg-temp");
           if (tempEl && tempEl.textContent !== tempStr) tempEl.textContent = tempStr;
-          const tgtStr = c.targetC != null ? `${c.targetC.toFixed(1)}°` : "--°";
+          const tgtStr = c.targetC != null ? formatTemp(c.targetC, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1, withUnit: false }) : "--°";
           const subText = `Target ${tgtStr} · ${c.stateLabel}`;
           const subEl = btn.querySelector(".rg-sub");
           if (subEl && subEl.textContent !== subText) subEl.textContent = subText;
@@ -4672,7 +4738,7 @@ function renderV3Panels(s) {
           if (barI) barI.style.width = `${Math.max(0, Math.min(100, c.demandPct))}%`;
         });
       } else {
-        gridEl.innerHTML = renderRoomGridHtml(cards, activeId);
+        gridEl.innerHTML = renderRoomGridHtml(cards, activeId, appLoc);
       }
     }
   }
@@ -4779,7 +4845,7 @@ function renderV3Panels(s) {
   const adv = s.optimalAdvisor;
   if (adv && $("optimalAdvisorContent")) {
     const advEl = $("optimalAdvisorContent");
-    const nextAdvHtml = renderOptimalAdvisorHtml(adv);
+    const nextAdvHtml = renderOptimalAdvisorHtml(adv, appLoc);
     if (nextAdvHtml !== lastRenderedAdvisorHtml && !advEl.querySelector(".is-pending")) {
       const focused = advEl.contains(document.activeElement) ? document.activeElement : null;
       let focusSelector = null;
@@ -4795,7 +4861,7 @@ function renderV3Panels(s) {
       const sav = Number(adv.combinedMonthlySavingsGbp || 0);
       const recs = adv.recommendations || [];
       if (recs.length > 0 && sav > 0) {
-        $("advisorSavingsBadge").textContent = `Save ~${adv.currency || "£"}${sav.toFixed(2)}/mo`;
+        $("advisorSavingsBadge").textContent = `Save ~${formatCurrency(sav, appLoc)}/mo`;
         $("advisorSavingsBadge").className = "pill pill-warn";
       } else if (recs.length > 0) {
         $("advisorSavingsBadge").textContent = `${recs.length} Action${recs.length === 1 ? "" : "s"}`;
@@ -4856,7 +4922,7 @@ function renderV3Panels(s) {
         : (bbRaw?.autoModulateFlow ? "Auto-Mod" : "Read-Only");
     }
     if ($("labBoilerModeSub")) {
-      $("labBoilerModeSub").textContent = bbRaw?.protocol === "opentherm" ? "OpenTherm" : "EMS-ESP";
+      $("labBoilerModeSub").textContent = bbVm.protocolLabel || "EMS-ESP";
     }
     if ($("labBoilerPumpMod")) $("labBoilerPumpMod").textContent = bbVm.pumpModText;
     if ($("labBoilerPumpSub")) $("labBoilerPumpSub").textContent = bbVm.pumpSubText;
@@ -4868,7 +4934,7 @@ function renderV3Panels(s) {
   }
 
   if ($("tariffBenchmarksBox")) {
-    $("tariffBenchmarksBox").innerHTML = renderTariffBenchmarksHtml(s.tariffReplay);
+    $("tariffBenchmarksBox").innerHTML = renderTariffBenchmarksHtml(s.tariffReplay, appLoc);
   }
 
   // Redraw predictive canvas if Insights tab is visible
@@ -4890,15 +4956,16 @@ function showTooltipFormatted(tipEl, fmt, relX) {
 function drawBoilerTimeline(hoverIdx = -1) {
   const cv = $("boilerTimelineCanvas");
   if (!cv) return;
+  const appLoc = getAppLocale();
   const isLight = document.documentElement.dataset.theme === "light";
-  renderBoilerTimelineCanvas(cv, lastBoilerTelemetry, { isLight, tz: getHomeTz(), hoverIdx });
+  renderBoilerTimelineCanvas(cv, lastBoilerTelemetry, { isLight, tz: getHomeTz(), hoverIdx, tempUnit: appLoc.tempUnit });
   const sumEl = $("boilerTimelineSummary");
   if (sumEl) {
     const st = lastBoilerPeriodStats;
     if (st && st.sampleCount > 0) {
       const parts = [];
       if (st.condensingPct != null) parts.push(`Condensing ${st.condensingPct}%`);
-      if (st.avgFlowC != null) parts.push(`Avg flow ${st.avgFlowC}°C`);
+      if (st.avgFlowC != null) parts.push(`Avg flow ${formatTemp(st.avgFlowC, appLoc)}`);
       if (st.avgModPct != null) parts.push(`Avg mod ${st.avgModPct}%`);
       parts.push(`${st.heatStartsDelta} starts${st.startsPerHour != null ? ` (${st.startsPerHour}/hr)` : ""}`);
       if (st.dhwMinutes > 0) parts.push(`HW ${st.dhwMinutes}m`);
@@ -4947,10 +5014,10 @@ function drawDailyEnergyChart(hoverIdx = -1) {
   const cv = $("dailyEnergyCanvas");
   if (!cv) return;
   const slice = getVisibleDailyEnergySlice();
-  const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+  const appLoc = state?.config ? getAppLocale() : resolveLocale(lastAnalyticsData?.currency);
   renderDailyEnergyChartCanvas(cv, slice, {
     metric: dailyEnergyMetric,
-    currency: cur,
+    locale: appLoc,
     isLight: document.documentElement.dataset.theme === "light",
     hoverIdx,
   });
@@ -4966,8 +5033,8 @@ function drawDailyEnergyChart(hoverIdx = -1) {
       const totKwh = active.reduce((a, d) => a + Number(d.totalGasKwh || 0), 0);
       const avgCost = avgDays.reduce((a, d) => a + Number(d.totalCostGbp || 0), 0) / avgDays.length;
       const liveCount = active.filter((d) => d.source === "boiler_live" || d.source === "estimated").length;
-      const liveTag = liveCount > 0 ? ` · ${liveCount}d live/est awaiting DCC` : "";
-      sumEl.textContent = `${active.length}d total: ${cur}${totCost.toFixed(2)} (${totKwh.toFixed(1)} kWh) · Avg ${cur}${avgCost.toFixed(2)}/day${liveTag}`;
+      const liveTag = liveCount > 0 ? ` · ${liveCount}d live/est awaiting meter` : "";
+      sumEl.textContent = `${active.length}d total: ${formatCurrency(totCost, appLoc)} (${totKwh.toFixed(1)} kWh) · Avg ${formatCurrency(avgCost, appLoc)}/day${liveTag}`;
     }
   }
 }
@@ -5000,10 +5067,12 @@ function drawDiurnalElecChart(hoverIdx = -1) {
 function drawEnergySignatureChart(hoverIdx = -1) {
   const cv = $("energySignatureCanvas");
   if (!cv) return;
+  const appLoc = getAppLocale();
   const sig = lastAnalyticsData?.energySignature || null;
   renderEnergySignatureCanvas(cv, sig, {
     isLight: document.documentElement.dataset.theme === "light",
     hoverIdx,
+    tempUnit: appLoc.tempUnit,
   });
   if ($("energySignatureBadge")) {
     $("energySignatureBadge").textContent = sig?.available ? `${sig.slopeWPerK} W/K` : "--";
@@ -5012,7 +5081,7 @@ function drawEnergySignatureChart(hoverIdx = -1) {
   if ($("energySignatureSummary")) {
     if (sig?.available) {
       const ekfNote = sig.ekfHtcWPerK != null ? ` · EKF calm HTC ${Math.round(sig.ekfHtcWPerK)} W/K` : "";
-      $("energySignatureSummary").textContent = `Empirical slope ${sig.slopeWPerK} W/K (R²=${sig.r2}) · Balance point ${sig.balancePointC}°C${ekfNote}.`;
+      $("energySignatureSummary").textContent = `Empirical slope ${sig.slopeWPerK} W/K (R²=${sig.r2}) · Balance point ${formatTemp(sig.balancePointC, appLoc)}${ekfNote}.`;
     } else {
       $("energySignatureSummary").textContent = `Collected ${sig?.points?.length || 0} heating day(s) — need >= 3 days across varied outdoor temperatures.`;
     }
@@ -5023,17 +5092,15 @@ function drawEmpcScorecardChart(hoverIdx = -1) {
   const cv = $("empcScorecardCanvas");
   if (!cv) return;
   const sc = lastAnalyticsData?.empcScorecard || null;
-  const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+  const appLoc = state?.config ? getAppLocale() : resolveLocale(lastAnalyticsData?.currency);
   renderEmpcScorecardCanvas(cv, sc, {
-    currency: cur,
+    locale: appLoc,
     isLight: document.documentElement.dataset.theme === "light",
     hoverIdx,
   });
   if ($("empcScorecardBadge")) {
     if (sc && sc.runsCount >= 2) {
-      const sign = sc.totalSavingsP >= 0 ? "+" : "-";
-      const gbp = Math.abs(sc.totalSavingsP / 100).toFixed(2);
-      $("empcScorecardBadge").textContent = `${sign}${cur}${gbp}`;
+      $("empcScorecardBadge").textContent = formatCurrency(sc.totalSavingsP / 100, appLoc, { signed: true });
       $("empcScorecardBadge").className = `pill ${sc.totalSavingsP >= 0 ? "pill-home" : "pill-warn"}`;
     } else {
       $("empcScorecardBadge").textContent = "--";
@@ -5042,7 +5109,7 @@ function drawEmpcScorecardChart(hoverIdx = -1) {
   }
   if ($("empcScorecardSummary")) {
     if (sc && sc.runsCount >= 2) {
-      const rmseTxt = sc.avgShadowRmseC != null ? ` · Avg RMSE ${sc.avgShadowRmseC.toFixed(2)}°C` : "";
+      const rmseTxt = sc.avgShadowRmseC != null ? ` · Avg RMSE ${formatDeltaTemp(sc.avgShadowRmseC, appLoc, { decimals: 2, signed: false })}` : "";
       $("empcScorecardSummary").textContent = `${sc.runsCount} logged runs · Avg ${sc.avgSavingsPct}% vs rules${rmseTxt}.`;
     } else {
       $("empcScorecardSummary").textContent = "Enable eMPC Shadow or Active mode to track cumulative counterfactual savings.";
@@ -5059,7 +5126,7 @@ function renderOccupancyRibbon() {
     return;
   }
   const blocks = editConfig?.schedules?.[activeSchedKey] || state?.config?.schedules?.[activeSchedKey] || [];
-  wrap.innerHTML = renderOccupancyRibbonHtml(occHist, activeSchedKey, blocks);
+  wrap.innerHTML = renderOccupancyRibbonHtml(occHist, activeSchedKey, blocks, getAppLocale());
   wrap.classList.remove("hidden");
 }
 
@@ -5138,19 +5205,21 @@ function bindInteractiveCanvas(canvasId, tooltipId, { onPointer, onClear, onResi
 
 async function runWhatIfReplay() {
   if (authBlocked) return;
+  const appLoc = getAppLocale();
   const deltaTargetC = Number($("whatIfTempSlider")?.value ?? 0);
   const flowTempC = Number($("whatIfFlowSlider")?.value ?? 58);
   const awaySetbackC = Number($("whatIfAwaySlider")?.value ?? 16);
-  if ($("whatIfTempVal")) $("whatIfTempVal").textContent = `${deltaTargetC >= 0 ? "+" : ""}${deltaTargetC.toFixed(1)}°C`;
-  if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = `${flowTempC}°C`;
-  if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = `${awaySetbackC.toFixed(1)}°C`;
+  if ($("whatIfTempVal")) $("whatIfTempVal").textContent = formatDeltaTemp(deltaTargetC, appLoc);
+  if ($("whatIfFlowVal")) $("whatIfFlowVal").textContent = formatTemp(flowTempC, appLoc, { decimals: 0 });
+  if ($("whatIfAwayVal")) $("whatIfAwayVal").textContent = formatTemp(awaySetbackC, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 1 });
   try {
     const res = await api("POST", "/api/simulate/what-if", { deltaTargetC, flowTempC, awaySetbackC });
     if ($("whatIfSummaryStrip")) $("whatIfSummaryStrip").textContent = res.summary || "No replay data";
     if ($("whatIfDeltaBadge")) {
       const m = Number(res.deltaMonthlyGbp || 0);
+      const resLoc = state?.config ? appLoc : resolveLocale(res.currency);
       $("whatIfDeltaBadge").textContent = res.available
-        ? `${m <= 0 ? "-" : "+"}${res.currency || "£"}${Math.abs(m).toFixed(2)}/mo`
+        ? `${formatCurrency(m, resLoc, { signed: true })}/mo`
         : "--";
       $("whatIfDeltaBadge").className = `pill ${m < -0.2 ? "pill-home" : (m > 0.2 ? "pill-warn" : "pill-away")}`;
     }
@@ -5294,7 +5363,7 @@ function initV3Experience() {
       const idx = findNearestBoilerIndex(lastBoilerTelemetry, ts0 + relX * (ts1 - ts0));
       if (idx < 0) return;
       drawBoilerTimeline(idx);
-      showTooltipFormatted(tip, formatBoilerTooltip(lastBoilerTelemetry[idx], getHomeTz()), relX);
+      showTooltipFormatted(tip, formatBoilerTooltip(lastBoilerTelemetry[idx], getHomeTz(), getAppLocale()), relX);
     },
     onClear() { drawBoilerTimeline(-1); },
     onResize() { drawBoilerTimeline(-1); },
@@ -5324,9 +5393,9 @@ function initV3Experience() {
       const relX = Math.max(0, Math.min(0.999, (e.clientX - rect.left - DAILY_ENERGY_PAD.left) / plotW));
       const idx = findDailyBarIndex(slice, relX);
       if (idx < 0) return;
-      const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+      const appLoc = state?.config ? getAppLocale() : resolveLocale(lastAnalyticsData?.currency);
       drawDailyEnergyChart(idx);
-      showTooltipFormatted(tip, formatDailyEnergyTooltip(slice[idx], { metric: dailyEnergyMetric, currency: cur }), relX);
+      showTooltipFormatted(tip, formatDailyEnergyTooltip(slice[idx], { metric: dailyEnergyMetric, locale: appLoc }), relX);
     },
     onClear() { drawDailyEnergyChart(-1); },
     onResize() { drawDailyEnergyChart(-1); },
@@ -5352,12 +5421,13 @@ function initV3Experience() {
       const sig = lastAnalyticsData?.energySignature;
       const pts = sig?.points || [];
       if (pts.length < 3) return;
+      const appLoc = getAppLocale();
       const rect = cv.getBoundingClientRect();
-      const idx = findNearestSignatureIndex(pts, e.clientX, e.clientY, rect, { balancePointC: sig?.balancePointC });
+      const idx = findNearestSignatureIndex(pts, e.clientX, e.clientY, rect, { balancePointC: sig?.balancePointC, tempUnit: appLoc.tempUnit });
       if (idx < 0) return;
       const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
       drawEnergySignatureChart(idx);
-      showTooltipFormatted(tip, formatEnergySignatureTooltip(pts[idx]), relX);
+      showTooltipFormatted(tip, formatEnergySignatureTooltip(pts[idx], appLoc), relX);
     },
     onClear() { drawEnergySignatureChart(-1); },
     onResize() { drawEnergySignatureChart(-1); },
@@ -5371,9 +5441,9 @@ function initV3Experience() {
       const plotW = Math.max(1, rect.width - SCORECARD_PAD.left - SCORECARD_PAD.right);
       const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - SCORECARD_PAD.left) / plotW));
       const idx = Math.max(0, Math.min(runs.length - 1, Math.round(relX * (runs.length - 1))));
-      const cur = lastAnalyticsData?.currency || state?.config?.energy?.currencySymbol || "£";
+      const appLoc = state?.config ? getAppLocale() : resolveLocale(lastAnalyticsData?.currency);
       drawEmpcScorecardChart(idx);
-      showTooltipFormatted(tip, formatEmpcScorecardTooltip(runs[idx], cur, getHomeTz()), relX);
+      showTooltipFormatted(tip, formatEmpcScorecardTooltip(runs[idx], appLoc.symbol, getHomeTz(), appLoc), relX);
     },
     onClear() { drawEmpcScorecardChart(-1); },
     onResize() { drawEmpcScorecardChart(-1); },
@@ -5393,8 +5463,8 @@ function initV3Experience() {
       });
       const tip = $("predictiveTooltip");
       if (!hit || !tip) return;
-      const cur = state?.config?.energy?.currencySymbol || state?.config?.energy?.currency || "£";
-      const fmt = formatPredictiveTooltip(hit, { tz: getHomeTz(), currency: cur });
+      const appLoc = getAppLocale();
+      const fmt = formatPredictiveTooltip(hit, { tz: getHomeTz(), locale: appLoc });
       if (!fmt) return;
       drawPredictiveTimeline(hit.ts);
       tip.classList.remove("hidden");
@@ -5588,7 +5658,7 @@ function initV3Experience() {
     try {
       const res = await api("PUT", "/api/config", { comfort: { operativeBoostEnabled: e.target.checked } });
       if (res.status) renderStatus(res.status);
-      showToast(e.target.checked ? "Operative cold-wall boost enabled (max +0.5°C)" : "Operative boost disabled");
+      showToast(e.target.checked ? `Operative cold-wall boost enabled (max ${formatDeltaTemp(0.5, getAppLocale())})` : "Operative boost disabled");
     } catch (err) { showToast(err.message); }
   });
 
@@ -5828,14 +5898,16 @@ async function bootstrapApp() {
   const params = new URLSearchParams(window.location.search);
   if (params.get("action") === "boost") {
     history.replaceState({}, "", window.location.pathname || "./");
+    const appLoc = getAppLocale();
+    const boostStepLbl = formatDeltaTemp(1, appLoc, { decimals: appLoc.tempUnit === "F" ? 0 : 0 });
     const ok = await openConfirmModal({
-      title: "Quick Boost +1°C",
-      body: "Start a quick +1°C Boost for 30 minutes?",
+      title: `Quick Boost ${boostStepLbl}`,
+      body: `Start a quick ${boostStepLbl} Boost for 30 minutes?`,
       confirmLabel: "Start Boost",
     });
     if (ok) {
       api("POST", "/api/boost", { deltaC: 1, minutes: 30 })
-        .then((u) => { renderStatus(u); showToast("Boost +1°C (30m) started"); })
+        .then((u) => { renderStatus(u); showToast(`Boost ${boostStepLbl} (30m) started`); })
         .catch(() => {});
     }
   }

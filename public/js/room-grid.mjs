@@ -1,6 +1,7 @@
 /**
  * Unbound Heat v3.0.0 (Pillar 8): Whole-Home Room Grid & Multi-Fuel FDD Renderers
  */
+import { resolveLocale, formatCurrency, formatTemp } from "./units.mjs";
 
 function esc(str) {
   return String(str ?? "").replace(/[&<>"']/g, (c) => ({
@@ -94,14 +95,16 @@ export function buildRoomCardsModel(status) {
 /**
  * Render accessible Whole-Home Room Grid HTML.
  */
-export function renderRoomGridHtml(cards, selectedNodeId = null) {
+export function renderRoomGridHtml(cards, selectedNodeId = null, locale = null) {
   if (!Array.isArray(cards) || cards.length === 0) {
     return `<div class="muted" style="font-size:12px;">No Matter rooms paired yet.</div>`;
   }
+  const loc = resolveLocale(locale);
+  const tgtDecimals = loc.tempUnit === "F" ? 0 : 1;
   return cards.map((c) => {
     const active = Number(selectedNodeId) === c.nodeId ? " active" : "";
-    const tempStr = c.temperatureC != null ? `${c.temperatureC.toFixed(1)}°` : "--.-°";
-    const tgtStr = c.targetC != null ? `${c.targetC.toFixed(1)}°` : "--°";
+    const tempStr = c.temperatureC != null ? formatTemp(c.temperatureC, loc, { decimals: 1, withUnit: false }) : "--.-°";
+    const tgtStr = c.targetC != null ? formatTemp(c.targetC, loc, { decimals: tgtDecimals, withUnit: false }) : "--°";
     const batStr = c.batteryPct != null ? `<span class="room-bat">${c.batteryPct}%</span>` : "";
     const balStr = c.balanceFlagged
       ? `<span class="room-flag" title="${esc(c.balanceNote)}">Check radiator</span>`
@@ -173,11 +176,11 @@ export function renderFddDisaggHtml(fdd) {
 /**
  * Render Unified Optimal Settings Advisor HTML (100% XSS-escaped).
  */
-export function renderOptimalAdvisorHtml(advisor) {
+export function renderOptimalAdvisorHtml(advisor, locale = null) {
   if (!advisor || !advisor.available) {
     return `<div class="muted" style="font-size:12px;">Analysing your flat's thermal physics, boiler, and tariffs…</div>`;
   }
-  const cur = esc(advisor.currency || "£");
+  const loc = resolveLocale(locale || advisor.currencyCode || advisor.currency);
   const recs = Array.isArray(advisor.recommendations) ? advisor.recommendations : [];
   const optimal = Array.isArray(advisor.alreadyOptimal) ? advisor.alreadyOptimal : [];
   const notes = Array.isArray(advisor.learningNotes) ? advisor.learningNotes : [];
@@ -188,7 +191,7 @@ export function renderOptimalAdvisorHtml(advisor) {
   if (recs.length > 0) {
     recsHtml = `<div class="advisor-list">${recs.map((it) => {
       const savPill = Number(it.monthlySavingsGbp) > 0
-        ? `<span class="advisor-sav">Save ~${cur}${Number(it.monthlySavingsGbp).toFixed(2)}/mo</span>`
+        ? `<span class="advisor-sav">Save ~${esc(formatCurrency(Number(it.monthlySavingsGbp), loc))}/mo</span>`
         : `<span class="advisor-sav info">Safety</span>`;
       let actionBtn = "";
       if (it.kind === "software" || it.kind === "dial_sync") {

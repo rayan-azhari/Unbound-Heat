@@ -11,6 +11,7 @@
  */
 
 import { calcDewPointC, resolveWallConstruction } from "./energy.mjs";
+import { formatTemp, formatDeltaTemp } from "./units.mjs";
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -192,6 +193,7 @@ export function computeOperativeComfort({
   exteriorViewFactor = 0.35,
   operativeBoostEnabled = false,
   maxBoostC = 0.5,
+  locale = null,
 } = {}) {
   if (!Number.isFinite(tAirC)) {
     return {
@@ -222,8 +224,8 @@ export function computeOperativeComfort({
   let advisory = "";
   if (radiantChillC >= 0.6) {
     advisory = operativeBoostEnabled
-      ? `Cold fabric walls (${radWallC.toFixed(1)}°C vs ${tAirC.toFixed(1)}°C air) · Operative comfort boost +${operativeBoostC.toFixed(1)}°C active`
-      : `Walls are cooler than room air (felt ${tOp.toFixed(1)}°C vs ${tAirC.toFixed(1)}°C air). Enable Operative Comfort Boost in Settings to add up to +${cap.toFixed(1)}°C while walls warm.`;
+      ? `Cold fabric walls (${formatTemp(radWallC, locale)} vs ${formatTemp(tAirC, locale)} air) · Operative comfort boost ${formatDeltaTemp(operativeBoostC, locale)} active`
+      : `Walls are cooler than room air (felt ${formatTemp(tOp, locale)} vs ${formatTemp(tAirC, locale)} air). Enable Operative Comfort Boost in Settings to add up to ${formatDeltaTemp(cap, locale)} while walls warm.`;
   }
 
   return {
@@ -250,6 +252,7 @@ export function evaluateHygrothermalState({
   flatProfile = {},
   comfortCfg = {},
   ekfParams = null,
+  locale = null,
 } = {}) {
   const sensitivityClass = comfortCfg?.vttSensitivityClass || "medium_resistant";
   const tSurfC = computeDynamicWallSurfaceTemp({ tAirC, tEnvC, tOutC, flatProfile, ekfParams });
@@ -273,7 +276,7 @@ export function evaluateHygrothermalState({
   if (mIdx >= 2.0 || (dewMarginC != null && dewMarginC <= 0.3 && mIdx >= 0.5)) {
     mouldRiskLevel = "high";
     headline = "Sustained wall condensation risk";
-    advice = `VTT Mould Index reached ${mIdx.toFixed(2)} (surface ${tSurfC}°C, ${rhSurfPct}% RH). Increase ventilation or keep gentle background warmth to dry wall surfaces.`;
+    advice = `VTT Mould Index reached ${mIdx.toFixed(2)} (surface ${formatTemp(tSurfC, locale)}, ${rhSurfPct}% RH). Increase ventilation or keep gentle background warmth to dry wall surfaces.`;
   } else if (mIdx >= 0.8 || (rhSurfPct != null && rhSurfPct >= rhCritPct + 5 && mIdx >= 0.25)) {
     mouldRiskLevel = "elevated";
     headline = "Elevated wall humidity (VTT rising)";
@@ -290,6 +293,7 @@ export function evaluateHygrothermalState({
     tWallSurfaceC: tWallPlanarC,
     operativeBoostEnabled: Boolean(comfortCfg?.operativeBoostEnabled),
     maxBoostC: comfortCfg?.operativeBoostMaxC ?? 0.5,
+    locale,
   });
 
   return {

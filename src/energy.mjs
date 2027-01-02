@@ -4,8 +4,10 @@
  */
 import { BOILER_PRESETS, WALL_CONSTRUCTION_PRESETS } from "./config.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
+import { resolveLocale, formatMinorRate, formatTemp, formatDeltaTemp } from "./units.mjs";
 
 export const INTERNAL_GAIN_W_PER_M2 = 3.5;
+const HA_TARIFF_UNAVAILABLE_STATES = new Set(["", "unknown", "unavailable", "none", "null"]);
 
 export function resolveWallConstruction(wallConstruction = "insulated") {
   const key = wallConstruction && wallConstruction in WALL_CONSTRUCTION_PRESETS
@@ -34,10 +36,12 @@ export function computeAirHealth({
   outdoorHumidityPct = null,
   isTopFloor = true,
   wallConstruction = "insulated",
+  locale = null,
 }) {
   if (!Number.isFinite(indoorC) || !Number.isFinite(humidityPct)) {
     return null;
   }
+  const loc = resolveLocale(locale);
   const rh = Math.max(1, Math.min(100, humidityPct));
   const dewPointC = Number(calcDewPointC(indoorC, rh).toFixed(1));
 
@@ -81,9 +85,9 @@ export function computeAirHealth({
       ? "Cold external corners are near dew point (sustained >=80% surface RH risks mould)."
       : `Indoor relative humidity is high (${Math.round(rh)}% RH).`;
     if (outdoorDrier === false) {
-      advice = `${lead} Use extractor / dehumidifier (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Use extractor / dehumidifier (outdoor air is humid, dew point ${formatTemp(outdoorDewPointC, loc)}).`;
     } else if (outdoorDrier === true) {
-      advice = `${lead} Open windows for 5 minutes to purge moisture (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Open windows for 5 minutes to purge moisture (outdoor air is drier, dew point ${formatTemp(outdoorDewPointC, loc)}).`;
     } else {
       advice = `${lead} Ventilate for 5 minutes to purge moisture.`;
     }
@@ -94,9 +98,9 @@ export function computeAirHealth({
       ? "Humidity is climbing near colder external walls."
       : `Indoor humidity is elevated (${Math.round(rh)}% RH).`;
     if (outdoorDrier === false) {
-      advice = `${lead} Use extractor / dehumidifier after cooking or showering (outdoor air is humid, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Use extractor / dehumidifier after cooking or showering (outdoor air is humid, dew point ${formatTemp(outdoorDewPointC, loc)}).`;
     } else if (outdoorDrier === true) {
-      advice = `${lead} Brief ventilation will help (outdoor air is drier, dew point ${outdoorDewPointC.toFixed(1)}°C).`;
+      advice = `${lead} Brief ventilation will help (outdoor air is drier, dew point ${formatTemp(outdoorDewPointC, loc)}).`;
     } else {
       advice = `${lead} Consider brief ventilation after cooking or showering.`;
     }
@@ -321,7 +325,9 @@ export function simulateFlowTemperature({
   gasRatePence = 6.24,
   controlType = "relay_tpi",
   roomTempC = 20,
+  locale = null,
 } = {}) {
+  const loc = resolveLocale(locale);
   const rawCur = currentFlowC !== null && currentFlowC !== undefined && currentFlowC !== "" && Number.isFinite(Number(currentFlowC))
     ? Number(currentFlowC)
     : 58;
@@ -400,7 +406,7 @@ export function simulateFlowTemperature({
       pctGasDelta: 0,
       monthlySavingsGbp: 0,
       heatingSeasonSavingsGbp: 0,
-      warning: `At ${simFlow}°C flow, radiator output drops below heat loss (${simNetHeatUpRate}°C/h) — room may fail to reach target in winter.`,
+      warning: `At ${formatTemp(simFlow, loc, { decimals: 0 })} flow, radiator output drops below heat loss (${formatDeltaTemp(simNetHeatUpRate, loc, { decimals: 2, signed: false, suffix: "/h" })}) — room may fail to reach target in winter.`,
     };
   }
 
@@ -444,7 +450,7 @@ export function simulateFlowTemperature({
     monthlySavingsGbp,
     heatingSeasonSavingsGbp,
     warning: underpowered
-      ? `At ${simFlow}°C flow, radiator output drops below heat loss (${simNetHeatUpRate}°C/h) — room may fail to reach target in winter.`
+      ? `At ${formatTemp(simFlow, loc, { decimals: 0 })} flow, radiator output drops below heat loss (${formatDeltaTemp(simNetHeatUpRate, loc, { decimals: 2, signed: false, suffix: "/h" })}) — room may fail to reach target in winter.`
       : null,
   };
 }
@@ -758,20 +764,344 @@ export function simulateModulatingBoiler({
   };
 }
 
+function parseTariffTimestamp(raw) {
+  if (raw === null || raw === undefined || raw === "") return NaN;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return NaN;
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  const s = String(raw).trim();
+  if (!s) return NaN;
+  // Normalize space-separated ISO strings like "2026-01-15 00:00:00+01:00"
+  const norm = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(s) ? s.replace(/\s+/, "T") : s;
+  const parsed = Date.parse(norm);
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function resolveHaTariffMultiplier(unitScale, attrs = {}, sampleValues = []) {
+  const mode = String(unitScale || "auto").trim().toLowerCase();
+  if (mode === "major_per_kwh") return 100;
+  if (mode === "minor_per_kwh") return 1;
+
+  if (attrs.price_in_cents === true) return 1;
+  if (attrs.price_in_cents === false) return 100;
+
+  const uRaw = String(attrs.unit_of_measurement || "").trim();
+  const uLow = uRaw.toLowerCase();
+  if (uLow) {
+    // Explicit minor currency unit markers (p/kWh, c/kWh, ¢/kWh, ct/kWh, cents, pence, øre, öre, Rp/Rp.)
+    if (
+      uLow.includes("cent") ||
+      uLow.includes("pence") ||
+      uLow.includes("øre") ||
+      uLow.includes("öre") ||
+      uLow.includes("ore") ||
+      uLow.includes("¢") ||
+      /(?:^|[\s/])(?:p|c|ct|rp\.?)(?:\s*\/|\s|$)/i.test(uLow)
+    ) {
+      return 1;
+    }
+    // Explicit major currency unit markers (€/kWh, EUR/kWh, $/kWh, USD/kWh, AUD/kWh, kr/kWh, SEK/NOK/DKK/CHF/GBP)
+    if (/[£€$]|\b(?:gbp|eur|usd|cad|aud|chf|sek|nok|dkk|kr)\b/i.test(uLow)) {
+      return 100;
+    }
+  }
+
+  // Fallback heuristic when unit_of_measurement is omitted: major currency prices (e.g. 0.25 EUR, 1.80 NOK) <= 3.0
+  const maxAbs = sampleValues.reduce((m, v) => (Number.isFinite(v) ? Math.max(m, Math.abs(v)) : m), 0);
+  return maxAbs > 0 && maxAbs <= 3.0 ? 100 : 1;
+}
+
+function startOfLocalDayMs(nowMs, timezone = null) {
+  if (!timezone) return Math.floor(nowMs / 86400000) * 86400000;
+  try {
+    const fmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = fmt.formatToParts(new Date(nowMs));
+    const get = (arr, t) => Number(arr.find((p) => p.type === t)?.value || 0);
+    const utcMidnight = Date.UTC(get(parts, "year"), get(parts, "month") - 1, get(parts, "day"), 0, 0, 0);
+    const pAtGuess = fmt.formatToParts(new Date(utcMidnight));
+    const localAsUtc = Date.UTC(
+      get(pAtGuess, "year"),
+      get(pAtGuess, "month") - 1,
+      get(pAtGuess, "day"),
+      get(pAtGuess, "hour") % 24,
+      get(pAtGuess, "minute"),
+      0
+    );
+    return utcMidnight - (localAsUtc - utcMidnight);
+  } catch {
+    return Math.floor(nowMs / 86400000) * 86400000;
+  }
+}
+
+function extractHaTariffSlotArrays(attrs = {}, nowMs = Date.now(), timezone = null) {
+  const rawSlots = [];
+  const pushArray = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const fromMs = parseTariffTimestamp(
+        item.start ?? item.startsAt ?? item.start_time ?? item.valid_from ?? item.from ?? item.time ?? item.datetime ?? item.ts ?? item.nem_date
+      );
+      if (!Number.isFinite(fromMs)) continue;
+      const rawEnd = parseTariffTimestamp(
+        item.end ?? item.endsAt ?? item.end_time ?? item.valid_to ?? item.to
+      );
+      const rawDurMin = Number(item.duration ?? item.duration_minutes);
+      const toMs = Number.isFinite(rawEnd) && rawEnd > fromMs
+        ? rawEnd
+        : (Number.isFinite(rawDurMin) && rawDurMin > 0 && rawDurMin <= 1440 ? fromMs + rawDurMin * 60000 : NaN);
+      const rawPrice =
+        item.value ??
+        item.price ??
+        item.total ??
+        item.per_kwh ??
+        item.value_inc_vat ??
+        item.rate ??
+        item.unit_price ??
+        item.energy;
+      if (rawPrice === null || rawPrice === undefined || rawPrice === "") continue;
+      const numVal = Number(rawPrice);
+      if (!Number.isFinite(numVal)) continue;
+      rawSlots.push({ fromMs, toMs, rawVal: numVal });
+    }
+  };
+
+  // Nord Pool, ENTSO-E, Tibber, Amber Electric, Octopus HA, and generic forecast attribute conventions
+  for (const key of [
+    "raw_today", "raw_tomorrow",
+    "prices_today", "prices_tomorrow", "prices",
+    "forecasts", "forecast",
+    "rates", "data", "slots",
+  ]) {
+    pushArray(attrs[key]);
+  }
+
+  // Some Tibber / custom sensors put object arrays directly under `today` / `tomorrow`
+  if (rawSlots.length === 0) {
+    for (const key of ["today", "tomorrow"]) {
+      if (Array.isArray(attrs[key]) && attrs[key].some((x) => x && typeof x === "object")) {
+        pushArray(attrs[key]);
+      }
+    }
+  }
+
+  // Bare numeric hourly/half-hourly/quarterly arrays (`today: [0.12, ...]` / `tomorrow: [...]`) aligned to local midnight
+  if (rawSlots.length === 0 && Array.isArray(attrs.today) && attrs.today.length > 0 && typeof attrs.today[0] === "number") {
+    const startOfDay = startOfLocalDayMs(nowMs, timezone);
+    const stepMs = attrs.today.length >= 90 ? 15 * 60000 : (attrs.today.length >= 44 ? 30 * 60000 : 60 * 60000);
+    attrs.today.forEach((v, idx) => {
+      const n = Number(v);
+      if (Number.isFinite(n)) {
+        rawSlots.push({ fromMs: startOfDay + idx * stepMs, toMs: startOfDay + (idx + 1) * stepMs, rawVal: n });
+      }
+    });
+    if (attrs.tomorrow_valid !== false && Array.isArray(attrs.tomorrow) && attrs.tomorrow.length > 0 && typeof attrs.tomorrow[0] === "number") {
+      // Advances by exact today length so 23h/25h DST days align tomorrow slot 0 to local midnight
+      const startNext = startOfDay + attrs.today.length * stepMs;
+      const stepNext = attrs.tomorrow.length >= 90 ? 15 * 60000 : (attrs.tomorrow.length >= 44 ? 30 * 60000 : 60 * 60000);
+      attrs.tomorrow.forEach((v, idx) => {
+        const n = Number(v);
+        if (Number.isFinite(n)) {
+          rawSlots.push({ fromMs: startNext + idx * stepNext, toMs: startNext + (idx + 1) * stepNext, rawVal: n });
+        }
+      });
+    }
+  }
+
+  return rawSlots;
+}
+
+/**
+ * Parse a Home Assistant dynamic price sensor (`raw_today`, `raw_tomorrow`, `prices`, `forecasts`, `data`)
+ * emitted by Nord Pool, ENTSO-E, Tibber, Amber Electric, or custom HA integrations into normalized
+ * minor-currency-unit slots for SQLite `tariff_rates` persistence and eMPC's 24h price vector.
+ */
+export function parseHaTariffEntityState(
+  evt,
+  { unitScale = "auto", nowMs = Date.now(), fuel = "electricity", timezone = null } = {}
+) {
+  if (!evt || typeof evt !== "object" || !evt.entityId) return null;
+  const entityId = String(evt.entityId).trim().toLowerCase();
+  const rawStateStr = String(evt.state ?? "").trim();
+  const stateUnavailable = evt.missing || HA_TARIFF_UNAVAILABLE_STATES.has(rawStateStr.toLowerCase());
+  const stateNum = stateUnavailable ? NaN : Number(rawStateStr);
+
+  const attrs = evt.attributes && typeof evt.attributes === "object" ? evt.attributes : {};
+  const rawSlots = extractHaTariffSlotArrays(attrs, nowMs, timezone);
+  if (!Number.isFinite(stateNum) && rawSlots.length === 0) return null;
+
+  const samples = rawSlots.map((s) => s.rawVal);
+  if (Number.isFinite(stateNum)) samples.push(stateNum);
+  const mult = resolveHaTariffMultiplier(unitScale, attrs, samples);
+
+  // Deduplicate slots by start timestamp & sort chronologically
+  // Bounds [-200, 2500] minor units/kWh support deep negative spot plunges and Nordic/NEM spikes (e.g. 6.50 NOK/kWh = 650 øre)
+  const byStart = new Map();
+  for (const s of rawSlots) {
+    const ratePence = Math.max(-200, Math.min(2500, Number((s.rawVal * mult).toFixed(2))));
+    byStart.set(s.fromMs, { fromMs: s.fromMs, toMs: s.toMs, ratePence });
+  }
+  const sorted = [...byStart.values()].sort((a, b) => a.fromMs - b.fromMs);
+
+  // Infer default slot duration (15m / 30m / 60m) for integrations that omit explicit `end`
+  const diffs = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const d = sorted[i].fromMs - sorted[i - 1].fromMs;
+    if (d >= 5 * 60000 && d <= 120 * 60000) diffs.push(d);
+  }
+  diffs.sort((a, b) => a - b);
+  const inferredSlotMs = diffs.length > 0 ? diffs[Math.floor(diffs.length / 2)] : 60 * 60000;
+
+  const slots = sorted.map((s, idx) => {
+    let toMs = s.toMs;
+    if (!Number.isFinite(toMs) || toMs <= s.fromMs) {
+      const nextFrom = idx + 1 < sorted.length ? sorted[idx + 1].fromMs : NaN;
+      toMs = Number.isFinite(nextFrom) && nextFrom > s.fromMs && (nextFrom - s.fromMs) <= 4 * 3600000
+        ? nextFrom
+        : (s.fromMs + inferredSlotMs);
+    }
+    return { fromMs: s.fromMs, toMs, ratePence: s.ratePence };
+  });
+
+  const activeSlot = slots.find((s) => nowMs >= s.fromMs && nowMs < s.toMs) || null;
+  const fallbackStateRate = Number.isFinite(stateNum)
+    ? Math.max(-200, Math.min(2500, Number((stateNum * mult).toFixed(2))))
+    : null;
+  const unitRatePence = activeSlot?.ratePence ?? fallbackStateRate ?? slots[slots.length - 1]?.ratePence ?? null;
+  if (unitRatePence === null) return null;
+
+  const windowSlots = slots.filter((s) => s.toMs > nowMs - 3600000 && s.fromMs <= nowMs + 24 * 3600000);
+  const distSource = (windowSlots.length >= 4 ? windowSlots : slots).map((s) => s.ratePence).sort((a, b) => a - b);
+  const p30Pence = distSource.length >= 4 ? distSource[Math.floor(distSource.length * 0.3)] : null;
+  const p80Pence = distSource.length >= 4 ? distSource[Math.floor(distSource.length * 0.8)] : null;
+
+  const friendlyName = String(attrs.friendly_name || "").trim().slice(0, 64);
+  return {
+    entityId,
+    product: `ha:${entityId}`,
+    fuel,
+    unitRatePence,
+    source: friendlyName ? `HA Tariff (${friendlyName})` : `HA Tariff (${entityId})`,
+    isDynamicElec: fuel === "electricity",
+    slots,
+    p30Pence,
+    p80Pence,
+    unitScaleApplied: mult === 100 ? "major_per_kwh" : "minor_per_kwh",
+    fetchedAt: nowMs,
+  };
+}
+
 export class EnergyCostService {
-  constructor(getConfig, db = null) {
+  constructor(getConfig, db = null, options = {}) {
     this.getConfig = getConfig;
     this.db = typeof db?.upsertTariffRates === "function" || typeof db?.getTariffRatesSince === "function"
       ? db
       : (db?.db ?? null);
+    this.haBridge = options?.haBridge || null;
+    this._haHandler = null;
     this.timer = null;
     this.liveTariff = null;
     this.liveGasTariff = null;
     this.liveElecTariff = null;
+    if (this.haBridge) {
+      this.attachHaBridge(this.haBridge);
+    }
+  }
+
+  attachHaBridge(haBridge) {
+    if (this.haBridge && this._haHandler) {
+      this.haBridge.off?.("entity_state", this._haHandler);
+    }
+    this.haBridge = haBridge || null;
+    this._haHandler = null;
+    if (this.haBridge) {
+      this._haHandler = (evt) => this.ingestHaTariffState(evt);
+      this.haBridge.on?.("entity_state", this._haHandler);
+      this.reconcileHaSubscriptions();
+    }
+  }
+
+  reconcileHaSubscriptions() {
+    if (!this.haBridge) return;
+    const eCfg = this.getConfig?.()?.energy || {};
+    if (eCfg.tariffMode !== "ha_tariff_sensor") {
+      this.haBridge.setSubscribedEntities?.("ha_tariff", []);
+      return;
+    }
+    const ht = eCfg.haTariff || {};
+    const ids = [ht.entityId, ht.gasEntityId]
+      .map((id) => String(id || "").trim().toLowerCase())
+      .filter(Boolean);
+    this.haBridge.setSubscribedEntities?.("ha_tariff", ids);
+  }
+
+  ingestHaTariffState(evt, nowMs = Date.now()) {
+    const fullCfg = this.getConfig?.() || {};
+    const eCfg = fullCfg.energy || {};
+    if (eCfg.tariffMode !== "ha_tariff_sensor" || !evt?.entityId) return null;
+    const ht = eCfg.haTariff || {};
+    const eid = String(evt.entityId).trim().toLowerCase();
+    const elecEnt = String(ht.entityId || "").trim().toLowerCase();
+    const gasEnt = String(ht.gasEntityId || "").trim().toLowerCase();
+    if (eid !== elecEnt && eid !== gasEnt) return null;
+
+    const unitScale = ht.unitScale || "auto";
+    const timezone = fullCfg.location?.timezone || "Europe/London";
+    let result = null;
+    if (elecEnt && eid === elecEnt) {
+      const parsed = parseHaTariffEntityState(evt, { unitScale, nowMs, fuel: "electricity", timezone });
+      if (parsed) {
+        if (parsed.slots.length > 0) {
+          this.db?.upsertTariffRates?.(
+            parsed.product,
+            "electricity",
+            parsed.slots
+              .filter((s) => Number.isFinite(s.toMs))
+              .map((s) => ({ validFrom: s.fromMs, validTo: s.toMs, ratePence: s.ratePence }))
+          );
+        }
+        this.liveElecTariff = parsed;
+        this.liveTariff = parsed;
+        result = parsed;
+      }
+    }
+    if (gasEnt && eid === gasEnt) {
+      const parsed = parseHaTariffEntityState(evt, { unitScale, nowMs, fuel: "gas", timezone });
+      if (parsed) {
+        if (parsed.slots.length > 0) {
+          this.db?.upsertTariffRates?.(
+            parsed.product,
+            "gas",
+            parsed.slots
+              .filter((s) => Number.isFinite(s.toMs))
+              .map((s) => ({ validFrom: s.fromMs, validTo: s.toMs, ratePence: s.ratePence }))
+          );
+        }
+        this.liveGasTariff = parsed;
+        if (!elecEnt) this.liveTariff = parsed;
+        result = parsed;
+      }
+    }
+    return result;
   }
 
   start() {
+    if (this.haBridge && !this._haHandler) {
+      this.attachHaBridge(this.haBridge);
+    } else {
+      this.reconcileHaSubscriptions();
+    }
     this.refreshTariff().catch(() => {});
+    if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => {
       this.refreshTariff().catch(() => {});
     }, 3 * 60 * 60 * 1000);
@@ -780,6 +1110,13 @@ export class EnergyCostService {
 
   stop() {
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.haBridge && this._haHandler) {
+      this.haBridge.off?.("entity_state", this._haHandler);
+      this._haHandler = null;
+    }
+    if (this.haBridge) {
+      this.haBridge.setSubscribedEntities?.("ha_tariff", []);
+    }
   }
 
   async _resolveOctopusProduct(prefix, fallbackCode) {
@@ -799,6 +1136,27 @@ export class EnergyCostService {
   async refreshTariff() {
     const eCfg = this.getConfig().energy || {};
     const mode = eCfg.tariffMode || "fixed";
+    this.reconcileHaSubscriptions();
+
+    if (mode === "ha_tariff_sensor") {
+      const ht = eCfg.haTariff || {};
+      const elecEnt = String(ht.entityId || "").trim().toLowerCase();
+      const gasEnt = String(ht.gasEntityId || "").trim().toLowerCase();
+      if (elecEnt && this.haBridge?.getEntityState) {
+        const cached = this.haBridge.getEntityState(elecEnt);
+        if (cached) this.ingestHaTariffState(cached);
+      } else if (!elecEnt) {
+        this.liveElecTariff = null;
+      }
+      if (gasEnt && this.haBridge?.getEntityState) {
+        const cached = this.haBridge.getEntityState(gasEnt);
+        if (cached) this.ingestHaTariffState(cached);
+      } else if (!gasEnt) {
+        this.liveGasTariff = null;
+      }
+      return this.liveElecTariff || this.liveGasTariff || null;
+    }
+
     if (!["octopus", "octopus_agile", "octopus_cosy"].includes(mode)) {
       this.liveGasTariff = null;
       this.liveElecTariff = null;
@@ -947,6 +1305,9 @@ export class EnergyCostService {
     const amberRate = Number(tou.amberRatePence ?? 25.0);
     const redRate = Number(tou.redRatePence ?? 45.0);
 
+    const loc = resolveLocale(cfg);
+    const fmtRate = (v) => formatMinorRate(v, loc, { decimals: Number.isInteger(v) ? 0 : 1, unit: "" });
+
     let band = "amber";
     let label = "Amber (Standard)";
     let ratePence = amberRate;
@@ -956,16 +1317,16 @@ export class EnergyCostService {
       band = "green";
       label = "Green (Off-Peak)";
       ratePence = greenRate;
-      nextLabel = `Amber (${amberRate}p) at ${tou.greenEnd || "06:00"}`;
+      nextLabel = `Amber (${fmtRate(amberRate)}) at ${tou.greenEnd || "06:00"}`;
     } else if (inRange(mins, rStart, rEnd)) {
       band = "red";
       label = "Red (Peak)";
       ratePence = redRate;
-      nextLabel = `Amber (${amberRate}p) at ${tou.redEnd || "19:00"} · Green (${greenRate}p) at ${tou.greenStart || "23:00"}`;
+      nextLabel = `Amber (${fmtRate(amberRate)}) at ${tou.redEnd || "19:00"} · Green (${fmtRate(greenRate)}) at ${tou.greenStart || "23:00"}`;
     } else if (mins < rStart) {
-      nextLabel = `Red Peak (${redRate}p) at ${tou.redStart || "16:00"}`;
+      nextLabel = `Red Peak (${fmtRate(redRate)}) at ${tou.redStart || "16:00"}`;
     } else {
-      nextLabel = `Green Off-Peak (${greenRate}p) at ${tou.greenStart || "23:00"}`;
+      nextLabel = `Green Off-Peak (${fmtRate(greenRate)}) at ${tou.greenStart || "23:00"}`;
     }
 
     return {
@@ -989,10 +1350,52 @@ export class EnergyCostService {
     return hit ? hit.ratePence : null;
   }
 
+  _loadPersistedHaSlots(product, fuel, atMs) {
+    if (!this.db?.getTariffRatesSince || !product || !Number.isFinite(atMs)) {
+      return { slots: [], p30Pence: null, p80Pence: null };
+    }
+    const rows = this.db.getTariffRatesSince(product, fuel, atMs - 3600 * 1000) || [];
+    const slots = rows
+      .filter((r) => Number.isFinite(r?.validFrom) && Number.isFinite(r?.validTo) && Number.isFinite(r?.ratePence))
+      .map((r) => ({ fromMs: r.validFrom, toMs: r.validTo, ratePence: r.ratePence }));
+    const win = slots.filter((s) => s.toMs > atMs - 3600000 && s.fromMs <= atMs + 24 * 3600000);
+    const dist = (win.length >= 4 ? win : slots).map((s) => s.ratePence).sort((a, b) => a - b);
+    return {
+      slots,
+      p30Pence: dist.length >= 4 ? dist[Math.floor(dist.length * 0.3)] : null,
+      p80Pence: dist.length >= 4 ? dist[Math.floor(dist.length * 0.8)] : null,
+    };
+  }
+
   // Strictly returns the gas unit rate for any historical or current timestamp
   getActiveGasUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
     const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
+    if (eCfg.tariffMode === "ha_tariff_sensor") {
+      const gasEnt = String(eCfg.haTariff?.gasEntityId || "").trim().toLowerCase();
+      if (gasEnt) {
+        const product = `ha:${gasEnt}`;
+        const liveSlots = this.liveGasTariff?.product === product && Array.isArray(this.liveGasTariff?.slots)
+          ? this.liveGasTariff.slots
+          : [];
+        const hydrated = liveSlots.length === 0 ? this._loadPersistedHaSlots(product, "gas", atMs) : null;
+        const slots = liveSlots.length > 0 ? liveSlots : (hydrated?.slots || []);
+        const hit = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
+        const persisted = !hit ? this._lookupPersistedSlot(product, "gas", atMs) : null;
+        const liveFallback = this.liveGasTariff?.product === product ? this.liveGasTariff.unitRatePence : null;
+        const rate = hit?.ratePence ?? persisted ?? liveFallback ?? null;
+        if (rate != null) {
+          return {
+            unitRatePence: rate,
+            source: this.liveGasTariff?.source || `HA Tariff (${gasEnt})`,
+            isDynamicElec: false,
+            slots,
+            p30Pence: this.liveGasTariff?.p30Pence ?? hydrated?.p30Pence ?? null,
+            p80Pence: this.liveGasTariff?.p80Pence ?? hydrated?.p80Pence ?? null,
+          };
+        }
+      }
+    }
     if (eCfg.tariffMode === "octopus") {
       const product = this.liveGasTariff?.product || String(eCfg.octopusProduct || "SILVER-24-12-31").replace(/[^A-Za-z0-9-]/g, "");
       const slots = Array.isArray(this.liveGasTariff?.slots) ? this.liveGasTariff.slots : [];
@@ -1020,10 +1423,35 @@ export class EnergyCostService {
     };
   }
 
-  // Resolves the electricity unit rate at any timestamp from live/SQLite Agile/Cosy slots or ToU bands
+  // Resolves the electricity unit rate at any timestamp from live/SQLite HA tariff, Agile/Cosy slots, or ToU bands
   getActiveElectricityUnitRatePence(dateObj = new Date()) {
     const eCfg = this.getConfig().energy || {};
     const atMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
+    if (eCfg.tariffMode === "ha_tariff_sensor") {
+      const elecEnt = String(eCfg.haTariff?.entityId || "").trim().toLowerCase();
+      if (elecEnt) {
+        const product = `ha:${elecEnt}`;
+        const liveSlots = this.liveElecTariff?.product === product && Array.isArray(this.liveElecTariff?.slots)
+          ? this.liveElecTariff.slots
+          : [];
+        const hydrated = liveSlots.length === 0 ? this._loadPersistedHaSlots(product, "electricity", atMs) : null;
+        const slots = liveSlots.length > 0 ? liveSlots : (hydrated?.slots || []);
+        const slot = Number.isFinite(atMs) ? slots.find((s) => atMs >= s.fromMs && atMs < s.toMs) : null;
+        const persisted = !slot ? this._lookupPersistedSlot(product, "electricity", atMs) : null;
+        const liveFallback = this.liveElecTariff?.product === product ? this.liveElecTariff.unitRatePence : null;
+        const rate = slot?.ratePence ?? persisted ?? liveFallback ?? null;
+        if (rate != null) {
+          return {
+            unitRatePence: rate,
+            source: this.liveElecTariff?.source || `HA Tariff (${elecEnt})`,
+            isDynamicElec: true,
+            slots,
+            p30Pence: this.liveElecTariff?.p30Pence ?? hydrated?.p30Pence ?? null,
+            p80Pence: this.liveElecTariff?.p80Pence ?? hydrated?.p80Pence ?? null,
+          };
+        }
+      }
+    }
     if (["octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)) {
       const defaultCode = eCfg.tariffMode === "octopus_cosy" ? "COSY-22-12-08" : "AGILE-24-10-01";
       const configured = eCfg.tariffMode === "octopus_cosy" ? eCfg.octopusCosyProduct : eCfg.octopusAgileProduct;
@@ -1084,7 +1512,8 @@ export class EnergyCostService {
     if (
       eCfg.heatingSource === "heat_pump" ||
       eCfg.heatingSource === "electric_direct" ||
-      ["tou_static", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode)
+      ["tou_static", "octopus_agile", "octopus_cosy"].includes(eCfg.tariffMode) ||
+      (eCfg.tariffMode === "ha_tariff_sensor" && eCfg.haTariff?.entityId && !eCfg.haTariff?.gasEntityId)
     ) {
       return this.getActiveElectricityUnitRatePence(dateObj);
     }
@@ -1110,10 +1539,17 @@ export class EnergyCostService {
       : this.getActiveGasUnitRatePence();
     const { unitRatePence, source } = activeFuelTariff;
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
-    const currency = eCfg.currencySymbol || "£";
+    const loc = resolveLocale(fullCfg);
+    const currency = loc.symbol;
+    const haStandingOverride =
+      eCfg.tariffMode === "ha_tariff_sensor" &&
+      eCfg.haTariff?.standingChargePence != null &&
+      (isElectricHeating || Boolean(eCfg.haTariff?.gasEntityId))
+        ? Number(eCfg.haTariff.standingChargePence)
+        : null;
     const standingPencePerDay = Math.max(
       0,
-      Number(isElectricHeating ? (eCfg.tou?.standingChargePence ?? 36.0) : (eCfg.standingChargePence ?? 31.6))
+      Number(haStandingOverride ?? (isElectricHeating ? (eCfg.tou?.standingChargePence ?? 36.0) : (eCfg.standingChargePence ?? 31.6)))
     );
     const days = Math.max(0.25, Number(hours || 24) / 24);
 
@@ -1416,6 +1852,7 @@ export class EnergyCostService {
 
     return {
       currency,
+      currencyCode: loc.currency,
       heatingSource: specs.heatingSource,
       unitRatePence,
       tariffSource: source,

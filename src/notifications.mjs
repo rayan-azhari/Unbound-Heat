@@ -9,6 +9,44 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import { resolveLocale, formatCurrency, formatTemp, formatDeltaTemp } from "./units.mjs";
+
+export function formatWeeklyDigestNotification({ energy7d, sum7d, fddReport = null, config = null } = {}) {
+  const loc = resolveLocale(config || energy7d?.currency);
+  const hrs = (Number(sum7d?.heatingMinutes || 0) / 60).toFixed(1);
+  const slowFdd = (fddReport?.incidents || []).filter((i) => !i.immediatePush);
+  const fddSuffix = slowFdd.length > 0 ? ` Maintenance note: ${slowFdd.map((i) => i.title).join("; ")}.` : "";
+  const dhwPart = energy7d?.dhwKwh != null && Number(energy7d.dhwKwh) > 0
+    ? ` + ${energy7d.dhwKwh} kWh hot water (${formatCurrency(Number(energy7d.dhwCost || 0), loc)})`
+    : "";
+  const isMeasured = energy7d?.consumptionSource === "boiler_bus";
+  const estCostStr = formatCurrency(Number(energy7d?.estCost || 0), loc);
+  const totalSavedStr = formatCurrency(Number(energy7d?.totalSavedGbp || 0), loc);
+  const condSavedStr = formatCurrency(Number(energy7d?.condensingSavedGbp || 0), loc);
+  const autoSavedStr = formatCurrency(Number(energy7d?.automationSavedGbp || 0), loc);
+  return `Last 7 days: ${hrs}h heating (${isMeasured ? "" : "~"}${energy7d?.estKwh ?? 0} kWh, ${isMeasured ? "" : "est. "}${estCostStr})${dhwPart}. Estimated savings: ${totalSavedStr} (${condSavedStr} condensing + ${autoSavedStr} Away/Window). Comfort score: ${sum7d?.comfortScore ?? "--"}/100.${fddSuffix}`;
+}
+
+export function formatFrostGuardNotification({ roomName, temperatureC, frostMinC, targetC, config = null } = {}) {
+  const loc = resolveLocale(config);
+  return `${roomName || "Room"} dropped to ${formatTemp(temperatureC, loc)} (≤ ${formatTemp(frostMinC, loc)} floor). Heating enforced to ${formatTemp(targetC, loc)}.`;
+}
+
+export function formatBoilerFaultNotification({ effectiveTempC, targetC, elapsedMin, riseC, config = null } = {}) {
+  const loc = resolveLocale(config);
+  return `Calling for heat (${formatTemp(effectiveTempC, loc)} toward ${formatTemp(targetC, loc)}) for ${Math.round(Number(elapsedMin || 0))}m with only ${formatDeltaTemp(riseC, loc, { decimals: 2, signed: true })} change. Check boiler pressure, pilot, or power.`;
+}
+
+export function formatCondensationRiskNotification({ hygro, config = null } = {}) {
+  const loc = resolveLocale(config);
+  const idx = Number(hygro?.vttMouldIndex || 0).toFixed(2);
+  return `VTT Mould Index ${idx} (cold wall ${formatTemp(hygro?.tSurfC, loc)}, ${hygro?.rhSurfPct ?? "--"}% surface RH, dew point ${formatTemp(hygro?.dewPointC, loc)}). ${hygro?.advice || ""}`.trim();
+}
+
+export function formatOpenWindowNotification({ dropC, rhTag = "", durationMin, pauseMin, config = null } = {}) {
+  const loc = resolveLocale(config);
+  return `Temperature dropped ${formatDeltaTemp(-Math.abs(Number(dropC || 0)), loc, { decimals: 2, signed: true })}${rhTag} in ${Math.max(1, Math.round(Number(durationMin || 1)))}m. Heating paused for ${Math.round(Number(pauseMin || 20))} minutes.`;
+}
 
 const COOLDOWN_DB_KEY = "notif_cooldowns";
 const MAX_COOLDOWN_AGE_MS = 45 * 24 * 60 * 60 * 1000;

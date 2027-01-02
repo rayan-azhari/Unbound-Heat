@@ -6,12 +6,15 @@
  * - Date-aware multi-day X-axis labels in home timezone
  */
 import { formatHomeTime } from "./time.mjs";
+import { cToDisplay, normalizeTempUnit } from "./units.mjs";
 
-export function computeAxisBounds(readings, series = {}) {
+export function computeAxisBounds(readings, series = {}, tempUnit = "C") {
   const showIndoor = Boolean(series.indoor);
   const showTarget = Boolean(series.target);
   const showOutdoor = Boolean(series.outdoor);
   const showHumidity = Boolean(series.humidity);
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
 
   let minTemp = Infinity;
   let maxTemp = -Infinity;
@@ -20,16 +23,19 @@ export function computeAxisBounds(readings, series = {}) {
 
   for (const r of readings || []) {
     if (showIndoor && r.indoor_c != null) {
-      if (r.indoor_c < minTemp) minTemp = r.indoor_c;
-      if (r.indoor_c > maxTemp) maxTemp = r.indoor_c;
+      const v = toDisp(r.indoor_c);
+      if (v < minTemp) minTemp = v;
+      if (v > maxTemp) maxTemp = v;
     }
     if (showTarget && r.target_c != null) {
-      if (r.target_c < minTemp) minTemp = r.target_c;
-      if (r.target_c > maxTemp) maxTemp = r.target_c;
+      const v = toDisp(r.target_c);
+      if (v < minTemp) minTemp = v;
+      if (v > maxTemp) maxTemp = v;
     }
     if (showOutdoor && r.outdoor_c != null) {
-      if (r.outdoor_c < minTemp) minTemp = r.outdoor_c;
-      if (r.outdoor_c > maxTemp) maxTemp = r.outdoor_c;
+      const v = toDisp(r.outdoor_c);
+      if (v < minTemp) minTemp = v;
+      if (v > maxTemp) maxTemp = v;
     }
     if (showHumidity && r.humidity_pct != null) {
       if (r.humidity_pct < minHumRaw) minHumRaw = r.humidity_pct;
@@ -37,8 +43,8 @@ export function computeAxisBounds(readings, series = {}) {
     }
   }
 
-  let minY = Number.isFinite(minTemp) ? Math.floor(minTemp - 1) : 10;
-  let maxY = Number.isFinite(maxTemp) ? Math.ceil(maxTemp + 1) : 22;
+  let minY = Number.isFinite(minTemp) ? Math.floor(minTemp - 1) : (unit === "F" ? 50 : 10);
+  let maxY = Number.isFinite(maxTemp) ? Math.ceil(maxTemp + 1) : (unit === "F" ? 72 : 22);
   // Snap temperature bounds so all 4 grid intervals fall on exact integer degrees (zero label rounding drift)
   const rawSpanY = Math.max(4, maxY - minY);
   const stepY = Math.max(1, Math.ceil(rawSpanY / 4));
@@ -121,8 +127,10 @@ export function computeChartTooltipSide(relX) {
   return Number(relX) < 0.52 ? "right" : "left";
 }
 
-export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx = -1, isLight = false, timezone = "Europe/London", emptyMessage = "", roomSeries = [], showRoomCompare = false }) {
+export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx = -1, isLight = false, timezone = "Europe/London", emptyMessage = "", roomSeries = [], showRoomCompare = false, tempUnit = "C" }) {
   if (!canvas) return;
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
   const dpr = (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1;
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(280, rect.width || 340);
@@ -172,7 +180,8 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
     : readings;
   const { minY, spanY, minHum, maxHum, spanHum } = computeAxisBounds(
     boundsInput,
-    activeRooms.length > 0 ? { ...chartSeries, indoor: true } : chartSeries
+    activeRooms.length > 0 ? { ...chartSeries, indoor: true } : chartSeries,
+    unit
   );
 
   const minT = readings[0].ts;
@@ -182,7 +191,7 @@ export function renderTempChartCanvas(canvas, readings, { chartSeries, hoverIdx 
   const maxGapMs = Math.max(20 * 60 * 1000, Math.min(3 * 3600 * 1000, spanT / 40));
 
   const xOf = (ts) => pad.left + ((ts - minT) / spanT) * plotW;
-  const yOf = (v) => pad.top + (1 - (v - minY) / spanY) * plotH;
+  const yOf = (v) => pad.top + (1 - (toDisp(v) - minY) / spanY) * plotH;
   const yOfHum = (v) => pad.top + (1 - (v - minHum) / spanHum) * plotH;
 
   ctx.strokeStyle = gridCol;

@@ -24,6 +24,14 @@ function readAppVersionMetadata() {
 
 const APP_VERSION_META = readAppVersionMetadata();
 import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
+import { resolveLocale, formatCurrency, formatMinorRate, formatTemp, formatDeltaTemp } from "./units.mjs";
+import {
+  formatWeeklyDigestNotification,
+  formatFrostGuardNotification,
+  formatBoilerFaultNotification,
+  formatCondensationRiskNotification,
+  formatOpenWindowNotification,
+} from "./notifications.mjs";
 import {
   INTERNAL_GAIN_W_PER_M2,
   calcDewPointC,
@@ -455,10 +463,21 @@ export class HeatingAutomationEngine extends EventEmitter {
       });
       this.emit("update");
     });
-    this.localMeter = new LocalMeterBridgeService({ getConfig: () => this.config });
-    this.localMeter.on("reading", (reading) => this._ingestGlowCadReading(reading));
+    this.localMeter = new LocalMeterBridgeService({
+      getConfig: () => this.config,
+      haBridge: this.haBridge,
+    });
+    this.energy?.attachHaBridge?.(this.haBridge);
+    this.grid?.attachHaBridge?.(this.haBridge);
+    this.localMeter.on("reading", (reading) => this._ingestLocalMeterReading(reading));
     this.localMeter.on("solar_export", () => {
-      if (this.config.bridges?.solarPv?.enabled && (this.config.energy?.heatingSource || "gas_boiler") !== "gas_boiler") {
+      const br = this.config.bridges || {};
+      const solarConfigured = Boolean(
+        br.solarPv?.enabled ||
+        (br.haEnergy?.enabled && (br.haEnergy.solarExportEntityId || br.haEnergy.elecPowerEntityId)) ||
+        (br.genericMqttMeter?.enabled && (br.genericMqttMeter.exportTopic || br.genericMqttMeter.elecPowerPath))
+      );
+      if (solarConfigured && (this.config.energy?.heatingSource || "gas_boiler") !== "gas_boiler") {
         this.evaluateAndApply("solar_pv");
       }
     });
@@ -842,8 +861,12 @@ export class HeatingAutomationEngine extends EventEmitter {
       (thCfg.driver === "mqtt_climate" ||
         (thCfg.driver === "hybrid" && (thCfg.bindings || []).some((b) => b.driver === "mqtt_climate"))) &&
       Boolean(String(br.mqtt?.host || "").trim());
+    const needsMqttGenericMeter =
+      Boolean(br.genericMqttMeter?.enabled) &&
+      Boolean(br.genericMqttMeter?.gasTopic || br.genericMqttMeter?.elecTopic || br.genericMqttMeter?.exportTopic) &&
+      Boolean(String(br.mqtt?.host || "").trim());
 
-    if (br.mqtt?.enabled || needsMqttThermostat) {
+    if (br.mqtt?.enabled || needsMqttThermostat || needsMqttGenericMeter) {
       this.mqttClient = new MqttClient({
         host: br.mqtt.host,
         port: br.mqtt.port,
@@ -875,6 +898,11 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
     this.matter?.reconcileConfig?.(this.config);
     this.boilerBus.haBridge = this.haBridge;
+    this.localMeter.haBridge = this.haBridge;
+    this.energy?.attachHaBridge?.(this.haBridge);
+    this.grid?.attachHaBridge?.(this.haBridge);
+    this.energy?.reconcileHaSubscriptions?.();
+    this.grid?.reconcileHaSubscriptions?.();
     this.boilerBus.start();
     this.localMeter.start();
     this.haBridge.start();
@@ -900,20 +928,50 @@ export class HeatingAutomationEngine extends EventEmitter {
   }
 
   _ingestGlowCadReading(reading) {
+    return this._ingestLocalMeterReading(reading);
+  }
+
+  _ingestLocalMeterReading(reading) {
     if (!reading || !reading.fuel || !Number.isFinite(reading.ts) || this._restoringBackup) return;
     const fuel = reading.fuel;
+    const source = String(reading.source || "glow_cad_mqtt").trim() || "glow_cad_mqtt";
     if (fuel === "electricity" && reading.powerWatts != null && Number.isFinite(Number(reading.powerWatts)) && Number(reading.powerWatts) >= 0) {
       this._latestGlowCadElecPower = { watts: Number(reading.powerWatts), ts: Number(reading.ts) };
     }
     const slot = Math.floor(reading.ts / (30 * 60 * 1000)) * (30 * 60 * 1000);
+
+    const writeSlotDelta = (deltaKwh) => {
+      try {
+        // lint-allow-raw-meter: live local meter slot-delta upsert lookup (write-path)
+        const existing = this.db.getMeterReadingsSince?.(fuel, slot) || [];
+        const curRow = existing.find((r) => Number(r.ts) === slot);
+        const nextKwh = Number(((curRow ? Number(curRow.kwh || 0) : 0) + deltaKwh).toFixed(4));
+        this.db.upsertMeterReadings?.(fuel, [{ ts: slot, kwh: nextKwh }], source);
+        this._invalidateAnalyticsCache();
+      } catch {}
+    };
+
+    // Direct per-message delta mode (e.g. Shelly EM energy pulse or generic MQTT delta meter)
+    const hasDelta = reading.deltaKwh != null && reading.deltaKwh !== "" && Number.isFinite(Number(reading.deltaKwh)) && Number(reading.deltaKwh) >= 0;
+    if (hasDelta) {
+      const d = Number(reading.deltaKwh);
+      if (d > 20) return; // Reject physically impossible single-message spike
+      writeSlotDelta(d);
+      return;
+    }
+
     const hasCum = reading.cumulativeKwh != null && reading.cumulativeKwh !== "" && Number.isFinite(Number(reading.cumulativeKwh)) && Number(reading.cumulativeKwh) >= 0;
     const hasDay = reading.dayKwh != null && reading.dayKwh !== "" && Number.isFinite(Number(reading.dayKwh)) && Number(reading.dayKwh) >= 0;
-    const prevMap = this._glowCadLastCum.get(fuel) || {};
+    const mapKey = source === "glow_cad_mqtt" ? fuel : `${source}:${fuel}`;
+    const prevMap = this._glowCadLastCum.get(mapKey) || {};
     const useCum = hasCum && (Number(reading.cumulativeKwh) > 0 || (prevMap.cumulative?.val ?? 0) > 0 || !hasDay);
     const counterKind = useCum ? "cumulative" : (hasDay ? "day" : null);
     if (!counterKind) return;
     const val = Number(useCum ? reading.cumulativeKwh : reading.dayKwh);
     const prev = prevMap[counterKind] || null;
+    const lastReset = reading.lastReset != null && String(reading.lastReset).trim()
+      ? String(reading.lastReset).trim()
+      : null;
 
     const isNewLocalDay = (prevTs, curTs) => {
       try {
@@ -925,30 +983,34 @@ export class HeatingAutomationEngine extends EventEmitter {
       }
     };
 
-    const writeSlotDelta = (deltaKwh) => {
-      try {
-        // lint-allow-raw-meter: live Glow CAD slot-delta upsert lookup (write-path)
-        const existing = this.db.getMeterReadingsSince?.(fuel, slot) || [];
-        const curRow = existing.find((r) => Number(r.ts) === slot);
-        const nextKwh = Number(((curRow ? Number(curRow.kwh || 0) : 0) + deltaKwh).toFixed(4));
-        this.db.upsertMeterReadings?.(fuel, [{ ts: slot, kwh: nextKwh }], "glow_cad_mqtt");
-        this._invalidateAnalyticsCache();
-      } catch {}
-    };
+    // Explicit HA utility_meter / total_increasing `last_reset` boundary: rebase cleanly without losing post-reset usage
+    if (prev && lastReset && prev.lastReset && lastReset !== prev.lastReset && reading.ts > prev.ts) {
+      prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+      delete prevMap.pendingReset;
+      this._glowCadLastCum.set(mapKey, prevMap);
+      if (val === 0) {
+        writeSlotDelta(0);
+      } else if (val > 0 && val <= 20) {
+        writeSlotDelta(val);
+      }
+      return;
+    }
 
     // Ignore Zigbee HAN reboot / dropout 0-sentinel when previous counter was positive (except genuine midnight day-counter reset)
     if (val === 0 && prev && prev.val > 0) {
       const isMidnightDayReset = counterKind === "day" && prev.slot !== slot && isNewLocalDay(prev.ts, reading.ts);
       if (!isMidnightDayReset) return;
-      prevMap[counterKind] = { val: 0, ts: reading.ts, slot };
-      this._glowCadLastCum.set(fuel, prevMap);
+      prevMap[counterKind] = { val: 0, ts: reading.ts, slot, lastReset };
+      delete prevMap.pendingReset;
+      this._glowCadLastCum.set(mapKey, prevMap);
       writeSlotDelta(0);
       return;
     }
 
     if (!prev) {
-      prevMap[counterKind] = { val, ts: reading.ts, slot };
-      this._glowCadLastCum.set(fuel, prevMap);
+      prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+      delete prevMap.pendingReset;
+      this._glowCadLastCum.set(mapKey, prevMap);
       return;
     }
 
@@ -956,10 +1018,32 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (dtMs <= 0) return;
     const deltaKwh = val - prev.val;
     if (!Number.isFinite(deltaKwh) || deltaKwh < 0) {
-      // Genuine midnight day-counter rollover (e.g. 12.40 -> 0.05 next local day): rebase cleanly; ignore same-day glitches
+      // Genuine midnight day-counter rollover (e.g. 12.40 -> 0.05 next local day) or HA/MQTT cumulative meter reset
       if (counterKind === "day" && val > 0 && prev.slot !== slot && isNewLocalDay(prev.ts, reading.ts)) {
-        prevMap[counterKind] = { val, ts: reading.ts, slot };
-        this._glowCadLastCum.set(fuel, prevMap);
+        prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+        delete prevMap.pendingReset;
+        this._glowCadLastCum.set(mapKey, prevMap);
+      } else if (reading.allowMeterReset && counterKind === "cumulative" && val > 0) {
+        if (prev.slot !== slot && isNewLocalDay(prev.ts, reading.ts)) {
+          prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+          delete prevMap.pendingReset;
+          this._glowCadLastCum.set(mapKey, prevMap);
+        } else {
+          // Mid-day counter reboot / meter swap: require 2 consecutive monotonic post-reset readings (preserves 1-packet glitch immunity!)
+          const pend = prevMap.pendingReset;
+          if (!pend || val < pend.val || (reading.ts - pend.ts) > 2 * 3600 * 1000) {
+            prevMap.pendingReset = { val, ts: reading.ts, slot };
+            this._glowCadLastCum.set(mapKey, prevMap);
+          } else if (reading.ts > pend.ts && val >= pend.val) {
+            const postDelta = val - pend.val;
+            prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+            delete prevMap.pendingReset;
+            this._glowCadLastCum.set(mapKey, prevMap);
+            if (postDelta > 0 && postDelta <= 20) {
+              writeSlotDelta(postDelta);
+            }
+          }
+        }
       }
       return;
     }
@@ -969,14 +1053,16 @@ export class HeatingAutomationEngine extends EventEmitter {
     const impliedKw = deltaKwh / dtHours;
     if (deltaKwh > 20 || (deltaKwh > 0.25 && impliedKw > 45)) {
       if (dtMs > 10 * 60 * 1000) {
-        prevMap[counterKind] = { val, ts: reading.ts, slot };
-        this._glowCadLastCum.set(fuel, prevMap);
+        prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+        delete prevMap.pendingReset;
+        this._glowCadLastCum.set(mapKey, prevMap);
       }
       return;
     }
 
-    prevMap[counterKind] = { val, ts: reading.ts, slot };
-    this._glowCadLastCum.set(fuel, prevMap);
+    prevMap[counterKind] = { val, ts: reading.ts, slot, lastReset };
+    delete prevMap.pendingReset;
+    this._glowCadLastCum.set(mapKey, prevMap);
     if (deltaKwh === 0 && prev.slot === slot) return;
 
     writeSlotDelta(deltaKwh);
@@ -1189,6 +1275,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       targetC: pState?.targetC ?? 20,
       heatingSource,
       solarCfg: this.config.bridges?.solarPv,
+      locale: this.config.locale,
     });
     const upcomingGrid = Array.isArray(this.grid?.getData?.()?.upcomingSlots)
       ? this.grid.getData().upcomingSlots.map((s) => ({
@@ -1997,6 +2084,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       flatProfile: this.getEffectiveFlatProfile(),
       comfortCfg: this.config.comfort || {},
       ekfParams: st?.params ?? null,
+      locale: this.config.locale,
     });
   }
 
@@ -2269,7 +2357,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       let gridGco2 = fallbackGco2;
       if (gridSlots.length > 0) {
         for (const gs of gridSlots) {
-          if (ts >= gs.fromMs && ts < gs.fromMs + 30 * 60000) {
+          const endMs = Number.isFinite(gs.toMs) && gs.toMs > gs.fromMs ? gs.toMs : gs.fromMs + 30 * 60000;
+          if (ts >= gs.fromMs && ts < endMs) {
             gridGco2 = gs.gco2;
             break;
           }
@@ -2589,6 +2678,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       baselineEnvelopeCoolRate: thermal.envelopeCoolRateCPerHr ?? null,
       flatProfile: this.getEffectiveFlatProfile(),
       learnedWindSensitivity: thermal.learnedWindSensitivity ?? null,
+      locale: this.config.locale,
       now,
     });
 
@@ -2860,20 +2950,42 @@ export class HeatingAutomationEngine extends EventEmitter {
       }).catch(() => {});
     }
 
+    // Keep legacy energy.currencySymbol in sync and clear stale custom symbol overrides when switching registry currencies
+    if (cleanPatch?.locale && ("currency" in cleanPatch.locale || "currencySymbol" in cleanPatch.locale)) {
+      const prevCur = String(this.config.locale?.currency || "GBP").toUpperCase();
+      const nextCur = "currency" in cleanPatch.locale ? String(cleanPatch.locale.currency || "GBP").toUpperCase() : prevCur;
+      if (nextCur !== prevCur && nextCur !== "CUSTOM") {
+        if (!("currencySymbol" in cleanPatch.locale)) cleanPatch.locale.currencySymbol = "";
+        if (!("minorSymbol" in cleanPatch.locale)) cleanPatch.locale.minorSymbol = "";
+      }
+      const explicitEnergySym = cleanPatch.energy && "currencySymbol" in cleanPatch.energy;
+      if (!explicitEnergySym) {
+        const mergedLocale = deepMerge(this.config.locale || {}, cleanPatch.locale);
+        const resolvedSym = resolveLocale({ locale: mergedLocale }).symbol;
+        cleanPatch.energy = { ...(cleanPatch.energy || {}), currencySymbol: resolvedSym };
+      }
+    }
+
     this.config = this.db.saveConfig(deepMerge(this.config, cleanPatch));
     if (boilerTelemetryResetNeeded) {
       this.boilerBus.resetTelemetryState();
       this._boilerLiveRollup = null;
     }
     const thermostatChanged = Boolean(cleanPatch && "thermostat" in cleanPatch);
-    if (bridgesChanged || thermostatChanged) {
+    const haSubAffectingChanged = Boolean(
+      (cleanPatch?.energy && ("tariffMode" in cleanPatch.energy || "haTariff" in cleanPatch.energy)) ||
+      (cleanPatch?.gridOpt && ("provider" in cleanPatch.gridOpt || "haCarbonEntity" in cleanPatch.gridOpt))
+    );
+    if (bridgesChanged || thermostatChanged || haSubAffectingChanged) {
       this.haBridge?.pruneConfiguredEntities?.();
       this.matter?.reconcileConfig?.(this.config);
+      this.energy?.reconcileHaSubscriptions?.();
+      this.grid?.reconcileHaSubscriptions?.();
       if (this.timer) {
         this.startBridges();
       }
     }
-    const empcAffectingKeys = ["schedules", "temperatures", "mode", "control", "flatProfile", "energy", "rooms", "presence", "location", "thermostat"];
+    const empcAffectingKeys = ["schedules", "temperatures", "mode", "control", "flatProfile", "energy", "gridOpt", "rooms", "presence", "location", "thermostat"];
     const bridgesAffectEmpc = Boolean(
       cleanPatch?.bridges &&
       typeof cleanPatch.bridges === "object" &&
@@ -2984,12 +3096,15 @@ export class HeatingAutomationEngine extends EventEmitter {
         ? savedRuntime.boilerBusLastCommandedFlowC
         : null;
       this.actuatorLastState.clear();
+      this._glowCadLastCum.clear();
       this.thermalTracker = null;
       this.overshootTracker = null;
       this.lastHeatupInfo = null;
       this.smartMeter?.invalidateToken?.();
       this.seedTempBuffersFromDb(now);
       this.matter?.reconcileConfig?.(this.config);
+      this.energy?.reconcileHaSubscriptions?.();
+      this.grid?.reconcileHaSubscriptions?.();
       if (this.timer) {
         this.startBridges();
       }
@@ -3266,7 +3381,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const mins = Math.max(5, Math.min(1440, Math.round(Number(rawMins) || 120)));
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
     const mState = this.getRoomState(id);
-    const stepC = mState?.setpointStepC ?? 0.5;
+    const stepC = mState?.reportedUnit === "F" ? 0.1 : (mState?.setpointStepC ?? 0.5);
     const clamped = Math.max(frostC, Math.min(30.0, roundToStep(targetC, stepC)));
     const ov = this.getRoomOverrides(id);
     const room = this.getRoomConfig(id);
@@ -3307,7 +3422,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const indoorC = followMe.controlTempC ?? mState.temperatureC ?? uncompTargetC;
     const base = Math.max(indoorC, uncompTargetC);
     const desired = targetC != null ? targetC : base + (deltaC ?? 1.5);
-    const stepC = mState?.setpointStepC ?? 0.5;
+    const stepC = mState?.reportedUnit === "F" ? 0.1 : (mState?.setpointStepC ?? 0.5);
     const clamped = Math.max(frostC, Math.min(26.0, roundToStep(desired, stepC)));
 
     const ov = this.getRoomOverrides(id);
@@ -3320,11 +3435,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.config = this.db.saveConfig(deepMerge(this.config, { mode: { activeMode: "auto", modeUntil: null } }));
       this.configRevision++;
     }
+    const loc = resolveLocale(this.config);
+    const boostDisp = formatTemp(clamped, loc, { decimals: loc.tempUnit === "F" ? 0 : 1 });
     ov.boost = {
       targetC: clamped,
       startedAt: Date.now(),
       expiresAt: Date.now() + minutes * 60 * 1000,
-      label: `${clamped.toFixed(1)}°C for ${minutes}m`,
+      label: `${boostDisp} for ${minutes}m`,
     };
     this.persistRuntime();
     this.lastEmpcPlan = null;
@@ -3582,6 +3699,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       schedules: this.config.schedules,
       dismissedIds: this.config.dismissedSuggestions || [],
       timezone: this.config.location?.timezone || "Europe/London",
+      locale: this.config.locale,
     });
   }
 
@@ -4050,7 +4168,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.notifications?.notify({
         eventType: "openWindow",
         title: `${room.name}: Open window detected`,
-        message: `Temperature dropped -${dropC.toFixed(2)}°C${rhTag} in ${Math.max(1, Math.round(dtMin))}m. Heating paused for ${pauseMin} minutes.`,
+        message: formatOpenWindowNotification({
+          dropC,
+          rhTag,
+          durationMin: dtMin,
+          pauseMin,
+          config: this.config,
+        }),
         severity: "warning",
         dedupeKey: `open_window:${id}`,
         cooldownMinutes: 15,
@@ -4432,15 +4556,18 @@ export class HeatingAutomationEngine extends EventEmitter {
     const fm = d.followMe;
     const activeMode = this.config.mode?.activeMode || "auto";
     const frostC = Math.max(5, Math.min(12, Number(this.config.temperatures?.frostMinC ?? 8)));
+    const loc = resolveLocale(this.config);
+    const fmtT = (c, opts = {}) => formatTemp(c, loc, opts);
+    const fmtD = (dc, opts = {}) => formatDeltaTemp(dc, loc, opts);
     const steps = [];
 
     steps.push({
       step: "Frost Guard",
       active: rc === "frost_guard" || Boolean(d.frostGuardFloorActive),
-      impact: rc === "frost_guard" ? `Floor ${roundHalf(frostC + 0.5).toFixed(1)}°C` : d.frostGuardFloorActive ? "Active (above floor)" : "Standby",
+      impact: rc === "frost_guard" ? `Floor ${fmtT(roundHalf(frostC + 0.5))}` : d.frostGuardFloorActive ? "Active (above floor)" : "Standby",
       detail: rc === "frost_guard"
-        ? `Indoor temperature dropped to or below ${frostC.toFixed(1)}°C safety floor.`
-        : `Safety floor armed at ${frostC.toFixed(1)}°C (overrides Off mode; never caps higher targets).`,
+        ? `Indoor temperature dropped to or below ${fmtT(frostC)} safety floor.`
+        : `Safety floor armed at ${fmtT(frostC)} (overrides Off mode; never caps higher targets).`,
     });
 
     const tz = this.config.location?.timezone || "Europe/London";
@@ -4465,7 +4592,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       active: rc === "open_window",
       impact: rc === "open_window" ? "Paused (Off)" : "Clear",
       detail: d.openWindow
-        ? `Rapid drop (-${d.openWindow.dropC}°C) paused heating.`
+        ? `Rapid drop (${fmtD(-Math.abs(Number(d.openWindow.dropC || 0)), { decimals: 2 })}) paused heating.`
         : Array.isArray(d.haWindowContacts) && d.haWindowContacts.length > 0
           ? `Home Assistant window contact (${d.haWindowContacts.join(", ")}) paused heating.`
           : "No draught or open window detected.",
@@ -4474,9 +4601,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     steps.push({
       step: "Boost / Manual Hold",
       active: rc === "boost" || rc === "manual_hold",
-      impact: rc === "boost" || rc === "manual_hold" ? `${decision.desiredTargetC.toFixed(1)}°C` : "None",
+      impact: rc === "boost" || rc === "manual_hold" ? fmtT(decision.desiredTargetC) : "None",
       detail: d.boost
-        ? `Quick boost active: ${d.boost.label || `${d.boost.targetC}°C`}.`
+        ? `Quick boost active: ${d.boost.label || fmtT(d.boost.targetC)}.`
         : d.manualHold
           ? `Manual hold from ${d.manualHold.source || "user"}.`
           : "No active manual override.",
@@ -4496,11 +4623,11 @@ export class HeatingAutomationEngine extends EventEmitter {
     });
 
     if (sched?.currentBlock) {
-      const offTag = room.offsetC !== 0 ? ` (${room.offsetC > 0 ? "+" : ""}${room.offsetC}°C room offset)` : "";
+      const offTag = room.offsetC !== 0 ? ` (${fmtD(room.offsetC)} room offset)` : "";
       steps.push({
         step: "Base Schedule",
         active: ["schedule", "preheat", "optimal_stop", "solar_trim", "coast_in", "grid_preheat", "grid_coast", "multiroom_demand"].includes(rc),
-        impact: `${sched.currentBlock.targetC.toFixed(1)}°C`,
+        impact: fmtT(sched.currentBlock.targetC),
         detail: `${sched.scheduleName.toUpperCase()} · ${sched.currentBlock.label} (${sched.currentBlock.start})${offTag}.`,
       });
     }
@@ -4508,9 +4635,9 @@ export class HeatingAutomationEngine extends EventEmitter {
     steps.push({
       step: "Pre-Heat / Optimal Stop",
       active: rc === "preheat" || rc === "optimal_stop",
-      impact: rc === "preheat" ? `${d.preheatInfo?.nextTargetC?.toFixed?.(1) ?? decision.desiredTargetC.toFixed(1)}°C` : rc === "optimal_stop" ? "Coasting" : "Idle",
+      impact: rc === "preheat" ? fmtT(d.preheatInfo?.nextTargetC ?? decision.desiredTargetC) : rc === "optimal_stop" ? "Coasting" : "Idle",
       detail: rc === "preheat" && d.preheatInfo
-        ? `Warming ${d.preheatInfo.requiredLeadMin}m ahead for ${d.preheatInfo.nextStart} (${d.preheatInfo.weatherSource} ${d.preheatInfo.forecastTempC}°C).`
+        ? `Warming ${d.preheatInfo.requiredLeadMin}m ahead for ${d.preheatInfo.nextStart} (${d.preheatInfo.weatherSource} ${fmtT(d.preheatInfo.forecastTempC)}).`
         : rc === "optimal_stop"
           ? "Coasting early into upcoming lower setback."
           : d.preheatInfo
@@ -4528,23 +4655,23 @@ export class HeatingAutomationEngine extends EventEmitter {
     steps.push({
       step: "Grid / ToU Shift",
       active: Boolean(d.gridShift && d.gridShift.deltaC !== 0),
-      impact: d.gridShift?.deltaC ? `${d.gridShift.deltaC > 0 ? "+" : ""}${d.gridShift.deltaC}°C` : "Neutral",
+      impact: d.gridShift?.deltaC ? fmtD(d.gridShift.deltaC) : "Neutral",
       detail: d.gridShift?.reason || "Grid carbon / tariff shifting inactive or neutral.",
     });
 
     steps.push({
       step: "Coast-In Anti-Overshoot",
       active: Boolean(d.coastInActive),
-      impact: d.coastInActive ? "-0.5°C" : "Idle",
+      impact: d.coastInActive ? fmtD(-0.5) : "Idle",
       detail: d.coastInActive ? "Rising briskly near target; trimming early to damp thermal inertia." : "Not approaching target rapidly.",
     });
 
     steps.push({
       step: "Follow-Me Sensor",
       active: Boolean(fm?.active && fm.compensationC !== 0),
-      impact: fm?.active && fm.compensationC ? `${fm.compensationC > 0 ? "+" : ""}${fm.compensationC.toFixed(1)}°C` : "Off",
+      impact: fm?.active && fm.compensationC ? fmtD(fm.compensationC) : "Off",
       detail: fm?.active
-        ? `Steering toward ${(fm.activeSensors || []).map((s) => s.name).join(" + ")} (${fm.controlTempC?.toFixed?.(1)}°C).`
+        ? `Steering toward ${(fm.activeSensors || []).map((s) => s.name).join(" + ")} (${fmtT(fm.controlTempC)}).`
         : "Using primary thermostat sensor directly.",
     });
 
@@ -4649,7 +4776,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (mState.temperatureC <= frostC) {
         if (!this.frostGuardActive.get(id)) {
           this.frostGuardActive.set(id, true);
-          const msg = `${room.name} dropped to ${mState.temperatureC.toFixed(1)}°C (≤ ${frostC.toFixed(1)}°C floor). Heating enforced to ${frostTargetC.toFixed(1)}°C.`;
+          const msg = formatFrostGuardNotification({
+            roomName: room.name,
+            temperatureC: mState.temperatureC,
+            frostMinC: frostC,
+            targetC: frostTargetC,
+            config: this.config,
+          });
           this.db.logEvent("alert", `${room.name}: Frost guard activated`, msg);
           this.notifications?.notify({
             eventType: "frostGuard",
@@ -4669,6 +4802,9 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.frostGuardActive.get(id) ||
       (dryRun && mState.temperatureC != null && mState.temperatureC <= frostC)
     );
+    const loc = resolveLocale(this.config);
+    const fmtT = (c, opts = {}) => formatTemp(c, loc, opts);
+    const fmtD = (dc, opts = {}) => formatDeltaTemp(dc, loc, opts);
 
     const finalizeWithFrostFloor = (dec) => {
       if (!isFrostActive) return dec;
@@ -4678,7 +4814,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           desiredMode: "heat",
           desiredTargetC: frostTargetC,
           reasonCode: "frost_guard",
-          reasonText: `Frost protection active (${frostC.toFixed(1)}°C floor → ${frostTargetC.toFixed(1)}°C)`,
+          reasonText: `Frost protection active (${fmtT(frostC)} floor → ${fmtT(frostTargetC)})`,
           details: { ...(dec.details || {}), sched, thermal, followMe, frostMinC: frostC, frostTargetC, overriddenReason: dec.reasonCode },
           evaluatedAt: now,
         };
@@ -4734,7 +4870,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredMode: "off",
         desiredTargetC: mState.targetC ?? this.config.temperatures.awayC,
         reasonCode: "open_window",
-        reasonText: `Open window pause (-${activeOpenWindow.dropC}°C drop) · ${remMin}m left`,
+        reasonText: `Open window pause (${fmtD(-Math.abs(Number(activeOpenWindow.dropC || 0)), { decimals: 2 })} drop) · ${remMin}m left`,
         details: { openWindow: activeOpenWindow, sched, thermal, followMe },
         evaluatedAt: now,
       });
@@ -4750,7 +4886,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredMode: "heat",
         desiredTargetC: activeBoost.targetC,
         reasonCode: "boost",
-        reasonText: `Boost active (${activeBoost.targetC.toFixed(1)}°C) · ${remMin}m left`,
+        reasonText: `Boost active (${fmtT(activeBoost.targetC)}) · ${remMin}m left`,
         details: { boost: activeBoost, sched, thermal, followMe },
         evaluatedAt: now,
       });
@@ -4872,10 +5008,10 @@ export class HeatingAutomationEngine extends EventEmitter {
 
           if (neededRiseC > 0.2 && minsUntilReturn <= requiredLeadMin) {
             const fmApplied = this._applyFollowMeBounded(returnTargetC, followMe, mState, frostC);
-            let holReasonText = `Holiday return pre-heating to ${returnTargetC.toFixed(1)}°C (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${holWeather.tempC.toFixed(1)}°C)`;
+            let holReasonText = `Holiday return pre-heating to ${fmtT(returnTargetC)} (arriving in ${minsUntilReturn}m · ${holWeather.source === "forecast" ? "forecast" : "out"} ${fmtT(holWeather.tempC)})`;
             if (fmApplied.appliedC !== 0) {
               const names = followMe.activeSensors.map((s) => s.name).join(" + ");
-              holReasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+              holReasonText += ` · Follow-Me (${names}: ${fmtT(followMe.controlTempC)})`;
             }
             return finalizeWithFrostFloor({
               nodeId: id,
@@ -4888,24 +5024,26 @@ export class HeatingAutomationEngine extends EventEmitter {
             });
           }
           clearAutoLatches();
+          const holFloorC = Math.max(frostC, this.config.temperatures.holidayC);
           return finalizeWithFrostFloor({
             nodeId: id,
             desiredMode: "heat",
-            desiredTargetC: Math.max(frostC, this.config.temperatures.holidayC),
+            desiredTargetC: holFloorC,
             reasonCode: "holiday",
-            reasonText: `Holiday frost-guard (${Math.max(frostC, this.config.temperatures.holidayC)}°C) · return pre-heat scheduled`,
+            reasonText: `Holiday frost-guard (${fmtT(holFloorC, { decimals: loc.tempUnit === "F" ? 0 : (Number.isInteger(holFloorC) ? 0 : 1) })}) · return pre-heat scheduled`,
             details: { sched, thermal, holidayReturnAt: retRaw, requiredLeadMin, followMe },
             evaluatedAt: now,
           });
         }
       } else {
         clearAutoLatches();
+        const holFloorC = Math.max(frostC, this.config.temperatures.holidayC);
         return finalizeWithFrostFloor({
           nodeId: id,
           desiredMode: "heat",
-          desiredTargetC: Math.max(frostC, this.config.temperatures.holidayC),
+          desiredTargetC: holFloorC,
           reasonCode: "holiday",
-          reasonText: `Holiday frost-guard mode (${Math.max(frostC, this.config.temperatures.holidayC)}°C)${modeTimerTag}`,
+          reasonText: `Holiday frost-guard mode (${fmtT(holFloorC, { decimals: loc.tempUnit === "F" ? 0 : (Number.isInteger(holFloorC) ? 0 : 1) })})${modeTimerTag}`,
           details: { sched, thermal, followMe, ...modeTimerDetails },
           evaluatedAt: now,
         });
@@ -4964,7 +5102,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         desiredMode: "heat",
         desiredTargetC: awayT,
         reasonCode: "away",
-        reasonText: `Auto-Away (no phones on Wi-Fi) · ${awayT}°C`,
+        reasonText: `Auto-Away (no phones on Wi-Fi) · ${fmtT(awayT, { decimals: loc.tempUnit === "F" ? 0 : (Number.isInteger(awayT) ? 0 : 1) })}`,
         details: { sched, thermal, followMe },
         evaluatedAt: now,
       });
@@ -4975,10 +5113,10 @@ export class HeatingAutomationEngine extends EventEmitter {
       clearAutoLatches();
       const ecoBase = Math.max(frostC, Math.min(26, roundHalf(this.config.temperatures.ecoC + room.offsetC)));
       const fmApplied = this._applyFollowMeBounded(ecoBase, followMe, mState, frostC);
-      let ecoText = `Eco mode active (${ecoBase.toFixed(1)}°C)${modeTimerTag}`;
+      let ecoText = `Eco mode active (${fmtT(ecoBase)})${modeTimerTag}`;
       if (fmApplied.appliedC !== 0) {
         const names = followMe.activeSensors.map((s) => s.name).join(" + ");
-        ecoText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+        ecoText += ` · Follow-Me (${names}: ${fmtT(followMe.controlTempC)})`;
       }
       return finalizeWithFrostFloor({
         nodeId: id,
@@ -4995,10 +5133,10 @@ export class HeatingAutomationEngine extends EventEmitter {
     let targetC = Math.max(frostC, Math.min(26, roundHalf(sched.currentBlock.targetC + room.offsetC)));
     const nextBlockTargetC = Math.max(frostC, Math.min(26, roundHalf(sched.nextBlock.targetC + room.offsetC)));
     let reasonCode = preArrivalActive ? "pre_arrival" : "schedule";
-    const offTag = room.offsetC !== 0 ? ` (${room.offsetC > 0 ? "+" : ""}${room.offsetC}° room offset)` : "";
+    const offTag = room.offsetC !== 0 ? ` (${fmtD(room.offsetC, { withUnit: false })} room offset)` : "";
     let reasonText = preArrivalActive
-      ? `Pre-arrival warm-up (${this.preArrival.person}) · heating to ${targetC.toFixed(1)}°C`
-      : `${sched.scheduleName.toUpperCase()} schedule · ${sched.currentBlock.label} (${targetC.toFixed(1)}°C)${offTag}`;
+      ? `Pre-arrival warm-up (${this.preArrival.person}) · heating to ${fmtT(targetC)}`
+      : `${sched.scheduleName.toUpperCase()} schedule · ${sched.currentBlock.label} (${fmtT(targetC)})${offTag}`;
 
     const weatherCompOn = this.config.flatProfile?.weatherCompEnabled !== false;
 
@@ -5076,7 +5214,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           targetC = nextBlockTargetC;
           reasonCode = "preheat";
           const wTag = fcWeather.source === "forecast" ? "forecast" : "out";
-          reasonText = `Adaptive pre-heating to ${targetC.toFixed(1)}°C for ${sched.nextBlock.start} (${wTag} ${fcWeather.tempC.toFixed(1)}°C, wind ×${windMult})`;
+          reasonText = `Adaptive pre-heating to ${fmtT(targetC)} for ${sched.nextBlock.start} (${wTag} ${fmtT(fcWeather.tempC)}, wind ×${windMult})`;
         }
       }
     } else if (!dryRun && existingPreLatch && existingPreLatch.nextStart !== sched.nextBlock.start) {
@@ -5142,7 +5280,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         targetC = roundHalf(targetC - trim);
         solarTrimmed = true;
         reasonCode = "solar_trim";
-        reasonText = `Facade solar gain (${curIrr} W/m²) · trimmed -${trim}°C to avoid overshoot`;
+        reasonText = `Facade solar gain (${curIrr} W/m²) · trimmed ${fmtD(-Math.abs(trim))} to avoid overshoot`;
       } else if (!dryRun && solarLatch) {
         this.solarTrimLatch.delete(id);
       }
@@ -5150,7 +5288,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.solarTrimLatch.delete(id);
     }
 
-    // Optional Dynamic UK Grid Carbon / Octopus Agile-Cosy thermal-mass shift (respects heatingSource)
+    // Optional Dynamic Grid Carbon / Dynamic Electricity Tariff thermal-mass shift (respects heatingSource)
     let gridShift = { deltaC: 0, state: "disabled", reason: "" };
     if (reasonCode === "schedule" && targetC >= 18.5) {
       gridShift = computeGridShift({
@@ -5159,6 +5297,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         energyTariff: this.energy?.getActiveUnitRatePence?.() || null,
         localHour: localNow.hour,
         heatingSource: this.config.energy?.heatingSource || "gas_boiler",
+        locale: this.config.locale,
       });
       if (gridShift.deltaC !== 0) {
         targetC = Math.max(15.0, Math.min(25.0, roundHalf(targetC + gridShift.deltaC)));
@@ -5188,11 +5327,12 @@ export class HeatingAutomationEngine extends EventEmitter {
         tWallSurfaceC,
         operativeBoostEnabled: true,
         maxBoostC: this.config.comfort?.operativeBoostMaxC ?? 0.5,
+        locale: this.config.locale,
       });
       if (op.operativeBoostC > 0) {
         operativeBoostC = op.operativeBoostC;
         targetC = Math.max(frostC, Math.min(26.0, roundHalf(targetC + operativeBoostC)));
-        reasonText = `${reasonText} · Operative cold-wall boost +${operativeBoostC.toFixed(1)}°C`;
+        reasonText = `${reasonText} · Operative cold-wall boost ${fmtD(operativeBoostC)}`;
       }
     }
 
@@ -5229,7 +5369,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         targetC = roundHalf(targetC - 0.5);
         coastInActive = true;
         reasonCode = "coast_in";
-        reasonText = `Thermal-inertia coast-in (-0.5°C, rising +${riseRate}°C/h) to prevent overshoot`;
+        reasonText = `Thermal-inertia coast-in (${fmtD(-0.5)}, rising ${fmtD(riseRate, { decimals: 2, signed: true, suffix: "/h" })}) to prevent overshoot`;
       } else if (!dryRun && latch) {
         this.coastInLatch.delete(id);
         this.coastInCooldownUntil.set(id, now + 15 * 60 * 1000);
@@ -5252,6 +5392,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         targetC,
         heatingSource: this.config.energy?.heatingSource || "gas_boiler",
         solarCfg: this.config.bridges.solarPv,
+        locale: this.config.locale,
       });
       if (dump.active && dump.boostC > 0) {
         const maxDumpC = Math.min(25.0, Number(this.config.bridges.solarPv.maxIndoorC ?? 23.0));
@@ -5293,8 +5434,9 @@ export class HeatingAutomationEngine extends EventEmitter {
           const stepC = mState?.setpointStepC ?? 0.5;
           targetC = Math.max(frostC, Math.min(26.0, roundToStep(plan.desiredTargetC, stepC)));
           reasonCode = "empc_active";
-          const opTag = planOpBoostC > 0 ? ` · Operative cold-wall boost +${planOpBoostC.toFixed(1)}°C` : "";
-          reasonText = `eMPC (${plan.presetLabel}) · optimal target ${targetC.toFixed(1)}°C (est. 24h ${plan.projectedCostPence.toFixed(0)}p)${opTag}`;
+          const opTag = planOpBoostC > 0 ? ` · Operative cold-wall boost ${fmtD(planOpBoostC)}` : "";
+          const cost24hStr = formatMinorRate(plan.projectedCostPence, loc, { decimals: 0, unit: "" });
+          reasonText = `eMPC (${plan.presetLabel}) · optimal target ${fmtT(targetC)} (est. 24h ${cost24hStr})${opTag}`;
           empcApplied = { active: true, fallback: false, preset: plan.preset, u0: plan.u0, solveMs: plan.solveMs };
         } else {
           empcApplied = {
@@ -5329,7 +5471,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     if (fmApplied.appliedC !== 0 || fmApplied.targetC !== preFmTargetC) {
       targetC = fmApplied.targetC;
       const names = followMe.activeSensors.map((s) => s.name).join(" + ");
-      reasonText += ` · Follow-Me (${names}: ${followMe.controlTempC.toFixed(1)}°C)`;
+      reasonText += ` · Follow-Me (${names}: ${fmtT(followMe.controlTempC)})`;
     }
 
     const finalStepC = mState?.setpointStepC ?? 0.5;
@@ -5465,14 +5607,15 @@ export class HeatingAutomationEngine extends EventEmitter {
         if (pDec.desiredMode !== "heat" || pDec.desiredTargetC < minRelayTarget) {
           const basePrimaryTarget = pDec.desiredMode === "heat" ? pDec.desiredTargetC : minRelayTarget;
           const aggTarget = Math.max(basePrimaryTarget, minRelayTarget);
+          const aggTargetStr = formatTemp(aggTarget, this.config);
           const aggDec = {
             ...pDec,
             desiredMode: "heat",
             desiredTargetC: aggTarget,
             reasonCode: hasSecondaryFrost ? "frost_guard" : "multiroom_demand",
             reasonText: hasSecondaryFrost
-              ? `Frost-guard master relay demand from ${demandingRooms.join(", ")} (calling ${aggTarget.toFixed(1)}°C)`
-              : `Master boiler demand from ${demandingRooms.join(", ")} (calling ${aggTarget.toFixed(1)}°C)`,
+              ? `Frost-guard master relay demand from ${demandingRooms.join(", ")} (calling ${aggTargetStr})`
+              : `Master boiler demand from ${demandingRooms.join(", ")} (calling ${aggTargetStr})`,
             details: { ...(pDec.details || {}), demandingRooms, secondaryFrostGuard: hasSecondaryFrost },
           };
           aggDec.details.explainSteps = this.buildExplainSteps(aggDec, this.getRoomConfig(primaryId), this.getEffectivePresenceState(now));
@@ -5509,7 +5652,7 @@ export class HeatingAutomationEngine extends EventEmitter {
             computedByNode.set(bid, {
               ...prevDec,
               desiredTargetC: Math.min(25.0, roundHalf(prevDec.desiredTargetC + 0.5)),
-              reasonText: `${prevDec.reasonText} · Multi-zone load batched (+0.5°C)`,
+              reasonText: `${prevDec.reasonText} · Multi-zone load batched (${formatDeltaTemp(0.5, this.config)})`,
               details: { ...(prevDec.details || {}), loadBatched: true },
             });
           }
@@ -5825,7 +5968,13 @@ export class HeatingAutomationEngine extends EventEmitter {
             } else if (elapsedMin >= checkMin && !existing.faultActive) {
               existing.faultActive = true;
               existing.alertedAt = now;
-              const msg = `Calling for heat (${effectiveTempC.toFixed(1)}°C toward ${uncompTargetC.toFixed(1)}°C) for ${Math.round(elapsedMin)}m with only ${riseC >= 0 ? "+" : ""}${riseC.toFixed(2)}°C change. Check boiler pressure, pilot, or power.`;
+              const msg = formatBoilerFaultNotification({
+                effectiveTempC,
+                targetC: uncompTargetC,
+                elapsedMin,
+                riseC,
+                config: this.config,
+              });
               this.db.logEvent("alert", `${room.name}: Boiler fault suspected`, msg);
               Promise.resolve(
                 this.notifications?.notify({
@@ -5855,7 +6004,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       this.notifications?.notify({
         eventType: "condensationRisk",
         title: "Sustained Wall Condensation / Mould Risk (VTT)",
-        message: `VTT Mould Index ${hygro.vttMouldIndex.toFixed(2)} (cold wall ${hygro.tSurfC}°C, ${hygro.rhSurfPct}% surface RH, dew point ${hygro.dewPointC}°C). ${hygro.advice}`,
+        message: formatCondensationRiskNotification({ hygro, config: this.config }),
         severity: "warning",
         dedupeKey: "condensation_risk",
         cooldownMinutes: 360,
@@ -5872,15 +6021,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (local.weekday === "Sun" && local.hour >= 19 && local.hour < 21 && this.lastDigestWeek !== local.dateStr) {
         const energy7d = this.getEnergySummary(168, primaryId);
         const sum7d = this.db.getDailySummary(now - 7 * 24 * 3600 * 1000, primaryId);
-        const hrs = (sum7d.heatingMinutes / 60).toFixed(1);
-        const cur = energy7d.currency;
-        const slowFdd = (fddReport?.incidents || []).filter((i) => !i.immediatePush);
-        const fddSuffix = slowFdd.length > 0 ? ` Maintenance note: ${slowFdd.map((i) => i.title).join("; ")}.` : "";
-        const dhwPart = energy7d.dhwKwh != null && energy7d.dhwKwh > 0
-          ? ` + ${energy7d.dhwKwh} kWh hot water (${cur}${Number(energy7d.dhwCost || 0).toFixed(2)})`
-          : "";
-        const isMeasured = energy7d.consumptionSource === "boiler_bus";
-        const msg = `Last 7 days: ${hrs}h heating (${isMeasured ? "" : "~"}${energy7d.estKwh} kWh, ${isMeasured ? "" : "est. "}${cur}${energy7d.estCost.toFixed(2)})${dhwPart}. Estimated savings: ${cur}${energy7d.totalSavedGbp.toFixed(2)} (${cur}${energy7d.condensingSavedGbp.toFixed(2)} condensing + ${cur}${energy7d.automationSavedGbp.toFixed(2)} Away/Window). Comfort score: ${sum7d.comfortScore ?? "--"}/100.${fddSuffix}`;
+        const msg = formatWeeklyDigestNotification({ energy7d, sum7d, fddReport, config: this.config });
         this.digestInFlight = true;
         Promise.resolve(
           this.notifications.notify({
@@ -6367,6 +6508,8 @@ export class HeatingAutomationEngine extends EventEmitter {
       elecDays: elecCoveredDays,
       energyCfg: { ...(this.config.energy || {}), timezone: this.config.location?.timezone || "Europe/London" },
       energyService: this.energy,
+      locale: this.config.locale,
+      location: this.config.location,
     });
 
     const suggestions = this.getScheduleSuggestions();
@@ -6474,7 +6617,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this._advisorSnoozeRev++;
     this.persistRuntime();
     this._invalidateAnalyticsCache();
-    this.db.logEvent("advisor", `Applied: ${item.title}`, `Est. saving ~${raw.currency}${item.monthlySavingsGbp.toFixed(2)}/mo`);
+    this.db.logEvent("advisor", `Applied: ${item.title}`, `Est. saving ~${formatCurrency(item.monthlySavingsGbp, this.config)}/mo`);
     if (!item.applyStrategy) {
       await this.evaluateAndApply("advisor_apply");
     }
@@ -6528,6 +6671,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       outdoorHumidityPct,
       isTopFloor,
       wallConstruction,
+      locale: this.config.locale,
     });
     const watchdog = this.getWatchdogStatus(now);
     const analytics = this._getCachedHeavyAnalytics(now, primaryId, thermal);
@@ -6542,6 +6686,7 @@ export class HeatingAutomationEngine extends EventEmitter {
       weather: wData,
       flatProfile: this.config.flatProfile || {},
       activeMode: this.config.mode?.activeMode || "auto",
+      locale: this.config.locale,
     });
     const followMe = this.getFollowMeCompensation(primaryId, new Date(now), { dryRun: true });
     const sensors = typeof this.matter.getAllSensors === "function"
@@ -6579,6 +6724,7 @@ export class HeatingAutomationEngine extends EventEmitter {
           outdoorHumidityPct,
           isTopFloor,
           wallConstruction,
+          locale: this.config.locale,
         }),
         decision: dec,
         boost: ov.boost,
@@ -6591,7 +6737,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     for (const r of rooms) {
       riseRatesByNode.set(r.nodeId, this.getRecentRiseRateCPerHr(r.nodeId, now));
     }
-    const hydraulicBalance = computeHydraulicBalance({ rooms, riseRatesByNode });
+    const hydraulicBalance = computeHydraulicBalance({ rooms, riseRatesByNode, locale: this.config.locale });
 
     const ekf = this.getEkfSummary(primaryId);
     const hygrothermal = this.getHygrothermalStatus(primaryId, mState);
@@ -6763,7 +6909,8 @@ export class HeatingAutomationEngine extends EventEmitter {
     }
 
     const tz = this.config.location?.timezone || "Europe/London";
-    const currency = this.config.energy?.currencySymbol || "£";
+    const loc = resolveLocale(this.config);
+    const currency = loc.symbol;
     const sinceMs = now - nDays * 86400_000;
     const readings = this.db.getReadingsSince?.(sinceMs, 15000, nid) || [];
 

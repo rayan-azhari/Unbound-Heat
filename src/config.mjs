@@ -7,6 +7,8 @@
  * gitignored `data/thermostat.db` and editable anytime from the PWA Settings tab.
  */
 
+import { SUPPORTED_CURRENCIES } from "./units.mjs";
+
 export const WALL_CONSTRUCTION_PRESETS = {
   insulated: {
     label: "Insulated / Modern Cavity",
@@ -222,6 +224,12 @@ export const DEFAULT_LEARNED_PHYSICS = {
 };
 
 export const DEFAULT_CONFIG = {
+  locale: {
+    currency: "GBP",              // "GBP" | "EUR" | "USD" | "CAD" | "AUD" | "CHF" | "SEK" | "NOK" | "DKK" | "CUSTOM"
+    currencySymbol: "",           // Optional custom major symbol override (blank = registry default)
+    minorSymbol: "",              // Optional custom minor symbol override (blank = registry default)
+    tempUnit: "C",                // "C" | "F" (UI/prose boundary only; physics & SQLite strictly °C)
+  },
   location: {
     city: "London",
     postcode: "SW1A 1AA",
@@ -339,15 +347,21 @@ export const DEFAULT_CONFIG = {
   },
   energy: {
     heatingSource: "gas_boiler",  // "gas_boiler" | "heat_pump" | "electric_direct"
-    tariffMode: "fixed",          // "fixed" | "octopus" | "octopus_agile" | "octopus_cosy" | "tou_static"
-    unitRatePence: 6.24,          // Primary heating fuel unit rate (p/kWh)
-    standingChargePence: 31.6,    // Daily gas/fuel standing charge (p/day)
-    boilerOutputKw: 5.5,          // Active warm-up modulated gas input (kW, auto-calibrated from DCC meter)
+    tariffMode: "fixed",          // "fixed" | "octopus" | "octopus_agile" | "octopus_cosy" | "tou_static" | "ha_tariff_sensor"
+    unitRatePence: 6.24,          // Primary heating fuel unit rate (minor currency units / kWh)
+    standingChargePence: 31.6,    // Daily gas/fuel standing charge (minor currency units / day)
+    boilerOutputKw: 5.5,          // Active warm-up modulated gas input (kW, auto-calibrated from meter)
     currencySymbol: "£",
     octopusRegion: "C",           // UK GSP region (C = London)
     octopusProduct: "SILVER-24-12-31",
     octopusAgileProduct: "",      // Optional override (blank = auto-discover / latest Agile)
     octopusCosyProduct: "",       // Optional override (blank = auto-discover / latest Cosy)
+    haTariff: {
+      entityId: "",               // Primary HA price sensor (Nord Pool, ENTSO-E, Tibber, Amber Electric, etc.)
+      gasEntityId: "",            // Optional separate HA gas price sensor
+      unitScale: "auto",          // "auto" | "major_per_kwh" | "minor_per_kwh"
+      standingChargePence: null,  // Optional daily standing charge override (minor currency units / day)
+    },
     boiler: {
       preset: "worcester_greenstar_4000_25", // Key in BOILER_PRESETS or "custom"
       controlType: "relay_tpi",              // "relay_tpi" (230V Switched Live TPI) | "modulating" (OpenTherm / EMS)
@@ -513,6 +527,33 @@ export const DEFAULT_CONFIG = {
       enabled: false,
       topicPrefix: "glow/CAD/SENSOR",
     },
+    haEnergy: {
+      enabled: false,
+      gasEntityId: "",            // HA cumulative gas sensor (kWh / Wh / m³ / ft³)
+      elecEntityId: "",           // HA cumulative electricity import sensor (kWh / Wh)
+      elecPowerEntityId: "",      // Optional live electricity power sensor (W / kW)
+      solarExportEntityId: "",    // Optional live solar export sensor (W / kW)
+      gasUnit: "auto",            // "auto" | "kwh" | "wh" | "m3"
+      elecUnit: "auto",           // "auto" | "kwh" | "wh"
+      gasM3ToKwh: 11.1868,        // Configurable gas m³ -> kWh calorific conversion factor
+    },
+    genericMqttMeter: {
+      enabled: false,
+      gasTopic: "",               // e.g. "dsmr/reading/gas_delivered"
+      elecTopic: "",              // e.g. "shellies/em/0/total"
+      exportTopic: "",            // Optional live solar export topic
+      gasValuePath: "",           // Optional safe dot-path inside JSON payload
+      gasUnit: "kwh",             // "kwh" | "wh" | "m3"
+      gasCounterMode: "cumulative", // "cumulative" | "day" | "delta"
+      gasM3ToKwh: 11.1868,        // Configurable gas m³ -> kWh calorific conversion factor
+      elecValuePath: "",          // Optional safe dot-path inside JSON payload
+      elecPowerPath: "",          // Optional live power dot-path
+      elecPowerUnit: "w",         // "w" | "kw"
+      elecUnit: "kwh",            // "kwh" | "wh"
+      elecCounterMode: "cumulative", // "cumulative" | "day" | "delta"
+      exportValuePath: "",        // Optional export dot-path
+      exportUnit: "w",            // "w" | "kw"
+    },
     octopus: {
       enabled: false,
       accountNumber: "",
@@ -538,6 +579,8 @@ export const DEFAULT_CONFIG = {
   },
   gridOpt: {
     enabled: false,               // Optional thermal-mass shifting for heat pumps / Agile / low-carbon grid
+    provider: "auto",             // "auto" | "uk_neso" | "ha_carbon_sensor"
+    haCarbonEntity: "",           // Optional HA gCO2/kWh entity (e.g. sensor.electricity_maps_co2_intensity)
     preheatBoostC: 0.5,
     peakTrimC: 0.5,
     lowCarbonThresholdGco2: 140,
@@ -571,11 +614,21 @@ export const DEFAULT_CONFIG = {
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const OBJECT_SECTIONS = new Set([
-  "location", "flatProfile", "temperatures", "mode", "schedules",
+  "locale", "location", "flatProfile", "temperatures", "mode", "schedules",
   "presence", "openWindow", "watchdog", "energy", "smartMeter",
   "notifications", "sensorControl", "multiRoom", "control", "comfort",
   "occupancy", "bridges", "gridOpt", "maintenance", "thermostat", "matter", "rooms",
 ]);
+
+const ALLOWED_CURRENCIES = new Set(SUPPORTED_CURRENCIES);
+const HA_TARIFF_UNIT_SCALES = new Set(["auto", "major_per_kwh", "minor_per_kwh"]);
+const GRID_CARBON_PROVIDERS = new Set(["auto", "uk_neso", "ha_carbon_sensor"]);
+const HA_ENERGY_GAS_UNITS = new Set(["auto", "kwh", "wh", "m3", "ft3", "ccf", "therm", "mj", "gj"]);
+const HA_ENERGY_ELEC_UNITS = new Set(["auto", "kwh", "wh", "mwh"]);
+const MQTT_METER_GAS_UNITS = new Set(["kwh", "wh", "m3", "ft3", "ccf", "therm", "mj", "gj"]);
+const MQTT_METER_ELEC_UNITS = new Set(["kwh", "wh", "mwh"]);
+const MQTT_METER_COUNTER_MODES = new Set(["cumulative", "day", "delta"]);
+const MQTT_METER_POWER_UNITS = new Set(["w", "kw"]);
 
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -878,6 +931,38 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     if (isPlainObject(clean.notifications.webhook)) delete clean.notifications.webhook.hasUrl;
   }
 
+  if (isPlainObject(clean.locale)) {
+    const lc = clean.locale;
+    if ("currency" in lc) {
+      const code = String(lc.currency || "GBP").trim().toUpperCase();
+      if (!ALLOWED_CURRENCIES.has(code)) {
+        throw new Error(`Invalid config: locale.currency must be one of ${SUPPORTED_CURRENCIES.join(", ")}`);
+      }
+      lc.currency = code;
+    }
+    if ("currencySymbol" in lc) {
+      const sym = String(lc.currencySymbol || "").trim().slice(0, 6);
+      if (/[\r\n\0<>]/.test(sym)) {
+        throw new Error("Invalid config: locale.currencySymbol contains invalid characters");
+      }
+      lc.currencySymbol = sym;
+    }
+    if ("minorSymbol" in lc) {
+      const minor = String(lc.minorSymbol || "").trim().slice(0, 8);
+      if (/[\r\n\0<>]/.test(minor)) {
+        throw new Error("Invalid config: locale.minorSymbol contains invalid characters");
+      }
+      lc.minorSymbol = minor;
+    }
+    if ("tempUnit" in lc) {
+      const tu = String(lc.tempUnit || "C").trim().toUpperCase();
+      if (tu !== "C" && tu !== "F") {
+        throw new Error("Invalid config: locale.tempUnit must be C or F");
+      }
+      lc.tempUnit = tu;
+    }
+  }
+
   if (isPlainObject(clean.location)) {
     const loc = clean.location;
     if ("city" in loc) loc.city = String(loc.city || "").trim().slice(0, 80);
@@ -1140,10 +1225,37 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
     }
     if ("tariffMode" in e) {
       const tm = String(e.tariffMode || "fixed").trim();
-      if (!["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static"].includes(tm)) {
-        throw new Error("Invalid config: energy.tariffMode must be fixed, octopus, octopus_agile, octopus_cosy, or tou_static");
+      if (!["fixed", "octopus", "octopus_agile", "octopus_cosy", "tou_static", "ha_tariff_sensor"].includes(tm)) {
+        throw new Error("Invalid config: energy.tariffMode must be fixed, octopus, octopus_agile, octopus_cosy, tou_static, or ha_tariff_sensor");
       }
       e.tariffMode = tm;
+    }
+    if ("haTariff" in e) {
+      if (!isPlainObject(e.haTariff)) {
+        throw new Error('Invalid config: "energy.haTariff" must be an object');
+      }
+      const ht = e.haTariff;
+      for (const ek of ["entityId", "gasEntityId"]) {
+        if (ek in ht) {
+          const raw = String(ht[ek] || "").trim().toLowerCase().slice(0, 128);
+          if (raw && !HA_ENTITY_RE.test(raw)) {
+            throw new Error(`Invalid config: energy.haTariff.${ek} must be a valid HA entity_id (domain.object_id)`);
+          }
+          ht[ek] = raw;
+        }
+      }
+      if ("unitScale" in ht) {
+        const sc = String(ht.unitScale || "auto").trim().toLowerCase();
+        if (!HA_TARIFF_UNIT_SCALES.has(sc)) {
+          throw new Error("Invalid config: energy.haTariff.unitScale must be auto, major_per_kwh, or minor_per_kwh");
+        }
+        ht.unitScale = sc;
+      }
+      if ("standingChargePence" in ht) {
+        ht.standingChargePence = ht.standingChargePence === null || ht.standingChargePence === ""
+          ? null
+          : clampFinite(ht.standingChargePence, 0, 5000, "energy.haTariff.standingChargePence");
+      }
     }
     if ("unitRatePence" in e) e.unitRatePence = clampFinite(e.unitRatePence, 0, 200, "energy.unitRatePence");
     if ("standingChargePence" in e) e.standingChargePence = clampFinite(e.standingChargePence, 0, 300, "energy.standingChargePence");
@@ -1572,6 +1684,102 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
       if ("enabled" in br.glowCad) br.glowCad.enabled = Boolean(br.glowCad.enabled);
       if ("topicPrefix" in br.glowCad) br.glowCad.topicPrefix = String(br.glowCad.topicPrefix || "").trim().slice(0, 128);
     }
+    if ("haEnergy" in br) {
+      if (!isPlainObject(br.haEnergy)) {
+        throw new Error('Invalid config: "bridges.haEnergy" must be an object');
+      }
+      const he = br.haEnergy;
+      if ("enabled" in he) he.enabled = Boolean(he.enabled);
+      for (const ek of ["gasEntityId", "elecEntityId", "elecPowerEntityId", "solarExportEntityId"]) {
+        if (ek in he) {
+          const raw = String(he[ek] || "").trim().toLowerCase().slice(0, 128);
+          if (raw && !HA_ENTITY_RE.test(raw)) {
+            throw new Error(`Invalid config: bridges.haEnergy.${ek} must be a valid HA entity_id (domain.object_id)`);
+          }
+          he[ek] = raw;
+        }
+      }
+      if ("gasUnit" in he) {
+        const u = String(he.gasUnit || "auto").trim().toLowerCase();
+        if (!HA_ENERGY_GAS_UNITS.has(u)) {
+          throw new Error("Invalid config: bridges.haEnergy.gasUnit must be auto, kwh, wh, m3, ft3, ccf, therm, mj, or gj");
+        }
+        he.gasUnit = u;
+      }
+      if ("elecUnit" in he) {
+        const u = String(he.elecUnit || "auto").trim().toLowerCase();
+        if (!HA_ENERGY_ELEC_UNITS.has(u)) {
+          throw new Error("Invalid config: bridges.haEnergy.elecUnit must be auto, kwh, wh, or mwh");
+        }
+        he.elecUnit = u;
+      }
+      if ("gasM3ToKwh" in he) {
+        he.gasM3ToKwh = Number(clampFinite(he.gasM3ToKwh, 5.0, 20.0, "bridges.haEnergy.gasM3ToKwh").toFixed(4));
+      }
+    }
+    if ("genericMqttMeter" in br) {
+      if (!isPlainObject(br.genericMqttMeter)) {
+        throw new Error('Invalid config: "bridges.genericMqttMeter" must be an object');
+      }
+      const gm = br.genericMqttMeter;
+      if ("enabled" in gm) gm.enabled = Boolean(gm.enabled);
+      for (const tk of ["gasTopic", "elecTopic", "exportTopic"]) {
+        if (tk in gm) {
+          const topic = String(gm[tk] || "").trim().slice(0, 160);
+          if (/[\r\n\0+#]/.test(topic)) {
+            throw new Error(`Invalid config: bridges.genericMqttMeter.${tk} contains invalid characters or MQTT wildcards`);
+          }
+          gm[tk] = topic;
+        }
+      }
+      for (const pk of ["gasValuePath", "elecValuePath", "elecPowerPath", "exportValuePath"]) {
+        if (pk in gm) {
+          const s = String(gm[pk] || "").trim().slice(0, 128);
+          if (s) {
+            const segs = s.split(".");
+            if (segs.some((seg) => !seg || FORBIDDEN_KEYS.has(seg) || !/^[a-zA-Z0-9_-]+$/.test(seg))) {
+              throw new Error(`Invalid config: bridges.genericMqttMeter.${pk} contains unsafe path segment`);
+            }
+          }
+          gm[pk] = s;
+        }
+      }
+      if ("gasUnit" in gm) {
+        const u = String(gm.gasUnit || "kwh").trim().toLowerCase();
+        if (!MQTT_METER_GAS_UNITS.has(u)) {
+          throw new Error("Invalid config: bridges.genericMqttMeter.gasUnit must be kwh, wh, m3, ft3, ccf, therm, mj, or gj");
+        }
+        gm.gasUnit = u;
+      }
+      if ("elecUnit" in gm) {
+        const u = String(gm.elecUnit || "kwh").trim().toLowerCase();
+        if (!MQTT_METER_ELEC_UNITS.has(u)) {
+          throw new Error("Invalid config: bridges.genericMqttMeter.elecUnit must be kwh, wh, or mwh");
+        }
+        gm.elecUnit = u;
+      }
+      for (const ck of ["gasCounterMode", "elecCounterMode"]) {
+        if (ck in gm) {
+          const mode = String(gm[ck] || "cumulative").trim().toLowerCase();
+          if (!MQTT_METER_COUNTER_MODES.has(mode)) {
+            throw new Error(`Invalid config: bridges.genericMqttMeter.${ck} must be cumulative, day, or delta`);
+          }
+          gm[ck] = mode;
+        }
+      }
+      for (const pwk of ["elecPowerUnit", "exportUnit"]) {
+        if (pwk in gm) {
+          const u = String(gm[pwk] || "w").trim().toLowerCase();
+          if (!MQTT_METER_POWER_UNITS.has(u)) {
+            throw new Error(`Invalid config: bridges.genericMqttMeter.${pwk} must be w or kw`);
+          }
+          gm[pwk] = u;
+        }
+      }
+      if ("gasM3ToKwh" in gm) {
+        gm.gasM3ToKwh = Number(clampFinite(gm.gasM3ToKwh, 5.0, 20.0, "bridges.genericMqttMeter.gasM3ToKwh").toFixed(4));
+      }
+    }
     if (isPlainObject(br.octopus)) {
       delete br.octopus.hasApiKey;
       if ("enabled" in br.octopus) br.octopus.enabled = Boolean(br.octopus.enabled);
@@ -1604,6 +1812,20 @@ export function validateConfigPatch(patch, { currentConfig = DEFAULT_CONFIG, all
   if (isPlainObject(clean.gridOpt)) {
     const g = clean.gridOpt;
     if ("enabled" in g) g.enabled = Boolean(g.enabled);
+    if ("provider" in g) {
+      const prov = String(g.provider || "auto").trim().toLowerCase();
+      if (!GRID_CARBON_PROVIDERS.has(prov)) {
+        throw new Error("Invalid config: gridOpt.provider must be auto, uk_neso, or ha_carbon_sensor");
+      }
+      g.provider = prov;
+    }
+    if ("haCarbonEntity" in g) {
+      const ent = String(g.haCarbonEntity || "").trim().toLowerCase().slice(0, 128);
+      if (ent && !HA_ENTITY_RE.test(ent)) {
+        throw new Error("Invalid config: gridOpt.haCarbonEntity must be a valid HA entity_id (domain.object_id)");
+      }
+      g.haCarbonEntity = ent;
+    }
     if ("preheatBoostC" in g) g.preheatBoostC = clampFinite(g.preheatBoostC, 0, 2.0, "gridOpt.preheatBoostC");
     if ("peakTrimC" in g) g.peakTrimC = clampFinite(g.peakTrimC, 0, 2.0, "gridOpt.peakTrimC");
     if ("lowCarbonThresholdGco2" in g) {

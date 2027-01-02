@@ -1043,6 +1043,7 @@ export function createAppServer({
           gasRatePence: cfg.energy?.unitRatePence ?? 6.24,
           controlType: cfg.energy?.boiler?.controlType ?? "relay_tpi",
           roomTempC: Number.isFinite(roomTempParam) ? roomTempParam : (primaryState?.temperatureC ?? 20),
+          locale: cfg.locale,
         });
         return sendJson(res, 200, sim);
       }
@@ -1064,6 +1065,7 @@ export function createAppServer({
           deltaTargetC,
           simFlowTempC,
           awaySetbackC,
+          locale: cfg.locale,
         });
         return sendJson(res, 200, replay);
       }

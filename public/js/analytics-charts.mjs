@@ -13,6 +13,15 @@
 
 import { formatHomeTime } from "./time.mjs";
 import { parseMin } from "./timeline.mjs";
+import {
+  resolveLocale,
+  formatCurrency,
+  formatMinorRate,
+  formatTemp,
+  formatDeltaTemp,
+  cToDisplay,
+  normalizeTempUnit,
+} from "./units.mjs";
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -110,24 +119,27 @@ export function findNearestBoilerIndex(rows, targetTs) {
   return Math.abs(targetTs - rows[hi].ts) <= Math.abs(rows[lo].ts - targetTs) ? hi : lo;
 }
 
-export function formatBoilerTooltip(row, tz = "Europe/London") {
+export function formatBoilerTooltip(row, tz = "Europe/London", locale = null) {
   if (!row) return null;
+  const loc = resolveLocale(locale);
   const timeStr = formatHomeTime(row.ts, tz);
   const modeStr = row.dhwActive ? "Hot Water (DHW)" : (row.modPct > 0 ? "Space Heating" : (row.heatingActive ? "Pump Purge" : "Standby"));
   const l1 = [];
-  if (row.flowC != null) l1.push(`Flow ${Number(row.flowC).toFixed(1)}°C`);
-  if (row.selFlowC != null) l1.push(`Target ${Number(row.selFlowC).toFixed(0)}°C`);
-  if (row.estReturnC != null) l1.push(`Ret ~${Number(row.estReturnC).toFixed(1)}°C`);
+  if (row.flowC != null) l1.push(`Flow ${formatTemp(row.flowC, loc)}`);
+  if (row.selFlowC != null) l1.push(`Target ${formatTemp(row.selFlowC, loc, { decimals: 0 })}`);
+  if (row.estReturnC != null) l1.push(`Ret ~${formatTemp(row.estReturnC, loc)}`);
   const l2 = [`Mod ${Math.round(Number(row.modPct || 0))}%`];
   if (row.pumpModPct != null) l2.push(`Pump ${Math.round(Number(row.pumpModPct))}%`);
-  if (row.exhaustC != null) l2.push(`Flue ${Number(row.exhaustC).toFixed(1)}°C`);
+  if (row.exhaustC != null) l2.push(`Flue ${formatTemp(row.exhaustC, loc)}`);
   return { title: `${timeStr} · ${modeStr}`, line1: l1.join(" · "), line2: l2.join(" · ") };
 }
 
-export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false, tz = "Europe/London", hoverIdx = -1 } = {}) {
+export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false, tz = "Europe/London", hoverIdx = -1, tempUnit = "C" } = {}) {
   const setup = setupCanvas(canvas, 460, 205);
   if (!setup) return null;
   const { ctx, w, h } = setup;
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
 
   if (!Array.isArray(rows) || rows.length === 0) {
     drawEmptyCanvasMessage(ctx, w, h, "No direct boiler telemetry logged for this period", isLight);
@@ -142,12 +154,16 @@ export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false,
   let minT = Infinity;
   let maxT = -Infinity;
   for (const r of rows) {
-    if (r.flowC != null) { minT = Math.min(minT, r.flowC); maxT = Math.max(maxT, r.flowC); }
-    if (r.selFlowC != null) { minT = Math.min(minT, r.selFlowC); maxT = Math.max(maxT, r.selFlowC); }
-    if (r.estReturnC != null) { minT = Math.min(minT, r.estReturnC); maxT = Math.max(maxT, r.estReturnC); }
+    if (r.flowC != null) { const v = toDisp(r.flowC); minT = Math.min(minT, v); maxT = Math.max(maxT, v); }
+    if (r.selFlowC != null) { const v = toDisp(r.selFlowC); minT = Math.min(minT, v); maxT = Math.max(maxT, v); }
+    if (r.estReturnC != null) { const v = toDisp(r.estReturnC); minT = Math.min(minT, v); maxT = Math.max(maxT, v); }
   }
-  const yMin = Number.isFinite(minT) ? Math.max(15, Math.floor((minT - 4) / 5) * 5) : 20;
-  const yMax = Number.isFinite(maxT) ? Math.min(85, Math.max(60, Math.ceil((maxT + 4) / 5) * 5)) : 70;
+  const yMin = unit === "F"
+    ? (Number.isFinite(minT) ? Math.max(55, Math.floor((minT - 5) / 10) * 10) : 70)
+    : (Number.isFinite(minT) ? Math.max(15, Math.floor((minT - 4) / 5) * 5) : 20);
+  const yMax = unit === "F"
+    ? (Number.isFinite(maxT) ? Math.min(185, Math.max(140, Math.ceil((maxT + 5) / 10) * 10)) : 160)
+    : (Number.isFinite(maxT) ? Math.min(85, Math.max(60, Math.ceil((maxT + 4) / 5) * 5)) : 70);
   const spanY = Math.max(10, yMax - yMin);
 
   const ts0 = rows[0].ts;
@@ -156,7 +172,7 @@ export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false,
   const maxGapMs = Math.max(15 * 60000, Math.min(2 * 3600000, spanTs / 30));
 
   const xOf = (ts) => pad.left + ((ts - ts0) / spanTs) * plotW;
-  const yOf = (temp) => pad.top + (1 - clamp((temp - yMin) / spanY, 0, 1)) * plotH;
+  const yOf = (tempC) => pad.top + (1 - clamp((toDisp(tempC) - yMin) / spanY, 0, 1)) * plotH;
 
   const gridCol = isLight ? "rgba(15,23,42,0.09)" : "rgba(255,255,255,0.07)";
   const labelCol = isLight ? "#334155" : "#a3b2c9";
@@ -185,8 +201,9 @@ export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false,
     ctx.fillText(`${Math.round(frac * 100)}%`, w - pad.right + 4, y + 3);
   }
 
-  // Condensing 54°C reference line
-  if (54 >= yMin && 54 <= yMax) {
+  // Condensing 54°C (129°F) reference line
+  const condRefDisp = toDisp(54);
+  if (condRefDisp >= yMin && condRefDisp <= yMax) {
     const y54 = yOf(54);
     ctx.save();
     ctx.setLineDash([4, 4]);
@@ -199,7 +216,7 @@ export function renderBoilerTimelineCanvas(canvas, rows = [], { isLight = false,
     ctx.fillStyle = condCol;
     ctx.font = "bold 9.5px system-ui, -apple-system, sans-serif";
     ctx.textAlign = "right";
-    ctx.fillText("54° Condensing", w - pad.right - 4, y54 - 4);
+    ctx.fillText(`${Math.round(condRefDisp)}° Condensing`, w - pad.right - 4, y54 - 4);
     ctx.restore();
   }
 
@@ -421,18 +438,20 @@ export function findDailyBarIndex(days, relX) {
   return clamp(Math.floor(Number(relX) * days.length), 0, days.length - 1);
 }
 
-export function formatDailyEnergyTooltip(day, { metric = "cost", currency = "£" } = {}) {
+export function formatDailyEnergyTooltip(day, { metric = "cost", currency = null, locale = null } = {}) {
   if (!day) return null;
+  const loc = resolveLocale(locale || currency);
   const tag = day.source === "metered"
     ? "Smart Meter"
-    : (day.source === "boiler_live" ? "Live Boiler (awaiting DCC)" : (day.source === "estimated" ? "Estimated (awaiting DCC)" : "No data"));
+    : (day.source === "boiler_live" ? "Live Boiler (awaiting meter)" : (day.source === "estimated" ? "Estimated (awaiting meter)" : "No data"));
+  const costStr = formatCurrency(Number(day.totalCostGbp || 0), loc);
   const totStr = metric === "cost"
-    ? `${currency}${Number(day.totalCostGbp || 0).toFixed(2)} (${Number(day.totalGasKwh || 0).toFixed(1)} kWh)`
-    : `${Number(day.totalGasKwh || 0).toFixed(1)} kWh (${currency}${Number(day.totalCostGbp || 0).toFixed(2)})`;
+    ? `${costStr} (${Number(day.totalGasKwh || 0).toFixed(1)} kWh)`
+    : `${Number(day.totalGasKwh || 0).toFixed(1)} kWh (${costStr})`;
   const parts = [`Space ${Number(day.spaceKwh || 0).toFixed(1)}`];
   if (Number(day.dhwKwh || 0) > 0.05) parts.push(`HW ${Number(day.dhwKwh).toFixed(1)}`);
   if (Number(day.hobKwh || 0) > 0.05) parts.push(`Hob ${Number(day.hobKwh).toFixed(1)}`);
-  if (day.avgOutdoorC != null) parts.push(`Out ${Number(day.avgOutdoorC).toFixed(1)}°C`);
+  if (day.avgOutdoorC != null) parts.push(`Out ${formatTemp(day.avgOutdoorC, loc)}`);
   return {
     title: `${formatShortDate(day.dateStr)} · ${tag}`,
     line1: totStr,
@@ -440,10 +459,13 @@ export function formatDailyEnergyTooltip(day, { metric = "cost", currency = "£"
   };
 }
 
-export function renderDailyEnergyChartCanvas(canvas, days = [], { metric = "cost", currency = "£", isLight = false, hoverIdx = -1 } = {}) {
+export function renderDailyEnergyChartCanvas(canvas, days = [], { metric = "cost", currency = null, locale = null, isLight = false, hoverIdx = -1, tempUnit = null } = {}) {
   const setup = setupCanvas(canvas, 460, 215);
   if (!setup) return null;
   const { ctx, w, h } = setup;
+  const loc = resolveLocale(locale || currency);
+  const unit = normalizeTempUnit(tempUnit || loc.tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
 
   const list = Array.isArray(days) ? days : [];
   if (list.length === 0 || list.every((d) => d.source === "empty")) {
@@ -460,15 +482,15 @@ export function renderDailyEnergyChartCanvas(canvas, days = [], { metric = "cost
   const rawMax = Math.max(metric === "cost" ? 1 : 5, ...list.map(valOf));
   const yMax = metric === "cost" ? Math.ceil(rawMax * 2) / 2 : Math.ceil(rawMax / 5) * 5;
 
-  const outs = list.map((d) => d.avgOutdoorC).filter((v) => v != null && Number.isFinite(v));
-  const outMin = outs.length ? Math.floor(Math.min(...outs) - 2) : 0;
-  const outMax = outs.length ? Math.ceil(Math.max(...outs) + 2) : 20;
+  const outs = list.map((d) => d.avgOutdoorC).filter((v) => v != null && Number.isFinite(v)).map(toDisp);
+  const outMin = outs.length ? Math.floor(Math.min(...outs) - 2) : (unit === "F" ? 32 : 0);
+  const outMax = outs.length ? Math.ceil(Math.max(...outs) + 2) : (unit === "F" ? 68 : 20);
   const outSpan = Math.max(4, outMax - outMin);
 
   const slotW = plotW / list.length;
   const barW = Math.max(4, slotW * 0.72);
   const yOf = (v) => pad.top + (1 - clamp(v / Math.max(0.1, yMax), 0, 1)) * plotH;
-  const yOfOut = (t) => pad.top + (1 - clamp((t - outMin) / outSpan, 0, 1)) * plotH;
+  const yOfOut = (tC) => pad.top + (1 - clamp((toDisp(tC) - outMin) / outSpan, 0, 1)) * plotH;
 
   const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.07)";
   const labelCol = isLight ? "#334155" : "#a3b2c9";
@@ -492,7 +514,7 @@ export function renderDailyEnergyChartCanvas(canvas, days = [], { metric = "cost
     ctx.fillStyle = labelCol;
     ctx.textAlign = "right";
     const lv = frac * yMax;
-    ctx.fillText(metric === "cost" ? `${currency}${lv.toFixed(1)}` : `${Math.round(lv)}`, pad.left - 5, y + 3);
+    ctx.fillText(metric === "cost" ? formatCurrency(lv, loc, { decimals: 1 }) : `${Math.round(lv)}`, pad.left - 5, y + 3);
     if (outs.length) {
       ctx.fillStyle = outCol;
       ctx.textAlign = "left";
@@ -684,30 +706,35 @@ export function renderDiurnalElecCanvas(canvas, diurnal, { isLight = false, hove
 
 export const SIGNATURE_PAD = { left: 40, right: 14, top: 16, bottom: 26 };
 
-function computeSignatureAxisBounds(points, balancePointC = null) {
-  const xs = points.map((p) => p.avgOutdoorC);
+function computeSignatureAxisBounds(points, balancePointC = null, tempUnit = "C") {
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
+  const xs = points.map((p) => toDisp(p.avgOutdoorC));
   const ys = points.map((p) => p.spaceKwh);
-  const bal = Number.isFinite(Number(balancePointC)) && Number(balancePointC) > 0 ? Number(balancePointC) : 18;
+  const balC = Number.isFinite(Number(balancePointC)) && Number(balancePointC) > 0 ? Number(balancePointC) : 18;
+  const balDisp = toDisp(balC);
   return {
     xMin: Math.floor(Math.min(...xs) - 1),
-    xMax: Math.ceil(Math.max(...xs, bal) + 1),
+    xMax: Math.ceil(Math.max(...xs, balDisp) + 1),
     yMax: Math.max(5, Math.ceil(Math.max(...ys) / 5) * 5),
   };
 }
 
-export function findNearestSignatureIndex(points, clientX, clientY, rect, { balancePointC = null } = {}) {
+export function findNearestSignatureIndex(points, clientX, clientY, rect, { balancePointC = null, tempUnit = "C" } = {}) {
   if (!Array.isArray(points) || points.length === 0 || !rect || rect.width <= 0) return -1;
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
   const pad = SIGNATURE_PAD;
   const plotW = Math.max(60, rect.width - pad.left - pad.right);
   const plotH = Math.max(60, rect.height - pad.top - pad.bottom);
-  const { xMin, xMax, yMax } = computeSignatureAxisBounds(points, balancePointC);
+  const { xMin, xMax, yMax } = computeSignatureAxisBounds(points, balancePointC, unit);
 
   const px = clientX - rect.left;
   const py = clientY - rect.top;
   let best = -1;
   let bestDist = Infinity;
   for (let i = 0; i < points.length; i++) {
-    const x = pad.left + ((points[i].avgOutdoorC - xMin) / Math.max(1, xMax - xMin)) * plotW;
+    const x = pad.left + ((toDisp(points[i].avgOutdoorC) - xMin) / Math.max(1, xMax - xMin)) * plotW;
     const y = pad.top + (1 - points[i].spaceKwh / Math.max(1, yMax)) * plotH;
     const d = Math.hypot(px - x, py - y);
     if (d < bestDist) { bestDist = d; best = i; }
@@ -715,19 +742,22 @@ export function findNearestSignatureIndex(points, clientX, clientY, rect, { bala
   return bestDist <= 38 ? best : -1;
 }
 
-export function formatEnergySignatureTooltip(pt) {
+export function formatEnergySignatureTooltip(pt, locale = null) {
   if (!pt) return null;
+  const loc = resolveLocale(locale);
   return {
     title: `${formatShortDate(pt.dateStr)}${pt.outlier ? " · Outlier" : ""}`,
     line1: `${Number(pt.spaceKwh).toFixed(1)} kWh space heat`,
-    line2: `Outdoor avg ${Number(pt.avgOutdoorC).toFixed(1)}°C${pt.windKmh != null ? ` · Wind ${Number(pt.windKmh).toFixed(0)} km/h` : ""}`,
+    line2: `Outdoor avg ${formatTemp(pt.avgOutdoorC, loc)}${pt.windKmh != null ? ` · Wind ${Number(pt.windKmh).toFixed(0)} km/h` : ""}`,
   };
 }
 
-export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hoverIdx = -1 } = {}) {
+export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hoverIdx = -1, tempUnit = "C" } = {}) {
   const setup = setupCanvas(canvas, 440, 200);
   if (!setup) return null;
   const { ctx, w, h } = setup;
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
 
   const pts = Array.isArray(sig?.points) ? sig.points : [];
   if (pts.length < 3) {
@@ -740,9 +770,10 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
   const plotW = Math.max(80, w - pad.left - pad.right);
   const plotH = h - pad.top - pad.bottom;
 
-  const { xMin, xMax, yMax } = computeSignatureAxisBounds(pts, sig?.balancePointC);
+  const { xMin, xMax, yMax } = computeSignatureAxisBounds(pts, sig?.balancePointC, unit);
 
-  const xOf = (t) => pad.left + clamp((t - xMin) / Math.max(1, xMax - xMin), 0, 1) * plotW;
+  const xOfDisp = (tDisp) => pad.left + clamp((tDisp - xMin) / Math.max(1, xMax - xMin), 0, 1) * plotW;
+  const xOf = (tC) => xOfDisp(toDisp(tC));
   const yOf = (kwh) => pad.top + (1 - clamp(kwh / Math.max(1, yMax), 0, 1)) * plotH;
 
   const gridCol = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.07)";
@@ -770,8 +801,10 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
 
   // Fitted regression slope line & balance-point marker
   if (sig.available && sig.slopeKwhPerC != null && sig.interceptKwh != null) {
-    const xStart = xMin;
-    const xEnd = sig.balancePointC != null ? Math.min(xMax, sig.balancePointC) : xMax;
+    const xMinC = unit === "F" ? ((xMin - 32) * 5) / 9 : xMin;
+    const xMaxC = unit === "F" ? ((xMax - 32) * 5) / 9 : xMax;
+    const xStart = xMinC;
+    const xEnd = sig.balancePointC != null ? Math.min(xMaxC, sig.balancePointC) : xMaxC;
     const yStart = Math.max(0, sig.slopeKwhPerC * xStart + sig.interceptKwh);
     const yEnd = Math.max(0, sig.slopeKwhPerC * xEnd + sig.interceptKwh);
     ctx.save();
@@ -782,7 +815,8 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
     ctx.lineTo(xOf(xEnd), yOf(yEnd));
     ctx.stroke();
 
-    if (sig.balancePointC != null && sig.balancePointC >= xMin && sig.balancePointC <= xMax) {
+    const balDisp = sig.balancePointC != null ? toDisp(sig.balancePointC) : null;
+    if (balDisp != null && balDisp >= xMin && balDisp <= xMax) {
       const bx = xOf(sig.balancePointC);
       ctx.setLineDash([3, 3]);
       ctx.strokeStyle = balCol;
@@ -793,7 +827,7 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
       ctx.stroke();
       ctx.fillStyle = balCol;
       ctx.textAlign = "right";
-      ctx.fillText(`Bal ${sig.balancePointC}°C`, bx - 4, pad.top + 11);
+      ctx.fillText(`Bal ${formatTemp(sig.balancePointC, unit)}`, bx - 4, pad.top + 11);
     }
     ctx.restore();
   }
@@ -816,12 +850,12 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
     });
   }
 
-  // X-axis outdoor °C ticks
+  // X-axis outdoor temp ticks
   ctx.fillStyle = labelCol;
   for (let i = 0; i <= 3; i++) {
     const val = xMin + (i / 3) * (xMax - xMin);
     ctx.textAlign = i === 0 ? "left" : i === 3 ? "right" : "center";
-    ctx.fillText(`${Math.round(val)}°C`, xOf(val), h - 6);
+    ctx.fillText(`${Math.round(val)}°${unit}`, xOfDisp(val), h - 6);
   }
 
   ctx.restore();
@@ -834,23 +868,26 @@ export function renderEnergySignatureCanvas(canvas, sig, { isLight = false, hove
 
 export const SCORECARD_PAD = { left: 42, right: 36, top: 16, bottom: 24 };
 
-export function formatEmpcScorecardTooltip(run, currency = "£", tz = "Europe/London") {
+export function formatEmpcScorecardTooltip(run, currency = null, tz = "Europe/London", locale = null) {
   if (!run) return null;
-  const cumGbp = (Number(run.cumulativeSavingsP || 0) / 100).toFixed(2);
-  const sign = Number(run.savingsP || 0) >= 0 ? "+" : "";
+  const loc = resolveLocale(locale || currency);
+  const cumStr = formatCurrency(Number(run.cumulativeSavingsP || 0) / 100, loc);
+  const runSavStr = formatMinorRate(Number(run.savingsP || 0), loc, { decimals: 0, unit: "", signed: true });
   return {
     title: formatHomeTime(run.ts, tz),
-    line1: `Cumulative ${currency}${cumGbp} (${sign}${Number(run.savingsP || 0).toFixed(0)}p run)`,
+    line1: `Cumulative ${cumStr} (${runSavStr} run)`,
     line2: run.shadowComfortRmseC != null
-      ? `eMPC RMSE ${Number(run.shadowComfortRmseC).toFixed(2)}°C${run.actualComfortRmseC != null ? ` vs ${Number(run.actualComfortRmseC).toFixed(2)}°C` : ""}`
+      ? `eMPC RMSE ${formatDeltaTemp(Number(run.shadowComfortRmseC), loc, { decimals: 2, signed: false })}${run.actualComfortRmseC != null ? ` vs ${formatDeltaTemp(Number(run.actualComfortRmseC), loc, { decimals: 2, signed: false })}` : ""}`
       : "Counterfactual run",
   };
 }
 
-export function renderEmpcScorecardCanvas(canvas, scorecard, { currency = "£", isLight = false, hoverIdx = -1 } = {}) {
+export function renderEmpcScorecardCanvas(canvas, scorecard, { currency = null, locale = null, isLight = false, hoverIdx = -1, tempUnit = null } = {}) {
   const setup = setupCanvas(canvas, 440, 200);
   if (!setup) return null;
   const { ctx, w, h } = setup;
+  const loc = resolveLocale(locale || currency);
+  const unit = normalizeTempUnit(tempUnit || loc.tempUnit);
 
   const runs = Array.isArray(scorecard?.runs) ? scorecard.runs : [];
   if (runs.length < 2) {
@@ -894,10 +931,10 @@ export function renderEmpcScorecardCanvas(canvas, scorecard, { currency = "£", 
 
     ctx.fillStyle = savCol;
     ctx.textAlign = "right";
-    ctx.fillText(`${currency}${(yMin + frac * spanY).toFixed(1)}`, pad.left - 5, y + 3);
+    ctx.fillText(formatCurrency(yMin + frac * spanY, loc, { decimals: 1 }), pad.left - 5, y + 3);
     ctx.fillStyle = rmseCol;
     ctx.textAlign = "left";
-    ctx.fillText(`${(frac * rMax).toFixed(1)}°`, w - pad.right + 4, y + 3);
+    ctx.fillText(formatDeltaTemp(frac * rMax, unit, { decimals: 1, signed: false, withUnit: false }), w - pad.right + 4, y + 3);
   }
 
   // Cumulative savings area + curve
@@ -986,8 +1023,9 @@ function scheduledTempAtMinute(blocks, minuteOfDay) {
 /**
  * Render 24-hour Learned Occupancy Probability Ribbon aligned beneath #timelineBar.
  */
-export function renderOccupancyRibbonHtml(occupancy, schedKey = "weekday", blocks = []) {
+export function renderOccupancyRibbonHtml(occupancy, schedKey = "weekday", blocks = [], locale = null) {
   if (!occupancy) return "";
+  const loc = resolveLocale(locale);
   const isWe = schedKey === "weekend";
   const slots = isWe ? occupancy.weekendProb : occupancy.weekdayProb;
   const days = Number(occupancy.distinctDays || 0);
@@ -1010,7 +1048,7 @@ export function renderOccupancyRibbonHtml(occupancy, schedKey = "weekday", block
       : (pct == null ? "occ-cell empty" : (pct >= 65 ? "occ-cell high" : (pct >= 30 ? "occ-cell mid" : "occ-cell low")));
     const hh = String(hr).padStart(2, "0");
     const tip = pct != null
-      ? `${hh}:00 · ${pct}% likely home${schedC != null ? ` (scheduled ${schedC.toFixed(1)}°C)` : ""}${warmEmpty ? " — potential setback opportunity" : ""}`
+      ? `${hh}:00 · ${pct}% likely home${schedC != null ? ` (scheduled ${formatTemp(schedC, loc)})` : ""}${warmEmpty ? " — potential setback opportunity" : ""}`
       : `${hh}:00 · No data yet`;
     cells.push(`<button type="button" class="${cls}" title="${esc(tip)}" aria-label="${esc(tip)}" data-occ-tip="${esc(tip)}"></button>`);
   }
@@ -1037,11 +1075,12 @@ export function renderOccupancyRibbonHtml(occupancy, schedKey = "weekday", block
 /**
  * Render visual horizontal Tariff Replay comparison bars (Electricity ToU benchmarks & Gas vs Price Cap).
  */
-export function renderTariffBenchmarksHtml(tariffReplay) {
+export function renderTariffBenchmarksHtml(tariffReplay, locale = null) {
   if (!tariffReplay) {
-    return `<div class="muted" style="font-size:12px;">Sync smart meter data to compare your tariff against UK benchmarks.</div>`;
+    return `<div class="muted" style="font-size:12px;">Sync smart meter data to compare your tariff against benchmarks.</div>`;
   }
-  const cur = esc(tariffReplay.currency || "£");
+  const loc = resolveLocale(locale || tariffReplay.currencyCode || tariffReplay.currency);
+  const ukEligible = tariffReplay.ukBenchmarksApplicable !== false;
   const sections = [];
 
   const elec = tariffReplay.electricity;
@@ -1058,29 +1097,31 @@ export function renderTariffBenchmarksHtml(tariffReplay) {
       const rows = items.map((it) => {
         const wPct = Math.max(8, Math.round((it.cost / maxC) * 100));
         const cls = it.isBest ? "tariff-fill best" : (it.isCurrent ? "tariff-fill current" : "tariff-fill");
-        const annTxt = it.annualGbp != null ? ` (~${cur}${it.annualGbp}/yr)` : "";
+        const annTxt = it.annualGbp != null ? ` (~${esc(formatCurrency(it.annualGbp, loc, { decimals: 0 }))}/yr)` : "";
         return `
           <div class="tariff-bar-row">
             <div class="tariff-bar-top">
-              <span>${esc(it.name)}${it.isBest ? " ★" : ""}</span>
-              <strong>${cur}${it.cost.toFixed(2)}${annTxt}</strong>
+              <span>${esc(it.name)}${it.isBest && ukEligible ? " ★" : ""}</span>
+              <strong>${esc(formatCurrency(it.cost, loc))}${annTxt}</strong>
             </div>
             <div class="tariff-track"><span class="${cls}" style="width:${wPct}%"></span></div>
           </div>`;
       }).join("");
-      const savNote = Number(elec.potentialAnnualSavingGbp || 0) >= 10
-        ? `Potential saving ~${cur}${Math.round(elec.potentialAnnualSavingGbp)}/yr on ${esc(elec.bestOption)}`
-        : `Already on or near best electricity option (${esc(elec.bestOption || "current")})`;
+      const savNote = !ukEligible
+        ? "Tracked on your configured tariff"
+        : (Number(elec.potentialAnnualSavingGbp || 0) >= 10
+          ? `Potential saving ~${esc(formatCurrency(Math.round(elec.potentialAnnualSavingGbp), loc, { decimals: 0 }))}/yr on ${esc(elec.bestOption)}`
+          : `Already on or near best electricity option (${esc(elec.bestOption || "current")})`);
       sections.push(`
         <div class="tariff-group">
-          <div class="tariff-group-head"><strong>Electricity Benchmarks</strong><span class="muted">${savNote}</span></div>
+          <div class="tariff-group-head"><strong>${ukEligible ? "Electricity Benchmarks" : "Electricity Tariff Cost"}</strong><span class="muted">${savNote}</span></div>
           <div class="tariff-bar-list">${rows}</div>
         </div>`);
     }
   }
 
   const gas = tariffReplay.gas;
-  if (gas?.available && Number(gas.currentGbp) > 0 && Number(gas.priceCapGbp) > 0) {
+  if (gas?.available && Number(gas.currentGbp) > 0 && Number(gas.priceCapGbp) > 0 && ukEligible) {
     const curG = Number(gas.currentGbp);
     const capG = Number(gas.priceCapGbp);
     const maxG = Math.max(curG, capG, 0.1);
@@ -1088,19 +1129,35 @@ export function renderTariffBenchmarksHtml(tariffReplay) {
     const days = Math.max(1, Number(gas.days || 7));
     const annDiff = Math.round((Math.abs(diff) / days) * 365);
     const gasNote = diff > 0.2
-      ? `${cur}${diff.toFixed(2)} above Price Cap (~${cur}${annDiff}/yr)`
-      : (diff < -0.2 ? `${cur}${Math.abs(diff).toFixed(2)} below Price Cap (~${cur}${annDiff}/yr saved)` : "Matched to UK Price Cap");
+      ? `${esc(formatCurrency(diff, loc))} above Price Cap (~${esc(formatCurrency(annDiff, loc, { decimals: 0 }))}/yr)`
+      : (diff < -0.2
+        ? `${esc(formatCurrency(Math.abs(diff), loc))} below Price Cap (~${esc(formatCurrency(annDiff, loc, { decimals: 0 }))}/yr saved)`
+        : "Matched to UK Price Cap");
     sections.push(`
       <div class="tariff-group">
         <div class="tariff-group-head"><strong>Gas vs UK Price Cap (${days.toFixed(0)}d)</strong><span class="muted">${gasNote}</span></div>
         <div class="tariff-bar-list">
           <div class="tariff-bar-row">
-            <div class="tariff-bar-top"><span>Your Gas Tariff</span><strong>${cur}${curG.toFixed(2)}</strong></div>
+            <div class="tariff-bar-top"><span>Your Gas Tariff</span><strong>${esc(formatCurrency(curG, loc))}</strong></div>
             <div class="tariff-track"><span class="tariff-fill ${diff <= 0 ? "best" : "current"}" style="width:${Math.max(8, Math.round((curG / maxG) * 100))}%"></span></div>
           </div>
           <div class="tariff-bar-row">
-            <div class="tariff-bar-top"><span>Ofgem Price Cap</span><strong>${cur}${capG.toFixed(2)}</strong></div>
+            <div class="tariff-bar-top"><span>Ofgem Price Cap</span><strong>${esc(formatCurrency(capG, loc))}</strong></div>
             <div class="tariff-track"><span class="tariff-fill ${diff > 0 ? "best" : ""}" style="width:${Math.max(8, Math.round((capG / maxG) * 100))}%"></span></div>
+          </div>
+        </div>
+      </div>`);
+  } else if (gas?.available && Number(gas.currentGbp) > 0 && !ukEligible) {
+    const curG = Number(gas.currentGbp);
+    const days = Math.max(1, Number(gas.days || 7));
+    const annEst = Math.round((curG / days) * 365);
+    sections.push(`
+      <div class="tariff-group">
+        <div class="tariff-group-head"><strong>Gas Tariff Cost (${days.toFixed(0)}d)</strong><span class="muted">~${esc(formatCurrency(annEst, loc, { decimals: 0 }))}/yr at current rate</span></div>
+        <div class="tariff-bar-list">
+          <div class="tariff-bar-row">
+            <div class="tariff-bar-top"><span>Your Gas Tariff</span><strong>${esc(formatCurrency(curG, loc))}</strong></div>
+            <div class="tariff-track"><span class="tariff-fill current" style="width:100%"></span></div>
           </div>
         </div>
       </div>`);
@@ -1115,9 +1172,9 @@ export function renderTariffBenchmarksHtml(tariffReplay) {
 /**
  * Render 3-Regime Firing Breakdown bar + Savings Attribution chips inside #energyCostCard.
  */
-export function renderRegimeAndSavingsHtml(energy, energy7d = null) {
+export function renderRegimeAndSavingsHtml(energy, energy7d = null, locale = null) {
   if (!energy) return "";
-  const cur = esc(energy.currency || "£");
+  const loc = resolveLocale(locale || energy.currencyCode || energy.currency);
   const reg = energy.regimes || null;
   let regimeHtml = "";
   if (reg) {
@@ -1147,10 +1204,10 @@ export function renderRegimeAndSavingsHtml(energy, energy7d = null) {
   const ref = energy7d || energy;
   const chips = [];
   if (Number(ref.condensingSavedGbp || 0) > 0.01) {
-    chips.push(`Condensing ${cur}${Number(ref.condensingSavedGbp).toFixed(2)}`);
+    chips.push(`Condensing ${formatCurrency(Number(ref.condensingSavedGbp), loc)}`);
   }
   if (Number(ref.automationSavedGbp || 0) > 0.01) {
-    chips.push(`Automation ${cur}${Number(ref.automationSavedGbp).toFixed(2)}`);
+    chips.push(`Automation ${formatCurrency(Number(ref.automationSavedGbp), loc)}`);
   }
   if (Number(ref.awayMinutes || 0) >= 15) {
     chips.push(`Auto-Away ${(Number(ref.awayMinutes) / 60).toFixed(1)}h`);
@@ -1162,7 +1219,7 @@ export function renderRegimeAndSavingsHtml(energy, energy7d = null) {
     chips.push(`Opt. Stop ${Math.round(Number(ref.optimalStopMinutes))}m`);
   }
   if (Number(ref.auxElecCostGbp || 0) > 0.01) {
-    chips.push(`Pump/Fan Elec ${cur}${Number(ref.auxElecCostGbp).toFixed(2)}`);
+    chips.push(`Pump/Fan Elec ${formatCurrency(Number(ref.auxElecCostGbp), loc)}`);
   }
 
   const chipsHtml = chips.length > 0

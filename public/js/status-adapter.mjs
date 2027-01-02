@@ -3,6 +3,13 @@
  * Lab/Bridges panels, Hybrid Quick Boost, and offline snapshots.
  */
 import { formatHomeTime } from "./time.mjs";
+import {
+  resolveLocale,
+  formatCurrency,
+  formatTemp,
+  formatDeltaTemp,
+  formatTempRange,
+} from "./units.mjs";
 
 const OFFLINE_SNAPSHOT_KEY = "uh_last_status_snapshot_v1";
 
@@ -10,8 +17,10 @@ function clampNum(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function roundHalf(v) {
-  return Math.round(v * 2) / 2;
+function roundStep(v, stepC = 0.5) {
+  const n = Number(stepC);
+  const step = Number.isFinite(n) && n > 0 ? (n <= 0.2 ? 0.1 : (n >= 0.8 ? 1.0 : 0.5)) : 0.5;
+  return Number((Math.round(Number(v) / step) * step).toFixed(2));
 }
 
 function formatBoostMinutes(mins) {
@@ -28,10 +37,14 @@ function formatBoostMinutes(mins) {
  *   3-4. Target-First warm-ups (+1.0° and a smart cozy target always above current indoor temp) with realistic ETA.
  */
 export function buildAdaptiveBoostPresets(status, activeRoom = null) {
+  const loc = resolveLocale(status?.config);
   const thermal = status?.thermal || {};
   const w = status?.weather || {};
   const room = activeRoom || (Array.isArray(status?.rooms) ? status.rooms[0] : null);
   const th = room?.thermostat || status?.thermostat || {};
+  const stepC = Number(th.setpointStepC) || 0.5;
+  const roundTarget = (v) => roundStep(v, stepC);
+  const targetDec = loc.tempUnit === "F" ? 0 : 1;
 
   const indoorC = Number.isFinite(Number(th.temperatureC)) ? Number(th.temperatureC) : null;
   const curTargetC = Number.isFinite(Number(th.targetC)) ? Number(th.targetC) : null;
@@ -77,36 +90,39 @@ export function buildAdaptiveBoostPresets(status, activeRoom = null) {
     const activeMin = Math.max(5, minutes - rampMin);
     const predictedRiseC = Math.max(0.2, Number((effectiveRateCPerHr * (activeMin / 60)).toFixed(1)));
     const predictedEndC = indoorC != null ? Number((indoorC + predictedRiseC).toFixed(1)) : null;
-    // Set Matter setpoint enough above indoor so TPI doesn't taper prematurely during a timed burst
+    // Set setpoint enough above indoor so TPI doesn't taper prematurely during a timed burst
     const desiredTarget = indoorC != null
-      ? clampNum(roundHalf(Math.max(indoorC + Math.max(1.0, predictedRiseC + 0.4), (curTargetC ?? indoorC) + 0.5)), 15.0, 26.0)
+      ? clampNum(roundTarget(Math.max(indoorC + Math.max(1.0, predictedRiseC + 0.4), (curTargetC ?? indoorC) + 0.5)), 15.0, 26.0)
       : null;
-    const endHint = predictedEndC != null ? ` to ~${predictedEndC.toFixed(1)}°C` : "";
+    const endHint = predictedEndC != null ? ` to ~${formatTemp(predictedEndC, loc)}` : "";
+    const riseUnitStr = formatDeltaTemp(predictedRiseC, loc);
+    const riseShortStr = formatDeltaTemp(predictedRiseC, loc, { withUnit: false });
+    const rateStr = formatDeltaTemp(effectiveRateCPerHr, loc, { decimals: 2, signed: false, suffix: "/hr" });
     return {
       id,
       kind: "timed",
       primaryLabel,
-      subLabel: `~+${predictedRiseC.toFixed(1)}°`,
+      subLabel: `~${riseShortStr}`,
       minutes,
       targetC: desiredTarget,
       deltaC: desiredTarget == null ? Number(Math.max(1.0, predictedRiseC + 0.5).toFixed(1)) : null,
       predictedRiseC,
       predictedEndC,
-      toastText: `${primaryLabel} boost (~+${predictedRiseC.toFixed(1)}°C${endHint})`,
-      title: `Heat for ${minutes} min (~+${predictedRiseC.toFixed(1)}°C${endHint} at ${effectiveRateCPerHr.toFixed(2)}°C/hr)`,
+      toastText: `${primaryLabel} boost (~${riseUnitStr}${endHint})`,
+      title: `Heat for ${minutes} min (~${riseUnitStr}${endHint} at ${rateStr})`,
     };
   };
 
   // Chip 3: +1.0° target with adaptive realistic duration (+10m hold buffer)
   const plusOneTargetC = indoorC != null
-    ? clampNum(roundHalf(indoorC + 1.0), 15.0, 26.0)
+    ? clampNum(roundTarget(indoorC + 1.0), 15.0, 26.0)
     : null;
   const plusOneGap = plusOneTargetC != null && indoorC != null ? Math.max(0.5, plusOneTargetC - indoorC) : 1.0;
   const plusOneMins = computeTargetMinutes(plusOneGap, 25, 180);
   const plusOneChip = {
     id: "target_plus1",
     kind: "target",
-    primaryLabel: "+1.0°",
+    primaryLabel: formatDeltaTemp(1.0, loc, { decimals: targetDec, withUnit: false }),
     subLabel: `~${formatBoostMinutes(plusOneMins)}`,
     minutes: plusOneMins,
     targetC: plusOneTargetC,
@@ -114,42 +130,42 @@ export function buildAdaptiveBoostPresets(status, activeRoom = null) {
     predictedRiseC: Number(plusOneGap.toFixed(1)),
     predictedEndC: plusOneTargetC,
     toastText: plusOneTargetC != null
-      ? `Boost to ${plusOneTargetC.toFixed(1)}°C (~${formatBoostMinutes(plusOneMins)})`
-      : `Boost +1.0°C (~${formatBoostMinutes(plusOneMins)})`,
+      ? `Boost to ${formatTemp(plusOneTargetC, loc, { decimals: targetDec })} (~${formatBoostMinutes(plusOneMins)})`
+      : `Boost ${formatDeltaTemp(1.0, loc)} (~${formatBoostMinutes(plusOneMins)})`,
     title: plusOneTargetC != null
-      ? `Warm to ${plusOneTargetC.toFixed(1)}°C (~${formatBoostMinutes(plusOneMins)} incl. warm-up & 10m hold)`
-      : `Warm by +1.0°C (~${formatBoostMinutes(plusOneMins)})`,
+      ? `Warm to ${formatTemp(plusOneTargetC, loc, { decimals: targetDec })} (~${formatBoostMinutes(plusOneMins)} incl. warm-up & 10m hold)`
+      : `Warm by ${formatDeltaTemp(1.0, loc)} (~${formatBoostMinutes(plusOneMins)})`,
   };
 
   // Chip 4: Smart Cozy Target (always meaningfully above current room temp) with adaptive duration
-  let cozyTargetC = Math.max(22.0, roundHalf(dayC + 1.0));
+  let cozyTargetC = Math.max(22.0, roundTarget(dayC + 1.0));
   if (indoorC != null && indoorC >= cozyTargetC - 0.8) {
-    cozyTargetC = clampNum(roundHalf(indoorC + 1.5), 22.0, 25.0);
+    cozyTargetC = clampNum(roundTarget(indoorC + 1.5), 22.0, 25.0);
   }
   if (plusOneTargetC != null && Math.abs(cozyTargetC - plusOneTargetC) < 0.5) {
-    cozyTargetC = clampNum(roundHalf(plusOneTargetC + 1.0), 22.0, 25.5);
+    cozyTargetC = clampNum(roundTarget(plusOneTargetC + 1.0), 22.0, 25.5);
   }
   const cozyGap = indoorC != null ? Math.max(0.8, cozyTargetC - indoorC) : 2.0;
   const cozyMins = computeTargetMinutes(cozyGap, 30, 210);
   const cozyChip = {
     id: "target_cozy",
     kind: "target",
-    primaryLabel: `${cozyTargetC.toFixed(1)}°`,
+    primaryLabel: formatTemp(cozyTargetC, loc, { decimals: targetDec, withUnit: false }),
     subLabel: `~${formatBoostMinutes(cozyMins)}`,
     minutes: cozyMins,
     targetC: cozyTargetC,
     deltaC: null,
     predictedRiseC: Number(cozyGap.toFixed(1)),
     predictedEndC: cozyTargetC,
-    toastText: `Boost to ${cozyTargetC.toFixed(1)}°C (~${formatBoostMinutes(cozyMins)})`,
-    title: `Warm to ${cozyTargetC.toFixed(1)}°C (~${formatBoostMinutes(cozyMins)} incl. warm-up & 10m hold)`,
+    toastText: `Boost to ${formatTemp(cozyTargetC, loc, { decimals: targetDec })} (~${formatBoostMinutes(cozyMins)})`,
+    title: `Warm to ${formatTemp(cozyTargetC, loc, { decimals: targetDec })} (~${formatBoostMinutes(cozyMins)} incl. warm-up & 10m hold)`,
   };
 
   return {
     effectiveRateCPerHr,
     loopWarm,
     rampMin,
-    metaLabel: `~${effectiveRateCPerHr.toFixed(2)}°/hr ${loopWarm ? "· warm" : "now"}`,
+    metaLabel: `~${formatDeltaTemp(effectiveRateCPerHr, loc, { decimals: 2, signed: false, withUnit: false, suffix: "/hr" })} ${loopWarm ? "· warm" : "now"}`,
     presets: [
       makeTimedChip("timed_30m", 30, "30 min"),
       makeTimedChip("timed_60m", 60, "1 hour"),
@@ -161,11 +177,12 @@ export function buildAdaptiveBoostPresets(status, activeRoom = null) {
 
 export function extractEverydaySummary(status, activeRoom = null) {
   if (!status || typeof status !== "object") {
+    const defLoc = resolveLocale(null);
     return {
-      currency: "£",
-      outdoorTempText: "--°C",
+      currency: defLoc.symbol,
+      outdoorTempText: formatTemp(null, defLoc),
       outdoorCondText: "-",
-      cost24hText: "£0.00",
+      cost24hText: formatCurrency(0, defLoc),
       effSubText: "--% eff",
       nextTargetText: "--°",
       nextTimeText: "Schedule",
@@ -176,7 +193,8 @@ export function extractEverydaySummary(status, activeRoom = null) {
     };
   }
 
-  const cur = status.config?.energy?.currencySymbol || "£";
+  const loc = resolveLocale(status.config);
+  const cur = loc.symbol;
   const wCur = status.weather?.current;
   const hygro = status.hygrothermal;
   const fdd = status.fdd;
@@ -210,18 +228,18 @@ export function extractEverydaySummary(status, activeRoom = null) {
   const dhwCost24h = status.energy24h?.dhwCost;
   const consSrc = status.energy24h?.consumptionSource;
   const effSubText = dhwCost24h != null && Number(dhwCost24h) > 0
-    ? `${baseEffText} · +${cur}${Number(dhwCost24h).toFixed(2)} HW`
+    ? `${baseEffText} · +${formatCurrency(Number(dhwCost24h), loc)} HW`
     : (consSrc === "boiler_bus" ? `${baseEffText} · Boiler` : baseEffText);
 
   return {
     currency: cur,
-    outdoorTempText: wCur?.tempC != null ? `${Number(wCur.tempC).toFixed(1)}°C` : "--°C",
+    outdoorTempText: formatTemp(wCur?.tempC, loc),
     outdoorCondText: wCur?.condition || "-",
-    cost24hText: `${cur}${Number(status.energy24h?.estCost || 0).toFixed(2)}`,
+    cost24hText: formatCurrency(Number(status.energy24h?.estCost || 0), loc),
     effSubText,
     nextTargetText: timedModeActive
       ? "Auto"
-      : (nextBlk?.targetC != null ? `${Number(nextBlk.targetC).toFixed(1)}°` : "--°"),
+      : (nextBlk?.targetC != null ? formatTemp(Number(nextBlk.targetC), loc, { decimals: loc.tempUnit === "F" ? 0 : 1, withUnit: false }) : "--°"),
     nextTimeText: timedModeActive
       ? `at ${formatHomeTime(modeUntilMs, tz)}`
       : (nextBlk?.start ? `at ${nextBlk.start}` : "Schedule"),
@@ -256,6 +274,7 @@ export function saveCachedStatusSnapshot(storage, status, now = Date.now()) {
           decision: r.decision,
         })) : [],
         config: status.config ? {
+          locale: status.config.locale || null,
           location: status.config.location,
           mode: status.config.mode,
           energy: {
@@ -301,14 +320,19 @@ export function loadCachedStatusSnapshot(storage, now = Date.now(), maxAgeMs = 2
  */
 export function extractLabPanelsViewModel(status, tz = "Europe/London") {
   const s = status && typeof status === "object" ? status : {};
+  const loc = resolveLocale(s.config);
   const ekf = s.ekf || null;
   const hygro = s.hygrothermal || null;
   const occ = s.occupancy || null;
   const maint = s.maintenance || null;
   const bridges = s.bridges || null;
 
-  const airStr = ekf?.tAirC != null && Number.isFinite(Number(ekf.tAirC)) ? Number(ekf.tAirC).toFixed(1) : "--";
-  const envStr = ekf?.tEnvC != null && Number.isFinite(Number(ekf.tEnvC)) ? Number(ekf.tEnvC).toFixed(1) : "--";
+  const airStr = ekf?.tAirC != null && Number.isFinite(Number(ekf.tAirC))
+    ? formatTemp(ekf.tAirC, loc, { decimals: 1, withUnit: false, withSymbol: false })
+    : "--";
+  const envStr = ekf?.tEnvC != null && Number.isFinite(Number(ekf.tEnvC))
+    ? formatTemp(ekf.tEnvC, loc, { decimals: 1, withUnit: false, withSymbol: false })
+    : "--";
   const ekfHtcValText = ekf?.htcWPerK != null && Number.isFinite(Number(ekf.htcWPerK))
     ? `${ekf.htcWPerK} W/K`
     : "-- W/K";
@@ -335,8 +359,8 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
   const mouldLvl = hygro?.mouldRiskLevel || "safe";
   const vttRiskBadgeClass = `pill ${mouldLvl === "safe" ? "pill-home" : (mouldLvl === "high" ? "pill-danger" : "pill-warn")}`;
   const operativeTempText = hygro?.tOperativeC != null && Number.isFinite(Number(hygro.tOperativeC))
-    ? `Operative ${Number(hygro.tOperativeC).toFixed(1)}°C`
-    : "Operative --°C";
+    ? `Operative ${formatTemp(hygro.tOperativeC, loc)}`
+    : `Operative ${formatTemp(null, loc)}`;
 
   const occDays = occ?.histogramSummary?.distinctDays ?? occ?.distinctDays ?? 0;
   const occMinDays = occ?.minHistoryDays ?? 14;
@@ -358,13 +382,18 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     if (bridges.mqtt?.connected) bridgesActiveParts.push("MQTT connected");
     else if (s.config?.bridges?.mqtt?.enabled) bridgesActiveParts.push("MQTT connecting");
     if (bridges.boilerBus?.enabled) {
+      const flowTxt = bridges.boilerBus.latest?.flowTempC != null
+        ? formatTemp(bridges.boilerBus.latest.flowTempC, loc, { decimals: Number.isInteger(Number(bridges.boilerBus.latest.flowTempC)) ? 0 : 1 })
+        : formatTemp(null, loc);
       bridgesActiveParts.push(
         bridges.boilerBus.healthy
-          ? `Boiler Bus (${bridges.boilerBus.latest?.flowTempC ?? "--"}°C)`
+          ? `Boiler Bus (${flowTxt})`
           : "Boiler Bus fail-safe"
       );
     }
     if (bridges.localMeter?.glowCadEnabled) bridgesActiveParts.push("Glow CAD");
+    if (bridges.localMeter?.haEnergyEnabled) bridgesActiveParts.push("HA Energy");
+    if (bridges.localMeter?.genericMqttMeterEnabled) bridgesActiveParts.push("MQTT Meter");
     if (bridges.localMeter?.solarPvEnabled) {
       bridgesActiveParts.push(`Solar PV (${bridges.localMeter.latestExportWatts || 0}W)`);
     }
@@ -387,7 +416,9 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     zAbs: zAbs != null ? Number(zAbs.toFixed(2)) : null,
     zPctOfLimit: zAbs != null ? Math.min(100, Math.round((zAbs / 4.0) * 100)) : 0,
     statusTone: zAbs == null ? "idle" : (zAbs >= 3.2 ? "danger" : (zAbs >= 2.0 ? "warn" : "ok")),
-    rmseText: ekf?.rmseC != null && Number.isFinite(Number(ekf.rmseC)) ? `RMSE ${Number(ekf.rmseC).toFixed(2)}°C` : null,
+    rmseText: ekf?.rmseC != null && Number.isFinite(Number(ekf.rmseC))
+      ? `RMSE ${formatDeltaTemp(Number(ekf.rmseC), loc, { decimals: 2, signed: false })}`
+      : null,
   };
 
   return {
@@ -401,7 +432,7 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     vttIndexText: vttIdx.toFixed(2),
     vttRiskBadgeText: `VTT ${vttIdx.toFixed(2)} (${mouldLvl})`,
     vttRiskBadgeClass,
-    vttWallSubText: `Wall ${hygro?.tSurfC ?? "--"}°C · ${hygro?.rhSurfPct ?? "--"}% RH`,
+    vttWallSubText: `Wall ${hygro?.tSurfC != null ? formatTemp(hygro.tSurfC, loc, { decimals: Number.isInteger(Number(hygro.tSurfC)) ? 0 : 1 }) : formatTemp(null, loc)} · ${hygro?.rhSurfPct ?? "--"}% RH`,
     operativeTempText,
     occToggleText,
     maintAlerts,
@@ -409,7 +440,7 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
     bridgesActiveParts,
     bridgesStatusText: bridgesActiveParts.length > 0 ? bridgesActiveParts.join(" · ") : "No optional bridges enabled.",
     bridgesSummaryBadgeText: bridgesActiveParts.length > 0 ? `${bridgesActiveParts.length} active` : "Optional",
-    boilerBus: buildBoilerBusDisplay(bridges?.boilerBus),
+    boilerBus: buildBoilerBusDisplay(bridges?.boilerBus, loc),
   };
 }
 
@@ -417,15 +448,24 @@ export function extractLabPanelsViewModel(status, tz = "Europe/London") {
  * Pure view-model builder for the Live Direct Boiler Telemetry cards (Home + Insights/Lab).
  * Automatically hidden when Direct Boiler Bus is disabled.
  */
-export function buildBoilerBusDisplay(bb) {
+export function buildBoilerBusDisplay(bb, locale = null) {
   if (!bb || !bb.enabled) {
     return { visible: false };
   }
+  const loc = resolveLocale(locale);
   const m = bb.liveMetrics || null;
   const healthy = Boolean(bb.healthy);
-  const protoLabel = bb.protocol === "opentherm" ? "OpenTherm" : "EMS-ESP";
+  const protoLabels = {
+    ems_esp: "EMS-ESP",
+    opentherm: "OpenTherm",
+    ebusd: "eBUSd",
+    ha_heat_source: "HA Heat Source",
+    generic_json: "Generic Bus",
+  };
+  const protoLabel = protoLabels[bb.protocol] || "EMS-ESP";
   const minF = Number.isFinite(Number(bb.minFlowC)) ? Math.round(Number(bb.minFlowC)) : 38;
   const maxF = Number.isFinite(Number(bb.maxFlowC)) ? Math.round(Number(bb.maxFlowC)) : 68;
+  const rangeStr = formatTempRange(minF, maxF, loc, { decimals: 0 });
 
   let badgeText = "Standby";
   let badgeClass = "pill pill-away";
@@ -446,12 +486,12 @@ export function buildBoilerBusDisplay(bb) {
     badgeClass = "pill pill-away";
   }
 
-  const flowValText = m?.flowTempC != null ? `${Number(m.flowTempC).toFixed(1)}°C` : "--.-°C";
-  let returnSubText = "Return --°C";
+  const flowValText = m?.flowTempC != null ? formatTemp(m.flowTempC, loc) : `--.-°${loc.tempUnit}`;
+  let returnSubText = `Return ${formatTemp(null, loc)}`;
   if (m?.returnTempC != null) {
-    returnSubText = `Return ${Number(m.returnTempC).toFixed(1)}°C`;
+    returnSubText = `Return ${formatTemp(m.returnTempC, loc)}`;
   } else if (m?.estReturnTempC != null) {
-    returnSubText = `Est. ret ~${Number(m.estReturnTempC).toFixed(1)}°C`;
+    returnSubText = `Est. ret ~${formatTemp(m.estReturnTempC, loc)}`;
   } else if (m?.mode === "pump_purge") {
     returnSubText = "Pre-purge / pump";
   } else if (m?.flowTempC != null && !m?.burnerOn) {
@@ -472,9 +512,9 @@ export function buildBoilerBusDisplay(bb) {
     ? "metric-val accent-green"
     : (m?.condensing === false ? "metric-val accent-amber" : "metric-val");
   const condensingSubText = m?.condensing === true
-    ? (m.exhaustTempC != null ? `Condensing · Flue ${Number(m.exhaustTempC).toFixed(1)}°C` : "Condensing (<54°C)")
+    ? (m.exhaustTempC != null ? `Condensing · Flue ${formatTemp(m.exhaustTempC, loc)}` : `Condensing (<${formatTemp(54, loc, { decimals: 0 })})`)
     : (m?.condensing === false
-      ? (m.exhaustTempC != null ? `Non-condensing · Flue ${Number(m.exhaustTempC).toFixed(1)}°C` : "Non-condensing")
+      ? (m.exhaustTempC != null ? `Non-condensing · Flue ${formatTemp(m.exhaustTempC, loc)}` : "Non-condensing")
       : (m?.mode === "pump_purge"
         ? "Pre-purge / pump"
         : (isIdleBurner ? "Burner off" : "Waiting for data")));
@@ -490,24 +530,24 @@ export function buildBoilerBusDisplay(bb) {
 
   const recFlowC = bb.recommendedFlow?.flowTempC;
   const cmdFlowC = bb.lastCommandedFlowC;
-  let targetFlowValText = "--°C";
+  let targetFlowValText = formatTemp(null, loc);
   if (bb.autoModulateFlow && cmdFlowC != null) {
-    targetFlowValText = `${Math.round(Number(cmdFlowC))}°C`;
+    targetFlowValText = formatTemp(cmdFlowC, loc, { decimals: 0 });
   } else if (recFlowC != null) {
-    targetFlowValText = `${Math.round(Number(recFlowC))}°C`;
+    targetFlowValText = formatTemp(recFlowC, loc, { decimals: 0 });
   }
 
-  let targetFlowSubText = `Read-only · rec. (${minF}–${maxF}°C)`;
+  let targetFlowSubText = `Read-only · rec. (${rangeStr})`;
   if (bb.failSafeReverted) {
     targetFlowSubText = "Reverted to boiler dial";
   } else if (bb.autoModulateFlow && cmdFlowC != null) {
-    targetFlowSubText = `Commanded (${minF}–${maxF}°C)`;
+    targetFlowSubText = `Commanded (${rangeStr})`;
   } else if (bb.autoModulateFlow) {
-    targetFlowSubText = `Auto-mod (${minF}–${maxF}°C)`;
+    targetFlowSubText = `Auto-mod (${rangeStr})`;
   }
 
   const controlLabel = bb.autoModulateFlow ? "Auto-modulating flow" : "Read-only telemetry";
-  let summaryLine = `Direct ${protoLabel} · ${controlLabel} (${minF}–${maxF}°C) · Pressure ${pressureValText}`;
+  let summaryLine = `Direct ${protoLabel} · ${controlLabel} (${rangeStr}) · Pressure ${pressureValText}`;
   if (!healthy) {
     summaryLine = bb.lastError
       ? `Boiler bridge offline (${bb.lastError}) — safely reverted to local boiler dial.`
@@ -538,6 +578,7 @@ export function buildBoilerBusDisplay(bb) {
   return {
     visible: true,
     healthy,
+    protocolLabel: protoLabel,
     badgeText,
     badgeClass,
     flowValText,
@@ -567,6 +608,7 @@ export function buildBoilerBusDisplay(bb) {
  *  - Live Boiler Firing pill (only while EMS-ESP/OpenTherm burner is actively firing)
  */
 export function buildDialMicroSignals(status, activeRoom = null) {
+  const loc = resolveLocale(status?.config);
   const th = activeRoom?.thermostat || status?.thermostat || {};
   const isOff = th.mode === "off";
   const indoor = th.temperatureC != null && Number.isFinite(Number(th.temperatureC)) ? Number(th.temperatureC) : null;
@@ -597,7 +639,7 @@ export function buildDialMicroSignals(status, activeRoom = null) {
         ? `${clamped}m`
         : `${Math.floor(clamped / 60)}h${clamped % 60 ? ` ${clamped % 60}m` : ""}`;
       const prefix = th.heatingInferred ? "Warming" : "Calling";
-      etaText = `${prefix} · ~${dur} to ${targetNum.toFixed(1)}°C`;
+      etaText = `${prefix} · ~${dur} to ${formatTemp(targetNum, loc, { decimals: loc.tempUnit === "F" ? 0 : 1 })}`;
     }
   }
 
@@ -606,7 +648,7 @@ export function buildDialMicroSignals(status, activeRoom = null) {
   const bb = status?.bridges?.boilerBus;
   const m = bb?.liveMetrics;
   if (bb?.enabled && bb?.healthy && m?.burnerOn) {
-    const flowStr = m.flowTempC != null ? `${Number(m.flowTempC).toFixed(1)}°C` : "";
+    const flowStr = m.flowTempC != null ? formatTemp(m.flowTempC, loc) : "";
     if (m.mode === "dhw") {
       burnerChipText = flowStr ? `Hot Water · ${flowStr}` : "Hot Water";
       burnerChipTone = "dhw";

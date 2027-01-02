@@ -15,6 +15,7 @@
  */
 
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
+import { formatTemp, formatDeltaTemp } from "./units.mjs";
 
 const SLOT_MS = 30 * 60 * 1000;
 
@@ -208,6 +209,7 @@ export function evaluateCusumFdd({
   baselineEnvelopeCoolRate = null,
   flatProfile = null,
   learnedWindSensitivity = null,
+  locale = null,
   now = Date.now(),
 } = {}) {
   const incidents = [];
@@ -350,7 +352,7 @@ export function evaluateCusumFdd({
         immediatePush: true,
         score: roundTo(t.temperatureC - t.targetC, 2),
         title: `${room.name}: Passing or stuck-open radiator valve`,
-        detail: `Room climbed to ${t.temperatureC.toFixed(1)}°C (+${riseRate.toFixed(2)}°C/h) while target is ${t.targetC.toFixed(1)}°C (${t.mode}). Inspect TRV pin/seating.`,
+        detail: `Room climbed to ${formatTemp(t.temperatureC, locale)} (${formatDeltaTemp(riseRate, locale, { decimals: 2, signed: true, suffix: "/h" })}) while target is ${formatTemp(t.targetC, locale)} (${t.mode}). Inspect TRV pin/seating.`,
       });
     }
   }
@@ -379,7 +381,7 @@ export function evaluateCusumFdd({
         immediatePush: false,
         score: cusum.current,
         title: "Gradual warm-up slowdown (possible radiator air/sludge)",
-        detail: `Recent warm-up rate (${recentAvg.toFixed(2)}°C/h) drifted below baseline (${baselineHeatUpRate.toFixed(2)}°C/h, CUSUM=${cusum.current}). Consider bleeding radiators or checking flow temp.`,
+        detail: `Recent warm-up rate (${formatDeltaTemp(recentAvg, locale, { decimals: 2, signed: false, suffix: "/h" })}) drifted below baseline (${formatDeltaTemp(baselineHeatUpRate, locale, { decimals: 2, signed: false, suffix: "/h" })}, CUSUM=${cusum.current}). Consider bleeding radiators or checking flow temp.`,
       });
     }
   }
@@ -518,7 +520,7 @@ export function evaluateCusumFdd({
         immediatePush: false,
         score: cusum.current,
         title: "Faster passive heat loss detected (possible draught/seal leak)",
-        detail: `Settled nighttime cooling (${recentAvg.toFixed(2)}°C/h calm-equiv at ΔT=13°C) drifted above baseline (${refRate.toFixed(2)}°C/h, CUSUM=${cusum.current}). Check trickle vents and window seals.`,
+        detail: `Settled nighttime cooling (${formatDeltaTemp(recentAvg, locale, { decimals: 2, signed: false, suffix: "/h" })} calm-equiv at ΔT=${formatDeltaTemp(13, locale, { decimals: 0, signed: false })}) drifted above baseline (${formatDeltaTemp(refRate, locale, { decimals: 2, signed: false, suffix: "/h" })}, CUSUM=${cusum.current}). Check trickle vents and window seals.`,
       });
     }
   }

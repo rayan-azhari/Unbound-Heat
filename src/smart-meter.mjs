@@ -4,6 +4,9 @@ import { simulateModulatingBoiler, resolveBoilerSpecs } from "./energy.mjs";
 import { computeWindHeatLossMultiplier } from "./weather.mjs";
 import { runRecursiveCalibration } from "./physics-learner.mjs";
 import { aggregateBoilerTelemetrySlots, isBoilerSlotCovered } from "./boiler-bus.mjs";
+import { resolveLocale } from "./units.mjs";
+
+const LOCAL_REALTIME_METER_SOURCES = ["glow_cad_mqtt", "ha_energy", "generic_mqtt_meter"];
 
 export const GLOWMARKT_BASE_URL = "https://api.glowmarkt.com/api/v0-1";
 export const BRIGHT_APPLICATION_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d";
@@ -163,8 +166,14 @@ export function computeElectricityMeterCost({ readings = [], energyService = nul
   const fallbackRatePence = (isElectricHeat && isFixedMode && hasExplicitUnitRate)
     ? Number(energyCfg.unitRatePence)
     : Number(tou.amberRatePence ?? 25.0);
-  const standingPencePerDay = Math.max(0, Number(tou.standingChargePence ?? 36.0));
-  const isDynamicMode = ["octopus_agile", "octopus_cosy"].includes(energyCfg?.tariffMode);
+  const haElecStanding =
+    energyCfg?.tariffMode === "ha_tariff_sensor" &&
+    energyCfg?.haTariff?.entityId &&
+    energyCfg?.haTariff?.standingChargePence != null
+      ? Number(energyCfg.haTariff.standingChargePence)
+      : null;
+  const standingPencePerDay = Math.max(0, Number(haElecStanding ?? tou.standingChargePence ?? 36.0));
+  const isDynamicMode = ["octopus_agile", "octopus_cosy", "ha_tariff_sensor"].includes(energyCfg?.tariffMode);
 
   let totalKwh = 0;
   let greenKwh = 0;
@@ -564,8 +573,18 @@ export function resolveFuelWatermarkBounds(db, sm = {}, fuel = "gas") {
   const cfgLast = isGas ? sm?.gasLastPublishedTs : sm?.elecLastPublishedTs;
   const dbFirstNonZero = db?.getFirstNonZeroMeterTs?.(fuel) ?? null;
   const dbLastNonZero = db?.getLatestNonZeroMeterTs?.(fuel) ?? null;
-  const latestLocalCadTs = db?.getLatestMeterTsBySource?.(fuel, "glow_cad_mqtt") ?? null;
-  const firstLocalCadTs = db?.getFirstMeterTsBySource?.(fuel, "glow_cad_mqtt") ?? null;
+  let latestLocalTs = null;
+  let firstLocalTs = null;
+  for (const src of LOCAL_REALTIME_METER_SOURCES) {
+    const lTs = db?.getLatestMeterTsBySource?.(fuel, src) ?? null;
+    const fTs = db?.getFirstMeterTsBySource?.(fuel, src) ?? null;
+    if (lTs != null && Number.isFinite(Number(lTs))) {
+      latestLocalTs = latestLocalTs != null ? Math.max(latestLocalTs, Number(lTs)) : Number(lTs);
+    }
+    if (fTs != null && Number.isFinite(Number(fTs))) {
+      firstLocalTs = firstLocalTs != null ? Math.min(firstLocalTs, Number(fTs)) : Number(fTs);
+    }
+  }
 
   let firstPub = null;
   if (dbFirstNonZero != null && cfgFirst != null) {
@@ -575,15 +594,15 @@ export function resolveFuelWatermarkBounds(db, sm = {}, fuel = "gas") {
   } else if (cfgFirst != null) {
     firstPub = Number(cfgFirst);
   }
-  if (firstLocalCadTs != null) {
-    firstPub = firstPub != null ? Math.min(firstPub, Number(firstLocalCadTs)) : Number(firstLocalCadTs);
+  if (firstLocalTs != null) {
+    firstPub = firstPub != null ? Math.min(firstPub, firstLocalTs) : firstLocalTs;
   }
 
-  const lastCandidates = [cfgLast, dbLastNonZero, latestLocalCadTs]
+  const lastCandidates = [cfgLast, dbLastNonZero, latestLocalTs]
     .filter((v) => v != null && Number.isFinite(Number(v)) && Number(v) > 0)
     .map(Number);
   const lastPub = lastCandidates.length > 0 ? Math.max(...lastCandidates) : null;
-  const hasAnyNonZero = dbFirstNonZero != null || latestLocalCadTs != null;
+  const hasAnyNonZero = dbFirstNonZero != null || latestLocalTs != null;
   return { firstPub, lastPub, hasAnyNonZero };
 }
 
@@ -1076,7 +1095,8 @@ export class SmartMeterService extends EventEmitter {
     const sm = cfg.smartMeter || {};
     const eCfg = cfg.energy || {};
     const tz = cfg.location?.timezone || "Europe/London";
-    const currency = eCfg.currencySymbol || "£";
+    const loc = resolveLocale(cfg);
+    const currency = loc.symbol;
     const boilerKw = Math.max(1.5, Math.min(35, Number(eCfg.boilerOutputKw ?? 5.5)));
 
     // Per-fuel watermarks prevent electricity ahead-of-gas lag and pre-enrolment zeros from contaminating data
@@ -1100,9 +1120,20 @@ export class SmartMeterService extends EventEmitter {
       ? Number(Math.max(0, (nowMs - elecPublishedEndMs) / 3600000).toFixed(1))
       : null;
 
+    const br = cfg.bridges || {};
+    const hasLocalGas = Boolean(
+      (br.haEnergy?.enabled && br.haEnergy.gasEntityId) ||
+      (br.genericMqttMeter?.enabled && br.genericMqttMeter.gasTopic) ||
+      br.glowCad?.enabled
+    );
+    const hasLocalElec = Boolean(
+      (br.haEnergy?.enabled && br.haEnergy.elecEntityId) ||
+      (br.genericMqttMeter?.enabled && br.genericMqttMeter.elecTopic) ||
+      br.glowCad?.enabled
+    );
     const isGasHeating = (eCfg.heatingSource || "gas_boiler") === "gas_boiler";
-    const hasGasResource = Boolean(sm.gasResourceId);
-    const hasElecResource = Boolean(sm.elecResourceId);
+    const hasGasResource = Boolean(sm.gasResourceId || hasLocalGas);
+    const hasElecResource = Boolean(sm.elecResourceId || hasLocalElec);
     const primaryFuelIsGas = isGasHeating && (hasGasResource || (!hasElecResource && gasLatestPub != null));
     const dccLagHours = primaryFuelIsGas
       ? (gasDccLagHours ?? elecDccLagHours)
@@ -1399,16 +1430,18 @@ export class SmartMeterService extends EventEmitter {
 
     return {
       enabled: Boolean(sm.enabled),
-      configured: Boolean(sm.username && sm.password),
-      provider: sm.provider || "glowmarkt",
-      hasGasResource: Boolean(sm.gasResourceId),
-      hasElecResource: Boolean(sm.elecResourceId),
+      configured: Boolean((sm.username && sm.password) || hasLocalGas || hasLocalElec),
+      provider: sm.enabled
+        ? (sm.provider || "glowmarkt")
+        : (br.haEnergy?.enabled ? "ha_energy" : (br.genericMqttMeter?.enabled ? "generic_mqtt_meter" : (br.glowCad?.enabled ? "glow_cad_mqtt" : (sm.provider || "glowmarkt")))),
+      hasGasResource,
+      hasElecResource,
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
       lastErrorAt: this.lastErrorAt || null,
       consecutiveFailures: this.consecutiveFailures || 0,
       // Upstream (DCC/Bright) publishing delay is distinct from our own sync failures
-      upstreamDelayed: dccLagHours != null && dccLagHours >= 12,
+      upstreamDelayed: Boolean(sm.enabled) && dccLagHours != null && dccLagHours >= 12,
       awaitingDcc,
       latestPublishedTs,
       gasLatestPublishedTs: gasLatestPub,
@@ -1418,6 +1451,7 @@ export class SmartMeterService extends EventEmitter {
       gasDccLagHours,
       elecDccLagHours,
       currency,
+      currencyCode: loc.currency,
       gas: {
         kwh: gasKwh,
         intervals: gasReadings.length,

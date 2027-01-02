@@ -8,6 +8,15 @@
  */
 
 import { formatHomeTime } from "./time.mjs";
+import {
+  resolveLocale,
+  formatCurrency,
+  formatMinorRate,
+  formatTemp,
+  formatTempRange,
+  cToDisplay,
+  normalizeTempUnit,
+} from "./units.mjs";
 
 export const PREDICTIVE_PAD = { left: 36, right: 14, top: 22, bottom: 26 };
 
@@ -75,31 +84,34 @@ export function findPredictiveHoverPoint({
 /**
  * Format structured plain-text tooltip lines for a predictive timeline hover hit.
  */
-export function formatPredictiveTooltip(hit, { tz = "Europe/London", currency = "£" } = {}) {
+export function formatPredictiveTooltip(hit, { tz = "Europe/London", currency = null, locale = null } = {}) {
   if (!hit || !hit.point) return null;
+  const loc = resolveLocale(locale || currency);
   const timeStr = fmtHour(hit.ts, tz);
   const p = hit.point;
   if (hit.kind === "past") {
-    const l1 = [`Air ${Number(p.indoor_c).toFixed(1)}°C`];
-    if (Number.isFinite(p.target_c)) l1.push(`Target ${Number(p.target_c).toFixed(1)}°C`);
+    const l1 = [`Air ${formatTemp(p.indoor_c, loc)}`];
+    if (Number.isFinite(p.target_c)) l1.push(`Target ${formatTemp(p.target_c, loc)}`);
     const l2 = [p.heating_inferred ? "Heating active" : "Burner idle"];
     return { title: `${timeStr} · Past`, line1: l1.join(" · "), line2: l2.join(" · ") };
   }
   const l1 = [];
   if (Number.isFinite(p.tAirC)) {
     const ci = Number.isFinite(p.tAirLow95C) && Number.isFinite(p.tAirHigh95C)
-      ? ` (${Number(p.tAirLow95C).toFixed(1)}–${Number(p.tAirHigh95C).toFixed(1)}°)`
+      ? ` (${formatTempRange(p.tAirLow95C, p.tAirHigh95C, loc, { withUnit: false })})`
       : "";
-    l1.push(`Air ${Number(p.tAirC).toFixed(1)}°C${ci}`);
+    l1.push(`Air ${formatTemp(p.tAirC, loc)}${ci}`);
   }
-  if (Number.isFinite(p.targetC)) l1.push(`Target ${Number(p.targetC).toFixed(1)}°C`);
+  if (Number.isFinite(p.targetC)) l1.push(`Target ${formatTemp(p.targetC, loc)}`);
   const l2 = [];
-  if (Number.isFinite(p.tEnvC)) l2.push(`Wall ${Number(p.tEnvC).toFixed(1)}°C`);
+  if (Number.isFinite(p.tEnvC)) l2.push(`Wall ${formatTemp(p.tEnvC, loc)}`);
   if (Number.isFinite(p.u)) l2.push(`Heat ${Math.round(clamp(Number(p.u), 0, 1) * 100)}%`);
-  if (Number.isFinite(p.unitPence) && Number(p.unitPence) > 0) {
-    l2.push(currency === "£"
-      ? `${Number(p.unitPence).toFixed(1)}p/kWh`
-      : `${currency}${(Number(p.unitPence) / 100).toFixed(2)}/kWh`);
+  if (p.unitPence != null && Number.isFinite(Number(p.unitPence))) {
+    if (locale != null || loc.currency === "GBP") {
+      l2.push(formatMinorRate(p.unitPence, loc, { decimals: 1 }));
+    } else {
+      l2.push(`${formatCurrency(Number(p.unitPence) / 100, loc, { decimals: 2 })}/kWh`);
+    }
   }
   return { title: `${timeStr} · Forecast`, line1: l1.join(" · "), line2: l2.join(" · ") };
 }
@@ -107,7 +119,7 @@ export function formatPredictiveTooltip(hit, { tz = "Europe/London", currency = 
 /**
  * Summarize next-24h predictive trajectory for plain-English card subtitle.
  */
-export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/London") {
+export function summarizePredictiveTimeline(plan, currency = null, tz = "Europe/London", locale = null) {
   if (!plan || !plan.ok || !Array.isArray(plan.trajectory) || plan.trajectory.length === 0) {
     return {
       ready: false,
@@ -118,6 +130,7 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
       savingsText: "",
     };
   }
+  const loc = resolveLocale(locale || currency);
   const traj = plan.trajectory;
   let minAir = Infinity;
   let maxAir = -Infinity;
@@ -133,7 +146,7 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
       minPrice = Math.min(minPrice, pt.unitPence);
     }
   }
-  const costGbp = (Number(plan.projectedCostPence || 0) / 100).toFixed(2);
+  const costText = formatCurrency(Number(plan.projectedCostPence || 0) / 100, loc);
   const savP = Number(plan.counterfactualSavingsPence || 0);
   const savPct = Number(plan.counterfactualSavingsPct || 0);
   const fMode = plan.forecastMode || "auto";
@@ -146,7 +159,7 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
     modePrefix = untilLabel ? `Eco until ${untilLabel} · ` : "Eco mode · ";
     savingsText = untilLabel
       ? `Holding Eco until ${untilLabel}, then resuming Auto schedule`
-      : `Holding Eco setpoint${Number.isFinite(Number(plan.forecastTargetC)) ? ` (${Number(plan.forecastTargetC).toFixed(1)}°C)` : ""}`;
+      : `Holding Eco setpoint${Number.isFinite(Number(plan.forecastTargetC)) ? ` (${formatTemp(Number(plan.forecastTargetC), loc)})` : ""}`;
   } else if (fMode === "off") {
     modePrefix = untilLabel ? `Off until ${untilLabel} · ` : "Heating Off · ";
     savingsText = untilLabel
@@ -170,21 +183,21 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
     modePrefix = untilLabel ? `Manual hold until ${untilLabel} · ` : "Manual hold · ";
     savingsText = untilLabel ? `Holding manual target until ${untilLabel}` : "Manual hold active";
   } else if (savP >= 2) {
-    savingsText = `${savP.toFixed(0)}p (${savPct.toFixed(0)}%) cheaper vs. rules (forecast weather)`;
+    savingsText = `${formatMinorRate(savP, loc, { decimals: 0, unit: "" })} (${savPct.toFixed(0)}%) cheaper vs. rules (forecast weather)`;
   } else if (savP <= -2) {
-    savingsText = `+${Math.abs(savP).toFixed(0)}p (+${Math.abs(savPct).toFixed(0)}%) vs. rules for tighter comfort`;
+    savingsText = `+${formatMinorRate(Math.abs(savP), loc, { decimals: 0, unit: "" })} (+${Math.abs(savPct).toFixed(0)}%) vs. rules for tighter comfort`;
   }
 
   const touNote = (maxPrice - minPrice) >= 4
-    ? ` · Shifting away from ${maxPrice.toFixed(0)}p peak`
+    ? ` · Shifting away from ${formatMinorRate(maxPrice, loc, { decimals: 0, unit: "" })} peak`
     : "";
 
   return {
     ready: true,
-    headline: `${modePrefix}Next 24h: ${minAir.toFixed(1)}–${maxAir.toFixed(1)}°C · Forecast ${currency}${costGbp}${touNote}`,
+    headline: `${modePrefix}Next 24h: ${formatTempRange(minAir, maxAir, loc)} · Forecast ${costText}${touNote}`,
     minAirC: Number(minAir.toFixed(1)),
     maxAirC: Number(maxAir.toFixed(1)),
-    projectedCostText: `${currency}${costGbp}`,
+    projectedCostText: costText,
     savingsText,
   };
 }
@@ -194,11 +207,13 @@ export function summarizePredictiveTimeline(plan, currency = "£", tz = "Europe/
  */
 export function renderPredictiveTimelineCanvas(
   canvas,
-  { historyReadings = [], trajectory = [], nowMs = Date.now(), isDark = true, tz = "Europe/London", hoverTs = null } = {}
+  { historyReadings = [], trajectory = [], nowMs = Date.now(), isDark = true, tz = "Europe/London", hoverTs = null, tempUnit = "C" } = {}
 ) {
   if (!canvas || typeof canvas.getContext !== "function") return null;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
+  const unit = normalizeTempUnit(tempUnit);
+  const toDisp = (c) => (unit === "F" ? cToDisplay(c, "F") : c);
 
   const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
   const cssW = Math.max(280, Math.round(canvas.clientWidth || canvas.width || 460));
@@ -246,17 +261,22 @@ export function renderPredictiveTimelineCanvas(
     if (Number.isFinite(p.tAirLow95C)) temps.push(p.tAirLow95C);
     if (Number.isFinite(p.tAirHigh95C)) temps.push(p.tAirHigh95C);
   }
-  const dataMin = temps.length ? Math.min(...temps) : 15;
-  const dataMax = temps.length ? Math.max(...temps) : 23;
-  const padMin = clamp(dataMin - 0.6, 4, 22);
-  const padMax = Math.max(padMin + 3.5, clamp(dataMax + 0.6, 16, 28));
+  const dataMin = temps.length ? Math.min(...temps.map(toDisp)) : (unit === "F" ? 59 : 15);
+  const dataMax = temps.length ? Math.max(...temps.map(toDisp)) : (unit === "F" ? 73 : 23);
+  const padMin = unit === "F"
+    ? clamp(dataMin - 1.2, 38, 72)
+    : clamp(dataMin - 0.6, 4, 22);
+  const padMax = unit === "F"
+    ? Math.max(padMin + 6, clamp(dataMax + 1.2, 60, 84))
+    : Math.max(padMin + 3.5, clamp(dataMax + 0.6, 16, 28));
   const rawSpan = padMax - padMin;
   const yStep = rawSpan <= 5 ? 1 : rawSpan <= 11 ? 2 : rawSpan <= 16 ? 3 : rawSpan <= 22 ? 4 : 5;
   const yMin = Math.floor(padMin / yStep) * yStep;
   const yMax = Math.max(yMin + yStep * 3, Math.ceil(padMax / yStep) * yStep);
 
   const xOf = (ts) => padL + clamp((ts - tMin) / tSpan, 0, 1) * plotW;
-  const yOf = (temp) => padT + (1 - clamp((temp - yMin) / (yMax - yMin), 0, 1)) * plotH;
+  const yOf = (tempC) => padT + (1 - clamp((toDisp(tempC) - yMin) / (yMax - yMin), 0, 1)) * plotH;
+  const yOfDisp = (dispVal) => padT + (1 - clamp((dispVal - yMin) / (yMax - yMin), 0, 1)) * plotH;
   const nowX = xOf(nowMs);
 
   const gridCol = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.09)";
@@ -308,7 +328,7 @@ export function renderPredictiveTimelineCanvas(
   const ySteps = Math.round((yMax - yMin) / yStep);
   for (let i = 0; i <= ySteps; i++) {
     const val = yMin + i * yStep;
-    const y = yOf(val);
+    const y = yOfDisp(val);
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1;
     ctx.beginPath();
