@@ -22,6 +22,7 @@ import { computeWhatIfReplay } from "./insights.mjs";
 import { GridCarbonService } from "./grid.mjs";
 import { SmartMeterService } from "./smart-meter.mjs";
 import { HeatingAutomationEngine } from "./automation.mjs";
+import { suggestLocaleForCountry } from "./units.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -572,6 +573,43 @@ function writeWithBackpressure(res, chunk) {
     res.once("close", onClose);
     res.once("error", onClose);
   });
+}
+
+export function resolveInitialBootDriver({
+  hasSavedConfig = false,
+  envDriver = "",
+  envMatterWsUrl = "",
+  haOptions = {},
+  hasHaOptions = false,
+  hasSupervisorToken = false,
+} = {}) {
+  if (hasSavedConfig) {
+    return { driver: null, enableHaBridge: false };
+  }
+  const VALID_DRIVERS = new Set(["matter", "ha_climate", "mqtt_climate", "hybrid", "simulated"]);
+  const normEnv = String(envDriver || "").trim().toLowerCase();
+  if (VALID_DRIVERS.has(normEnv)) {
+    return {
+      driver: normEnv,
+      enableHaBridge: normEnv === "ha_climate" || normEnv === "hybrid",
+    };
+  }
+  if (hasHaOptions) {
+    const rawOpt = String(haOptions?.thermostat_driver || "auto").trim().toLowerCase();
+    if (VALID_DRIVERS.has(rawOpt)) {
+      return {
+        driver: rawOpt,
+        enableHaBridge: rawOpt === "ha_climate" || rawOpt === "hybrid",
+      };
+    }
+    // "auto": use Home Assistant Supervisor discovery when no Matter server URL is configured
+    const configuredMatterWs = String(haOptions?.matter_ws_url || envMatterWsUrl || "").trim();
+    if (!configuredMatterWs) {
+      return { driver: "ha_climate", enableHaBridge: true };
+    }
+    return { driver: "matter", enableHaBridge: Boolean(hasSupervisorToken) };
+  }
+  return { driver: null, enableHaBridge: false };
 }
 
 export function createAppServer({
@@ -1302,6 +1340,19 @@ export function createAppServer({
         return sendJson(res, 200, { ...out, status: engine.getFullStatus() });
       }
 
+      if (req.method === "POST" && pathname === "/api/setup/exit-demo") {
+        const body = await readJsonBody(req);
+        try {
+          const out = await engine.exitDemoMode(body);
+          return sendJson(res, 200, { ...out, status: engine.getFullStatus() });
+        } catch (err) {
+          const isClientErr = /Not currently in Demo Mode|Invalid config/i.test(err.message || "");
+          return sendJson(res, isClientErr ? 400 : 500, {
+            error: isClientErr ? err.message : "Failed to exit Demo Mode",
+          });
+        }
+      }
+
       if (req.method === "POST" && pathname === "/api/bridges/boiler/flow") {
         const body = await readJsonBody(req);
         const flowTempC = finiteNumberOrNull(body.flowTempC);
@@ -1743,12 +1794,17 @@ export function createAppServer({
           if (pcRes.ok) {
             const pcJson = await pcRes.json();
             if (pcJson.result) {
+              const locSug = suggestLocaleForCountry("GB", "Europe/London");
               return sendJson(res, 200, {
                 city: pcJson.result.admin_district || pcJson.result.region || "London",
                 postcode: pcJson.result.postcode,
                 latitude: pcJson.result.latitude,
                 longitude: pcJson.result.longitude,
                 timezone: "Europe/London",
+                countryCode: locSug.countryCode,
+                suggestedCurrency: locSug.currency,
+                suggestedTempUnit: locSug.tempUnit,
+                suggestedTariffMode: locSug.tariffMode,
               });
             }
           }
@@ -1762,12 +1818,18 @@ export function createAppServer({
           const geoJson = await geoRes.json();
           const first = geoJson.results?.[0];
           if (first) {
+            const tz = first.timezone || "UTC";
+            const locSug = suggestLocaleForCountry(first.country_code || "", tz);
             return sendJson(res, 200, {
               city: first.name,
               postcode: query,
               latitude: first.latitude,
               longitude: first.longitude,
-              timezone: first.timezone || "UTC",
+              timezone: tz,
+              countryCode: locSug.countryCode,
+              suggestedCurrency: locSug.currency,
+              suggestedTempUnit: locSug.tempUnit,
+              suggestedTariffMode: locSug.tariffMode,
             });
           }
         }
@@ -1834,17 +1896,43 @@ if (isMain) {
   const ALLOWED_HOSTS = String(process.env.ALLOWED_HOSTS || haOptions.allowed_hosts || "").trim();
 
   const db = new ThermostatDB(DB_PATH);
-  const initialConfig = db.getConfig();
+  const hadSavedConfig = db.hasSavedConfig();
+  let initialConfig = db.getConfig();
+  const bootDriver = resolveInitialBootDriver({
+    hasSavedConfig: hadSavedConfig,
+    envDriver: process.env.THERMOSTAT_DRIVER || "",
+    envMatterWsUrl: process.env.MATTER_WS_URL || "",
+    haOptions,
+    hasHaOptions,
+    hasSupervisorToken: Boolean(process.env.SUPERVISOR_TOKEN),
+  });
+  if (bootDriver.driver) {
+    initialConfig = db.saveConfig({
+      ...initialConfig,
+      thermostat: {
+        ...initialConfig.thermostat,
+        driver: bootDriver.driver,
+      },
+      ...(bootDriver.enableHaBridge
+        ? { bridges: { ...initialConfig.bridges, ha: { ...initialConfig.bridges?.ha, enabled: true } } }
+        : {}),
+    });
+  }
   const matterConfig = {
     ...initialConfig.matter,
-    wsUrl: process.env.MATTER_WS_URL || haOptions.matter_ws_url || initialConfig.matter.wsUrl,
+    wsUrl: String(process.env.MATTER_WS_URL || haOptions.matter_ws_url || initialConfig.matter.wsUrl || "ws://127.0.0.1:5580/ws").trim(),
   };
 
   let engine = null;
+  let weather = null;
   const getConfig = () => (engine ? engine.getConfig() : db.getConfig());
-  const matter = new ThermostatHub({ getConfig, matterConfig });
+  const matter = new ThermostatHub({
+    getConfig,
+    matterConfig,
+    getOutdoorTempC: () => weather?.getData?.()?.current?.tempC ?? 7.0,
+  });
 
-  const weather = new WeatherService(getConfig);
+  weather = new WeatherService(getConfig);
   const presence = new PresenceService(getConfig, { db });
   const notifications = new NotificationService(getConfig, db);
   const energy = new EnergyCostService(getConfig, db);
@@ -1855,7 +1943,17 @@ if (isMain) {
     db,
     energyService: energy,
   });
-  engine = new HeatingAutomationEngine({ db, matter, weather, presence, notifications, energy, grid, smartMeter });
+  engine = new HeatingAutomationEngine({
+    db,
+    matter,
+    weather,
+    presence,
+    notifications,
+    energy,
+    grid,
+    smartMeter,
+    haAddonMode: hasHaOptions,
+  });
 
   matter.on("log", (m) => console.log(`[thermostat] ${m}`));
   matter.on("error_log", (m) => console.error(`[thermostat] ${m}`));

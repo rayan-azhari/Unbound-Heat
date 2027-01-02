@@ -451,3 +451,55 @@ export function isUkLocale(configOrCtx = null) {
   }
   return true;
 }
+
+const EUROZONE_COUNTRIES = new Set([
+  "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR",
+  "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK",
+]);
+const FAHRENHEIT_COUNTRIES = new Set(["US", "BS", "BZ", "KY", "PW", "LR"]);
+
+/**
+ * Suggest currency, temperature display unit, and default tariff mode from
+ * an ISO-3166 alpha-2 country code (e.g. Open-Meteo geocoding `country_code`)
+ * and/or IANA timezone string.
+ */
+export function suggestLocaleForCountry(countryCode = "", timezone = "") {
+  const cc = String(countryCode || "").trim().toUpperCase();
+  const tz = String(timezone || "").trim();
+
+  let currency = null;
+  if (cc === "GB" || cc === "UK") currency = "GBP";
+  else if (EUROZONE_COUNTRIES.has(cc)) currency = "EUR";
+  else if (cc === "US") currency = "USD";
+  else if (cc === "CA") currency = "CAD";
+  else if (cc === "AU") currency = "AUD";
+  else if (cc === "CH" || cc === "LI") currency = "CHF";
+  else if (cc === "SE") currency = "SEK";
+  else if (cc === "NO") currency = "NOK";
+  else if (cc === "DK") currency = "DKK";
+
+  if (!currency && tz) {
+    if (tz === "Europe/London") currency = "GBP";
+    else if (tz === "Europe/Zurich") currency = "CHF";
+    else if (tz === "Europe/Stockholm") currency = "SEK";
+    else if (tz === "Europe/Oslo") currency = "NOK";
+    else if (tz === "Europe/Copenhagen") currency = "DKK";
+    else if (tz.startsWith("Europe/")) currency = "EUR";
+    else if (tz.startsWith("Australia/")) currency = "AUD";
+    else if (tz.startsWith("America/Toronto") || tz.startsWith("America/Vancouver") || tz.startsWith("America/Montreal") || tz.startsWith("America/Edmonton") || tz.startsWith("America/Winnipeg") || tz.startsWith("America/Halifax")) {
+      currency = "CAD";
+    } else if (tz.startsWith("America/") || tz.startsWith("US/")) {
+      currency = "USD";
+    }
+  }
+
+  const finalCurrency = currency || "EUR";
+  const tempUnit = FAHRENHEIT_COUNTRIES.has(cc) || (!cc && finalCurrency === "USD") ? "F" : "C";
+  const suggestedTariffMode = "fixed";
+  return {
+    countryCode: cc || null,
+    currency: finalCurrency,
+    tempUnit,
+    tariffMode: suggestedTariffMode,
+  };
+}

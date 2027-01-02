@@ -698,6 +698,11 @@ export class ThermostatDB {
     return next;
   }
 
+  hasSavedConfig() {
+    const row = this.db.prepare("SELECT 1 AS found FROM config WHERE key = 'main'").get();
+    return Boolean(row?.found);
+  }
+
   getConfig() {
     const row = this.db.prepare("SELECT value FROM config WHERE key = 'main'").get();
     if (!row) {
@@ -1129,6 +1134,27 @@ export class ThermostatDB {
       avgHumidityPct: cntHum ? Number((sumHum / cntHum).toFixed(1)) : null,
       comfortScore,
     };
+  }
+
+  clearSimulatedTelemetry() {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const counts = {
+        readings: Number(this.db.prepare("DELETE FROM readings").run().changes || 0),
+        thermalSamples: Number(this.db.prepare("DELETE FROM thermal_samples").run().changes || 0),
+        boilerTelemetry: Number(this.db.prepare("DELETE FROM boiler_telemetry").run().changes || 0),
+        ekfState: Number(this.db.prepare("DELETE FROM ekf_state").run().changes || 0),
+        mpcShadowRuns: Number(this.db.prepare("DELETE FROM mpc_shadow_runs").run().changes || 0),
+        fddIncidents: Number(this.db.prepare("DELETE FROM fdd_incidents").run().changes || 0),
+        heatingTotals: Number(this.db.prepare("DELETE FROM heating_totals").run().changes || 0),
+      };
+      this.db.exec("COMMIT");
+      this._statsCache = null;
+      return counts;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch {}
+      throw err;
+    }
   }
 
   pruneOldData(daysToKeep = 90) {

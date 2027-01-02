@@ -729,3 +729,47 @@ export function buildAppVersionDisplay({
     cacheVerified: Boolean(activeCacheTag && clientTag && activeCacheTag === clientTag),
   };
 }
+
+const DRIVER_LABELS = {
+  matter: "Matter",
+  ha_climate: "Home Assistant",
+  mqtt_climate: "MQTT",
+  hybrid: "Hybrid",
+  simulated: "Demo Simulator",
+};
+
+export function formatDriverLabel(driver = "matter") {
+  return DRIVER_LABELS[String(driver || "matter").toLowerCase()] || "Thermostat";
+}
+
+/**
+ * Pure view-model builder for the top connection banner across all 5 thermostat drivers.
+ */
+export function buildConnectionBannerState({
+  serverReachable = true,
+  th = null,
+  needsSetup = false,
+  driver = "matter",
+  offlineSnapshotAgeLabel = null,
+} = {}) {
+  const isOnline = Boolean(serverReachable && th?.connected && th?.available);
+  if (!serverReachable) {
+    return {
+      isOnline: false,
+      visible: true,
+      text: offlineSnapshotAgeLabel
+        ? `Offline — last updated ${offlineSnapshotAgeLabel}. Retrying connection...`
+        : "Unbound Heat server unreachable. Retrying connection...",
+    };
+  }
+  if (th && !isOnline && !needsSetup) {
+    const drv = String(driver || th.driver || "matter").toLowerCase();
+    let text = "Reconnecting to local Matter bridge...";
+    if (drv === "ha_climate") text = "Reconnecting to Home Assistant climate bridge...";
+    else if (drv === "mqtt_climate") text = "Reconnecting to local MQTT broker...";
+    else if (drv === "hybrid") text = "Reconnecting to configured thermostat bridges...";
+    else if (drv === "simulated") text = "Starting simulated Demo Mode thermostat...";
+    return { isOnline: false, visible: true, text };
+  }
+  return { isOnline, visible: false, text: "" };
+}

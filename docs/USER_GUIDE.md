@@ -73,24 +73,30 @@ Next to it are quick buttons for the User Guide (?), Wall-Tablet Kiosk Mode (⊞
 
 > **Good to know:** Install Unbound Heat on your phone's home screen (via Settings → Install as Standalone App) so it opens full-screen like a native app.
 
-### First-Time Pairing & tado° Setup
+### 4-Step Setup Wizard, Drivers & Demo Mode
 
-**Level:** `Everyday` — Connect your thermostat locally in under a minute using its Matter pairing code or QR code—no cloud account needed.
+**Level:** `Everyday` — Connect any thermostat locally in four quick steps—Home Assistant, Matter-over-Thread, MQTT (Zigbee2MQTT / ESPHome / Shelly), or try Demo Mode with zero hardware.
 
 #### What it does
-When no thermostat is paired yet, the Control tab automatically displays the First-Time Setup card. You give the room a name, scan the QR code or type the 11-digit Matter pairing code from your thermostat, and tap Pair.
+When no thermostat is configured yet (or anytime you tap 'Launch 4-Step Setup Wizard' in Settings), Unbound Heat walks you through 4 quick steps:
 
-Once paired, Unbound Heat talks directly to your thermostat over your home network.
+• Step 1 — Connect Thermostat(s): Pick Home Assistant (auto-selected with 1-click entity discovery inside the HA Add-on), Matter-over-Thread (QR or 11/21-digit code), MQTT (Zigbee2MQTT, ESPHome, Shelly, generic JSON), or Try Demo Mode.
+
+• Step 2 — Heating System & Home: Choose Gas Boiler, Heat Pump, or Direct Electric plus a generic auto-learn or brand preset, floor area, and wall type.
+
+• Step 3 — Optional Live Bridges (1-Tap Skip): Optionally link a 5-protocol Boiler/Heat-Pump Bus (read-only telemetry by default) or Smart Meter (HA Energy, Generic MQTT, UK Bright).
+
+• Step 4 — Location, Units & Tariff: Search any city or postcode worldwide to auto-suggest timezone, currency (£/€/$/CHF/kr), °C/°F display, and tariff type.
 
 #### When to use it
-- Use the First-Time Setup card right after installing Unbound Heat.
-- To add extra rooms or smart radiator valves later, head to Settings → Rooms & Matter Thermostats.
+- Use the 4-Step Setup Wizard right after installing Unbound Heat, or reopen it anytime from Settings → Rooms & Thermostats.
+- Want to explore the app before wiring hardware? Pick 'Try Demo Mode' in Step 1—a persistent top banner lets you wipe all simulated telemetry and switch to real hardware in one tap.
 
 #### How it works day-to-day
-- Pairing usually takes 20 to 40 seconds while your thermostat joins locally.
-- If you use tado° X, open the tado° app once and go to Settings → Rooms & Devices → [Your Room] → Manual control on tado° device, and select 'Until ended by user'. This stops the tado° app's old schedule from fighting Unbound Heat.
+- Matter pairing usually takes 20 to 40 seconds over local IPv6/Thread. Home Assistant and MQTT bindings connect immediately once saved.
+- If your thermostat has its own built-in vendor schedule (such as tado° X, Ecobee, Nest, or Honeywell), either disable it in the vendor app (on tado°, select 'Until ended by user') or set that room's Override Authority to 'Enforce' so Unbound Heat stays in charge.
 
-> **Good to know:** Never delete your thermostat from the tado° app when pairing via Matter—instead use 'Activate Matter' in the tado° app to generate a fresh pairing code while keeping your receiver working.
+> **Good to know:** Never delete a Matter thermostat from its vendor app before pairing—use its built-in Matter commissioning mode to generate a fresh pairing code while keeping your bridge working.
 
 ### Which Rule Wins? (And the 'Why?' Button)
 
@@ -537,50 +543,52 @@ The companion Tariff Benchmarks & 24h Electricity Profile card compares your rea
 
 > **Good to know:** For most UK condensing combi boilers in flats, setting the physical central-heating dial around 50–58°C strikes a great balance between cosy warm-up speed and high condensing efficiency.
 
-### UK Grid Carbon, Boiler Care & Decision Log
+### Grid Carbon, Heating Care & Decision Log
 
-**Level:** `Everyday` — Tracks how green UK electricity is right now, counts down to your annual boiler service and radiator check, and keeps a complete diary of every action.
+**Level:** `Everyday` — Tracks how green local electricity is right now (via UK NESO or a Home Assistant carbon entity), counts down to your annual service and radiator check, and keeps a complete diary of every action.
 
 #### What it does
-• UK Grid Carbon & Boiler Care: For UK postcodes, shows how clean regional electricity is right now (in grams of CO₂ per kWh), tracks your total heating hours toward a periodic boiler-pressure and radiator-bleed check, and counts down the days until your annual boiler service.
+• Grid Carbon & Heating Care: Shows how clean regional electricity is right now (in grams of CO₂ per kWh—automatically via UK National Grid ESO for GB postcodes, or via any Home Assistant carbon sensor such as Electricity Maps worldwide), tracks your total heating hours toward a periodic pressure and radiator-bleed check, and counts down to your annual service.
 
 • Decision & Activity Log: A plain chronological diary of every schedule switch, Quick Boost, Auto-Away change, Open Window pause, and alert sent.
 
 #### When to use it
-- Enter your last boiler service date in Settings → Boiler Specs, Tariff & Watchdog so you get a gentle reminder when your yearly service is coming up.
-- When your runtime reaches your radiator-check milestone (default 500 hours), check boiler pressure (~1–1.5 bar cold) and bleed any cold radiator tops, then tap 'Mark Boiler Pressure & Radiators Checked'.
+- Enter your last service date in Settings → Boiler Specs, Tariff & Watchdog so you get a gentle reminder when your yearly service is coming up.
+- When your runtime reaches your radiator-check milestone (default 500 hours), check system pressure (~1–1.5 bar cold) and bleed any cold radiator tops, then tap 'Mark Boiler Pressure & Radiators Checked'.
 - Scroll the Decision & Activity Log whenever you want to review what happened earlier today or last night.
 
 #### How it works day-to-day
 - Grid Carbon information is shown for awareness on gas boilers, and automatically shifts heating ONLY on heat pumps or electric tariffs (never wasting gas).
 - Recent events stay stored locally in SQLite for up to 12 months while your temperature and smart-meter readings are kept with unlimited history.
 
-> **Good to know:** Bleeding trapped air out of radiators once a winter keeps tops warm and helps your boiler condense better.
+> **Good to know:** Bleeding trapped air out of radiators once a winter keeps tops warm and helps your boiler or heat pump run at lower flow temperatures.
 
 ## 6. Fine-Tuning Comfort & Automation (Settings Tab)
 
 *Configuring rooms, phones, location, open-window detection, home insulation, and tariffs.*
 
-### Rooms, Matter Pairing, Room Offsets & Follow-Me Steering
+### Rooms, Thermostat Drivers, Bindings & Follow-Me Steering
 
-**Level:** `Everyday` — Pair extra thermostats or smart radiator valves, shift individual rooms slightly warmer or cooler, and choose which room sensor steers the heating during the day vs. night.
+**Level:** `Everyday` — Manage Matter, Home Assistant, MQTT, or Hybrid rooms and sensors, pick Manual Hold vs. Enforce override authority, shift individual rooms warmer/cooler, and configure Follow-Me steering.
 
 #### What it does
-• Pair Matter Thermostat / TRV: Add extra rooms or standalone temperature sensors using their Matter pairing code or QR code.
+• Active Thermostat Driver & Bindings: Switch between Matter-over-Thread, Home Assistant (climate.*), MQTT (Zigbee2MQTT / ESPHome / Shelly), Hybrid (mix multiple drivers in one home), or Demo Mode. Use 'Discover HA Entities' or '+ Add Binding' to link external thermostats or passive room sensors.
 
-• Schedule Offset (°C): Shifts an individual room warmer or cooler relative to your global schedule—for example, +1°C for a chilly bathroom or −1°C for a cooler bedroom. (Keep it at 0 for a single-room flat; it does NOT recalibrate the sensor's reading.)
+• Override Authority (Manual Hold vs. Enforce): 'Manual Hold' (default) respects physical wall-dial or vendor-app changes; 'Enforce' automatically re-asserts Unbound Heat's target on thermostats with stubborn built-in schedules.
 
-• Master Boiler Relay Mode: Keep on 'Independent' if your thermostats/TRVs already trigger your boiler natively (like tado° X). Choose 'Aggregated' if you add third-party Matter radiator valves that need Unbound Heat to tell your main boiler receiver to fire.
+• Schedule Offset (°C): Shifts an individual room warmer or cooler relative to your global schedule—for example, +1°C for a chilly bathroom or −1°C for a cooler bedroom. (Keep it at 0 for a single-room home; it does NOT recalibrate the sensor's reading.)
 
-• Sensor Steering Mode (Follow-Me): Choose whether heating follows only the primary thermostat, averages multiple rooms, or follows your Day Sensors during the day (e.g., living room/office) and Night Sensors at night (e.g., bedroom).
+• Master Boiler Relay Mode: Keep on 'Independent' if your thermostats/TRVs already trigger your boiler natively. Choose 'Aggregated' if secondary TRVs need Unbound Heat to fire your main boiler relay.
+
+• Sensor Steering Mode (Follow-Me): Choose whether heating follows only the primary thermostat, averages multiple rooms, or follows your Day Sensors by day and Night Sensors at night.
 
 #### When to use it
-- Single-room flat with one thermostat? Leave Schedule Offset at 0, Master Boiler Relay on 'Independent', and Sensor Steering on 'Primary thermostat only'.
-- Have a cold bedroom at night while the living room thermostat stays warm? Switch Sensor Steering to 'Time-of-day Follow-Me' and pick your living room for Day and bedroom for Night.
+- Single-room home with one thermostat? Leave Schedule Offset at 0, Master Boiler Relay on 'Independent', and Sensor Steering on 'Primary thermostat only'.
+- Mixing e.g. a Matter main thermostat with Zigbee2MQTT or Home Assistant bedroom sensors? Set Active Driver to 'Hybrid' and add your external bindings.
 
 #### How it works day-to-day
-- Follow-Me automatically ignores any room sensor that goes offline or has an open window, and puts a safety cap on how much it boosts so the main room never overheats.
-- Remember to tap 'Save All Settings' after editing room options.
+- Follow-Me automatically ignores any room sensor that goes offline or has an open window, and caps how much it boosts so the main room never overheats.
+- Adding or removing a binding takes effect immediately; remember to tap 'Save All Settings' after changing driver defaults or Follow-Me options.
 
 > **Good to know:** Schedule Offset changes what temperature a room aims for—not what temperature it reads.
 
@@ -609,23 +617,24 @@ The companion Tariff Benchmarks & 24h Electricity Profile card compares your rea
 
 > **Good to know:** Never share your Webhook Secret publicly—if you set one, your Shortcut sends it in the 'X-Webhook-Secret' header.
 
-### Location, Open Window Detection & Manual Hold
+### Location, Currency, °C/°F Units & Open Window Detection
 
-**Level:** `Everyday` — Set your postcode for accurate local weather, pause heating automatically when a window is opened, and choose how long manual dial changes last.
+**Level:** `Everyday` — Set any city or postcode worldwide for local weather, pick your currency and °C/°F display, pause heating on open-window draughts, and choose how long manual dial changes last.
 
 #### What it does
-• Location & Weather Station: Type your UK postcode or city and tap Lookup. This fetches local temperature, wind, sunshine, and (in the UK) regional grid carbon.
+• Location, Locale & Units: Search any city or postcode worldwide via Lookup to set coordinates, IANA timezone, currency (£ / € / $ / C$ / A$ / CHF / kr or custom), and °C vs. °F display.
 
 • Open Window Draught Detection: Watches for a sudden cold draught (a sharp drop in both temperature and moisture) and pauses heating automatically so you do not heat the street.
 
 • Manual Hold (min): Sets how long a manual temperature change on the dial or wall thermostat stays active before returning to your normal schedule.
 
 #### When to use it
-- Always set your Location during initial setup—weather features depend on it.
+- Always set your Location & Units during initial setup—weather, sunrise/sunset solar models, and cost labels depend on them.
 - Keep Open Window Detection ON; adjust Drop Threshold slightly higher (e.g., 0.8°C) only if you ever get false pauses, or lower (e.g., 0.5°C) for faster reaction.
 - Set Manual Hold to whatever feels natural—most people like 60 to 180 minutes (1 to 3 hours).
 
 #### How it works day-to-day
+- Choosing °F converts all screens, charts, notifications, and the rotary dial cleanly (1°F steps), while keeping internal thermal physics and database storage strictly in precise SI °C.
 - Because Open Window checks both temperature AND air moisture (dew point), steam from a hot shower or bath will NOT falsely pause your heating—while a chilly rainy draught will.
 - Once you close the window and room temperature begins climbing again, Unbound Heat automatically resumes heating early instead of waiting for the full pause timer.
 
@@ -661,31 +670,31 @@ The five smart switches fine-tune everyday comfort and efficiency:
 
 > **Good to know:** Whenever you turn the physical radiator temperature dial on your boiler, update 'Boiler Flow Temp (°C)' here too so cost estimates and efficiency advice stay spot-on.
 
-### Boiler Specs, Energy Tariffs, Watchdog & Summer Valve Care
+### Heating System, Global Tariffs, Carbon & Watchdog
 
-**Level:** `Everyday` — Tell the app what heats your home, what you pay for energy, and enable safety watchdogs that alert you if your boiler stops heating or a sensor drops offline.
+**Level:** `Everyday` — Tell the app what heats your home, pick a neutral or brand preset, configure your local tariff (fixed, ToU, Home Assistant dynamic price sensor, or UK Octopus), and enable safety watchdogs.
 
 #### What it does
-• Heating Source & Boiler Preset: Pick Gas Condensing Boiler (plus your model, or Custom), Heat Pump, or Direct Electric, and whether your thermostat uses normal On/Off wiring or a digital Modulating bridge.
+• Heating Source & System Preset: Pick Gas Condensing Boiler, Heat Pump, or Direct Electric—with neutral generic presets (24/30kW Combi, 18kW System, 7/12kW ASHP, Direct Electric) plus major brand presets—and whether your thermostat uses On/Off Relay or Digital Modulating control.
 
-• Tariff Mode & Rates: Enter your fixed gas price per kWh and standing charge—or choose UK dynamic tariffs like Octopus Tracker, Agile, Cosy, or a 3-Band Time-of-Use (Green/Amber/Red) electricity tariff.
+• Tariff Mode & Global Price Sensors: Enter your fixed fuel price and standing charge, configure a 3-Band Time-of-Use schedule, connect a Home Assistant Tariff Sensor (Nord Pool, ENTSO-E, Tibber, Amber Electric) for 24h dynamic price shifting, or select UK Octopus Tracker/Agile/Cosy.
 
-• Boiler Fault & Offline Watchdog: Alerts you if a room keeps asking for heat for a long time without getting warmer (a sign the boiler may have lost pressure or tripped) or if a thermostat stops reporting.
+• Grid Carbon Provider: Uses UK National Grid ESO automatically in GB, or connects any Home Assistant gCO₂/kWh entity (e.g., Electricity Maps) worldwide for heat-pump / electric low-carbon shifting.
 
-• Gas Hob / Gas Oven Shares Smart Meter: Tick this if you cook with gas so cooking spikes are separated from heating.
+• Boiler Fault & Offline Watchdog: Alerts you if a room keeps asking for heat without warming (e.g. lost pressure or tripped heat source) or if a thermostat drops offline.
 
-• Summer TRV Anti-Seize Valve Exercise: Gently opens and closes smart radiator valves for 3 minutes after 30 idle summer days so radiator pins do not stick shut before next winter.
+• Gas Hob Flag & Summer TRV Valve Exercise: Separates cooking gas from heating, and gently exercises smart radiator valve pins after 30 idle summer days.
 
 #### When to use it
-- Enter your current gas/electricity tariff from your energy bill so every £ cost and savings number in the app reflects your real prices.
+- Enter your current gas/electricity tariff from your energy bill (or map your HA price sensor) so every cost and savings figure reflects your real local prices.
 - Keep Boiler Fault & Offline Watchdog ON—it is one of the best peace-of-mind features in winter.
 - Turn ON Summer TRV Valve Exercise if you have smart radiator valves (TRVs).
 
 #### How it works day-to-day
-- Selecting a Boiler Model Preset automatically fills in accurate minimum and maximum heating output (kW) for your boiler.
-- Setting 'Last Boiler Service' and 'Radiator Check (hrs)' powers the reminders in Insights → Boiler Care.
+- Selecting a Generic or brand Preset automatically fills in realistic minimum and maximum heating output (kW) while Unbound Heat learns your home's true response.
+- UK-specific Ofgem Price Cap / Octopus tariff comparisons are automatically gated to GBP + Great Britain locations so non-UK homes never see irrelevant UK benchmarks.
 
-> **Good to know:** Not sure what your Thermostat Wiring is? Almost all standard UK wall thermostats and tado° X setups using a 230V receiver are 'Relay On/Off (TPI Switched Live)' unless you explicitly wired an EMS-ESP or OpenTherm bridge.
+> **Good to know:** Not sure what your Thermostat Wiring is? Standard 230V wall relays are 'Relay On/Off (TPI Switched Live)' unless you explicitly wired a modulating OpenTherm, EMS, or eBUS controller.
 
 ## 7. Smart Meters, Alerts & Optional Hardware (Settings Tab)
 
@@ -729,32 +738,30 @@ Checkboxes let you choose exactly which events you care about: Boiler fault, Fro
 
 > **Good to know:** ntfy.sh takes about 60 seconds to set up: pick a long random topic name (like 'https://ntfy.sh/flat-heat-9x4k2m') so nobody else can guess it, and subscribe to that same topic in the ntfy phone app.
 
-### Optional Hardware & Smart Home Bridges
+### Optional Hardware, 5-Protocol Boiler Bus & Global Meter Bridges
 
-**Level:** `Advanced Hardware` — Completely optional add-ons for smart-home hobbyists—skip this whole section unless you own extra hardware like EMS-ESP, OpenTherm, Glow CAD, Solar PV, or Home Assistant.
+**Level:** `Advanced Hardware` — Completely optional local bridges—connect a 5-protocol boiler/heat-pump bus, global Home Assistant or MQTT smart meters (P1/DSMR, Shelly EM, Emporia), Solar PV, or Home Assistant window sensors.
 
 #### What it does
-Everything in this section is 100% optional. You only need it if you buy or run extra local smart-home gear:
+Everything in this section is 100% optional. Enable only what matches your local home gear:
 
-• Local MQTT Broker: A local message hub used to receive live data from Glow CAD, EMS-ESP, or Solar PV inverters.
+• Local MQTT 3.1.1 Broker: Zero-dependency broker connection for MQTT thermostats, boiler buses, local meters, or Solar PV inverters.
 
-• Direct Boiler Bus (EMS-ESP / OpenTherm): Connects directly to your boiler's digital data bus (e.g., Worcester Bosch EMS or OpenTherm) so Unbound Heat can display Live Boiler Telemetry cards on both Home and Insights (flow temp, estimated or measured return temp, burner modulation %, live condensing efficiency & flue temperature, and system pressure), feed live Space Heating and Hot Water (DHW) gas usage and cost straight into the Home summary, Heating & Hot Water Cost card, Weekly Digest, and Smart Meter fallback with 0-hour delay, sync your main dial and Rooms cards to real burner activity, configure Min/Max Flow (°C) bounds directly in Settings, feed real boiler energy straight into thermal learning, separate heating from hot water accurately, and optionally adjust radiator flow temperature automatically for maximum condensing savings.
+• Direct Boiler / Heat-Pump Bus (5 Protocols): Connects locally to EMS-ESP (Bosch/Worcester/Buderus), OpenTherm (OTGW/OpenTherm-ESP), eBUSd (Vaillant/Saunier Duval/Glow-worm), Home Assistant Heat Source entities (incl. live Heat-Pump COP), or Generic JSON HTTP/MQTT gateways—powering Live Telemetry cards, 0-hour-lag Space Heating & Hot Water energy accounting, burner-synced dials, and optional opt-in condensing/weather-compensated flow control.
 
-• Glow CAD 10s Smart Meter: Reads live 10-second gas and electricity power locally over Wi-Fi if you own a Hildebrand Glow Display.
+• Home Assistant Energy & Generic MQTT Smart Meters: Pull cumulative gas (kWh/Wh/m³ with editable calorific conversion factor) and electricity readings locally from HA Energy entities, EU P1/DSMR dongles, Shelly EM, Emporia, Tibber Pulse, or CT clamps—plus UK Glow CAD 10s MQTT.
 
-• Octopus Account Sync: Automatically imports your exact Octopus Energy rates using your Octopus account number and API key.
+• Octopus Account Sync & Solar PV Excess Export Dump: Automatically imports UK Octopus rates, or stores free surplus Solar PV power as extra warmth on heat-pump / electric homes.
 
-• Solar PV Excess Export Dump: For heat pumps or electric heaters only—stores free surplus solar power as extra warmth in your home instead of exporting it cheaply.
-
-• Home Assistant Bridge: Connects to Home Assistant for instant 0-second window-sensor shutoff and Home Assistant person presence.
+• Home Assistant Bridge: Connects to Home Assistant for instant 0-second window-sensor shutoff, HA person presence, climate.* thermostats, and energy/tariff/carbon entities.
 
 #### When to use it
-- Skip completely if you just have a thermostat and (optionally) Bright smart meters—Unbound Heat already works great without any bridges.
-- Enable only the specific bridge(s) matching hardware you have physically set up on your local network.
+- Skip completely if you only want thermostat control—Unbound Heat already works great without any bridges.
+- Enable only the specific bridge(s) matching hardware you run on your local network.
 
 #### How it works day-to-day
-- Safety first: if a Direct Boiler Bus bridge loses Wi-Fi or the physical EMS bus cable disconnects (e.g., loose wire while the ESP32 stays online), Unbound Heat immediately stops ingesting stale readings, hands control straight back to your boiler's built-in dial and local thermostat relay, raises a Home Watchdog alert banner, and sends a push notification (plus a recovery alert once reconnected).
-- For security, all local bridges only talk to devices on your own home network (private LAN / localhost) by default.
+- Safety first: flow-temperature control is strictly opt-in (read-only telemetry by default). If any Boiler/Heat-Pump Bus loses telemetry or its physical bus disconnects, Unbound Heat immediately hands control back to your heat source's built-in dial/curve, raises a Watchdog alert banner, and sends a push notification.
+- For security, all local bridges only talk to devices on your own home network (private LAN / localhost / HA Supervisor) by default.
 
 > **Good to know:** Remember to tap 'Save All Settings' after enabling or editing any bridge.
 

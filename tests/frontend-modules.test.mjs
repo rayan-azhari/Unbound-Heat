@@ -37,6 +37,8 @@ import {
   buildBoilerBusDisplay,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
+  formatDriverLabel,
+  buildConnectionBannerState,
 } from "../public/js/status-adapter.mjs";
 import {
   findNearestBoilerIndex,
@@ -1796,5 +1798,74 @@ describe("v3.0.0 Pillar 8: Everyday/Thermal Lab, Predictive Timeline, Room Grid,
     assert.equal(diLearned.source, "learned");
     assert.ok(Math.abs(diLearned.slots[17].kw - 1.0) < 0.01, "Learned thermal 0.85 kW must convert back to 1.00 kW electrical");
     assert.equal(diLearned.slots[17].heatGainKw, 0.85);
+  });
+
+  it("verifies Phase D 4-step Setup Wizard, Demo Mode banner, universal Settings panels, packaging & sw.js precache parity", async () => {
+    const fs = await import("node:fs");
+    const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+    const appJs = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+    const swJs = fs.readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+    const composeYml = fs.readFileSync(new URL("../docker-compose.yml", import.meta.url), "utf8");
+    const haConfigYml = fs.readFileSync(new URL("../unbound-heat/config.yaml", import.meta.url), "utf8");
+    const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
+    // 1. 4-Step Setup Wizard & Demo Mode banner DOM structure
+    for (const id of [
+      "demoModeBanner", "btnExitDemoMode", "setupWizardCard", "wizStepper",
+      "wizStep1", "wizStep2", "wizStep3", "wizStep4",
+      "wizDriverGroup", "wizPanelHa", "wizPanelMatter", "wizPanelMqtt", "wizPanelDemo",
+      "btnWizHaDiscover", "btnWizHaConnect", "btnWizPair", "btnWizMqttConnect", "btnWizStartDemo",
+      "wizHeatingSource", "wizBoilerPreset", "wizBoilerBusProto", "wizBoilerEndpointLabelText", "wizMeterType", "wizMeterHint", "btnWizSkip3",
+      "wizLocQuery", "btnWizLookupLoc", "wizCurrency", "wizTempUnit", "wizTariffMode", "btnWizFinish",
+      "btnOpenSetupWizard", "cfgThermostatDriver", "bindingsEditor", "btnAddBinding", "btnSettingsHaDiscover",
+      "cfgLocaleCurrency", "cfgLocaleTempUnit", "cfgTimezone", "cfgHaTariffEntity", "cfgGridCarbonProvider",
+      "cfgHaCarbonEntity", "cfgBoilerEbusdCircuit", "cfgBoilerHaFlow", "cfgBoilerGenericTelPath",
+      "cfgHaEnergyEnabled", "cfgMqttMeterEnabled",
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), `Missing Phase D DOM element #${id}`);
+    }
+
+    // 2. All 5 boiler protocols & neutral presets exposed in Settings
+    for (const proto of ["ems_esp", "opentherm", "ebusd", "ha_heat_source", "generic_json"]) {
+      assert.match(html, new RegExp(`value="${proto}"`), `Missing boiler bus protocol option "${proto}"`);
+    }
+    for (const preset of ["generic_combi_24", "generic_ashp_7", "generic_electric_panel"]) {
+      assert.match(html, new RegExp(`value="${preset}"`), `Missing neutral preset option "${preset}"`);
+    }
+
+    // 3. Pure status-adapter driver labels & connection banners across all 5 drivers
+    assert.equal(formatDriverLabel("ha_climate"), "Home Assistant");
+    assert.equal(formatDriverLabel("mqtt_climate"), "MQTT");
+    assert.equal(formatDriverLabel("matter"), "Matter");
+    assert.equal(formatDriverLabel("hybrid"), "Hybrid");
+    assert.equal(formatDriverLabel("simulated"), "Demo Simulator");
+    assert.equal(formatDriverLabel("unknown_drv"), "Thermostat");
+
+    const haOff = buildConnectionBannerState({ serverReachable: true, th: { connected: false, available: false }, needsSetup: false, driver: "ha_climate" });
+    assert.equal(haOff.visible, true);
+    assert.match(haOff.text, /Home Assistant/);
+    const mqttOff = buildConnectionBannerState({ serverReachable: true, th: { connected: false, available: false }, needsSetup: false, driver: "mqtt_climate" });
+    assert.match(mqttOff.text, /MQTT/);
+    const hybOff = buildConnectionBannerState({ serverReachable: true, th: { connected: false, available: false }, needsSetup: false, driver: "hybrid" });
+    assert.match(hybOff.text, /configured thermostat bridges/);
+    const simOff = buildConnectionBannerState({ serverReachable: true, th: { connected: false, available: false }, needsSetup: false, driver: "simulated" });
+    assert.match(simOff.text, /Demo Mode/);
+    const srvDown = buildConnectionBannerState({ serverReachable: false, offlineSnapshotAgeLabel: "3m ago" });
+    assert.equal(srvDown.visible, true);
+    assert.match(srvDown.text, /3m ago/);
+    const onlineOk = buildConnectionBannerState({ serverReachable: true, th: { connected: true, available: true }, needsSetup: false, driver: "ha_climate" });
+    assert.equal(onlineOk.isOnline, true);
+    assert.equal(onlineOk.visible, false);
+
+    // 4. Packaging & PWA precache parity (v4.0.0, --profile matter, optional matter_ws_url, units.mjs precached)
+    assert.equal(pkg.version, "4.0.0");
+    assert.match(haConfigYml, /^version:\s*"4\.0\.0"/m);
+    assert.match(haConfigYml, /thermostat_driver:\s*"auto"/);
+    assert.match(haConfigYml, /matter_ws_url:\s*str\?/);
+    assert.match(composeYml, /profiles:\s*\n\s*-\s*matter/);
+    assert.ok(!/depends_on:\s*\n\s*-\s*matter-server/.test(composeYml), "unbound-heat must not hard-depend on profiled matter-server");
+    assert.match(swJs, /"\.\/js\/units\.mjs"/);
+    assert.match(swJs, /const CACHE_NAME = "unbound-heat-v68"/);
+    assert.match(appJs, /const CLIENT_PWA_CACHE = "unbound-heat-v68"/);
   });
 });

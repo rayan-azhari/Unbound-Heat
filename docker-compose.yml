@@ -1,5 +1,15 @@
+# Unbound Heat v4.0.0 — Docker Compose
+#
+# Single-container (Home Assistant climate.*, MQTT / Zigbee2MQTT / ESPHome, or Demo Mode):
+#   docker compose up -d
+#
+# With Matter-over-Thread (tado° X, Eve Thermo, Aqara, Nest 4, etc.):
+#   docker compose --profile matter up -d
+
 services:
   matter-server:
+    profiles:
+      - matter
     image: ghcr.io/home-assistant-libs/python-matter-server:stable
     container_name: matter-server
     restart: unless-stopped
@@ -26,10 +36,11 @@ services:
       - SETGID
     security_opt:
       - no-new-privileges:true
-    depends_on:
-      - matter-server
     environment:
       - PORT=8080
+      # Optional: first-boot thermostat driver (matter | ha_climate | mqtt_climate | hybrid | simulated)
+      # - THERMOSTAT_DRIVER=ha_climate
+      # Optional: Matter Server WebSocket URL (used when running with --profile matter or hybrid)
       - MATTER_WS_URL=ws://127.0.0.1:5580/ws
       # Optional: set a shared bearer token to require auth on /api/* and /metrics
       # - UNBOUND_HEAT_TOKEN=your-secret-token

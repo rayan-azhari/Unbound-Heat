@@ -21,11 +21,11 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand-mark">
-          <span id="connDot" class="status-dot offline" title="Matter link" aria-hidden="true"></span>
+          <span id="connDot" class="status-dot offline" title="Thermostat connection" aria-hidden="true"></span>
         </div>
         <div class="topbar-brand-text">
           <h1 class="topbar-title" id="topbarTitle">Unbound Heat</h1>
-          <div class="topbar-sub" id="topbarSub">Connecting to Matter…</div>
+          <div class="topbar-sub" id="topbarSub">Connecting…</div>
         </div>
       </div>
       <div class="topbar-right">
@@ -50,7 +50,12 @@
     </header>
 
     <div id="offlineBanner" class="offline-banner hidden" role="status" aria-live="polite">
-      Reconnecting to local Matter bridge…
+      Reconnecting to thermostat controller…
+    </div>
+
+    <div id="demoModeBanner" class="demo-banner hidden" role="status" aria-live="polite">
+      <span><strong>Demo Mode</strong> · Simulated 2R2C room active (no physical hardware connected).</span>
+      <button type="button" class="link-btn" id="btnExitDemoMode">Switch to Real Hardware &amp; Reset Demo Data</button>
     </div>
 
     <div id="swUpdateBanner" class="info-banner hidden" role="status" aria-live="polite">
@@ -66,27 +71,282 @@
     <main class="content">
       <!-- TAB 1: CONTROL -->
       <section id="tab-home" class="tab-panel active" role="tabpanel" aria-label="Control">
-        <!-- First-Run Matter Pairing Wizard (shown only when 0 thermostats paired) -->
-        <div class="card wizard-card hidden" id="setupWizardCard">
+        <!-- 4-Step Universal Setup Wizard (auto-shown when 0 thermostats configured; re-openable from Settings) -->
+        <div class="card wizard-card hidden" id="setupWizardCard" aria-label="Setup Wizard">
           <div class="card-head">
-            <h2 class="card-title">Welcome to Unbound Heat</h2>
-            <span class="badge-chip">First-Time Setup</span>
+            <div>
+              <h2 class="card-title">Welcome to Unbound Heat</h2>
+              <div class="muted" id="wizStepSubtitle" style="font-size:12px;">Step 1 of 4 · Connect your thermostat(s)</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge-chip" id="wizStepBadge">Step 1 / 4</span>
+              <button type="button" class="btn-icon hidden" id="btnWizClose" title="Close Setup Wizard" aria-label="Close Setup Wizard">×</button>
+            </div>
           </div>
-          <p class="tip-text" style="margin-bottom: 12px;">
-            Pair your Matter-over-Thread thermostat directly over your local Wi-Fi. On tado° X, open
-            <strong>Settings → Rooms &amp; Devices → Matter Connections → Activate Matter</strong>, then enter the 11-digit code from the back of the sensor.
-          </p>
-          <div class="form-grid">
-            <label>Room Name<input type="text" id="wizRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
-            <label>Matter Pairing Code or QR Payload
-              <div class="secret-row">
-                <input type="text" id="wizMatterCode" placeholder="0000-000-0000 or MT:..." />
-                <button type="button" class="btn-secondary qr-scan-btn hidden" id="btnWizScanQr" data-qr-target="wizMatterCode" style="flex:0 0 auto;padding:8px 10px;">Scan QR</button>
+
+          <div class="wiz-stepper" id="wizStepper" role="tablist" aria-label="Setup steps">
+            <button type="button" role="tab" aria-selected="true" class="wiz-step-pill active" data-wiz-step="1">1. Thermostat</button>
+            <button type="button" role="tab" aria-selected="false" class="wiz-step-pill" data-wiz-step="2">2. Home &amp; Heat</button>
+            <button type="button" role="tab" aria-selected="false" class="wiz-step-pill" data-wiz-step="3">3. Bridges</button>
+            <button type="button" role="tab" aria-selected="false" class="wiz-step-pill" data-wiz-step="4">4. Region &amp; Tariff</button>
+          </div>
+
+          <!-- STEP 1: Connect Thermostat(s) -->
+          <div class="wiz-pane" id="wizStep1">
+            <p class="tip-text" style="margin-bottom:10px;">
+              Choose how Unbound Heat connects to your thermostat(s). You can also mix drivers later in <strong>Hybrid</strong> mode.
+            </p>
+            <div class="wiz-driver-grid" id="wizDriverGroup" role="radiogroup" aria-label="Thermostat connection method">
+              <button type="button" role="radio" aria-checked="false" class="wiz-driver-btn" data-wiz-driver="ha_climate">
+                <strong>Home Assistant</strong>
+                <span>Any <code>climate.*</code> brand (100+ integrations)</span>
+              </button>
+              <button type="button" role="radio" aria-checked="true" class="wiz-driver-btn active" data-wiz-driver="matter">
+                <strong>Matter-over-Thread</strong>
+                <span>Direct local pairing (tado° X, Eve, Aqara, Nest 4…)</span>
+              </button>
+              <button type="button" role="radio" aria-checked="false" class="wiz-driver-btn" data-wiz-driver="mqtt_climate">
+                <strong>MQTT / Zigbee2MQTT</strong>
+                <span>Zigbee2MQTT TRVs, ESPHome, Shelly, custom JSON</span>
+              </button>
+              <button type="button" role="radio" aria-checked="false" class="wiz-driver-btn" data-wiz-driver="simulated">
+                <strong>Try Demo Mode</strong>
+                <span>Zero-hardware 2R2C simulator with 1-tap clean reset</span>
+              </button>
+            </div>
+
+            <!-- Step 1A: Home Assistant climate.* -->
+            <div class="wiz-subpanel hidden" id="wizPanelHa">
+              <div class="info-strip hidden" id="wizHaAddonNote" style="margin-top:0;margin-bottom:10px;">
+                Home Assistant Add-on detected — authenticating automatically via <code>SUPERVISOR_TOKEN</code>. Tap <strong>Discover Entities</strong> below.
               </div>
-            </label>
+              <div class="form-grid" id="wizHaManualAuth">
+                <label>Home Assistant URL<input type="url" id="wizHaUrl" placeholder="http://homeassistant.local:8123" /></label>
+                <label>Long-Lived Access Token<input type="password" id="wizHaToken" placeholder="Paste HA token (blank in Add-on)" autocomplete="new-password" /></label>
+              </div>
+              <div class="btn-row" style="margin-top:8px;">
+                <button type="button" class="btn-secondary" id="btnWizHaDiscover">Discover HA Entities</button>
+              </div>
+              <div id="wizHaEntitiesList" class="wiz-discover-list hidden"></div>
+              <div class="form-grid" style="margin-top:10px;">
+                <label>Climate Entity ID<input type="text" id="wizHaEntityId" placeholder="climate.living_room" /></label>
+                <label>Room Name<input type="text" id="wizHaRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
+                <label>External Override Authority
+                  <select id="wizHaOverrideMode">
+                    <option value="manual_hold">Manual Hold (respect wall/app changes)</option>
+                    <option value="enforce">Enforce (override vendor schedules)</option>
+                  </select>
+                </label>
+              </div>
+              <button type="button" class="btn-primary full" id="btnWizHaConnect" style="margin-top:10px;">Connect Home Assistant Thermostat</button>
+              <div class="info-strip hidden" id="wizHaStatus"></div>
+            </div>
+
+            <!-- Step 1B: Matter-over-Thread -->
+            <div class="wiz-subpanel" id="wizPanelMatter">
+              <p class="tip-text" style="margin-bottom:10px;">
+                Put your Matter thermostat or TRV into pairing mode (e.g. vendor app → <strong>Matter / Commissioning</strong>), then scan the QR code or enter its 11- or 21-digit setup code.
+              </p>
+              <div class="form-grid">
+                <label>Room Name<input type="text" id="wizRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
+                <label>Matter Pairing Code or QR Payload
+                  <div class="secret-row">
+                    <input type="text" id="wizMatterCode" placeholder="0000-000-0000 or MT:..." />
+                    <button type="button" class="btn-secondary qr-scan-btn hidden" id="btnWizScanQr" data-qr-target="wizMatterCode" style="flex:0 0 auto;padding:8px 10px;">Scan QR</button>
+                  </div>
+                </label>
+              </div>
+              <button type="button" class="btn-primary full" id="btnWizPair" style="margin-top:10px;">Pair Thermostat Over Local Thread</button>
+              <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
+            </div>
+
+            <!-- Step 1C: MQTT / Zigbee2MQTT / ESPHome / Shelly -->
+            <div class="wiz-subpanel hidden" id="wizPanelMqtt">
+              <div class="form-grid">
+                <label>MQTT Broker Host<input type="text" id="wizMqttHost" value="127.0.0.1" placeholder="192.168.1.10" /></label>
+                <label>Port<input type="number" id="wizMqttPort" value="1883" min="1" max="65535" /></label>
+                <label>Username (optional)<input type="text" id="wizMqttUser" placeholder="optional" autocomplete="off" /></label>
+                <label>Password (optional)<input type="password" id="wizMqttPass" placeholder="optional" autocomplete="new-password" /></label>
+                <label>Device Preset
+                  <select id="wizMqttPreset">
+                    <option value="zigbee2mqtt_trv">Zigbee2MQTT Thermostat / TRV</option>
+                    <option value="esphome_climate">ESPHome Climate</option>
+                    <option value="shelly_trv">Shelly TRV</option>
+                    <option value="generic_json">Generic MQTT JSON</option>
+                  </select>
+                </label>
+                <label>Room Name<input type="text" id="wizMqttRoomName" value="Living Room" placeholder="e.g. Living Room" /></label>
+                <label>Device Topic / Base Topic<input type="text" id="wizMqttTopic" placeholder="zigbee2mqtt/living_room_trv" /></label>
+                <label>External Override Authority
+                  <select id="wizMqttOverrideMode">
+                    <option value="manual_hold">Manual Hold (respect wall/app changes)</option>
+                    <option value="enforce">Enforce (override vendor schedules)</option>
+                  </select>
+                </label>
+              </div>
+              <button type="button" class="btn-primary full" id="btnWizMqttConnect" style="margin-top:10px;">Connect MQTT Thermostat</button>
+              <div class="info-strip hidden" id="wizMqttStatus"></div>
+            </div>
+
+            <!-- Step 1D: Opt-In Demo Mode -->
+            <div class="wiz-subpanel hidden" id="wizPanelDemo">
+              <p class="tip-text" style="margin-bottom:10px;">
+                Explore Unbound Heat immediately with a live in-memory <strong>2R2C room &amp; boiler simulator</strong>. A clear <strong>Demo Mode</strong> banner stays visible so you can switch to real hardware and wipe all simulated samples in one tap whenever you're ready.
+              </p>
+              <button type="button" class="btn-primary full" id="btnWizStartDemo">Start Interactive Demo Mode</button>
+              <div class="info-strip hidden" id="wizDemoStatus"></div>
+            </div>
+
+            <div class="wiz-nav-row">
+              <span class="muted" style="font-size:11.5px;">You can also finish Steps 2–4 now and pair hardware anytime.</span>
+              <button type="button" class="btn-secondary" id="btnWizNext1">Next: Home &amp; Heat →</button>
+            </div>
           </div>
-          <button type="button" class="btn-primary full" id="btnWizPair">Pair Thermostat Over Local Thread</button>
-          <div class="info-strip hidden" id="wizStatus">Commissioning over IPv6/Thread (takes ~20 to 40s)...</div>
+
+          <!-- STEP 2: Heating System & Home -->
+          <div class="wiz-pane hidden" id="wizStep2">
+            <p class="tip-text" style="margin-bottom:10px;">
+              Tell Unbound Heat what heats your home. Pick a generic preset to auto-learn your exact thermal response from real telemetry.
+            </p>
+            <div class="form-grid">
+              <label>Heating Source
+                <select id="wizHeatingSource">
+                  <option value="gas_boiler">Gas Condensing Boiler</option>
+                  <option value="heat_pump">Air / Ground-Source Heat Pump</option>
+                  <option value="electric_direct">Direct Electric / Panel Heaters</option>
+                </select>
+              </label>
+              <label>System Preset
+                <select id="wizBoilerPreset">
+                  <option value="generic_combi_24">Generic / Auto-Learn Combi Boiler (24kW)</option>
+                  <option value="generic_combi_30">Generic / Auto-Learn Combi Boiler (30kW)</option>
+                  <option value="generic_system_18">Generic System / Regular Boiler (18kW)</option>
+                  <option value="generic_ashp_7">Generic Air-Source Heat Pump (7kW)</option>
+                  <option value="generic_ashp_12">Generic Air-Source Heat Pump (12kW)</option>
+                  <option value="generic_electric_panel">Generic Direct Electric / Panel Heater</option>
+                  <option value="worcester_greenstar_4000_25">Worcester Bosch Greenstar 4000 25kW</option>
+                  <option value="worcester_greenstar_4000_30">Worcester Bosch Greenstar 4000 30kW</option>
+                  <option value="worcester_greenstar_8000_30">Worcester Bosch Greenstar 8000+ 30kW</option>
+                  <option value="vaillant_ecotec_plus_26">Vaillant ecoTEC plus 826 (26kW)</option>
+                  <option value="viessmann_vitodens_100w_26">Viessmann Vitodens 100-W 26kW</option>
+                  <option value="ideal_logic_max_c24">Ideal Logic Max Combi2 C24</option>
+                  <option value="baxi_800_25">Baxi 800 Combi 2 25kW</option>
+                  <option value="custom">Custom Heating System</option>
+                </select>
+              </label>
+              <label>Floor Area (m²)<input type="number" id="wizAreaM2" min="15" max="500" value="65" /></label>
+              <label>Wall Construction
+                <select id="wizWallConstruction">
+                  <option value="insulated">Insulated / Modern Cavity</option>
+                  <option value="solid_brick">Solid Brick / Uninsulated Cavity</option>
+                  <option value="uninsulated_concrete">Uninsulated Solid Concrete</option>
+                </select>
+              </label>
+              <label>CH Flow Temp (°C)<input type="number" id="wizFlowTempC" min="30" max="80" value="55" /></label>
+            </div>
+            <div class="wiz-nav-row">
+              <button type="button" class="btn-secondary" id="btnWizBack2">← Back</button>
+              <button type="button" class="btn-primary" id="btnWizNext2">Save &amp; Next →</button>
+            </div>
+          </div>
+
+          <!-- STEP 3: Optional Live Bridges (1-Tap Skip) -->
+          <div class="wiz-pane hidden" id="wizStep3">
+            <p class="tip-text" style="margin-bottom:10px;">
+              Optionally connect a direct boiler/heat-pump bus or local smart meter for live energy &amp; flow telemetry. Flow modulation stays strictly <strong>read-only</strong> until you opt in under Settings.
+            </p>
+            <div class="pair-box" style="margin-top:0;">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Enable Direct Boiler / Heat-Pump Bus (Read-Only Telemetry)</span>
+                <input type="checkbox" id="wizBoilerBusEnable" />
+              </label>
+              <div class="form-grid">
+                <label>Protocol
+                  <select id="wizBoilerBusProto">
+                    <option value="ems_esp">EMS-ESP (Bosch / Worcester / Buderus)</option>
+                    <option value="opentherm">OpenTherm (OTGW / OpenTherm-ESP)</option>
+                    <option value="ebusd">eBUSd (Vaillant / Saunier Duval / Glow-worm)</option>
+                    <option value="ha_heat_source">Home Assistant Heat-Pump / Boiler Entities</option>
+                    <option value="generic_json">Generic Local HTTP / MQTT JSON</option>
+                  </select>
+                </label>
+                <label id="wizBoilerEndpointLabel"><span id="wizBoilerEndpointLabelText">Bridge URL / Flow Entity</span><input type="text" id="wizBoilerBusEndpoint" placeholder="http://192.168.1.50" /></label>
+              </div>
+            </div>
+            <div class="pair-box">
+              <div class="form-grid">
+                <label>Smart Meter Integration
+                  <select id="wizMeterType">
+                    <option value="none">None (estimate from thermal physics)</option>
+                    <option value="ha_energy">Home Assistant Energy Sensors (Global)</option>
+                    <option value="generic_mqtt_meter">Generic MQTT Meter (P1/DSMR, Shelly EM, CT)</option>
+                    <option value="glowmarkt">UK Smart Meters (Hildebrand Bright / DCC)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-grid hidden" id="wizMeterFields" style="margin-top:8px;">
+                <label id="wizMeterGasLabel"><span id="wizMeterGasLabelText">Gas Entity / Topic</span><input type="text" id="wizMeterGasInput" placeholder="sensor.gas_consumption" /></label>
+                <label id="wizMeterElecLabel"><span id="wizMeterElecLabelText">Electricity Entity / Topic</span><input type="text" id="wizMeterElecInput" placeholder="sensor.grid_import_kwh" /></label>
+              </div>
+              <div class="info-strip hidden" id="wizMeterHint" style="margin-top:8px;"></div>
+            </div>
+            <div class="wiz-nav-row">
+              <button type="button" class="btn-secondary" id="btnWizBack3">← Back</button>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="btn-secondary" id="btnWizSkip3">Skip for now →</button>
+                <button type="button" class="btn-primary" id="btnWizNext3">Save &amp; Next →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- STEP 4: Location, Units & Tariff -->
+          <div class="wiz-pane hidden" id="wizStep4">
+            <p class="tip-text" style="margin-bottom:10px;">
+              Search any city or postcode worldwide to set local weather, solar irradiance, timezone, currency, and temperature display units.
+            </p>
+            <div class="lookup-row">
+              <input type="text" id="wizLocQuery" placeholder="City or postcode (e.g. Berlin, 10001, Toronto, SW1A 1AA)" aria-label="Setup location search" />
+              <button type="button" class="btn-secondary" id="btnWizLookupLoc">Lookup</button>
+            </div>
+            <div class="info-strip hidden" id="wizLocResolved" style="margin-top:8px;"></div>
+            <div class="form-grid" style="margin-top:10px;">
+              <label>Currency
+                <select id="wizCurrency">
+                  <option value="GBP">GBP (£ / p)</option>
+                  <option value="EUR">EUR (€ / c)</option>
+                  <option value="USD">USD ($ / ¢)</option>
+                  <option value="CAD">CAD (C$ / ¢)</option>
+                  <option value="AUD">AUD (A$ / ¢)</option>
+                  <option value="CHF">CHF (CHF / Rp)</option>
+                  <option value="SEK">SEK (kr / öre)</option>
+                  <option value="NOK">NOK (kr / øre)</option>
+                  <option value="DKK">DKK (kr / øre)</option>
+                  <option value="CUSTOM">Custom Currency</option>
+                </select>
+              </label>
+              <label>Temperature Display
+                <select id="wizTempUnit">
+                  <option value="C">°C (Celsius)</option>
+                  <option value="F">°F (Fahrenheit · UI only)</option>
+                </select>
+              </label>
+              <label>Tariff Type
+                <select id="wizTariffMode">
+                  <option value="fixed">Fixed Unit Rate</option>
+                  <option value="tou_static">Static 3-Band Time-of-Use</option>
+                  <option value="ha_tariff_sensor">Home Assistant Price Sensor (Nord Pool / Tibber / ENTSO-E)</option>
+                  <option value="octopus">Octopus Tracker (UK Gas)</option>
+                  <option value="octopus_agile">Octopus Agile (UK Elec)</option>
+                  <option value="octopus_cosy">Octopus Cosy (UK Heat Pump)</option>
+                </select>
+              </label>
+              <label>Heating Unit Rate (minor/kWh)<input type="number" id="wizUnitRate" step="0.01" min="0" max="200" value="6.24" /></label>
+            </div>
+            <div class="wiz-nav-row">
+              <button type="button" class="btn-secondary" id="btnWizBack4">← Back</button>
+              <button type="button" class="btn-primary" id="btnWizFinish">Finish Setup ✓</button>
+            </div>
+          </div>
         </div>
 
         <!-- Active Watchdog Alerts -->
@@ -1031,14 +1291,89 @@
 
         <details class="card settings-section" data-settings-editable="1" open>
           <summary class="card-head">
-            <h2 class="card-title">Rooms &amp; Matter Thermostats</h2>
-            <span class="muted" id="roomsCountBadge">0 paired</span>
+            <h2 class="card-title">Rooms &amp; Thermostats</h2>
+            <span class="muted" id="roomsCountBadge">0 connected</span>
           </summary>
           <div class="settings-body">
-          <div class="settings-help-row"><button type="button" class="help-btn" data-help="roomsMatter" aria-label="About Rooms and Follow-Me Sensors">i</button></div>
+          <div class="settings-help-row">
+            <button type="button" class="link-btn" id="btnOpenSetupWizard">Launch 4-Step Setup Wizard</button>
+            <button type="button" class="help-btn" data-help="roomsMatter" aria-label="About Rooms, Drivers and Follow-Me Sensors">i</button>
+          </div>
+
+          <div class="pair-box" style="margin-top:0;">
+            <div class="muted" style="margin-bottom:8px;">Thermostat Driver &amp; Capability Defaults:</div>
+            <div class="form-grid">
+              <label>Active Driver
+                <select id="cfgThermostatDriver">
+                  <option value="matter">Matter-over-Thread</option>
+                  <option value="ha_climate">Home Assistant (climate.*)</option>
+                  <option value="mqtt_climate">MQTT (Zigbee2MQTT / ESPHome / Shelly)</option>
+                  <option value="hybrid">Hybrid (Mix Matter + HA + MQTT)</option>
+                  <option value="simulated">Demo Mode (2R2C Simulator)</option>
+                </select>
+              </label>
+              <label>Default Control Style
+                <select id="cfgDefaultControlStyle">
+                  <option value="relay_tpi">Relay On/Off (TPI)</option>
+                  <option value="relay_hysteresis">Relay Hysteresis (Deadband)</option>
+                  <option value="modulating">Digital Modulating (OpenTherm / EMS)</option>
+                </select>
+              </label>
+              <label>Default Deadband (°C)<input type="number" step="0.05" min="0.1" max="2" id="cfgDefaultDeadbandC" /></label>
+            </div>
+          </div>
+
           <div id="roomsEditor" class="phones-editor"></div>
-          <div class="pair-box">
-            <div class="muted" style="margin-bottom: 8px;">Add another Matter thermostat or radiator valve (TRV):</div>
+
+          <div class="pair-box" id="bindingsManagerBox">
+            <div class="muted" style="margin-bottom:8px;">External Thermostat &amp; Sensor Bindings (Home Assistant / MQTT / Hybrid):</div>
+            <div id="bindingsEditor" class="phones-editor" style="margin-bottom:8px;"></div>
+            <div class="form-grid">
+              <label>Binding Driver
+                <select id="addBindingDriver">
+                  <option value="ha_climate">Home Assistant (climate.* / sensor.*)</option>
+                  <option value="mqtt_climate">MQTT (Zigbee2MQTT / ESPHome / Shelly)</option>
+                </select>
+              </label>
+              <label>Role
+                <select id="addBindingRole">
+                  <option value="thermostat">Thermostat</option>
+                  <option value="sensor">Passive Room Sensor (Follow-Me)</option>
+                </select>
+              </label>
+              <label>Entity ID / MQTT Topic<input type="text" id="addBindingExternalId" placeholder="climate.living_room or zigbee2mqtt/trv1" /></label>
+              <label>Room Name<input type="text" id="addBindingName" placeholder="e.g. Bedroom" /></label>
+              <label>Override Authority
+                <select id="addBindingOverrideMode">
+                  <option value="manual_hold">Manual Hold (respect wall/app changes)</option>
+                  <option value="enforce">Enforce (re-assert Unbound Heat target)</option>
+                </select>
+              </label>
+              <label>Setpoint Step
+                <select id="addBindingStepC">
+                  <option value="0.5">0.5 °C (Standard)</option>
+                  <option value="0.1">0.1 °C (Fine)</option>
+                  <option value="1">1.0 °C (Coarse)</option>
+                </select>
+              </label>
+              <label id="addBindingMqttPresetWrap" class="hidden">MQTT Preset
+                <select id="addBindingMqttPreset">
+                  <option value="zigbee2mqtt_trv">Zigbee2MQTT TRV</option>
+                  <option value="esphome_climate">ESPHome Climate</option>
+                  <option value="shelly_trv">Shelly TRV</option>
+                  <option value="generic_json">Generic JSON</option>
+                </select>
+              </label>
+            </div>
+            <div class="btn-row" style="margin-top:8px;">
+              <button type="button" class="btn-secondary" id="btnSettingsHaDiscover">Discover HA Entities</button>
+              <button type="button" class="btn-secondary" id="btnAddBinding">+ Add Binding</button>
+            </div>
+            <div id="settingsHaDiscoverList" class="wiz-discover-list hidden" style="margin-top:8px;"></div>
+          </div>
+
+          <div class="pair-box" id="matterPairingBox">
+            <div class="muted" style="margin-bottom: 8px;">Add a Matter-over-Thread thermostat or radiator valve (TRV):</div>
             <div class="form-grid">
               <label>Room Name<input type="text" id="addRoomName" placeholder="e.g. Bedroom" /></label>
               <label>Matter Pairing Code
@@ -1056,7 +1391,7 @@
             <div class="form-grid">
               <label>Master Boiler Relay Mode
                 <select id="cfgMasterRelayMode">
-                  <option value="independent">Independent (tado° X native TRV binding)</option>
+                  <option value="independent">Independent (thermostat native TRV binding)</option>
                   <option value="aggregated">Aggregated (fire primary on local TRV demand)</option>
                 </select>
               </label>
@@ -1138,12 +1473,12 @@
 
         <details class="card settings-section" data-settings-editable="1">
           <summary class="card-head">
-            <h2 class="card-title">Location &amp; Weather Station</h2>
+            <h2 class="card-title">Location, Locale &amp; Units</h2>
           </summary>
           <div class="settings-body">
-          <div class="settings-help-row"><button type="button" class="help-btn" data-help="location" aria-label="About Location and Weather Station">i</button></div>
+          <div class="settings-help-row"><button type="button" class="help-btn" data-help="location" aria-label="About Location, Locale and Weather Station">i</button></div>
           <div class="lookup-row">
-            <input type="text" id="cfgLocQuery" placeholder="UK postcode or city (e.g. SW1A 1AA)" aria-label="Location lookup query" />
+            <input type="text" id="cfgLocQuery" placeholder="City or postcode (e.g. Berlin, 10001, SW1A 1AA)" aria-label="Location lookup query" />
             <button type="button" class="btn-secondary" id="btnLookupLoc">Lookup</button>
           </div>
           <div class="form-grid" style="margin-top: 10px;">
@@ -1151,6 +1486,28 @@
             <label>Postcode<input type="text" id="cfgPostcode" /></label>
             <label>Latitude<input type="number" step="0.0001" id="cfgLat" /></label>
             <label>Longitude<input type="number" step="0.0001" id="cfgLon" /></label>
+            <label>Timezone (IANA)<input type="text" id="cfgTimezone" placeholder="Europe/London" /></label>
+            <label>Currency
+              <select id="cfgLocaleCurrency">
+                <option value="GBP">GBP (£ / p)</option>
+                <option value="EUR">EUR (€ / c)</option>
+                <option value="USD">USD ($ / ¢)</option>
+                <option value="CAD">CAD (C$ / ¢)</option>
+                <option value="AUD">AUD (A$ / ¢)</option>
+                <option value="CHF">CHF (CHF / Rp)</option>
+                <option value="SEK">SEK (kr / öre)</option>
+                <option value="NOK">NOK (kr / øre)</option>
+                <option value="DKK">DKK (kr / øre)</option>
+                <option value="CUSTOM">Custom Currency</option>
+              </select>
+            </label>
+            <label>Temperature Display
+              <select id="cfgLocaleTempUnit">
+                <option value="C">°C (Celsius)</option>
+                <option value="F">°F (Fahrenheit · UI only)</option>
+              </select>
+            </label>
+            <label>Custom Minor Symbol<input type="text" maxlength="8" id="cfgLocaleMinorSymbol" placeholder="auto (p / c / ¢)" /></label>
           </div>
           </div>
         </details>
@@ -1253,9 +1610,15 @@
                 <option value="electric_direct">Direct Electric Heating</option>
               </select>
             </label>
-            <label>Currency Symbol<input type="text" maxlength="4" id="cfgCurrencySymbol" placeholder="£" /></label>
-            <label>Boiler Model Preset
+            <label>Currency Symbol Override<input type="text" maxlength="6" id="cfgCurrencySymbol" placeholder="auto" /></label>
+            <label>Boiler / Heat-Pump Preset
               <select id="cfgBoilerPreset">
+                <option value="generic_combi_24">Generic Condensing Combi Boiler (24kW)</option>
+                <option value="generic_combi_30">Generic Condensing Combi Boiler (30kW)</option>
+                <option value="generic_system_18">Generic System / Regular Boiler (18kW)</option>
+                <option value="generic_ashp_7">Generic Air-Source Heat Pump (7kW)</option>
+                <option value="generic_ashp_12">Generic Air-Source Heat Pump (12kW)</option>
+                <option value="generic_electric_panel">Generic Direct Electric / Panel Heater</option>
                 <option value="worcester_greenstar_4000_25">Worcester Bosch Greenstar 4000 25kW</option>
                 <option value="worcester_greenstar_4000_30">Worcester Bosch Greenstar 4000 30kW</option>
                 <option value="worcester_greenstar_8000_30">Worcester Bosch Greenstar 8000+ 30kW</option>
@@ -1273,24 +1636,47 @@
               </select>
             </label>
             <label>Min CH Output (kW)<input type="number" step="0.1" min="1.5" max="18" id="cfgBoilerMinKw" /></label>
-            <label>Max CH Output (kW)<input type="number" step="0.5" min="4" max="45" id="cfgBoilerMaxKw" /></label>
-            <label>Warm-Up Input (kW)<input type="number" step="0.5" min="2" max="30" id="cfgBoilerKw" /></label>
+            <label>Max CH Output (kW)<input type="number" step="0.5" min="2" max="45" id="cfgBoilerMaxKw" /></label>
+            <label>Warm-Up Input (kW)<input type="number" step="0.5" min="1.5" max="35" id="cfgBoilerKw" /></label>
             <label>Tariff Mode
               <select id="cfgTariffMode">
-                <option value="fixed">Fixed p/kWh</option>
+                <option value="fixed">Fixed Unit Rate</option>
+                <option value="ha_tariff_sensor">HA Tariff Sensor (Nord Pool / Tibber / ENTSO-E / Amber)</option>
+                <option value="tou_static">Static 3-Band ToU (Elec)</option>
                 <option value="octopus">Octopus Tracker (UK Gas)</option>
                 <option value="octopus_agile">Octopus Agile (UK Elec)</option>
-                <option value="octopus_cosy">Octopus Cosy (Heat Pump)</option>
-                <option value="tou_static">Static 3-Band ToU (Elec)</option>
+                <option value="octopus_cosy">Octopus Cosy (UK Heat Pump)</option>
               </select>
             </label>
-            <label>Gas Rate (p/kWh)<input type="number" step="0.01" min="1" max="50" id="cfgUnitRate" /></label>
-            <label>Gas Standing (p/day)<input type="number" step="0.01" min="0" max="150" id="cfgGasStanding" /></label>
-            <label>Octopus Region (A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
+            <label>Fuel Rate (minor/kWh)<input type="number" step="0.01" min="0" max="200" id="cfgUnitRate" /></label>
+            <label>Standing Charge (minor/day)<input type="number" step="0.01" min="0" max="300" id="cfgGasStanding" /></label>
+            <label>Octopus Region (UK A-P)<input type="text" maxlength="2" id="cfgOctopusRegion" placeholder="C" /></label>
             <label>Fault Watchdog (min)<input type="number" min="15" max="180" id="cfgWdHeatMin" /></label>
             <label>Offline Alert (min)<input type="number" min="5" max="120" id="cfgWdOffMin" /></label>
             <label>Last Boiler Service<input type="date" id="cfgLastServiceDate" /></label>
             <label>Radiator Check (hrs)<input type="number" min="100" max="2000" id="cfgBleedHours" /></label>
+          </div>
+          <div class="pair-box" id="haTariffFieldsBox">
+            <div class="muted" style="margin-bottom:8px;">Global Dynamic Tariff &amp; Grid Carbon Entities (Home Assistant):</div>
+            <div class="form-grid">
+              <label>HA Price Sensor Entity<input type="text" id="cfgHaTariffEntity" placeholder="sensor.nordpool_kwh_se3_sek" /></label>
+              <label>HA Gas Price Entity (opt.)<input type="text" id="cfgHaTariffGasEntity" placeholder="sensor.gas_tariff_rate" /></label>
+              <label>HA Price Unit Scale
+                <select id="cfgHaTariffScale">
+                  <option value="auto">Auto-detect (major vs minor)</option>
+                  <option value="major_per_kwh">Major / kWh (e.g. €/kWh, $/kWh)</option>
+                  <option value="minor_per_kwh">Minor / kWh (e.g. c/kWh, p/kWh)</option>
+                </select>
+              </label>
+              <label>Grid Carbon Provider
+                <select id="cfgGridCarbonProvider">
+                  <option value="auto">Auto (UK NESO in GB / HA Carbon elsewhere)</option>
+                  <option value="uk_neso">UK National Grid ESO</option>
+                  <option value="ha_carbon_sensor">Home Assistant Carbon Sensor</option>
+                </select>
+              </label>
+              <label>HA Carbon Intensity Entity<input type="text" id="cfgHaCarbonEntity" placeholder="sensor.electricity_maps_co2_intensity" /></label>
+            </div>
           </div>
           <label class="toggle-row" style="margin-top:8px;">
             <span>Gas Hob / Gas Oven Shares Smart Meter</span>
@@ -1385,20 +1771,24 @@
 
             <div class="pair-box">
               <label class="toggle-row" style="margin-bottom:6px;">
-                <span>Direct Boiler Bus (EMS-ESP / OpenTherm)</span>
+                <span>Direct Boiler / Heat-Pump Bus (5 Protocols)</span>
                 <input type="checkbox" id="cfgBoilerBusEnabled" />
               </label>
               <div class="form-grid">
                 <label>Protocol
                   <select id="cfgBoilerBusProto">
-                    <option value="ems_esp">EMS-ESP (Worcester Bosch)</option>
-                    <option value="opentherm">OpenTherm Gateway</option>
+                    <option value="ems_esp">EMS-ESP (Bosch / Worcester / Buderus)</option>
+                    <option value="opentherm">OpenTherm Gateway (OTGW / OpenTherm-ESP)</option>
+                    <option value="ebusd">eBUSd (Vaillant / Saunier Duval / Glow-worm)</option>
+                    <option value="ha_heat_source">Home Assistant Heat Source Entities</option>
+                    <option value="generic_json">Generic JSON (HTTP / MQTT Mapper)</option>
                   </select>
                 </label>
                 <label>Transport
                   <select id="cfgBoilerBusTransport">
                     <option value="http">Local HTTP</option>
                     <option value="mqtt">Local MQTT</option>
+                    <option value="ha">Home Assistant</option>
                   </select>
                 </label>
                 <label>Bridge Base URL<input type="url" id="cfgBoilerBusUrl" placeholder="http://192.168.1.50" /></label>
@@ -1411,10 +1801,78 @@
                 <label>Min Flow (°C)<input type="number" id="cfgBoilerMinFlow" min="30" max="55" step="1" placeholder="38" /></label>
                 <label>Max Flow (°C)<input type="number" id="cfgBoilerMaxFlow" min="45" max="80" step="1" placeholder="68" /></label>
               </div>
+              <div class="form-grid hidden" id="boilerEbusdFields" style="margin-top:8px;">
+                <label>eBUSd Circuit<input type="text" id="cfgBoilerEbusdCircuit" placeholder="bai" /></label>
+                <label>eBUSd MQTT Prefix<input type="text" id="cfgBoilerEbusdPrefix" placeholder="ebusd" /></label>
+              </div>
+              <div class="form-grid hidden" id="boilerHaFields" style="margin-top:8px;">
+                <label>Flow Temp Entity<input type="text" id="cfgBoilerHaFlow" placeholder="sensor.hp_flow_temp" /></label>
+                <label>Return Temp Entity<input type="text" id="cfgBoilerHaReturn" placeholder="sensor.hp_return_temp" /></label>
+                <label>Modulation % Entity<input type="text" id="cfgBoilerHaMod" placeholder="sensor.boiler_mod_pct" /></label>
+                <label>Elec Power kW Entity<input type="text" id="cfgBoilerHaPowerKw" placeholder="sensor.hp_elec_kw" /></label>
+                <label>Thermal Out kW Entity<input type="text" id="cfgBoilerHaThermalKw" placeholder="sensor.hp_thermal_kw" /></label>
+                <label>Heating Active Entity<input type="text" id="cfgBoilerHaHeating" placeholder="binary_sensor.heating" /></label>
+                <label>DHW Active Entity<input type="text" id="cfgBoilerHaDhw" placeholder="binary_sensor.dhw" /></label>
+                <label>Target Flow Entity<input type="text" id="cfgBoilerHaTargetFlow" placeholder="number.hp_target_flow" /></label>
+              </div>
+              <div class="form-grid hidden" id="boilerGenericFields" style="margin-top:8px;">
+                <label>Telemetry HTTP Path<input type="text" id="cfgBoilerGenericTelPath" placeholder="/api/status" /></label>
+                <label>Command HTTP Path<input type="text" id="cfgBoilerGenericCmdPath" placeholder="/api/flow" /></label>
+                <label>Flow Temp Path<input type="text" id="cfgBoilerGenericFlowPath" placeholder="boiler.flow_c" /></label>
+                <label>Return Temp Path<input type="text" id="cfgBoilerGenericReturnPath" placeholder="boiler.return_c" /></label>
+                <label>Modulation % Path<input type="text" id="cfgBoilerGenericModPath" placeholder="boiler.mod_pct" /></label>
+                <label>Heating Active Path<input type="text" id="cfgBoilerGenericHeatPath" placeholder="boiler.heating" /></label>
+              </div>
               <label class="toggle-row" style="margin-top:6px;">
-                <span>Auto-Modulate Condensing Flow Temp (Inverse-EN442)</span>
+                <span>Auto-Modulate Condensing Flow Temp (Inverse-EN442 · opt-in)</span>
                 <input type="checkbox" id="cfgBoilerAutoMod" />
               </label>
+            </div>
+
+            <div class="pair-box">
+              <label class="toggle-row" style="margin-bottom:6px;">
+                <span>Home Assistant Energy Smart Meters (Global Local)</span>
+                <input type="checkbox" id="cfgHaEnergyEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Gas Cumulative Entity<input type="text" id="cfgHaEnergyGas" placeholder="sensor.gas_meter_m3" /></label>
+                <label>Elec Cumulative Entity<input type="text" id="cfgHaEnergyElec" placeholder="sensor.grid_import_kwh" /></label>
+                <label>Live Power Entity (opt.)<input type="text" id="cfgHaEnergyPower" placeholder="sensor.grid_power_w" /></label>
+                <label>Solar Export Entity (opt.)<input type="text" id="cfgHaEnergySolar" placeholder="sensor.solar_export_w" /></label>
+                <label>Gas Unit
+                  <select id="cfgHaEnergyGasUnit">
+                    <option value="auto">Auto (from HA attribute)</option>
+                    <option value="kwh">kWh</option>
+                    <option value="wh">Wh</option>
+                    <option value="m3">m³</option>
+                  </select>
+                </label>
+                <label>Gas m³ → kWh Factor<input type="number" step="0.01" min="5" max="20" id="cfgHaEnergyM3Factor" placeholder="11.1868" /></label>
+              </div>
+              <label class="toggle-row" style="margin-top:10px;margin-bottom:6px;">
+                <span>Generic MQTT Smart Meter (P1/DSMR, Shelly EM, Emporia, CT)</span>
+                <input type="checkbox" id="cfgMqttMeterEnabled" />
+              </label>
+              <div class="form-grid">
+                <label>Gas MQTT Topic<input type="text" id="cfgMqttMeterGasTopic" placeholder="dsmr/reading/gas_delivered" /></label>
+                <label>Gas JSON Path (opt.)<input type="text" id="cfgMqttMeterGasPath" placeholder="gas.total_m3" /></label>
+                <label>Gas Unit
+                  <select id="cfgMqttMeterGasUnit">
+                    <option value="kwh">kWh</option>
+                    <option value="wh">Wh</option>
+                    <option value="m3">m³</option>
+                  </select>
+                </label>
+                <label>Gas m³ → kWh Factor<input type="number" step="0.01" min="5" max="20" id="cfgMqttMeterM3Factor" placeholder="11.1868" /></label>
+                <label>Elec MQTT Topic<input type="text" id="cfgMqttMeterElecTopic" placeholder="shellies/em/0/total" /></label>
+                <label>Elec JSON Path (opt.)<input type="text" id="cfgMqttMeterElecPath" placeholder="energy.kwh" /></label>
+                <label>Elec Unit
+                  <select id="cfgMqttMeterElecUnit">
+                    <option value="kwh">kWh</option>
+                    <option value="wh">Wh</option>
+                  </select>
+                </label>
+              </div>
             </div>
 
             <div class="pair-box">
@@ -1614,10 +2072,10 @@
         </details>
 
         <details class="card muted-card settings-section">
-          <summary class="card-head"><h2 class="card-title">tado° App Integration</h2></summary>
+          <summary class="card-head"><h2 class="card-title">Vendor App &amp; Override Notes</h2></summary>
           <div class="settings-body">
           <p class="tip-text">
-            Keep tado°'s <em>Manual control on tado° device</em> set to <strong>Until ended by user</strong> so schedules stay unified.
+            If your thermostat has its own built-in app schedule (such as <strong>tado° X</strong>, Ecobee, Nest, or Honeywell), either disable the vendor schedule (on tado°, set <em>Manual control on device</em> to <strong>Until ended by user</strong>) or switch that room's binding Override Authority to <strong>Enforce</strong> so Unbound Heat stays in charge.
           </p>
           </div>
         </details>

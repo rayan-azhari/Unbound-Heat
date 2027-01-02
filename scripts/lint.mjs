@@ -161,6 +161,13 @@ for (const file of files) {
     if (rel.startsWith("src/") && /\bthis\.setControlStrategy\s*\(/.test(line)) {
       errors.push(`[arch] ${rel}:${ln}: Nonexistent this.setControlStrategy() — use this.setEmpcStrategy()`);
     }
+    // Forbid hardcoded currency symbol '£' in public/js/*.mjs outside units.mjs & user-guide.mjs
+    if (rel.startsWith("public/js/") && rel !== "public/js/units.mjs" && rel !== "public/js/user-guide.mjs") {
+      const codeOnly = line.replace(/\/\/.*$/, "");
+      if (codeOnly.includes("£")) {
+        errors.push(`[arch] ${rel}:${ln}: Raw hardcoded '£' forbidden in public/js/*.mjs — use formatCurrency()/resolveLocale() from ./units.mjs`);
+      }
+    }
   });
 }
 
@@ -190,6 +197,9 @@ if (fs.existsSync(swPath)) {
     }
     const jsDir = path.join(ROOT, "public", "js");
     if (fs.existsSync(jsDir)) {
+      if (!assetSet.has("./js/units.mjs")) {
+        errors.push("[arch] public/sw.js: Missing ./js/units.mjs in precache ASSETS (required for multi-currency/unit formatting offline)");
+      }
       for (const entry of fs.readdirSync(jsDir)) {
         if (!entry.endsWith(".mjs")) continue;
         const expected = `./js/${entry}`;

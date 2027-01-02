@@ -58,23 +58,23 @@ Every evaluation pass in `HeatingAutomationEngine.computeDecision()` resolves co
 
 **Source Modules:** `public/js/kiosk.mjs` · `public/sw.js` · `src/server.mjs`
 
-### Matter-over-Thread Commissioning & Vendor Schedule Coexistence
+### Universal ThermostatHub Onboarding, HA Auto-Discovery & Opt-In Demo Simulator
 
-**Level:** `Everyday` — Local Matter-over-Thread commissioning via loopback python-matter-server WebSocket (ws://127.0.0.1:5580/ws) with native BarcodeDetector QR scanning.
+**Level:** `Everyday` — Composite ThermostatHub multiplexing Matter, Home Assistant climate.*, MQTT (Zigbee2MQTT/ESPHome/Shelly/generic JSON), Hybrid, and SimulatedThermostatDriver behind stable integer nodeIds.
 
 #### Model, Control & Architecture
-- Supports 11-digit, 21-digit, and MT:... QR payloads; commissioning runs over IPv6/UDP 5540 through your existing Thread Border Router.
-- Reads Thermostat cluster (0x0201: LocalTemperature, OccupiedHeatingSetpoint, SystemMode, PIHeatingDemand), RelativeHumidity (0x0405), and PowerSource battery (0x002F).
-- Write-echo filtering distinguishes Unbound Heat's own setpoint writes from physical wall-dial turns so genuine human turns engage Manual Hold cleanly.
+- GET /api/bridges/ha/entities discovers sanitized climate.* and sensor.* entities via SUPERVISOR_TOKEN (in HA Add-on mode) or local LLAT; POST /api/thermostat/bindings persists stable integer nodeId bindings with per-device controlStyle, setpointStepC (0.1/0.5/1.0°C), and manual_hold vs enforce override authority.
+- Matter-over-Thread commissioning runs over loopback ws://127.0.0.1:5580/ws (optional via Docker --profile matter and HA Add-on thermostat_driver: 'auto') supporting 11/21-digit and MT:... QR payloads.
+- Opt-in Demo Mode runs an in-memory 2R2C room simulator (src/simulated-thermostat-driver.mjs, flagged demoMode: true). POST /api/setup/exit-demo atomically wipes simulated telemetry tables (readings, thermal_samples, boiler_telemetry, ekf_state, mpc_shadow_runs, fdd_incidents, heating_totals) and resets learned priors while preserving user schedules and location.
 
 #### Exact Thresholds & Guardrails
-- Commissioning window: ~20–40s; Matter server bound strictly to loopback 127.0.0.1:5580.
+- Shared 15s write-echo window separates Unbound Heat writes from physical/external changes; enforce mode rate-limits re-assertions (30s cooldown) to prevent write loops.
 
 #### Operational Guidance
-- Use the First-Time Setup card right after installing Unbound Heat.
-- To add extra rooms or smart radiator valves later, head to Settings → Rooms & Matter Thermostats.
+- Use the 4-Step Setup Wizard right after installing Unbound Heat, or reopen it anytime from Settings → Rooms & Thermostats.
+- Want to explore the app before wiring hardware? Pick 'Try Demo Mode' in Step 1—a persistent top banner lets you wipe all simulated telemetry and switch to real hardware in one tap.
 
-**Source Modules:** `src/matter-client.mjs` · `public/js/qr-scanner.mjs` · `matter_cli.mjs`
+**Source Modules:** `src/thermostat-hub.mjs` · `src/ha-climate-driver.mjs` · `src/mqtt-climate-driver.mjs` · `src/simulated-thermostat-driver.mjs` · `src/matter-client.mjs` · `public/js/qr-scanner.mjs`
 
 ### Deterministic Priority Stack (P0–P9) & Decision Audit Trail
 
@@ -474,20 +474,20 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 **Source Modules:** `src/physics-learner.mjs` · `src/energy.mjs` · `src/insights.mjs`
 
-### NESO Grid Carbon Intensity, Maintenance Trackers & SQLite Audit Log
+### Grid Carbon (UK NESO / HA Carbon Sensor), Maintenance Trackers & SQLite Audit Log
 
-**Level:** `Everyday` — NESO regional GB carbon intensity feed (postcode-mapped), cumulative heating-hour maintenance tracker, and SQLite events audit trail.
+**Level:** `Everyday` — Dual-provider Grid Carbon service (GB NESO API + local HA gCO₂/kWh entity via HomeAssistantBridge), cumulative heating-hour maintenance tracker, and SQLite events audit trail.
 
 #### Model, Control & Architecture
-- Grid shifting in src/grid.mjs enforces heatingSource !== 'gas_boiler' guard so carbon shifting never burns extra flat-rate gas.
-- Maintenance tracker integrates active boiler runtime from heating_totals against maintenance.bleedCheckHours and compares today against maintenance.lastServiceDate + 365d.
+- Grid shifting in src/grid.mjs enforces heatingSource !== 'gas_boiler' guard so carbon shifting never burns extra flat-rate gas, and routes gridOpt.provider ('auto' | 'uk_neso' | 'ha_carbon_sensor') cleanly.
+- Maintenance tracker integrates active heating runtime from heating_totals against maintenance.bleedCheckHours and compares today against maintenance.lastServiceDate + 365d.
 
 #### Exact Thresholds & Guardrails
 - Default radiator/pressure check interval: 500 heating hours (configurable 100–2000h); annual service reminder: 365 days.
 
 #### Operational Guidance
-- Enter your last boiler service date in Settings → Boiler Specs, Tariff & Watchdog so you get a gentle reminder when your yearly service is coming up.
-- When your runtime reaches your radiator-check milestone (default 500 hours), check boiler pressure (~1–1.5 bar cold) and bleed any cold radiator tops, then tap 'Mark Boiler Pressure & Radiators Checked'.
+- Enter your last service date in Settings → Boiler Specs, Tariff & Watchdog so you get a gentle reminder when your yearly service is coming up.
+- When your runtime reaches your radiator-check milestone (default 500 hours), check system pressure (~1–1.5 bar cold) and bleed any cold radiator tops, then tap 'Mark Boiler Pressure & Radiators Checked'.
 - Scroll the Decision & Activity Log whenever you want to review what happened earlier today or last night.
 
 **Source Modules:** `src/grid.mjs` · `src/db.mjs` · `src/automation.mjs`
@@ -496,22 +496,23 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 *Configuring rooms, phones, location, open-window detection, home insulation, and tariffs.*
 
-### Multi-Room Pairing, scheduleOffsetC, Master Relay Aggregation & Follow-Me
+### ThermostatHub Drivers, Integer Bindings, Override Authority, Master Relay & Follow-Me
 
-**Level:** `Everyday` — Multi-node Matter registry with per-node scheduleOffsetC, independent vs. aggregated boiler-call relay orchestration, and bounded Follow-Me steering.
+**Level:** `Everyday` — Composite ThermostatHub binding registry (POST /api/thermostat/bindings) with stable integer nodeIds, per-device controlStyle/deadbandC/setpointStepC (0.1/0.5/1.0°C), manual_hold vs enforce echo handling, aggregated relay orchestration, and bounded Follow-Me steering.
 
 #### Model, Control & Architecture
-- Aggregated relay mode fires the primary boiler node when any secondary TRV reports active heating demand.
+- Persists external HA/MQTT bindings in config.thermostat.bindings[] with auto-allocated integer nodeIds (101+ for non-Matter bindings in hybrid mode) so SQLite tables and /api/*?nodeId=N require zero schema migrations.
+- Aggregated relay mode fires the primary boiler node when any secondary TRV reports active heating demand; eMPC adapts quantization stepC and coast-down margins to each device's reported controlStyle.
 - Follow-Me (_applyFollowMeBounded) shifts the primary setpoint by bounded ±3.0°C to satisfy active day/night sensors while excluding stale/open-window sensors, applying a primary overheat ceiling, and engaging a stall shedder if the followed room stops rising.
 
 #### Exact Thresholds & Guardrails
-- Follow-Me compensation cap: ±3.0°C; frost floor unconditionally preserved.
+- Follow-Me compensation cap: ±3.0°C; write-echo window: 15s; enforce cooldown: 30s; frost floor unconditionally preserved.
 
 #### Operational Guidance
-- Single-room flat with one thermostat? Leave Schedule Offset at 0, Master Boiler Relay on 'Independent', and Sensor Steering on 'Primary thermostat only'.
-- Have a cold bedroom at night while the living room thermostat stays warm? Switch Sensor Steering to 'Time-of-day Follow-Me' and pick your living room for Day and bedroom for Night.
+- Single-room home with one thermostat? Leave Schedule Offset at 0, Master Boiler Relay on 'Independent', and Sensor Steering on 'Primary thermostat only'.
+- Mixing e.g. a Matter main thermostat with Zigbee2MQTT or Home Assistant bedroom sensors? Set Active Driver to 'Hybrid' and add your external bindings.
 
-**Source Modules:** `src/automation.mjs` · `src/matter-client.mjs`
+**Source Modules:** `src/thermostat-hub.mjs` · `src/ha-climate-driver.mjs` · `src/mqtt-climate-driver.mjs` · `src/automation.mjs` · `src/matter-client.mjs`
 
 ### LAN Phone Discovery, Overnight Sleep Lock, iOS 18 MAC Handling & Webhook Auth
 
@@ -530,23 +531,23 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 **Source Modules:** `src/presence.mjs` · `src/server.mjs`
 
-### Geocoding, Dual dT + Dew-Point Draught Filter & Manual Hold Timeout
+### Worldwide Geocoding, Locale/Units Boundary, Dual dT + Dew-Point Draught Filter & Manual Hold
 
-**Level:** `Everyday` — Open-Meteo geocoding + per-room open-window detector combining ΔT drop threshold over lookback window with indoor dew-point drop verification and early rise release.
+**Level:** `Everyday` — Open-Meteo worldwide geocoding (POST /api/location/lookup with locale auto-suggestion), UI/prose-only currency & °C/°F formatting (src/units.mjs & public/js/units.mjs), plus per-room open-window detector.
 
 #### Model, Control & Architecture
-- Rejects brief hot-shower humidity/temperature transients by requiring cold-air signature rather than steam dissipation.
-- Paused room automatically releases early when indoor temperature shows sustained recovery before pauseMin expires.
+- All SQLite tables, 2R2C EKF, eMPC, FDD, and energy accounting remain strictly SI (°C, kW, kWh, minor currency units); currency and °C/°F conversions occur exclusively at the I/O and UI boundaries.
+- Open Window rejects brief hot-shower humidity/temperature transients by requiring cold-air signature rather than steam dissipation, and auto-releases early on sustained indoor temperature recovery.
 
 #### Exact Thresholds & Guardrails
 - Drop threshold: 0.2–3.0°C; lookback: 2–30 min; pause duration: 5–120 min; manual hold: 15–480 min.
 
 #### Operational Guidance
-- Always set your Location during initial setup—weather features depend on it.
+- Always set your Location & Units during initial setup—weather, sunrise/sunset solar models, and cost labels depend on them.
 - Keep Open Window Detection ON; adjust Drop Threshold slightly higher (e.g., 0.8°C) only if you ever get false pauses, or lower (e.g., 0.5°C) for faster reaction.
 - Set Manual Hold to whatever feels natural—most people like 60 to 180 minutes (1 to 3 hours).
 
-**Source Modules:** `src/weather.mjs` · `src/automation.mjs` · `src/energy.mjs`
+**Source Modules:** `src/units.mjs` · `public/js/units.mjs` · `src/weather.mjs` · `src/automation.mjs` · `src/energy.mjs`
 
 ### Building Fabric Priors (HTC, C_th, f_Rsi) & Control Optimisations
 
@@ -567,24 +568,24 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 **Source Modules:** `src/config.mjs` · `src/automation.mjs` · `src/energy.mjs` · `src/hygrothermal.mjs`
 
-### Heating Source, Boiler Modulation Specs, Tariff Engine, Watchdogs & TRV Exercise
+### Heating Source Presets, Global Dynamic Tariff Engine (HA/ToU/Octopus), Carbon & Watchdogs
 
-**Level:** `Everyday` — Configures heatingSource ('gas_boiler'|'heat_pump'|'electric_direct'), boiler preset modulation envelope (minChKw/maxChKw/warmUpKw), controlType ('relay_tpi'|'modulating'), tariff engine, fault/offline watchdogs, and 30d TRV exercise.
+**Level:** `Everyday` — Configures heatingSource ('gas_boiler'|'heat_pump'|'electric_direct'), neutral/brand BOILER_PRESETS, controlType, global tariff engine (fixed, ha_tariff_sensor, tou_static, octopus_*), gridOpt.provider ('auto'|'uk_neso'|'ha_carbon_sensor'), and watchdogs.
 
 #### Model, Control & Architecture
-- Tariff engine supports Fixed, Octopus Tracker (UK Gas), Octopus Agile (half-hourly Elec), Octopus Cosy (Heat Pump 3-window), and static 3-Band Green/Amber/Red ToU.
-- Boiler Fault Watchdog tracks sustained heating demand without positive indoor dT over faultWatchdogMin; Offline Watchdog alerts after offlineAlertMin without Matter telemetry.
+- ha_tariff_sensor mode parses live state and forecast arrays (raw_today, raw_tomorrow, prices, data) from Nord Pool, ENTSO-E, Tibber, and Amber Electric HA integrations directly into SQLite tariff_rates and eMPC's 24h price vector.
+- Boiler Fault Watchdog tracks sustained heating demand without positive indoor dT over faultWatchdogMin; Offline Watchdog alerts after offlineAlertMin without thermostat telemetry.
 - Valve Exercise commands a 3-minute full stroke on idle TRVs after 30 days of zero summer firing.
 
 #### Exact Thresholds & Guardrails
 - Fault watchdog: 10–240 min; Offline alert: 5–240 min; Radiator check: 100–2000h; Valve exercise trigger: 30d idle → 3m stroke.
 
 #### Operational Guidance
-- Enter your current gas/electricity tariff from your energy bill so every £ cost and savings number in the app reflects your real prices.
+- Enter your current gas/electricity tariff from your energy bill (or map your HA price sensor) so every cost and savings figure reflects your real local prices.
 - Keep Boiler Fault & Offline Watchdog ON—it is one of the best peace-of-mind features in winter.
 - Turn ON Summer TRV Valve Exercise if you have smart radiator valves (TRVs).
 
-**Source Modules:** `src/config.mjs` · `src/energy.mjs` · `src/automation.mjs`
+**Source Modules:** `src/config.mjs` · `src/energy.mjs` · `src/grid.mjs` · `src/automation.mjs`
 
 ## 7. Smart Meters, Alerts & Optional Hardware (Settings Tab)
 
@@ -624,21 +625,22 @@ Condensing zone: T_ret < 54°C  (η_HHV rises from ~84% at 70°C flow to ~91% at
 
 **Source Modules:** `src/notifications.mjs` · `src/config.mjs`
 
-### Local Bridges: MQTT 3.1.1, EMS-ESP / OpenTherm, Glow CAD, Octopus, Solar PV & HA
+### Local Bridges: MQTT 3.1.1, 5-Protocol Boiler/HP Bus, HA Energy, Generic MQTT Meter, Glow CAD, Octopus, Solar PV & HA
 
-**Level:** `Advanced Hardware` — Zero-dependency local bridge suite: pure-JS MQTT 3.1.1 (node:net/node:tls), EMS-ESP/OpenTherm Inverse-EN442 flow controller, Glow CAD 10s parser, Octopus GraphQL sync, Solar PV mass-dump, and HA WebSocket bridge.
+**Level:** `Advanced Hardware` — Zero-dependency local bridge suite: pure-JS MQTT 3.1.1, unified 5-protocol Boiler/HP Bus (ems_esp, opentherm, ebusd, ha_heat_source, generic_json), ha_energy & generic_mqtt_meter 30m SQLite meters, Glow CAD 10s parser, Octopus GraphQL sync, Solar PV mass-dump, and HA WebSocket bridge.
 
 #### Model, Control & Architecture
-- Boiler Bus (src/boiler-bus.mjs) ingests live curburnpow, heatingActive, dhwActive, syspress, flow/return temps, selflowtemp, sanitized exhausttemp (standby 0 -> null), heatingpumpmod, gasmeterheat, dhw.gasmeter, nrgheat, dhw.nrg, and heatstarts (whitelisting normal Worcester Bosch standby codes like ' --') into the τ_rad=10m hydronic-lagged live EKF, 0h-lag offline EKF & physics calibration, FDD disaggregation & hardware heat_starts short-cycling, ground-truth isHeatingInferred(), and live Home/Insights Boiler Telemetry cards (showing firing-only condensing efficiency, flue temp & EN 442 return estimate when no return thermistor is fitted). On EMS-ESP HTTP polls, it inspects the gateway's system-info bus.busStatus alongside live boiler telemetry so physical EMS bus disconnects trigger immediate fail-safe reversion, Watchdog banner alerts, and push disconnect/recovery notifications instead of ingesting frozen cached values (with a 15–30s startup grace window suppressing false boot alerts). Supports UI-configurable minFlowC/maxFlowC bounds, wind-compensated Inverse-EN442 flow modulation (direct eMPC kW or continuous thermal-mass proportional glide-slope above +0.15°C for manual hold/boost/schedule, with COP-protective heat-pump gains and 60s steady-state keep-alive), jitter-tolerant HTTP DB persistence (80% of poll interval; 30s MQTT) with UHBK3 backup parity, and retryable active fail-safe flow reset.
-- Home Assistant Bridge (src/ha-bridge.mjs) authenticates via SUPERVISOR_TOKEN (in HA Add-on) or LLAT over /api/websocket for 0s binary_sensor window shutoff and person.* OR-fused presence, with auth_ok state resync, per-entity 404 tolerance, and 60-minute continuous-outage stale-state auto-expiry.
-- All local bridges enforce RFC 1918 / loopback / .local / supervisor allowlist via DNS-pinned resolvePinnedLocalHost() and pinnedLocalHttpRequest across HTTP, MQTT TCP/TLS, and HA WebSockets (allowRemote: false by default).
+- Boiler Bus (src/boiler-bus.mjs) normalizes flowTempC, returnTempC (or EN 442 ΔT estimate), modulation %, liveCop (thermalKw / elecKw for heat pumps), heatingActive vs dhwActive, pressure, flue temp, and energy/heat_starts counters across all 5 protocols into the τ_rad=10m hydronic-lagged live EKF, 0h-lag offline EKF & physics calibration, FDD disaggregation & hardware short-cycling detection, and Live Telemetry cards. Supports opt-in absolute flow-temp control (autoModulateFlow: false by default) via EMS-ESP, OpenTherm, eBUSd FlowTempDesired, HA number.set_value/climate.set_temperature, or Generic JSON template, with shared stale fail-safe reversion and 15–30s startup grace.
+- Local Meter adapters (src/local-meter.mjs) ingest Glow CAD 10s MQTT, ha_energy HA sensors, and generic_mqtt_meter topics (prototype-pollution-safe dot-paths, kWh/Wh/m³ scaling with configurable gasM3ToKwh) into 30-minute SQLite meter_readings.
+- Home Assistant Bridge (src/ha-bridge.mjs) authenticates via SUPERVISOR_TOKEN (strictly scoped to http://supervisor/core) or LLAT over /api/websocket for 0s binary_sensor window shutoff, person.* OR-fused presence, climate.* control, and GET /api/bridges/ha/entities discovery.
+- All local bridges enforce RFC 1918 / loopback / .local / supervisor allowlist via DNS-pinned resolvePinnedLocalHost() and pinnedLocalHttpRequest (allowRemote: false by default).
 
 #### Exact Thresholds & Guardrails
 - Boiler bus DB persist: jitter-tolerant 80% of HTTP poll (10–25s) / 30s MQTT; startup grace: 15–30s; steady-state flow keep-alive: 60s; hydronic lag τ_rad: 10 min; Solar PV dump skipped strictly when heatingSource === 'gas_boiler'.
 
 #### Operational Guidance
-- Skip completely if you just have a thermostat and (optionally) Bright smart meters—Unbound Heat already works great without any bridges.
-- Enable only the specific bridge(s) matching hardware you have physically set up on your local network.
+- Skip completely if you only want thermostat control—Unbound Heat already works great without any bridges.
+- Enable only the specific bridge(s) matching hardware you run on your local network.
 
 **Source Modules:** `src/mqtt-client.mjs` · `src/boiler-bus.mjs` · `src/local-meter.mjs` · `src/ha-bridge.mjs`
 

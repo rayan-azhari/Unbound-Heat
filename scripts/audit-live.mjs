@@ -71,10 +71,12 @@ async function main() {
 
   // 1. /healthz
   const hz = healthz.json || {};
-  if (healthz.ok && hz.ok === true && hz.matterConnected === true && hz.dbIntegrity === true) {
-    pass("1. /healthz", "ok=true, matterConnected=true, dbIntegrity=true");
+  const thConnected = hz.thermostatConnected ?? hz.matterConnected;
+  const driverLabel = hz.thermostatDriver || "matter";
+  if (healthz.ok && hz.ok === true && thConnected === true && hz.dbIntegrity === true) {
+    pass("1. /healthz", `ok=true, driver=${driverLabel}, thermostatConnected=true, matterConnected=${Boolean(hz.matterConnected)}, dbIntegrity=true`);
   } else {
-    fail("1. /healthz", `HTTP ${healthz.status}: ok=${hz.ok}, matterConnected=${hz.matterConnected}, dbIntegrity=${hz.dbIntegrity}`);
+    fail("1. /healthz", `HTTP ${healthz.status}: ok=${hz.ok}, driver=${driverLabel}, thermostatConnected=${hz.thermostatConnected}, matterConnected=${hz.matterConnected}, dbIntegrity=${hz.dbIntegrity}`);
   }
 
   if (!statusRes.ok || !statusRes.json || typeof statusRes.json !== "object") {
@@ -94,12 +96,13 @@ async function main() {
     fail("2. SQLite integrity watchdog", `ok=${dbi?.ok}, detail=${JSON.stringify(dbi?.detail)}, checkedAt=${dbi?.checkedAt}`);
   }
 
-  // 3. Primary Matter thermostat
+  // 3. Primary thermostat
   const th = st.thermostat;
+  const activeDriver = st.thermostatDriver || th?.driver || "matter";
   if (th && th.connected === true && th.stale !== true && Number.isFinite(Number(th.temperatureC))) {
-    pass("3. Primary Matter thermostat", `connected=true, temp=${th.temperatureC}C, target=${th.targetC}C, mode=${th.mode}`);
+    pass("3. Primary thermostat", `driver=${activeDriver}, connected=true, temp=${th.temperatureC}C, target=${th.targetC}C, mode=${th.mode}`);
   } else {
-    fail("3. Primary Matter thermostat", `connected=${th?.connected}, stale=${th?.stale}, temp=${th?.temperatureC}`);
+    fail("3. Primary thermostat", `driver=${activeDriver}, connected=${th?.connected}, stale=${th?.stale}, temp=${th?.temperatureC}`);
   }
 
   // 4. 2R2C EKF twin
@@ -152,7 +155,7 @@ async function main() {
     const maxTarget = Math.max(...targets);
     const minTarget = Math.min(...targets);
     const hasSetback = (maxTarget - minTarget) >= 1.5;
-    const isDynamicElec = ["octopus_agile", "octopus_cosy"].includes(st.config?.energy?.tariffMode) &&
+    const isDynamicElec = ["octopus_agile", "octopus_cosy", "ha_tariff_sensor"].includes(st.config?.energy?.tariffMode) &&
       (st.config?.energy?.heatingSource || "gas_boiler") !== "gas_boiler";
 
     let worstPlateauSag = 0;

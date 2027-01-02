@@ -67,6 +67,8 @@ import {
   buildAppVersionDisplay,
   saveCachedStatusSnapshot,
   loadCachedStatusSnapshot,
+  formatDriverLabel,
+  buildConnectionBannerState,
 } from "./js/status-adapter.mjs";
 import {
   BOILER_CHART_PAD,
@@ -106,7 +108,7 @@ import {
   searchGuideArticles,
 } from "./js/user-guide.mjs";
 
-const CLIENT_PWA_CACHE = "unbound-heat-v67";
+const CLIENT_PWA_CACHE = "unbound-heat-v68";
 
 function getAppLocale(cfgOrStatus = state) {
   return resolveLocale(cfgOrStatus?.config || cfgOrStatus);
@@ -720,10 +722,10 @@ function renderRoomsEditor(s) {
   const badge = $("roomsCountBadge");
   const container = $("roomsEditor");
   if (!container) return;
-  if (badge) badge.textContent = `${rooms.length} paired`;
+  if (badge) badge.textContent = `${rooms.length} connected`;
 
   if (rooms.length === 0) {
-    container.innerHTML = `<div class="muted">No Matter thermostats paired yet. Use the form below to pair your first device.</div>`;
+    container.innerHTML = `<div class="muted">No thermostats connected yet. Use the 4-Step Setup Wizard or add a binding/Matter device below.</div>`;
     return;
   }
 
@@ -742,13 +744,16 @@ function renderRoomsEditor(s) {
     const nid = Number(r.nodeId);
     const t = r.thermostat?.temperatureC != null ? formatTemp(r.thermostat.temperatureC, appLoc) : "Offline";
     const offVal = Number.isFinite(Number(r.offsetC)) ? Number(r.offsetC) : 0;
+    const drv = r.thermostat?.driver || s.thermostatDriver || "matter";
+    const drvLbl = formatDriverLabel(drv);
+    const removeLbl = drv === "matter" ? "Unpair" : "Remove";
     return `
-      <div class="phone-edit-card" data-rnode="${nid}">
+      <div class="phone-edit-card" data-rnode="${nid}" data-rdriver="${escapeHtml(drv)}">
         <div class="phone-edit-top">
-          <strong>Node ${nid} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${escapeHtml(t)})</strong>
+          <strong>Node ${nid} · ${escapeHtml(drvLbl)} · ${escapeHtml(r.thermostat?.model || "Thermostat")} (${escapeHtml(t)})</strong>
           <div class="room-edit-actions">
             <button type="button" class="link-btn" data-save-room="${nid}">Save</button>
-            <button type="button" class="link-btn" style="color:var(--red);" data-remove-room="${nid}" data-rname="${escapeHtml(r.name)}">Unpair</button>
+            <button type="button" class="link-btn" style="color:var(--red);" data-remove-room="${nid}" data-rname="${escapeHtml(r.name)}" data-rdriver="${escapeHtml(drv)}">${removeLbl}</button>
           </div>
         </div>
         <div class="form-grid">
@@ -792,21 +797,113 @@ function renderRoomsEditor(s) {
     btn.addEventListener("click", async () => {
       const nodeId = Number(btn.dataset.removeRoom);
       const rname = btn.dataset.rname || `Node ${nodeId}`;
+      const rdrv = btn.dataset.rdriver || "matter";
+      const isMatter = rdrv === "matter";
       const confirmed = await openConfirmModal({
-        title: "Unpair Matter Device",
-        body: `Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`,
-        confirmLabel: "Unpair",
+        title: isMatter ? "Unpair Matter Device" : "Remove Thermostat Binding",
+        body: isMatter
+          ? `Unpair "${rname}" (Node ${nodeId}) from Unbound Heat's local Matter fabric?`
+          : `Remove "${rname}" (Node ${nodeId}) from Unbound Heat?`,
+        confirmLabel: isMatter ? "Unpair" : "Remove",
         danger: true,
       });
       if (!confirmed) return;
       await withPendingButton(btn, async () => {
         try {
-          const res = await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000);
+          const res = isMatter
+            ? await api("DELETE", `/api/matter/nodes/${nodeId}`, null, { "X-Confirm-Unpair": "true" }, 35000)
+            : await api("POST", "/api/thermostat/bindings", { removeNodeId: nodeId });
           if (selectedNodeId === nodeId) selectedNodeId = null;
           const card = btn.closest(".phone-edit-card");
           if (card) delete card.dataset.roomDirty;
           renderStatus(res.status);
-          showToast(`Unpaired ${rname}`);
+          showToast(`${isMatter ? "Unpaired" : "Removed"} ${rname}`);
+        } catch (e) { showToast(e.message); }
+      });
+    });
+  });
+}
+
+function renderBindingsEditor(s) {
+  const container = $("bindingsEditor");
+  if (!container) return;
+  const bindings = Array.isArray(s?.config?.thermostat?.bindings) ? s.config.thermostat.bindings : [];
+  if (bindings.length === 0) {
+    container.innerHTML = `<div class="muted" style="font-size:12px;">No external HA / MQTT bindings configured yet.</div>`;
+    return;
+  }
+  container.innerHTML = bindings.map((bnd) => {
+    const nid = Number(bnd.nodeId);
+    const ov = bnd.externalOverrideMode === "enforce" ? "enforce" : "manual_hold";
+    const stepVal = Number(bnd.setpointStepC) || 0.5;
+    return `
+      <div class="phone-edit-card" data-bnode="${nid}">
+        <div class="phone-edit-top">
+          <strong>Node ${nid} · ${escapeHtml(formatDriverLabel(bnd.driver))} (${escapeHtml(bnd.role || "thermostat")})</strong>
+          <div class="room-edit-actions">
+            <button type="button" class="link-btn" data-save-binding="${nid}">Save</button>
+            <button type="button" class="link-btn" style="color:var(--red);" data-remove-binding="${nid}">Remove</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px;">${escapeHtml(bnd.externalId || "")}</div>
+        <div class="form-grid">
+          <label>Name<input type="text" value="${escapeHtml(bnd.name || "")}" data-bfield="name" /></label>
+          <label>Override Authority
+            <select data-bfield="externalOverrideMode">
+              <option value="manual_hold"${ov === "manual_hold" ? " selected" : ""}>Manual Hold</option>
+              <option value="enforce"${ov === "enforce" ? " selected" : ""}>Enforce</option>
+            </select>
+          </label>
+          <label>Setpoint Step
+            <select data-bfield="setpointStepC">
+              <option value="0.1"${stepVal === 0.1 ? " selected" : ""}>0.1 °C</option>
+              <option value="0.5"${stepVal === 0.5 ? " selected" : ""}>0.5 °C</option>
+              <option value="1"${stepVal === 1 ? " selected" : ""}>1.0 °C</option>
+            </select>
+          </label>
+        </div>
+      </div>`;
+  }).join("");
+
+  container.querySelectorAll(".phone-edit-card").forEach((card) => {
+    const markDirty = () => { card.dataset.bindingDirty = "1"; };
+    card.addEventListener("input", markDirty);
+    card.addEventListener("change", markDirty);
+  });
+
+  container.querySelectorAll("[data-save-binding]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await withPendingButton(btn, async () => {
+        const nid = Number(btn.dataset.saveBinding);
+        const card = btn.closest(".phone-edit-card");
+        const existing = bindings.find((b) => Number(b.nodeId) === nid);
+        if (!existing || !card) return;
+        const name = card.querySelector('[data-bfield="name"]')?.value.trim() || existing.name;
+        const externalOverrideMode = card.querySelector('[data-bfield="externalOverrideMode"]')?.value || "manual_hold";
+        const setpointStepC = Number(card.querySelector('[data-bfield="setpointStepC"]')?.value || 0.5);
+        try {
+          const res = await api("POST", "/api/thermostat/bindings", {
+            binding: { ...existing, name, externalOverrideMode, setpointStepC },
+          });
+          delete card.dataset.bindingDirty;
+          renderStatus(res.status);
+          showToast(`Updated binding ${name}`);
+        } catch (e) { showToast(e.message); }
+      });
+    });
+  });
+
+  container.querySelectorAll("[data-remove-binding]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nid = Number(btn.dataset.removeBinding);
+      await withPendingButton(btn, async () => {
+        try {
+          const res = await api("POST", "/api/thermostat/bindings", { removeNodeId: nid });
+          if (selectedNodeId === nid) selectedNodeId = null;
+          const card = btn.closest(".phone-edit-card");
+          if (card) delete card.dataset.bindingDirty;
+          renderStatus(res.status);
+          showToast(`Removed binding Node ${nid}`);
         } catch (e) { showToast(e.message); }
       });
     });
@@ -835,9 +932,10 @@ function renderWatchdogBanner(s) {
       `<div class="watchdog-item"><strong>Boiler Fault (${escapeHtml(f.roomName)}):</strong> Calling for heat for ${Number(f.elapsedMinutes) || 0}m (${escapeHtml(curStr)} toward ${escapeHtml(tgtStr)}) with ${escapeHtml(riseStr)} change. Check boiler pressure or pilot.</div>`
     );
   }
+  const drvName = formatDriverLabel(s.thermostatDriver || "matter");
   for (const n of wd.offlineNodes || []) {
     items.push(
-      `<div class="watchdog-item warn"><strong>Thermostat Offline (${escapeHtml(n.roomName)}):</strong> Unreachable over Matter/Thread for ${Number(n.offlineMinutes) || 0}m.</div>`
+      `<div class="watchdog-item warn"><strong>Thermostat Offline (${escapeHtml(n.roomName)}):</strong> Unreachable over ${escapeHtml(drvName)} for ${Number(n.offlineMinutes) || 0}m.</div>`
     );
   }
   for (const st of wd.staleNodes || []) {
@@ -892,13 +990,19 @@ function renderAirHealth(air) {
 }
 
 const UI_BOILER_PRESETS = {
-  worcester_greenstar_4000_25: { minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 25.0 },
-  worcester_greenstar_4000_30: { minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 30.0 },
-  worcester_greenstar_8000_30: { minChKw: 3.0, maxChKw: 30.0, maxDhwKw: 30.0 },
-  vaillant_ecotec_plus_26: { minChKw: 3.4, maxChKw: 20.0, maxDhwKw: 26.0 },
-  viessmann_vitodens_100w_26: { minChKw: 3.2, maxChKw: 24.7, maxDhwKw: 26.0 },
-  ideal_logic_max_c24: { minChKw: 4.8, maxChKw: 24.2, maxDhwKw: 24.2 },
-  baxi_800_25: { minChKw: 4.8, maxChKw: 20.0, maxDhwKw: 25.0 },
+  generic_combi_24: { heatingSource: "gas_boiler", minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 24.0 },
+  generic_combi_30: { heatingSource: "gas_boiler", minChKw: 3.5, maxChKw: 28.0, maxDhwKw: 30.0 },
+  generic_system_18: { heatingSource: "gas_boiler", minChKw: 3.0, maxChKw: 18.0, maxDhwKw: 18.0 },
+  generic_ashp_7: { heatingSource: "heat_pump", minChKw: 1.8, maxChKw: 7.0, maxDhwKw: 7.0 },
+  generic_ashp_12: { heatingSource: "heat_pump", minChKw: 3.0, maxChKw: 12.0, maxDhwKw: 12.0 },
+  generic_electric_panel: { heatingSource: "electric_direct", minChKw: 1.5, maxChKw: 6.0, maxDhwKw: 0.0 },
+  worcester_greenstar_4000_25: { heatingSource: "gas_boiler", minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 25.0 },
+  worcester_greenstar_4000_30: { heatingSource: "gas_boiler", minChKw: 3.0, maxChKw: 24.0, maxDhwKw: 30.0 },
+  worcester_greenstar_8000_30: { heatingSource: "gas_boiler", minChKw: 3.0, maxChKw: 30.0, maxDhwKw: 30.0 },
+  vaillant_ecotec_plus_26: { heatingSource: "gas_boiler", minChKw: 3.4, maxChKw: 20.0, maxDhwKw: 26.0 },
+  viessmann_vitodens_100w_26: { heatingSource: "gas_boiler", minChKw: 3.2, maxChKw: 24.7, maxDhwKw: 26.0 },
+  ideal_logic_max_c24: { heatingSource: "gas_boiler", minChKw: 4.8, maxChKw: 24.2, maxDhwKw: 24.2 },
+  baxi_800_25: { heatingSource: "gas_boiler", minChKw: 4.8, maxChKw: 20.0, maxDhwKw: 25.0 },
 };
 
 function renderEnergyCard(energy, energy7d, rangeLabel = "24h", hddPerf = null) {
@@ -1495,18 +1599,26 @@ function renderWeatherConditionHtml(condition) {
 // --- Render Live Status ---
 let lastFlowSimKey = "";
 
+let wizardManualOpen = false;
+let wizardCurrentStep = 1;
+let wizardSelectedDriver = "matter";
+let wizardHaAutoSelected = false;
+let wizardPrefilledOnce = false;
+let wizardResolvedLocation = null;
+
 function updateConnectionBanner(th = null, needsSetup = false) {
-  const isOnline = Boolean(serverReachable && th?.connected && th?.available);
-  if ($("connDot")) $("connDot").className = `status-dot ${isOnline ? "online" : "offline"}`;
+  const vm = buildConnectionBannerState({
+    serverReachable,
+    th,
+    needsSetup,
+    driver: state?.thermostatDriver || th?.driver || "matter",
+    offlineSnapshotAgeLabel,
+  });
+  if ($("connDot")) $("connDot").className = `status-dot ${vm.isOnline ? "online" : "offline"}`;
   const offBanner = $("offlineBanner");
   if (!offBanner) return;
-  if (!serverReachable) {
-    offBanner.textContent = offlineSnapshotAgeLabel
-      ? `Offline — last updated ${offlineSnapshotAgeLabel}. Retrying connection...`
-      : "Unbound Heat server unreachable. Retrying connection...";
-    offBanner.classList.remove("hidden");
-  } else if (th && !isOnline && !needsSetup) {
-    offBanner.textContent = "Reconnecting to local Matter bridge...";
+  if (vm.visible) {
+    offBanner.textContent = vm.text;
     offBanner.classList.remove("hidden");
   } else {
     offBanner.classList.add("hidden");
@@ -1533,7 +1645,25 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
     dailyCostBtn.textContent = appLoc.symbol;
   }
 
-  $("setupWizardCard")?.classList.toggle("hidden", !s.needsSetup);
+  const showWizard = Boolean(s.needsSetup || wizardManualOpen);
+  $("setupWizardCard")?.classList.toggle("hidden", !showWizard);
+  $("btnWizClose")?.classList.toggle("hidden", Boolean(s.needsSetup));
+  $("demoModeBanner")?.classList.toggle("hidden", !s.demoMode);
+  if (showWizard && !wizardPrefilledOnce && s.config) {
+    wizardPrefilledOnce = true;
+    prefillWizardFromConfig(s.config);
+  }
+  if (s.haAddonMode) {
+    $("wizHaAddonNote")?.classList.remove("hidden");
+    $("wizHaManualAuth")?.classList.add("hidden");
+    if (s.needsSetup && !wizardHaAutoSelected) {
+      wizardHaAutoSelected = true;
+      setWizardDriver("ha_climate");
+    }
+  } else {
+    $("wizHaAddonNote")?.classList.add("hidden");
+    $("wizHaManualAuth")?.classList.remove("hidden");
+  }
   lastVersionStatusMeta = {
     serverVersion: s.appVersion || lastVersionStatusMeta.serverVersion,
     serverPwaCache: s.pwaCache || lastVersionStatusMeta.serverPwaCache,
@@ -1563,7 +1693,7 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   const floorLabel = fp.floor != null
     ? `${fp.floor === 0 ? "GF" : `${fp.floor}F`}${fp.isTopFloor ? " Top" : ""} · `
     : "";
-  $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || "Local Matter"} · Unbound Heat`;
+  $("topbarSub").textContent = `${floorLabel}${loc.postcode || loc.city || formatDriverLabel(s.thermostatDriver)} · Unbound Heat`;
 
   const pBadge = $("presenceBadge");
   pBadge.textContent = p.isHome
@@ -1976,30 +2106,664 @@ function renderStatus(s, { fromOfflineCache = false } = {}) {
   if (!activeInput?.closest("#roomsEditor") && !hasDirtyRoomCard) {
     renderRoomsEditor(s);
   }
+  const hasDirtyBindingCard = Boolean($("bindingsEditor")?.querySelector('[data-binding-dirty="1"]'));
+  if (!activeInput?.closest("#bindingsEditor") && !hasDirtyBindingCard) {
+    renderBindingsEditor(s);
+  }
   if (!dirtySections.has("settings") && !activeInput?.closest("#daySensorsChecklist, #nightSensorsChecklist")) {
     renderSensorChecklists(s);
   }
   renderV3Panels(s);
 }
 
+// --- 4-Step Universal Setup Wizard, HA Discovery & Demo Mode Exit ---
+const WIZ_STEP_SUBTITLES = {
+  1: "Step 1 of 4 · Connect your thermostat(s)",
+  2: "Step 2 of 4 · Heating system & home envelope",
+  3: "Step 3 of 4 · Optional live bridges (1-tap skip)",
+  4: "Step 4 of 4 · Location, units & tariff",
+};
+
+function setWizardStep(stepNum) {
+  const n = Math.max(1, Math.min(4, Number(stepNum) || 1));
+  wizardCurrentStep = n;
+  for (let i = 1; i <= 4; i++) {
+    $(`wizStep${i}`)?.classList.toggle("hidden", i !== n);
+  }
+  if ($("wizStepBadge")) $("wizStepBadge").textContent = `Step ${n} / 4`;
+  if ($("wizStepSubtitle")) $("wizStepSubtitle").textContent = WIZ_STEP_SUBTITLES[n] || "";
+  document.querySelectorAll("#wizStepper [data-wiz-step]").forEach((btn) => {
+    const idx = Number(btn.dataset.wizStep);
+    btn.classList.toggle("active", idx === n);
+    btn.classList.toggle("done", idx < n);
+    btn.setAttribute("aria-selected", String(idx === n));
+  });
+}
+
+function setWizardDriver(driverName) {
+  const drv = ["ha_climate", "matter", "mqtt_climate", "simulated"].includes(driverName) ? driverName : "matter";
+  wizardSelectedDriver = drv;
+  document.querySelectorAll("#wizDriverGroup [data-wiz-driver]").forEach((btn) => {
+    const match = btn.dataset.wizDriver === drv;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-checked", String(match));
+  });
+  $("wizPanelHa")?.classList.toggle("hidden", drv !== "ha_climate");
+  $("wizPanelMatter")?.classList.toggle("hidden", drv !== "matter");
+  $("wizPanelMqtt")?.classList.toggle("hidden", drv !== "mqtt_climate");
+  $("wizPanelDemo")?.classList.toggle("hidden", drv !== "simulated");
+}
+
+function syncWizBoilerBusFields() {
+  const proto = $("wizBoilerBusProto")?.value || "ems_esp";
+  const lbl = $("wizBoilerEndpointLabelText");
+  const inp = $("wizBoilerBusEndpoint");
+  if (proto === "ha_heat_source") {
+    if (lbl) lbl.textContent = "Flow Temp Entity (HA)";
+    if (inp) inp.placeholder = "sensor.hp_flow_temp";
+  } else if (proto === "ebusd") {
+    if (lbl) lbl.textContent = "eBUSd HTTP URL or MQTT Prefix";
+    if (inp) inp.placeholder = "http://192.168.1.50:8889 or ebusd";
+  } else if (proto === "generic_json") {
+    if (lbl) lbl.textContent = "Local Bridge Base URL";
+    if (inp) inp.placeholder = "http://192.168.1.50";
+  } else if (proto === "opentherm") {
+    if (lbl) lbl.textContent = "OpenTherm Gateway Base URL";
+    if (inp) inp.placeholder = "http://192.168.1.51";
+  } else {
+    if (lbl) lbl.textContent = "EMS-ESP Base URL";
+    if (inp) inp.placeholder = "http://192.168.1.50";
+  }
+}
+
+function syncWizMeterFields() {
+  const mt = $("wizMeterType")?.value || "none";
+  const showFields = mt === "ha_energy" || mt === "generic_mqtt_meter";
+  $("wizMeterFields")?.classList.toggle("hidden", !showFields);
+  const hintEl = $("wizMeterHint");
+  if (mt === "ha_energy") {
+    if ($("wizMeterGasLabelText")) $("wizMeterGasLabelText").textContent = "Gas Sensor Entity";
+    if ($("wizMeterElecLabelText")) $("wizMeterElecLabelText").textContent = "Electricity Sensor Entity";
+    if ($("wizMeterGasInput")) $("wizMeterGasInput").placeholder = "sensor.gas_meter_m3";
+    if ($("wizMeterElecInput")) $("wizMeterElecInput").placeholder = "sensor.grid_import_kwh";
+    hintEl?.classList.add("hidden");
+  } else if (mt === "generic_mqtt_meter") {
+    if ($("wizMeterGasLabelText")) $("wizMeterGasLabelText").textContent = "Gas MQTT Topic";
+    if ($("wizMeterElecLabelText")) $("wizMeterElecLabelText").textContent = "Electricity MQTT Topic";
+    if ($("wizMeterGasInput")) $("wizMeterGasInput").placeholder = "dsmr/reading/gas_delivered";
+    if ($("wizMeterElecInput")) $("wizMeterElecInput").placeholder = "shellies/em/0/total";
+    hintEl?.classList.add("hidden");
+  } else if (mt === "glowmarkt") {
+    if (hintEl) {
+      hintEl.textContent = "UK Hildebrand Bright / Glowmarkt credentials can be entered in Settings → UK Smart Meters (Bright / DCC) right after setup.";
+      hintEl.classList.remove("hidden");
+    }
+  } else {
+    hintEl?.classList.add("hidden");
+  }
+}
+
+async function ensureExitDemoBeforeRealHardware(nextDriver) {
+  if (!state?.demoMode) return true;
+  const confirmed = await openConfirmModal({
+    title: "Exit Demo Mode & Reset Demo Data",
+    body: "Connecting real hardware will exit Demo Mode and cleanly clear simulated readings, EKF state, boiler telemetry, and thermal samples while preserving your schedules and location. Continue?",
+    confirmLabel: "Reset Demo & Continue",
+    danger: true,
+  });
+  if (!confirmed) return false;
+  const exitRes = await api("POST", "/api/setup/exit-demo", { nextDriver });
+  selectedNodeId = null;
+  renderStatus(exitRes.status);
+  return true;
+}
+
+function prefillWizardFromConfig(cfg) {
+  if (!cfg) return;
+  const fp = cfg.flatProfile || {};
+  const en = cfg.energy || {};
+  const loc = cfg.locale || {};
+  const geo = cfg.location || {};
+  const haCfg = cfg.bridges?.ha || {};
+  const mqCfg = cfg.bridges?.mqtt || {};
+  const bbCfg = cfg.bridges?.boilerBus || {};
+  const haEnCfg = cfg.bridges?.haEnergy || {};
+  const mqMetCfg = cfg.bridges?.genericMqttMeter || {};
+  if ($("wizHaUrl") && haCfg.baseUrl) $("wizHaUrl").value = haCfg.baseUrl;
+  if ($("wizMqttHost") && mqCfg.host) $("wizMqttHost").value = mqCfg.host;
+  if ($("wizMqttPort") && mqCfg.port) $("wizMqttPort").value = mqCfg.port;
+  if ($("wizMqttUser") && mqCfg.username) $("wizMqttUser").value = mqCfg.username;
+  if ($("wizHeatingSource")) $("wizHeatingSource").value = en.heatingSource || "gas_boiler";
+  if ($("wizBoilerPreset")) {
+    const savedPreset = en.boiler?.preset;
+    const isFreshDefault = Boolean(state?.needsSetup && (!savedPreset || savedPreset === "worcester_greenstar_4000_25"));
+    $("wizBoilerPreset").value = isFreshDefault ? "generic_combi_24" : (savedPreset || "generic_combi_24");
+  }
+  if ($("wizAreaM2") && fp.floorAreaM2) $("wizAreaM2").value = fp.floorAreaM2;
+  if ($("wizWallConstruction") && fp.wallConstruction) $("wizWallConstruction").value = fp.wallConstruction;
+  if ($("wizFlowTempC") && fp.boilerFlowTempC) $("wizFlowTempC").value = fp.boilerFlowTempC;
+  if ($("wizBoilerBusEnable")) $("wizBoilerBusEnable").checked = Boolean(bbCfg.enabled);
+  if ($("wizBoilerBusProto") && bbCfg.protocol) $("wizBoilerBusProto").value = bbCfg.protocol;
+  if ($("wizBoilerBusEndpoint")) {
+    if (bbCfg.protocol === "ha_heat_source") {
+      $("wizBoilerBusEndpoint").value = bbCfg.haEntities?.flowTempEntity || "";
+    } else if (bbCfg.protocol === "ebusd" && bbCfg.transport === "mqtt") {
+      $("wizBoilerBusEndpoint").value = bbCfg.ebusdTopicPrefix || "ebusd";
+    } else if (bbCfg.baseUrl) {
+      $("wizBoilerBusEndpoint").value = bbCfg.baseUrl;
+    }
+  }
+  syncWizBoilerBusFields();
+  if ($("wizMeterType")) {
+    if (haEnCfg.enabled) {
+      $("wizMeterType").value = "ha_energy";
+      if ($("wizMeterGasInput")) $("wizMeterGasInput").value = haEnCfg.gasEntityId || "";
+      if ($("wizMeterElecInput")) $("wizMeterElecInput").value = haEnCfg.elecEntityId || "";
+    } else if (mqMetCfg.enabled) {
+      $("wizMeterType").value = "generic_mqtt_meter";
+      if ($("wizMeterGasInput")) $("wizMeterGasInput").value = mqMetCfg.gasTopic || "";
+      if ($("wizMeterElecInput")) $("wizMeterElecInput").value = mqMetCfg.elecTopic || "";
+    } else if (cfg.smartMeter?.enabled) {
+      $("wizMeterType").value = "glowmarkt";
+    }
+  }
+  syncWizMeterFields();
+  if ($("wizCurrency")) $("wizCurrency").value = loc.currency || "GBP";
+  if ($("wizTempUnit")) $("wizTempUnit").value = loc.tempUnit || "C";
+  if ($("wizTariffMode")) $("wizTariffMode").value = en.tariffMode || "fixed";
+  if ($("wizUnitRate") && en.unitRatePence != null) $("wizUnitRate").value = en.unitRatePence;
+  if ($("wizLocQuery") && (geo.postcode || geo.city)) $("wizLocQuery").value = geo.postcode || geo.city;
+}
+
+async function discoverHaEntitiesInto(listElId, { onPick, saveUrlId = null, saveTokenId = null } = {}) {
+  const listEl = $(listElId);
+  if (!listEl) return;
+  listEl.classList.remove("hidden");
+  listEl.innerHTML = `<div class="muted" style="font-size:12px;">Discovering Home Assistant entities…</div>`;
+  try {
+    if (saveUrlId || saveTokenId) {
+      const haUrl = saveUrlId ? $(saveUrlId)?.value.trim() : "";
+      const haTok = saveTokenId ? $(saveTokenId)?.value.trim() : "";
+      if (haUrl || haTok) {
+        const cfgRes = await api("PUT", "/api/config", {
+          bridges: {
+            ha: {
+              enabled: true,
+              ...(haUrl ? { baseUrl: haUrl } : {}),
+              ...(haTok ? { token: haTok } : {}),
+            },
+          },
+        });
+        if (cfgRes?.status) renderStatus(cfgRes.status);
+      }
+    }
+    const resp = await api("GET", "/api/bridges/ha/entities?domains=climate,sensor");
+    const entities = Array.isArray(resp?.entities) ? resp.entities : [];
+    const climateAndSensors = entities.filter((ent) => ent.domain === "climate" || ent.domain === "sensor");
+    if (climateAndSensors.length === 0) {
+      listEl.innerHTML = `<div class="muted" style="font-size:12px;">No climate.* or sensor.* entities returned. Verify Home Assistant URL/token and try again.</div>`;
+      return;
+    }
+    const isRoomClimateSensor = (ent) => {
+      const dc = String(ent.attributes?.device_class || "").toLowerCase();
+      const unit = String(ent.unit || ent.attributes?.unit_of_measurement || "").trim();
+      return dc === "temperature" || dc === "humidity" || /°\s*[cf]\b/i.test(unit);
+    };
+    const climates = climateAndSensors.filter((ent) => ent.domain === "climate");
+    const allSensors = climateAndSensors.filter((ent) => ent.domain === "sensor");
+    const prioritizedSensors = [
+      ...allSensors.filter(isRoomClimateSensor),
+      ...allSensors.filter((ent) => !isRoomClimateSensor(ent)),
+    ].slice(0, 40);
+    const sorted = [...climates, ...prioritizedSensors];
+    listEl.innerHTML = sorted.map((ent) => {
+      const fname = ent.name || ent.entityId;
+      const meta = ent.domain === "climate"
+        ? `${ent.state || "unknown"}${ent.attributes?.current_temperature != null ? ` · ${ent.attributes.current_temperature}°` : ""}`
+        : `${ent.state || ""}${ent.unit ? ` ${ent.unit}` : ""}`;
+      return `<button type="button" class="wiz-entity-chip" data-pick-entity="${escapeHtml(ent.entityId)}" data-pick-name="${escapeHtml(fname)}" data-pick-domain="${escapeHtml(ent.domain)}">
+        <span><strong>${escapeHtml(fname)}</strong><br/><small>${escapeHtml(ent.entityId)}</small></span>
+        <small>${escapeHtml(meta)}</small>
+      </button>`;
+    }).join("");
+    listEl.querySelectorAll("[data-pick-entity]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        onPick?.({
+          entityId: btn.dataset.pickEntity,
+          name: btn.dataset.pickName,
+          domain: btn.dataset.pickDomain,
+        });
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted" style="font-size:12px;color:var(--red);">Discovery failed: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+document.querySelectorAll("#wizStepper [data-wiz-step]").forEach((btn) => {
+  btn.addEventListener("click", () => setWizardStep(Number(btn.dataset.wizStep)));
+});
+document.querySelectorAll("#wizDriverGroup [data-wiz-driver]").forEach((btn) => {
+  btn.addEventListener("click", () => setWizardDriver(btn.dataset.wizDriver));
+});
+$("btnWizClose")?.addEventListener("click", () => {
+  wizardManualOpen = false;
+  $("setupWizardCard")?.classList.add("hidden");
+});
+$("btnOpenSetupWizard")?.addEventListener("click", () => {
+  wizardManualOpen = true;
+  wizardPrefilledOnce = true;
+  prefillWizardFromConfig(state?.config || editConfig);
+  setWizardStep(1);
+  if (state?.haAddonMode) setWizardDriver("ha_climate");
+  else if (state?.thermostatDriver && state.thermostatDriver !== "hybrid") setWizardDriver(state.thermostatDriver);
+  switchTab("home");
+  $("setupWizardCard")?.classList.remove("hidden");
+});
+
+$("btnWizHaDiscover")?.addEventListener("click", async () => {
+  await withPendingButton($("btnWizHaDiscover"), async () => {
+    await discoverHaEntitiesInto("wizHaEntitiesList", {
+      saveUrlId: "wizHaUrl",
+      saveTokenId: "wizHaToken",
+      onPick: ({ entityId, name }) => {
+        if ($("wizHaEntityId")) $("wizHaEntityId").value = entityId;
+        if ($("wizHaRoomName") && name) $("wizHaRoomName").value = name;
+        showToast(`Selected ${entityId}`);
+      },
+    });
+  });
+});
+
+$("btnWizHaConnect")?.addEventListener("click", async () => {
+  const entityId = $("wizHaEntityId")?.value.trim().toLowerCase() || "";
+  const roomName = $("wizHaRoomName")?.value.trim() || "Living Room";
+  const overrideMode = $("wizHaOverrideMode")?.value || "manual_hold";
+  const stEl = $("wizHaStatus");
+  if (!entityId || !entityId.includes(".")) return showToast("Enter a valid HA entity ID (e.g. climate.living_room)");
+  await withPendingButton($("btnWizHaConnect"), async () => {
+    try {
+      if (!(await ensureExitDemoBeforeRealHardware("ha_climate"))) return;
+      const haUrl = $("wizHaUrl")?.value.trim() || "";
+      const haTok = $("wizHaToken")?.value.trim() || "";
+      await api("PUT", "/api/config", {
+        bridges: {
+          ha: {
+            enabled: true,
+            ...(haUrl ? { baseUrl: haUrl } : {}),
+            ...(haTok ? { token: haTok } : {}),
+          },
+        },
+      });
+      const res = await api("POST", "/api/thermostat/bindings", {
+        driver: "ha_climate",
+        binding: {
+          driver: "ha_climate",
+          externalId: entityId,
+          name: roomName,
+          role: entityId.startsWith("sensor.") ? "sensor" : "thermostat",
+          externalOverrideMode: overrideMode,
+        },
+      });
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = `Connected ${roomName} (${entityId})!`;
+      }
+      // Keep the 4-step wizard open as needsSetup transitions true -> false so user completes Steps 2-4
+      wizardManualOpen = true;
+      renderStatus(res.status);
+      prefillWizardFromConfig(res.status?.config || state?.config);
+      showToast(`Connected ${roomName}`);
+      setWizardStep(2);
+    } catch (err) {
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = `Connection failed: ${err.message}`;
+      }
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnWizMqttConnect")?.addEventListener("click", async () => {
+  const topic = $("wizMqttTopic")?.value.trim() || "";
+  const roomName = $("wizMqttRoomName")?.value.trim() || "Living Room";
+  const preset = $("wizMqttPreset")?.value || "zigbee2mqtt_trv";
+  const overrideMode = $("wizMqttOverrideMode")?.value || "manual_hold";
+  const host = $("wizMqttHost")?.value.trim() || "127.0.0.1";
+  const port = Number($("wizMqttPort")?.value || 1883);
+  const username = $("wizMqttUser")?.value.trim() || "";
+  const password = $("wizMqttPass")?.value || "";
+  const stEl = $("wizMqttStatus");
+  if (!topic) return showToast("Enter your MQTT device topic (e.g. zigbee2mqtt/living_room_trv)");
+  await withPendingButton($("btnWizMqttConnect"), async () => {
+    try {
+      if (!(await ensureExitDemoBeforeRealHardware("mqtt_climate"))) return;
+      await api("PUT", "/api/config", {
+        bridges: {
+          mqtt: {
+            enabled: true,
+            host,
+            port: Number.isFinite(port) ? port : 1883,
+            username,
+            ...(password ? { password } : {}),
+          },
+        },
+      });
+      const res = await api("POST", "/api/thermostat/bindings", {
+        driver: "mqtt_climate",
+        binding: {
+          driver: "mqtt_climate",
+          preset,
+          externalId: topic,
+          baseTopic: topic,
+          name: roomName,
+          role: "thermostat",
+          externalOverrideMode: overrideMode,
+        },
+      });
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = `Connected ${roomName} via MQTT (${topic})!`;
+      }
+      wizardManualOpen = true;
+      renderStatus(res.status);
+      prefillWizardFromConfig(res.status?.config || state?.config);
+      showToast(`Connected ${roomName} (MQTT)`);
+      setWizardStep(2);
+    } catch (err) {
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = `Connection failed: ${err.message}`;
+      }
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnWizStartDemo")?.addEventListener("click", async () => {
+  const stEl = $("wizDemoStatus");
+  if (!state?.demoMode && (state?.rooms?.length || 0) > 0) {
+    const confirmed = await openConfirmModal({
+      title: "Switch Live Home to Demo Mode?",
+      body: "You already have physical thermostat(s) configured. Exiting Demo Mode later clears telemetry tables (readings, EKF state, boiler telemetry, thermal samples). Continue?",
+      confirmLabel: "Start Demo Mode",
+      danger: true,
+    });
+    if (!confirmed) return;
+  }
+  await withPendingButton($("btnWizStartDemo"), async () => {
+    try {
+      const res = await api("POST", "/api/thermostat/bindings", {
+        driver: "simulated",
+        binding: {
+          driver: "simulated",
+          externalId: "sim:living_room",
+          name: "Living Room (Demo)",
+          role: "thermostat",
+        },
+      });
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = "Demo Mode started! You can exit & wipe simulated telemetry anytime from the top banner.";
+      }
+      wizardManualOpen = false;
+      renderStatus(res.status);
+      showToast("Demo Mode active");
+    } catch (err) {
+      if (stEl) {
+        stEl.classList.remove("hidden");
+        stEl.textContent = `Demo start failed: ${err.message}`;
+      }
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnExitDemoMode")?.addEventListener("click", async () => {
+  const confirmed = await openConfirmModal({
+    title: "Switch to Real Hardware & Reset Demo Data",
+    body: "Exit Demo Mode and cleanly clear all simulated readings, EKF state, boiler telemetry, and thermal samples? Your schedules, location, and preferences will be preserved.",
+    confirmLabel: "Reset Demo & Configure Real Hardware",
+    danger: true,
+  });
+  if (!confirmed) return;
+  await withPendingButton($("btnExitDemoMode"), async () => {
+    try {
+      const nextDriver = state?.haAddonMode ? "ha_climate" : "matter";
+      const res = await api("POST", "/api/setup/exit-demo", { nextDriver });
+      selectedNodeId = null;
+      wizardManualOpen = true;
+      setWizardStep(1);
+      setWizardDriver(nextDriver);
+      renderStatus(res.status);
+      prefillWizardFromConfig(res.status?.config || state?.config);
+      showToast("Demo data cleared — ready for real hardware");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnWizNext1")?.addEventListener("click", () => {
+  prefillWizardFromConfig(state?.config || editConfig);
+  setWizardStep(2);
+});
+$("btnWizBack2")?.addEventListener("click", () => setWizardStep(1));
+$("wizHeatingSource")?.addEventListener("change", (e) => {
+  const hs = e.target.value;
+  if ($("wizBoilerPreset")) {
+    if (hs === "heat_pump") {
+      $("wizBoilerPreset").value = "generic_ashp_7";
+      if ($("wizFlowTempC")) $("wizFlowTempC").value = 42;
+    } else if (hs === "electric_direct") {
+      $("wizBoilerPreset").value = "generic_electric_panel";
+    } else {
+      $("wizBoilerPreset").value = "generic_combi_24";
+      if ($("wizFlowTempC")) $("wizFlowTempC").value = 55;
+    }
+  }
+});
+$("wizBoilerPreset")?.addEventListener("change", (e) => {
+  const p = UI_BOILER_PRESETS[e.target.value];
+  if (p?.heatingSource && $("wizHeatingSource")) {
+    $("wizHeatingSource").value = p.heatingSource;
+    if (p.heatingSource === "heat_pump" && $("wizFlowTempC")) $("wizFlowTempC").value = 42;
+    else if (p.heatingSource === "gas_boiler" && $("wizFlowTempC") && Number($("wizFlowTempC").value) < 48) {
+      $("wizFlowTempC").value = 55;
+    }
+  }
+});
+$("btnWizNext2")?.addEventListener("click", async () => {
+  await withPendingButton($("btnWizNext2"), async () => {
+    try {
+      const hs = $("wizHeatingSource")?.value || "gas_boiler";
+      const preset = $("wizBoilerPreset")?.value || "generic_combi_24";
+      const pDef = UI_BOILER_PRESETS[preset] || {};
+      const area = Number($("wizAreaM2")?.value || 65);
+      const wall = $("wizWallConstruction")?.value || "insulated";
+      const flowC = Number($("wizFlowTempC")?.value || 55);
+      const res = await api("PUT", "/api/config", {
+        flatProfile: {
+          floorAreaM2: Number.isFinite(area) ? area : 65,
+          wallConstruction: wall,
+          boilerFlowTempC: Number.isFinite(flowC) ? flowC : 55,
+        },
+        energy: {
+          heatingSource: hs,
+          boiler: {
+            preset,
+            ...(pDef.minChKw != null ? { minChKw: pDef.minChKw } : {}),
+            ...(pDef.maxChKw != null ? { maxChKw: pDef.maxChKw } : {}),
+            ...(pDef.maxDhwKw != null ? { maxDhwKw: pDef.maxDhwKw } : {}),
+          },
+        },
+      });
+      renderStatus(res.status);
+      setWizardStep(3);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
+$("wizBoilerBusProto")?.addEventListener("change", syncWizBoilerBusFields);
+$("wizMeterType")?.addEventListener("change", syncWizMeterFields);
+
+$("btnWizBack3")?.addEventListener("click", () => setWizardStep(2));
+$("btnWizSkip3")?.addEventListener("click", () => setWizardStep(4));
+$("btnWizNext3")?.addEventListener("click", async () => {
+  await withPendingButton($("btnWizNext3"), async () => {
+    try {
+      const bridgesPatch = {};
+      let needsHaAddonEnable = false;
+      if ($("wizBoilerBusEnable")?.checked) {
+        const proto = $("wizBoilerBusProto")?.value || "ems_esp";
+        const endpoint = $("wizBoilerBusEndpoint")?.value.trim() || "";
+        const isHttpUrl = /^https?:\/\//i.test(endpoint);
+        const transport = proto === "ha_heat_source"
+          ? "ha"
+          : (proto === "ebusd" ? (isHttpUrl ? "http" : "mqtt") : "http");
+        bridgesPatch.boilerBus = {
+          enabled: true,
+          protocol: proto,
+          transport,
+          autoModulateFlow: false,
+          ...(transport === "http" && endpoint ? { baseUrl: endpoint } : {}),
+          ...(proto === "ebusd" && transport === "mqtt" && endpoint ? { ebusdTopicPrefix: endpoint } : {}),
+          ...(proto === "ha_heat_source" && endpoint ? { haEntities: { flowTempEntity: endpoint.toLowerCase() } } : {}),
+        };
+        if (proto === "ha_heat_source") needsHaAddonEnable = true;
+      }
+      const mt = $("wizMeterType")?.value || "none";
+      const gasVal = $("wizMeterGasInput")?.value.trim() || "";
+      const elecVal = $("wizMeterElecInput")?.value.trim() || "";
+      if (mt === "ha_energy" && (gasVal || elecVal)) {
+        bridgesPatch.haEnergy = {
+          enabled: true,
+          ...(gasVal ? { gasEntityId: gasVal.toLowerCase() } : {}),
+          ...(elecVal ? { elecEntityId: elecVal.toLowerCase() } : {}),
+        };
+        needsHaAddonEnable = true;
+      } else if (mt === "generic_mqtt_meter" && (gasVal || elecVal)) {
+        bridgesPatch.genericMqttMeter = {
+          enabled: true,
+          ...(gasVal ? { gasTopic: gasVal } : {}),
+          ...(elecVal ? { elecTopic: elecVal } : {}),
+        };
+      }
+      if (needsHaAddonEnable && state?.haAddonMode && !state?.config?.bridges?.ha?.enabled) {
+        bridgesPatch.ha = { enabled: true };
+      }
+      if (Object.keys(bridgesPatch).length > 0) {
+        const res = await api("PUT", "/api/config", { bridges: bridgesPatch });
+        renderStatus(res.status);
+      }
+      setWizardStep(4);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnWizBack4")?.addEventListener("click", () => setWizardStep(3));
+$("btnWizLookupLoc")?.addEventListener("click", async () => {
+  const q = $("wizLocQuery")?.value.trim() || "";
+  if (!q) return showToast("Enter a city or postcode");
+  await withPendingButton($("btnWizLookupLoc"), async () => {
+    try {
+      const geo = await api("POST", "/api/location/lookup", { query: q });
+      wizardResolvedLocation = {
+        city: geo.city,
+        postcode: geo.postcode,
+        latitude: geo.latitude,
+        longitude: geo.longitude,
+        timezone: geo.timezone,
+      };
+      if (geo.suggestedCurrency && $("wizCurrency")) $("wizCurrency").value = geo.suggestedCurrency;
+      if (geo.suggestedTempUnit && $("wizTempUnit")) $("wizTempUnit").value = geo.suggestedTempUnit;
+      if (geo.suggestedTariffMode && $("wizTariffMode")) $("wizTariffMode").value = geo.suggestedTariffMode;
+      const box = $("wizLocResolved");
+      if (box) {
+        box.classList.remove("hidden");
+        box.textContent = `${geo.city} (${geo.timezone}) · Suggested ${geo.suggestedCurrency || "EUR"} & °${geo.suggestedTempUnit || "C"}`;
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
+$("btnWizFinish")?.addEventListener("click", async () => {
+  await withPendingButton($("btnWizFinish"), async () => {
+    try {
+      const currency = $("wizCurrency")?.value || "GBP";
+      const tempUnit = $("wizTempUnit")?.value || "C";
+      const tariffMode = $("wizTariffMode")?.value || "fixed";
+      const rawRate = $("wizUnitRate")?.value?.trim() ?? "";
+      const unitRate = rawRate !== "" ? Number(rawRate) : NaN;
+      const patch = {
+        locale: { currency, tempUnit },
+        energy: {
+          tariffMode,
+          ...(Number.isFinite(unitRate) ? { unitRatePence: unitRate } : {}),
+        },
+        ...(wizardResolvedLocation ? { location: wizardResolvedLocation } : {}),
+      };
+      const res = await api("PUT", "/api/config", patch);
+      wizardManualOpen = false;
+      wizardResolvedLocation = null;
+      editConfig = structuredClone(res.config);
+      lastServerConfig = structuredClone(res.config);
+      renderStatus(res.status);
+      populateForms();
+      if (res.status?.needsSetup) {
+        setWizardStep(1);
+        showToast("Settings saved! Connect a thermostat in Step 1 (or try Demo Mode) to finish.");
+      } else {
+        showToast("Setup saved!");
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
 // --- Matter Pairing Wizard & Settings Pairing ---
-async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnElId) {
+async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnElId, { fromWizard = false } = {}) {
   const code = $(codeInputId)?.value.trim();
   const roomName = $(nameInputId)?.value.trim();
   const statusEl = $(statusElId);
   const btn = $(btnElId);
   if (!code) return showToast("Enter an 11/21-digit Matter pairing code or MT:... QR payload");
 
+  if (!(await ensureExitDemoBeforeRealHardware("matter"))) return;
+
   btn.disabled = true;
   statusEl?.classList.remove("hidden");
   if (statusEl) statusEl.textContent = "Commissioning over local IPv6/Thread (takes ~20 to 40s)...";
   try {
+    // Ensure hub driver enables Matter before commissioning (critical on HA Add-on auto-boot or MQTT->Hybrid switches)
+    const curDriver = state?.config?.thermostat?.driver || state?.thermostatDriver || "matter";
+    if (curDriver !== "matter" && curDriver !== "hybrid") {
+      const existingNonMatter = (state?.config?.thermostat?.bindings || []).some(
+        (b) => b && b.driver !== "matter" && b.driver !== "simulated"
+      );
+      const targetDriver = existingNonMatter ? "hybrid" : "matter";
+      const swRes = await api("POST", "/api/thermostat/bindings", { driver: targetDriver });
+      if (swRes?.status) renderStatus(swRes.status);
+    }
     const res = await api("POST", "/api/matter/commission", { code, roomName }, {}, 100000);
     if ($(codeInputId)) $(codeInputId).value = "";
     if (res.node?.nodeId) selectedNodeId = res.node.nodeId;
+    if (fromWizard) wizardManualOpen = true;
     renderStatus(res.status);
     if (statusEl) statusEl.textContent = `Paired ${roomName || "thermostat"} successfully!`;
     showToast("Matter thermostat paired!");
+    if (fromWizard) {
+      prefillWizardFromConfig(res.status?.config || state?.config);
+      setWizardStep(2);
+    }
   } catch (err) {
     if (statusEl) statusEl.textContent = `Pairing failed: ${err.message}`;
     showToast(err.message);
@@ -2009,7 +2773,7 @@ async function handleMatterCommission(codeInputId, nameInputId, statusElId, btnE
 }
 
 $("btnWizPair")?.addEventListener("click", () =>
-  handleMatterCommission("wizMatterCode", "wizRoomName", "wizStatus", "btnWizPair")
+  handleMatterCommission("wizMatterCode", "wizRoomName", "wizStatus", "btnWizPair", { fromWizard: true })
 );
 $("btnPairDevice")?.addEventListener("click", () =>
   handleMatterCommission("addMatterCode", "addRoomName", "pairStatusMsg", "btnPairDevice")
@@ -2706,8 +3470,20 @@ function toggleClearButton(btnId, hasSaved) {
   if (btn) btn.classList.toggle("hidden", !hasSaved);
 }
 
+function syncBoilerBusProtoFields() {
+  const proto = $("cfgBoilerBusProto")?.value || "ems_esp";
+  $("boilerEbusdFields")?.classList.toggle("hidden", proto !== "ebusd");
+  $("boilerHaFields")?.classList.toggle("hidden", proto !== "ha_heat_source");
+  $("boilerGenericFields")?.classList.toggle("hidden", proto !== "generic_json");
+}
+
 function populateForms() {
   if (!editConfig) return;
+  const thCfg = editConfig.thermostat || {};
+  if ($("cfgThermostatDriver")) $("cfgThermostatDriver").value = thCfg.driver || "matter";
+  if ($("cfgDefaultControlStyle")) $("cfgDefaultControlStyle").value = thCfg.defaultControlStyle || "relay_tpi";
+  if ($("cfgDefaultDeadbandC")) $("cfgDefaultDeadbandC").value = thCfg.defaultDeadbandC ?? 0.3;
+
   $("cfgDayC").value = editConfig.temperatures.dayC;
   $("cfgAwayC").value = editConfig.temperatures.awayC;
   $("cfgEcoC").value = editConfig.temperatures.ecoC;
@@ -2724,6 +3500,12 @@ function populateForms() {
   $("cfgPostcode").value = editConfig.location.postcode || "";
   $("cfgLat").value = editConfig.location.latitude ?? "";
   $("cfgLon").value = editConfig.location.longitude ?? "";
+  if ($("cfgTimezone")) $("cfgTimezone").value = editConfig.location.timezone || "Europe/London";
+
+  const locCfg = editConfig.locale || {};
+  if ($("cfgLocaleCurrency")) $("cfgLocaleCurrency").value = locCfg.currency || "GBP";
+  if ($("cfgLocaleTempUnit")) $("cfgLocaleTempUnit").value = locCfg.tempUnit || "C";
+  if ($("cfgLocaleMinorSymbol")) $("cfgLocaleMinorSymbol").value = locCfg.minorSymbol || "";
 
   $("cfgWindowEnabled").checked = Boolean(editConfig.openWindow.enabled);
   $("cfgWinDrop").value = editConfig.openWindow.dropThresholdC;
@@ -2775,7 +3557,7 @@ function populateForms() {
   const en = editConfig.energy || {};
   const bSpec = en.boiler || {};
   if ($("cfgHeatingSource")) $("cfgHeatingSource").value = en.heatingSource || "gas_boiler";
-  if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = en.currencySymbol || resolveLocale(editConfig).symbol;
+  if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = editConfig.locale?.currencySymbol || "";
   if ($("cfgBoilerPreset")) $("cfgBoilerPreset").value = bSpec.preset || "worcester_greenstar_4000_25";
   if ($("cfgBoilerControl")) $("cfgBoilerControl").value = bSpec.controlType || "relay_tpi";
   if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = bSpec.minChKw ?? 3.0;
@@ -2786,6 +3568,12 @@ function populateForms() {
   $("cfgGasStanding").value = en.standingChargePence ?? 31.6;
   $("cfgBoilerKw").value = en.boilerOutputKw ?? 5.5;
   $("cfgOctopusRegion").value = en.octopusRegion || "C";
+  const haTar = en.haTariff || {};
+  if ($("cfgHaTariffEntity")) $("cfgHaTariffEntity").value = haTar.entityId || "";
+  if ($("cfgHaTariffGasEntity")) $("cfgHaTariffGasEntity").value = haTar.gasEntityId || "";
+  if ($("cfgHaTariffScale")) $("cfgHaTariffScale").value = haTar.unitScale || "auto";
+  if ($("cfgGridCarbonProvider")) $("cfgGridCarbonProvider").value = editConfig.gridOpt?.provider || "auto";
+  if ($("cfgHaCarbonEntity")) $("cfgHaCarbonEntity").value = editConfig.gridOpt?.haCarbonEntity || "";
 
   const tou = en.tou || {};
   $("cfgTouEnabled").checked = Boolean(tou.enabled);
@@ -2867,6 +3655,44 @@ function populateForms() {
     $("cfgBoilerMinFlow").value = br.boilerBus?.minFlowC ?? 38;
     $("cfgBoilerMaxFlow").value = br.boilerBus?.maxFlowC ?? 68;
     $("cfgBoilerAutoMod").checked = Boolean(br.boilerBus?.autoModulateFlow);
+    if ($("cfgBoilerEbusdCircuit")) $("cfgBoilerEbusdCircuit").value = br.boilerBus?.ebusdCircuit || "bai";
+    if ($("cfgBoilerEbusdPrefix")) $("cfgBoilerEbusdPrefix").value = br.boilerBus?.ebusdTopicPrefix || "ebusd";
+    const bbHa = br.boilerBus?.haEntities || {};
+    if ($("cfgBoilerHaFlow")) $("cfgBoilerHaFlow").value = bbHa.flowTempEntity || "";
+    if ($("cfgBoilerHaReturn")) $("cfgBoilerHaReturn").value = bbHa.returnTempEntity || "";
+    if ($("cfgBoilerHaMod")) $("cfgBoilerHaMod").value = bbHa.modulationEntity || "";
+    if ($("cfgBoilerHaPowerKw")) $("cfgBoilerHaPowerKw").value = bbHa.powerKwEntity || "";
+    if ($("cfgBoilerHaThermalKw")) $("cfgBoilerHaThermalKw").value = bbHa.thermalKwEntity || "";
+    if ($("cfgBoilerHaHeating")) $("cfgBoilerHaHeating").value = bbHa.heatingActiveEntity || "";
+    if ($("cfgBoilerHaDhw")) $("cfgBoilerHaDhw").value = bbHa.dhwActiveEntity || "";
+    if ($("cfgBoilerHaTargetFlow")) $("cfgBoilerHaTargetFlow").value = bbHa.targetFlowEntity || "";
+    const bbFm = br.boilerBus?.fieldMap || {};
+    if ($("cfgBoilerGenericTelPath")) $("cfgBoilerGenericTelPath").value = bbFm.telemetryPath || "";
+    if ($("cfgBoilerGenericCmdPath")) $("cfgBoilerGenericCmdPath").value = bbFm.commandPath || "";
+    if ($("cfgBoilerGenericFlowPath")) $("cfgBoilerGenericFlowPath").value = bbFm.flowTempPath || "";
+    if ($("cfgBoilerGenericReturnPath")) $("cfgBoilerGenericReturnPath").value = bbFm.returnTempPath || "";
+    if ($("cfgBoilerGenericModPath")) $("cfgBoilerGenericModPath").value = bbFm.modulationPath || "";
+    if ($("cfgBoilerGenericHeatPath")) $("cfgBoilerGenericHeatPath").value = bbFm.heatingActivePath || "";
+    syncBoilerBusProtoFields();
+
+    const haEn = br.haEnergy || {};
+    if ($("cfgHaEnergyEnabled")) $("cfgHaEnergyEnabled").checked = Boolean(haEn.enabled);
+    if ($("cfgHaEnergyGas")) $("cfgHaEnergyGas").value = haEn.gasEntityId || "";
+    if ($("cfgHaEnergyElec")) $("cfgHaEnergyElec").value = haEn.elecEntityId || "";
+    if ($("cfgHaEnergyPower")) $("cfgHaEnergyPower").value = haEn.elecPowerEntityId || "";
+    if ($("cfgHaEnergySolar")) $("cfgHaEnergySolar").value = haEn.solarExportEntityId || "";
+    if ($("cfgHaEnergyGasUnit")) $("cfgHaEnergyGasUnit").value = haEn.gasUnit || "auto";
+    if ($("cfgHaEnergyM3Factor")) $("cfgHaEnergyM3Factor").value = haEn.gasM3ToKwh ?? 11.1868;
+
+    const mqMet = br.genericMqttMeter || {};
+    if ($("cfgMqttMeterEnabled")) $("cfgMqttMeterEnabled").checked = Boolean(mqMet.enabled);
+    if ($("cfgMqttMeterGasTopic")) $("cfgMqttMeterGasTopic").value = mqMet.gasTopic || "";
+    if ($("cfgMqttMeterGasPath")) $("cfgMqttMeterGasPath").value = mqMet.gasValuePath || "";
+    if ($("cfgMqttMeterGasUnit")) $("cfgMqttMeterGasUnit").value = mqMet.gasUnit || "kwh";
+    if ($("cfgMqttMeterM3Factor")) $("cfgMqttMeterM3Factor").value = mqMet.gasM3ToKwh ?? 11.1868;
+    if ($("cfgMqttMeterElecTopic")) $("cfgMqttMeterElecTopic").value = mqMet.elecTopic || "";
+    if ($("cfgMqttMeterElecPath")) $("cfgMqttMeterElecPath").value = mqMet.elecValuePath || "";
+    if ($("cfgMqttMeterElecUnit")) $("cfgMqttMeterElecUnit").value = mqMet.elecUnit || "kwh";
 
     $("cfgGlowCadEnabled").checked = Boolean(br.glowCad?.enabled);
     $("cfgGlowCadPrefix").value = br.glowCad?.topicPrefix || "glow/CAD/SENSOR";
@@ -3063,14 +3889,30 @@ $("btnLookupLoc")?.addEventListener("click", async () => {
   if (!q) return showToast("Enter a postcode or city");
   await withPendingButton($("btnLookupLoc"), async () => {
     try {
-      const loc = await api("POST", "/api/location/lookup", { query: q });
-      $("cfgCity").value = loc.city;
-      $("cfgPostcode").value = loc.postcode;
-      $("cfgLat").value = loc.latitude;
-      $("cfgLon").value = loc.longitude;
-      editConfig.location = { ...editConfig.location, ...loc };
+      const geo = await api("POST", "/api/location/lookup", { query: q });
+      $("cfgCity").value = geo.city;
+      $("cfgPostcode").value = geo.postcode;
+      $("cfgLat").value = geo.latitude;
+      $("cfgLon").value = geo.longitude;
+      if ($("cfgTimezone") && geo.timezone) $("cfgTimezone").value = geo.timezone;
+      if (geo.suggestedCurrency && $("cfgLocaleCurrency")) {
+        $("cfgLocaleCurrency").value = geo.suggestedCurrency;
+        if (geo.suggestedCurrency !== "CUSTOM") {
+          if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = "";
+          if ($("cfgLocaleMinorSymbol")) $("cfgLocaleMinorSymbol").value = "";
+        }
+      }
+      if (geo.suggestedTempUnit && $("cfgLocaleTempUnit")) $("cfgLocaleTempUnit").value = geo.suggestedTempUnit;
+      editConfig.location = {
+        ...editConfig.location,
+        city: geo.city,
+        postcode: geo.postcode,
+        latitude: geo.latitude,
+        longitude: geo.longitude,
+        timezone: geo.timezone || editConfig.location?.timezone || "UTC",
+      };
       markSectionDirty("settings");
-      showToast(`Found ${loc.city} (${loc.postcode}). Tap Save`);
+      showToast(`Found ${geo.city} (${geo.timezone || geo.postcode}). Tap Save`);
     } catch (e) {
       showToast(e.message);
     }
@@ -3207,10 +4049,25 @@ function collectSettingsIntoEditConfig() {
     arrivalHoldMinutes: numOr("cfgArrivalHold", editConfig.presence.arrivalHoldMinutes ?? 45),
     devices: editConfig.presence.devices,
   };
+  editConfig.thermostat = {
+    ...(editConfig.thermostat || {}),
+    driver: $("cfgThermostatDriver")?.value || editConfig.thermostat?.driver || "matter",
+    defaultControlStyle: $("cfgDefaultControlStyle")?.value || editConfig.thermostat?.defaultControlStyle || "relay_tpi",
+    defaultDeadbandC: numOr("cfgDefaultDeadbandC", editConfig.thermostat?.defaultDeadbandC ?? 0.3),
+  };
+  editConfig.locale = {
+    ...(editConfig.locale || {}),
+    currency: $("cfgLocaleCurrency")?.value || editConfig.locale?.currency || "GBP",
+    tempUnit: $("cfgLocaleTempUnit")?.value || editConfig.locale?.tempUnit || "C",
+    currencySymbol: $("cfgCurrencySymbol")?.value.trim() || "",
+    minorSymbol: $("cfgLocaleMinorSymbol")?.value.trim() || "",
+  };
   editConfig.location.city = $("cfgCity").value.trim() || editConfig.location.city;
   editConfig.location.postcode = $("cfgPostcode").value.trim();
   editConfig.location.latitude = numOr("cfgLat", editConfig.location.latitude);
   editConfig.location.longitude = numOr("cfgLon", editConfig.location.longitude);
+  const tzVal = $("cfgTimezone")?.value.trim();
+  if (tzVal) editConfig.location.timezone = tzVal;
   editConfig.openWindow.enabled = $("cfgWindowEnabled").checked;
   editConfig.openWindow.dropThresholdC = numOr("cfgWinDrop", editConfig.openWindow.dropThresholdC);
   editConfig.openWindow.windowMinutes = numOr("cfgWinLookback", editConfig.openWindow.windowMinutes);
@@ -3243,6 +4100,8 @@ function collectSettingsIntoEditConfig() {
   editConfig.gridOpt = {
     ...(editConfig.gridOpt || {}),
     enabled: $("cfgGridOptEnabled").checked,
+    provider: $("cfgGridCarbonProvider")?.value || editConfig.gridOpt?.provider || "auto",
+    haCarbonEntity: $("cfgHaCarbonEntity")?.value.trim() || "",
   };
 
   editConfig.maintenance = {
@@ -3265,10 +4124,11 @@ function collectSettingsIntoEditConfig() {
   const presetDefaults = UI_BOILER_PRESETS[presetVal] || {};
   const minChKw = numOr("cfgBoilerMinKw", editConfig.energy?.boiler?.minChKw ?? presetDefaults.minChKw ?? 3.0);
   const maxChKw = Math.max(minChKw, numOr("cfgBoilerMaxKw", editConfig.energy?.boiler?.maxChKw ?? presetDefaults.maxChKw ?? 24.0));
+  const resolvedLocSym = resolveLocale({ locale: editConfig.locale }).symbol;
   editConfig.energy = {
     ...(editConfig.energy || {}),
     heatingSource: $("cfgHeatingSource")?.value || editConfig.energy?.heatingSource || "gas_boiler",
-    currencySymbol: $("cfgCurrencySymbol")?.value.trim() || editConfig.energy?.currencySymbol || resolveLocale(editConfig).symbol,
+    currencySymbol: editConfig.locale?.currencySymbol || resolvedLocSym,
     tariffMode: validTariffs.includes(selTariff)
       ? selTariff
       : (validTariffs.includes(editConfig.energy?.tariffMode) ? editConfig.energy.tariffMode : "fixed"),
@@ -3276,6 +4136,12 @@ function collectSettingsIntoEditConfig() {
     standingChargePence: numOr("cfgGasStanding", editConfig.energy?.standingChargePence ?? 31.6),
     boilerOutputKw: numOr("cfgBoilerKw", editConfig.energy?.boilerOutputKw ?? 5.5),
     octopusRegion: ($("cfgOctopusRegion").value.trim().toUpperCase() || "C"),
+    haTariff: {
+      ...(editConfig.energy?.haTariff || {}),
+      entityId: $("cfgHaTariffEntity")?.value.trim().toLowerCase() || "",
+      gasEntityId: $("cfgHaTariffGasEntity")?.value.trim().toLowerCase() || "",
+      unitScale: $("cfgHaTariffScale")?.value || "auto",
+    },
     boiler: {
       ...(editConfig.energy?.boiler || {}),
       preset: presetVal,
@@ -3324,8 +4190,51 @@ function collectSettingsIntoEditConfig() {
         minFlowC: Math.round(numOr("cfgBoilerMinFlow", 38)),
         maxFlowC: Math.round(numOr("cfgBoilerMaxFlow", 68)),
         autoModulateFlow: Boolean($("cfgBoilerAutoMod").checked),
+        ebusdCircuit: $("cfgBoilerEbusdCircuit")?.value.trim() || "bai",
+        ebusdTopicPrefix: $("cfgBoilerEbusdPrefix")?.value.trim() || "ebusd",
+        haEntities: {
+          ...(editConfig.bridges?.boilerBus?.haEntities || {}),
+          flowTempEntity: $("cfgBoilerHaFlow")?.value.trim().toLowerCase() || "",
+          returnTempEntity: $("cfgBoilerHaReturn")?.value.trim().toLowerCase() || "",
+          modulationEntity: $("cfgBoilerHaMod")?.value.trim().toLowerCase() || "",
+          powerKwEntity: $("cfgBoilerHaPowerKw")?.value.trim().toLowerCase() || "",
+          thermalKwEntity: $("cfgBoilerHaThermalKw")?.value.trim().toLowerCase() || "",
+          heatingActiveEntity: $("cfgBoilerHaHeating")?.value.trim().toLowerCase() || "",
+          dhwActiveEntity: $("cfgBoilerHaDhw")?.value.trim().toLowerCase() || "",
+          targetFlowEntity: $("cfgBoilerHaTargetFlow")?.value.trim().toLowerCase() || "",
+        },
+        fieldMap: {
+          ...(editConfig.bridges?.boilerBus?.fieldMap || {}),
+          telemetryPath: $("cfgBoilerGenericTelPath")?.value.trim() || "",
+          commandPath: $("cfgBoilerGenericCmdPath")?.value.trim() || "",
+          flowTempPath: $("cfgBoilerGenericFlowPath")?.value.trim() || "",
+          returnTempPath: $("cfgBoilerGenericReturnPath")?.value.trim() || "",
+          modulationPath: $("cfgBoilerGenericModPath")?.value.trim() || "",
+          heatingActivePath: $("cfgBoilerGenericHeatPath")?.value.trim() || "",
+        },
         ...(boilerTok ? { apiToken: boilerTok } : {}),
         ...(clearSecretFlags.boilerToken ? { clearApiToken: true } : {}),
+      },
+      haEnergy: {
+        ...(editConfig.bridges?.haEnergy || {}),
+        enabled: Boolean($("cfgHaEnergyEnabled")?.checked),
+        gasEntityId: $("cfgHaEnergyGas")?.value.trim().toLowerCase() || "",
+        elecEntityId: $("cfgHaEnergyElec")?.value.trim().toLowerCase() || "",
+        elecPowerEntityId: $("cfgHaEnergyPower")?.value.trim().toLowerCase() || "",
+        solarExportEntityId: $("cfgHaEnergySolar")?.value.trim().toLowerCase() || "",
+        gasUnit: $("cfgHaEnergyGasUnit")?.value || "auto",
+        gasM3ToKwh: numOr("cfgHaEnergyM3Factor", 11.1868),
+      },
+      genericMqttMeter: {
+        ...(editConfig.bridges?.genericMqttMeter || {}),
+        enabled: Boolean($("cfgMqttMeterEnabled")?.checked),
+        gasTopic: $("cfgMqttMeterGasTopic")?.value.trim() || "",
+        gasValuePath: $("cfgMqttMeterGasPath")?.value.trim() || "",
+        gasUnit: $("cfgMqttMeterGasUnit")?.value || "kwh",
+        gasM3ToKwh: numOr("cfgMqttMeterM3Factor", 11.1868),
+        elecTopic: $("cfgMqttMeterElecTopic")?.value.trim() || "",
+        elecValuePath: $("cfgMqttMeterElecPath")?.value.trim() || "",
+        elecUnit: $("cfgMqttMeterElecUnit")?.value || "kwh",
       },
       glowCad: {
         enabled: Boolean($("cfgGlowCadEnabled").checked),
@@ -3357,26 +4266,50 @@ function collectSettingsIntoEditConfig() {
 // Never sends stale mode.activeMode / wfhToday / holidayReturnAt / tomorrowSchedule — ONLY manualHoldMinutes!
 async function persistAllSettings({ silent = false, includeScheduleIfDirty = true } = {}) {
   collectSettingsIntoEditConfig();
+  const nextDriver = editConfig.thermostat?.driver || "matter";
+  const exitingDemo = Boolean(state?.demoMode && nextDriver !== "simulated");
+  const energyPatch = editConfig.energy ? structuredClone(editConfig.energy) : undefined;
+  if (exitingDemo && energyPatch) {
+    delete energyPatch.learned;
+    if (energyPatch.boiler) delete energyPatch.boiler.calibratedHtcWPerK;
+  }
   const patch = {
-    location: editConfig.location,
-    presence: editConfig.presence,
-    openWindow: editConfig.openWindow,
+    locale: structuredClone(editConfig.locale),
+    location: structuredClone(editConfig.location),
+    thermostat: {
+      driver: nextDriver,
+      defaultControlStyle: editConfig.thermostat?.defaultControlStyle || "relay_tpi",
+      defaultDeadbandC: editConfig.thermostat?.defaultDeadbandC ?? 0.3,
+    },
+    presence: structuredClone(editConfig.presence),
+    openWindow: structuredClone(editConfig.openWindow),
     mode: { manualHoldMinutes: numOr("cfgManualHold", editConfig.mode?.manualHoldMinutes ?? 120) },
-    flatProfile: editConfig.flatProfile,
-    multiRoom: editConfig.multiRoom,
-    sensorControl: editConfig.sensorControl,
-    gridOpt: editConfig.gridOpt,
-    maintenance: editConfig.maintenance,
-    watchdog: editConfig.watchdog,
-    energy: editConfig.energy,
-    smartMeter: editConfig.smartMeter,
-    notifications: editConfig.notifications,
-    ...(editConfig.bridges ? { bridges: editConfig.bridges } : {}),
+    flatProfile: structuredClone(editConfig.flatProfile),
+    multiRoom: structuredClone(editConfig.multiRoom),
+    sensorControl: structuredClone(editConfig.sensorControl),
+    gridOpt: structuredClone(editConfig.gridOpt),
+    maintenance: structuredClone(editConfig.maintenance),
+    watchdog: structuredClone(editConfig.watchdog),
+    energy: energyPatch,
+    smartMeter: structuredClone(editConfig.smartMeter),
+    notifications: structuredClone(editConfig.notifications),
+    ...(editConfig.bridges ? { bridges: structuredClone(editConfig.bridges) } : {}),
   };
   if (includeScheduleIfDirty && dirtySections.has("schedule")) {
     collectScheduleIntoEditConfig();
-    patch.temperatures = editConfig.temperatures;
-    patch.schedules = editConfig.schedules;
+    patch.temperatures = structuredClone(editConfig.temperatures);
+    patch.schedules = structuredClone(editConfig.schedules);
+  }
+  if (exitingDemo) {
+    if (!(await ensureExitDemoBeforeRealHardware(nextDriver))) return null;
+  } else if (!state?.demoMode && (state?.rooms?.length || 0) > 0 && nextDriver === "simulated") {
+    const confirmed = await openConfirmModal({
+      title: "Switch Live Home to Demo Mode?",
+      body: "You already have physical thermostat(s) configured. Exiting Demo Mode later clears telemetry tables (readings, EKF state, boiler telemetry, thermal samples). Continue?",
+      confirmLabel: "Switch to Demo Mode",
+      danger: true,
+    });
+    if (!confirmed) return null;
   }
   const res = await api("PUT", "/api/config", patch);
   editConfig = structuredClone(res.config);
@@ -3428,20 +4361,103 @@ $("btnDiscardSettings")?.addEventListener("click", () => {
 $("cfgBoilerPreset")?.addEventListener("change", (e) => {
   const p = UI_BOILER_PRESETS[e.target.value];
   if (p) {
+    if (p.heatingSource && $("cfgHeatingSource")) $("cfgHeatingSource").value = p.heatingSource;
     if ($("cfgBoilerMinKw")) $("cfgBoilerMinKw").value = p.minChKw;
     if ($("cfgBoilerMaxKw")) $("cfgBoilerMaxKw").value = p.maxChKw;
   }
   markSectionDirty("settings");
 });
 
+$("cfgLocaleCurrency")?.addEventListener("change", (e) => {
+  if (e.target.value !== "CUSTOM") {
+    if ($("cfgCurrencySymbol")) $("cfgCurrencySymbol").value = "";
+    if ($("cfgLocaleMinorSymbol")) $("cfgLocaleMinorSymbol").value = "";
+  }
+  markSectionDirty("settings");
+});
+
+$("cfgBoilerBusProto")?.addEventListener("change", () => {
+  syncBoilerBusProtoFields();
+  const proto = $("cfgBoilerBusProto")?.value;
+  const trEl = $("cfgBoilerBusTransport");
+  if (trEl) {
+    if (proto === "ha_heat_source") trEl.value = "ha";
+    else if (proto === "ebusd") trEl.value = trEl.value === "ha" ? "mqtt" : trEl.value;
+    else if (trEl.value === "ha") trEl.value = "http";
+  }
+  markSectionDirty("settings");
+});
+
+$("addBindingDriver")?.addEventListener("change", () => {
+  const isMqtt = $("addBindingDriver")?.value === "mqtt_climate";
+  $("addBindingMqttPresetWrap")?.classList.toggle("hidden", !isMqtt);
+});
+
+$("btnSettingsHaDiscover")?.addEventListener("click", async () => {
+  await withPendingButton($("btnSettingsHaDiscover"), async () => {
+    await discoverHaEntitiesInto("settingsHaDiscoverList", {
+      saveUrlId: "cfgHaUrl",
+      saveTokenId: "cfgHaToken",
+      onPick: ({ entityId, name, domain }) => {
+        if ($("addBindingDriver")) $("addBindingDriver").value = "ha_climate";
+        $("addBindingMqttPresetWrap")?.classList.add("hidden");
+        if ($("addBindingRole")) $("addBindingRole").value = domain === "sensor" ? "sensor" : "thermostat";
+        if ($("addBindingExternalId")) $("addBindingExternalId").value = entityId;
+        if ($("addBindingName") && name) $("addBindingName").value = name;
+        showToast(`Filled ${entityId} — tap + Add Binding`);
+      },
+    });
+  });
+});
+
+$("btnAddBinding")?.addEventListener("click", async () => {
+  const bDrv = $("addBindingDriver")?.value || "ha_climate";
+  const role = $("addBindingRole")?.value || "thermostat";
+  const externalId = $("addBindingExternalId")?.value.trim() || "";
+  const name = $("addBindingName")?.value.trim() || externalId;
+  const externalOverrideMode = $("addBindingOverrideMode")?.value || "manual_hold";
+  const setpointStepC = Number($("addBindingStepC")?.value || 0.5);
+  const preset = $("addBindingMqttPreset")?.value || "zigbee2mqtt_trv";
+  if (!externalId) return showToast("Enter an HA entity_id or MQTT device topic");
+  await withPendingButton($("btnAddBinding"), async () => {
+    try {
+      if (!(await ensureExitDemoBeforeRealHardware(bDrv))) return;
+      const curDriver = state?.config?.thermostat?.driver || "matter";
+      const realRooms = (state?.rooms || []).filter((r) => (r.thermostat?.driver || curDriver) !== "simulated");
+      const nextHubDriver = curDriver === bDrv || curDriver === "hybrid"
+        ? curDriver
+        : (realRooms.length > 0 ? "hybrid" : bDrv);
+      const bindingObj = {
+        driver: bDrv,
+        role,
+        externalId,
+        name,
+        externalOverrideMode,
+        setpointStepC,
+        ...(bDrv === "mqtt_climate" ? { preset, baseTopic: externalId } : {}),
+      };
+      const res = await api("POST", "/api/thermostat/bindings", {
+        driver: nextHubDriver,
+        binding: bindingObj,
+      });
+      if ($("addBindingExternalId")) $("addBindingExternalId").value = "";
+      if ($("addBindingName")) $("addBindingName").value = "";
+      renderStatus(res.status);
+      showToast(`Added ${name} (${formatDriverLabel(bDrv)})`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+});
+
 const NON_CONFIG_SETTINGS_SELECTOR =
-  "#settingsSearchInput, #cfgLocQuery, #addRoomName, #addMatterCode, #importBackupFile, #cfgKioskModeToggle, #arrivalWebhookUrl, .lan-slot-sel";
+  "#settingsSearchInput, #cfgLocQuery, #addRoomName, #addMatterCode, #importBackupFile, #cfgKioskModeToggle, #arrivalWebhookUrl, .lan-slot-sel, #addBindingDriver, #addBindingRole, #addBindingExternalId, #addBindingName, #addBindingOverrideMode, #addBindingStepC, #addBindingMqttPreset";
 
 function isSettingsConfigControl(target) {
   const ctrl = target?.closest?.("input, select, textarea");
   if (!ctrl) return false;
   if (ctrl.readOnly || ctrl.matches(NON_CONFIG_SETTINGS_SELECTOR)) return false;
-  if (ctrl.closest("#roomsEditor")) return false;
+  if (ctrl.closest("#roomsEditor, #bindingsEditor")) return false;
   return true;
 }
 
@@ -3711,8 +4727,8 @@ const HELP_TOPICS = {
     title: "Thermostat Dial",
     body: "Drag or tap around the ring, or press − / +, to set a temporary room temperature. The small dot shows how warm the room is right now, and the glowing handle shows your target.",
     tip: "Any manual change stays in place for your Manual Hold time so your schedule won't overwrite it right away. Tap 'Resume Auto' anytime to return to your normal timetable early.",
-    labTitle: "Interactive Thermostat Dial (Matter-over-Thread)",
-    labBody: "Sets a 0.5°C-quantized temporary setpoint over local Matter-over-Thread (0x0201 OccupiedHeatingSetpoint) with write-echo filtering so physical wall-dial turns cleanly trigger Manual Hold.",
+    labTitle: "Interactive Thermostat Dial (Universal ThermostatHub)",
+    labBody: "Sets a capability-quantized temporary setpoint (0.1/0.5/1.0°C or 1°F UI step) over Matter, Home Assistant climate.*, MQTT, Hybrid, or Demo Mode with 15s write-echo filtering for clean Manual Hold / Enforce handling.",
     labTip: "Persisted across restarts for manualHoldMinutes; guarded by createDialRequestGuard() against out-of-order drags.",
   },
   boilerEfficiency: {
@@ -3804,11 +4820,11 @@ const HELP_TOPICS = {
     labTip: "Tap Recalibrate anytime to trigger a force-refreshed 7-stage + 2R2C EKF calibration pass and regenerate the 24h eMPC plan.",
   },
   gridCare: {
-    title: "UK Grid Carbon & Boiler Care",
-    body: "For UK postcodes, shows how green electricity is right now, counts down days until your annual boiler service, and tracks heating hours toward your next boiler-pressure and radiator-bleed check.",
-    tip: "Enter your last boiler service date in Settings so you get a helpful annual reminder.",
-    labTitle: "UK NESO Grid Carbon & Boiler Maintenance Tracker",
-    labBody: "Fetches regional GB NESO carbon intensity (gCO₂/kWh), tracks annual service countdown, and integrates heating_totals runtime toward bleedCheckHours.",
+    title: "Grid Carbon & Heating Care",
+    body: "Shows how green electricity is right now (via UK National Grid ESO or a Home Assistant Electricity Maps entity), counts down days until your annual service, and tracks heating hours toward your next pressure and radiator-bleed check.",
+    tip: "Enter your last service date in Settings so you get a helpful annual reminder.",
+    labTitle: "Grid Carbon (UK NESO / HA Carbon Sensor) & Boiler Maintenance",
+    labBody: "Fetches GB NESO regional carbon intensity or subscribes to a local HA gCO₂/kWh entity (e.g. Electricity Maps), tracks annual service countdown, and integrates heating_totals runtime toward bleedCheckHours.",
     labTip: "Grid carbon shifting applies strictly to heat pumps / electric tariffs (never wasting gas on a flat-rate gas boiler).",
   },
   activityLog: {
@@ -3844,11 +4860,11 @@ const HELP_TOPICS = {
     labTip: "Adaptive Pre-Heat and eMPC look across 00:00 using tomorrow's resolved profile (including Tomorrow Override).",
   },
   roomsMatter: {
-    title: "Rooms, Extra Valves & Room Steering",
-    body: "Pair extra thermostats or smart radiator valves. 'Schedule Offset' makes one room aim slightly warmer (+1°C, like a bathroom) or cooler (−1°C, like a bedroom)—keep it at 0 for a single-room flat. 'Follow-Me' lets heating follow one room by day and another (like a bedroom) at night.",
-    tip: "Leave Master Boiler Relay on 'Independent' for standard tado° X setups; only use 'Aggregated' if third-party valves need help firing your main boiler.",
-    labTitle: "Rooms, scheduleOffsetC, Master Relay & Follow-Me Steering",
-    labBody: "Commissions Matter thermostats/TRVs/sensors. scheduleOffsetC offsets a room's target relative to global schedule (does not calibrate measured T). Aggregated relay fires primary on secondary TRV demand; Follow-Me steers primary within ±3.0°C.",
+    title: "Rooms, Thermostat Drivers & Follow-Me Steering",
+    body: "Connect thermostats and room sensors via Home Assistant (any climate.* brand), Matter-over-Thread, MQTT (Zigbee2MQTT, ESPHome, Shelly), Hybrid mode, or try Demo Mode. 'Schedule Offset' shifts a room warmer/cooler vs your schedule; 'Follow-Me' steers heating by day/night sensors.",
+    tip: "Set Override Authority to 'Manual Hold' to respect wall-dial adjustments, or 'Enforce' for thermostats with stubborn vendor app schedules.",
+    labTitle: "ThermostatHub Drivers, Bindings, Override Authority & Follow-Me",
+    labBody: "Multiplexes Matter, HA climate.*, MQTT, Hybrid, and Simulated drivers via persisted integer nodeIds (POST /api/thermostat/bindings). Supports per-device controlStyle, setpointStepC (0.1/0.5/1.0°C), manual_hold vs enforce override authority, scheduleOffsetC, Aggregated relay, and ±3.0°C Follow-Me.",
     labTip: "Follow-Me excludes stale/open-window sensors and protects the primary room via overheat guard and stall shedder.",
   },
   presencePhones: {
@@ -3860,12 +4876,12 @@ const HELP_TOPICS = {
     labTip: "Pass optional arrivalSecret via X-Webhook-Secret header on POST /api/presence/arriving or /api/presence/geofence.",
   },
   location: {
-    title: "Location & Weather",
-    body: "Type your UK postcode or city and tap Lookup so Unbound Heat gets accurate local weather forecasts and (in the UK) regional grid carbon data.",
-    tip: "Your location is only used to fetch local weather—never shared or tracked.",
-    labTitle: "Location Geocoding & Weather Station",
-    labBody: "Resolves coordinates for Open-Meteo hourly temperature/wind/solar forecasts and GB postcode mapping for NESO regional grid carbon intensity.",
-    labTip: "Supports UK postcodes and global city names.",
+    title: "Location, Currency & Temperature Units",
+    body: "Search any city or postcode worldwide to configure local weather, solar irradiance, timezone, currency (£/€/$/CHF/kr or custom), and °C/°F display.",
+    tip: "Your location is only used for local weather—never tracked. Internal thermal math always stays in precise °C even when displaying °F.",
+    labTitle: "Worldwide Geocoding, Locale Currency & °C/°F Display Boundary",
+    labBody: "Resolves coordinates & IANA timezone via Open-Meteo (or postcodes.io for GB), auto-suggesting currency and °C/°F. All SQLite storage, EKF, and eMPC physics remain strictly SI °C; formatting happens only at the UI/prose boundary via units.mjs.",
+    labTip: "Supports worldwide cities and postcodes plus custom currency symbols.",
   },
   openWindow: {
     title: "Open Window Pause & Manual Hold",
@@ -3884,11 +4900,11 @@ const HELP_TOPICS = {
     labTip: "Keep boilerFlowC synced with your physical boiler dial for accurate EN 442 simulation and Advisor checks.",
   },
   tariffWatchdog: {
-    title: "Boiler Details, Energy Prices & Safety Alerts",
-    body: "Pick what heats your home, your boiler model, and your energy prices so every cost and savings number matches your real bills. Keep Boiler Fault Watchdog ON so you get warned if your boiler stops heating properly.",
-    tip: "Tick 'Gas Hob Shares Smart Meter' if you cook with gas, and turn on Summer Valve Exercise if you have smart radiator valves.",
-    labTitle: "Boiler Modulation Specs, Tariff Engine & Fault Watchdogs",
-    labBody: "Configures heatingSource, boiler preset (minChKw/maxChKw/warmUpKw), controlType (relay_tpi vs modulating), tariff engine (Fixed/Tracker/Agile/Cosy/3-Band ToU), fault/offline watchdogs, gas-hob flag, and 30d idle TRV exercise.",
+    title: "Heating System, Energy Tariffs & Safety Alerts",
+    body: "Pick your heating source (gas boiler, heat pump, or direct electric), a generic or brand preset, and your tariff (Fixed, 3-Band ToU, Home Assistant Nord Pool/Tibber/ENTSO-E/Amber price sensor, or UK Octopus). Keep Boiler Fault Watchdog ON for heating failure alerts.",
+    tip: "Tick 'Gas Hob Shares Smart Meter' if you cook with gas, and pick a Generic preset to let Unbound Heat auto-learn your system.",
+    labTitle: "Boiler/Heat-Pump Specs, Global Tariff Engine & Fault Watchdogs",
+    labBody: "Configures heatingSource, neutral/brand presets (minChKw/maxChKw/maxDhwKw), controlType (relay_tpi vs modulating), tariff engine (Fixed, ha_tariff_sensor, Static 3-Band ToU, UK Octopus Tracker/Agile/Cosy), grid carbon provider (uk_neso / ha_carbon_sensor), and fault/offline watchdogs.",
     labTip: "Fault Watchdog alerts if calling rooms fail to warm within faultWatchdogMin.",
   },
   notifications: {
@@ -3964,12 +4980,12 @@ const HELP_TOPICS = {
     labTip: "Predictive Occupancy builds 96-slot weekday/weekend histograms and only engages pre-heat after >= 14 days at >= 75% confidence (30m auto-cancel).",
   },
   boilerTelemetry: {
-    title: "Live Boiler Telemetry",
-    body: "Reads live flow temperature, burner modulation, water pressure, and heating/hot-water status straight from your boiler over your local EMS-ESP or OpenTherm bridge. Keeping return temperature below 54°C keeps a condensing boiler in its high-efficiency (~90%+) condensing zone.",
-    tip: "Some boilers (like the Worcester Bosch Greenstar 4000) have no internal return-water sensor — Unbound Heat estimates return temp from live flow temp and your radiators' EN 442 temperature drop.",
-    labTitle: "Direct Boiler Bus Telemetry (EMS-ESP / OpenTherm)",
-    labBody: "Polls live boiler flowTempC, returnTempC (or EN 442 load-scaled ΔT estimate when no return thermistor is fitted), curburnpow modulation %, net kW output, CH vs. DHW burner flags, and syspress (bar). Feeds ground-truth net space-heating kW into the 2R2C EKF and deterministic CH/DHW separation into FDD.",
-    labTip: "Keep Auto-Modulate Flow Temp off for 24h after first wiring to verify clean telemetry, then set Max Flow ≤ your boiler's front-panel dial before enabling Inverse-EN442 modulation.",
+    title: "Live Boiler / Heat-Pump Telemetry",
+    body: "Reads live flow temperature, modulation, live heat-pump COP (when power entities are mapped), water pressure, and heating/hot-water status straight from your local EMS-ESP, OpenTherm, eBUSd, Home Assistant, or generic JSON bridge.",
+    tip: "Flow-temperature modulation stays strictly read-only until you opt in under Settings, and automatically reverts safely if telemetry goes stale.",
+    labTitle: "5-Protocol Direct Boiler & Heat-Pump Bus (EMS-ESP / OpenTherm / eBUSd / HA / Generic JSON)",
+    labBody: "Normalizes flowTempC, returnTempC (or EN 442 ΔT estimate), modulation %, liveCop (thermalKw/elecKw), net kW output, CH vs. DHW flags, and pressure across all 5 protocols. Feeds τ_rad = 10m hydronic-lagged net kW into the 2R2C EKF and deterministic CH/DHW separation into FDD.",
+    labTip: "Verify clean read-only telemetry before enabling opt-in Inverse-EN442 flow control (autoModulateFlow); stale telemetry triggers automatic fail-safe reversion.",
   },
   fddCard: {
     title: "Boiler Health & Weekly Gas Split",
@@ -3997,11 +5013,11 @@ const HELP_TOPICS = {
   },
   localBridges: {
     title: "Optional Hardware & Smart Home Bridges",
-    body: "Completely optional add-ons for smart-home enthusiasts (such as direct Worcester Bosch EMS-ESP / OpenTherm boiler control, Glow live meter displays, Solar PV surplus heating, or Home Assistant window sensors). Skip this entire section if you don't own that extra hardware.",
-    tip: "All bridges stay strictly on your local home network, and boiler modulation falls back safely to your normal thermostat if a bridge disconnects.",
+    body: "Completely optional local add-ons: 5-protocol Boiler/Heat-Pump Bus (EMS-ESP, OpenTherm, eBUSd, HA Heat Source, Generic JSON), Home Assistant Energy or Generic MQTT Smart Meters (P1/DSMR, Shelly EM, Emporia), Glow CAD, Solar PV surplus heating, and Home Assistant 0s window contacts.",
+    tip: "All bridges stay strictly on your local home network, and boiler modulation falls back safely to your local boiler curve if telemetry disconnects.",
     labTitle: "Local Hardware & Ecosystem Bridges (Zero-Dependency)",
-    labBody: "Opt-in pure-JS MQTT 3.1.1, EMS-ESP/OpenTherm Inverse-EN442 flow modulation (60s keep-alive, 30s DB throttle, active stale fail-safe reset), Glow CAD 10s MQTT, Octopus GraphQL sync, Solar PV mass-dump, and Home Assistant 0s WebSocket window/person bridge.",
-    labTip: "Enforces RFC 1918 / loopback / .local / supervisor allowlist (allowRemote: false) with DNS-pinned HTTP and secret redaction.",
+    labBody: "Opt-in pure-JS MQTT 3.1.1, 5-protocol Boiler/HP Bus (ems_esp, opentherm, ebusd, ha_heat_source, generic_json) with opt-in Inverse-EN442 flow modulation & stale fail-safe revert, ha_energy & generic_mqtt_meter 30m SQLite meters, Glow CAD 10s MQTT, Octopus GraphQL, Solar PV dump, and HA WebSocket bridge.",
+    labTip: "Enforces RFC 1918 / loopback / .local / supervisor allowlist (allowRemote: false) with DNS-pinned HTTP and destination-bound secret redaction.",
   },
   dailyEnergy: {
     title: "Daily Energy & Outdoor Temp",

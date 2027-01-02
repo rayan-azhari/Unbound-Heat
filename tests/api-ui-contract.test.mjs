@@ -22,7 +22,10 @@ import { EventEmitter } from "node:events";
 import { ThermostatDB, encryptBackupPayload } from "../src/db.mjs";
 import { DEFAULT_CONFIG, deepMerge } from "../src/config.mjs";
 import { HeatingAutomationEngine } from "../src/automation.mjs";
-import { createAppServer } from "../src/server.mjs";
+import { createAppServer, resolveInitialBootDriver } from "../src/server.mjs";
+import { ThermostatHub } from "../src/thermostat-hub.mjs";
+import { SimulatedThermostatDriver, stepSimulatedRoom } from "../src/simulated-thermostat-driver.mjs";
+import { suggestLocaleForCountry } from "../src/units.mjs";
 import { classifyBackupUpload } from "../public/js/backup-io.mjs";
 import { getHomeMinutesOfDay } from "../public/js/time.mjs";
 import { isNightDimHour } from "../public/js/kiosk.mjs";
@@ -1275,6 +1278,344 @@ describe("API <-> UI Contract Guardrail (real engine payloads vs public/ consume
       }
     } finally {
       if (app?.server) await new Promise((r) => app.server.close(r));
+      cleanup();
+    }
+  });
+
+  it("runs SimulatedThermostatDriver 2R2C physics, wires Demo Mode via ThermostatHub & cleanly resets telemetry on POST /api/setup/exit-demo", async () => {
+    // 1. Pure 2R2C stepSimulatedRoom physics: heats when target > air, cools when off, honors relay_hysteresis
+    const coldStart = { tAirC: 18.0, tEnvC: 16.0, targetC: 21.0, mode: "heat", humidityPct: 55, controlStyle: "relay_tpi" };
+    const heated = stepSimulatedRoom(coldStart, 1800, { outdoorC: 5.0 });
+    assert.ok(heated.tAirC > coldStart.tAirC + 0.5, `Expected simulated heating rise, got ${heated.tAirC}`);
+    assert.ok(heated.tEnvC > coldStart.tEnvC, "Envelope fabric must warm alongside air");
+    assert.ok(heated.humidityPct < coldStart.humidityPct, "RH should drop slightly as indoor air warms");
+    assert.equal(heated.heatingActive, true);
+
+    const cooled = stepSimulatedRoom({ ...heated, mode: "off" }, 3600, { outdoorC: 2.0 });
+    assert.ok(cooled.tAirC < heated.tAirC, "Room must cool passively when mode=off");
+    assert.equal(cooled.heatingActive, false);
+    assert.equal(cooled.piHeatingDemand, 0);
+
+    const hystOn = stepSimulatedRoom(
+      { tAirC: 19.5, tEnvC: 19.2, targetC: 20.5, mode: "heat", controlStyle: "relay_hysteresis", deadbandC: 0.4, heatingActive: false },
+      0
+    );
+    assert.equal(hystOn.heatingActive, true);
+    assert.equal(hystOn.piHeatingDemand, 100);
+    const hystOff = stepSimulatedRoom(
+      { tAirC: 20.8, tEnvC: 20.4, targetC: 20.5, mode: "heat", controlStyle: "relay_hysteresis", deadbandC: 0.4, heatingActive: true },
+      0
+    );
+    assert.equal(hystOff.heatingActive, false);
+
+    // 2. Driver lifecycle, bindings, sensor, setTargetTemperature, setSystemMode, defensive guards & external override
+    const sim = new SimulatedThermostatDriver({ stepIntervalMs: 60000, getOutdoorTempC: () => 4.0 });
+    let overrideEvt = null;
+    sim.on("external_override", (e) => { overrideEvt = e; });
+    sim.tick(60); // no-op while stopped
+    sim.reconcileBindings([
+      { nodeId: 1, driver: "simulated", externalId: "sim:living", name: "Living Demo", role: "thermostat", setpointStepC: 0.5, deadbandC: 0.4 },
+      { nodeId: 2, driver: "simulated", externalId: "sim:bed_sensor", name: "Bedroom Sensor", role: "sensor" },
+      { nodeId: -1, driver: "simulated", externalId: "sim:bad", role: "thermostat" },
+    ], { defaultControlStyle: "relay_tpi", defaultDeadbandC: 0.35 });
+    sim.start();
+    sim.start(); // idempotent start
+    assert.equal(sim.connected, true);
+    assert.equal(sim.getAllNodes().length, 1);
+    assert.equal(sim.getAllSensors().length, 2);
+    assert.equal(sim.getState(999), null);
+    await assert.rejects(() => sim.setTargetTemperature(Number.NaN, { nodeId: 1 }), /Invalid target temperature/);
+    await assert.rejects(() => sim.setTargetTemperature(20, { nodeId: 999 }), /not found/);
+    await assert.rejects(() => sim.setSystemMode("off", { nodeId: 999 }), /not found/);
+    assert.throws(() => sim.simulateExternalChange({ nodeId: 999, targetC: 20 }), /not found/);
+    await sim.setTargetTemperature(22.3, 1);
+    assert.equal(sim.getState(1).targetC, 22.5);
+    await sim.setSystemMode("off", 1);
+    assert.equal(sim.getState(1).mode, "off");
+    assert.equal(sim.getState(1).heatingActive, false);
+    sim.tick(600);
+    assert.ok(sim.getAllSensors().find((s) => s.nodeId === 2).temperatureC < sim.getState(1).temperatureC);
+    // Simulate a genuine external wall-dial change (outside echo target)
+    sim.simulateExternalChange({ nodeId: 1, targetC: 19.0, mode: "heat" });
+    assert.ok(overrideEvt && overrideEvt.nodeId === 1, "External dial change must emit external_override");
+    sim.stop();
+    sim.stop(); // idempotent stop
+    assert.equal(sim.connected, false);
+
+    // Throwing getOutdoorTempC falls back gracefully to 7.0°C and empty bindings auto-create default node 1
+    const simFallback = new SimulatedThermostatDriver({
+      getOutdoorTempC: () => { throw new Error("weather unavailable"); },
+    });
+    simFallback.nodes.clear();
+    simFallback.start();
+    assert.equal(simFallback.getAllNodes().length, 1);
+    simFallback.tick();
+    simFallback.stop();
+
+    // 3. Full server + ThermostatHub Demo Mode -> clean POST /api/setup/exit-demo reset
+    const { db, cleanup } = makeTempDb();
+    let app = null;
+    let hub = null;
+    try {
+      const customSchedule = [
+        { start: "00:00", targetC: 17.0, label: "Night" },
+        { start: "06:15", targetC: 22.5, label: "Morning" },
+        { start: "22:30", targetC: 17.0, label: "Night" },
+      ];
+      const cfg = deepMerge(DEFAULT_CONFIG, {
+        location: { city: "Berlin", postcode: "10115", latitude: 52.52, longitude: 13.405, timezone: "Europe/Berlin" },
+        locale: { currency: "EUR", tempUnit: "C" },
+        schedules: { weekday: customSchedule },
+        thermostat: {
+          driver: "simulated",
+          bindings: [{ nodeId: 1, driver: "simulated", externalId: "sim:living_room", name: "Living Room (Demo)", role: "thermostat" }],
+        },
+        rooms: {
+          "1": { name: "Living Room (Demo)" },
+        },
+        energy: {
+          boiler: { calibratedHtcWPerK: 132 },
+          learned: { calibrationCount: 4, ekfHtcWPerK: 132, confidence: "calibrated" },
+        },
+      });
+      db.saveConfig(cfg);
+
+      // Seed all 6 simulated telemetry tables (+ heating_totals auto-populated via insertReading)
+      const nowMs = Date.now();
+      db.insertReading({ ts: nowMs - 120_000, nodeId: 1, indoorC: 20.1, targetC: 21.0, humidityPct: 48, mode: "heat", heatingInferred: 1, outdoorC: 6 });
+      db.insertReading({ ts: nowMs - 60_000, nodeId: 1, indoorC: 20.3, targetC: 21.0, humidityPct: 48, mode: "heat", heatingInferred: 1, outdoorC: 6 });
+      db.addThermalSample("heatup", 1.5, 14, 8, 20, 55);
+      db.insertBoilerTelemetry({ ts: nowMs - 60_000, flowTempC: 52, modulationPct: 30, heatingActive: true, dhwActive: false });
+      db.saveEkfState(1, { ts: nowMs - 60_000, tAir: 20.3, tEnv: 19.1, qDistKw: 0.1, P: [[0.04, 0, 0], [0, 0.2, 0], [0, 0, 0.05]], params: { rIe: 1.5, rEa: 5.0, cI: 1.0, cE: 3.0, aSol: 1.0, kWind: 0.1, qIntKw: 0.2 } });
+      db.insertMpcShadowRun({ ts: nowMs - 60_000, horizon: [], shadowCostP: 100, actualCostP: 110, shadowComfortErr: 0.1, actualComfortErr: 0.2 });
+      db.upsertFddIncident({ id: "fdd:demo_test", kind: "short_cycling", nodeId: 1, severity: "warn", score: 5, ts: nowMs - 60_000, detail: "demo" });
+
+      let engineRef = null;
+      hub = new ThermostatHub({ getConfig: () => (engineRef ? engineRef.getConfig() : db.getConfig()) });
+      const weather = new EventEmitter();
+      weather.getData = () => ({ current: { tempC: 6, windKmh: 10 }, exposure: { windHeatLossMultiplier: 1.0 }, upcoming: [] });
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true, effectiveState: "home" });
+      presence.poll = () => {};
+      const engine = new HeatingAutomationEngine({ db, matter: hub, weather, presence, haAddonMode: true });
+      engineRef = engine;
+      hub.start();
+      await engine.evaluateAndApply("demo_init");
+
+      app = createAppServer({ db, matter: hub, weather, presence, engine, apiToken: "", haAddonMode: true });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const base = `http://127.0.0.1:${port}`;
+      const hdrs = { "Content-Type": "application/json", Origin: base };
+
+      // Verify Demo Mode status & non-Matter /healthz contract
+      const [hzRes, stDemo] = await Promise.all([
+        fetch(`${base}/healthz`).then((r) => r.json()),
+        fetch(`${base}/api/status`).then((r) => r.json()),
+      ]);
+      assert.equal(hzRes.ok, true);
+      assert.equal(hzRes.thermostatDriver, "simulated");
+      assert.equal(hzRes.thermostatConnected, true);
+      assert.equal(hzRes.matterConnected, false);
+      assert.equal(stDemo.demoMode, true);
+      assert.equal(stDemo.haAddonMode, true);
+      assert.equal(stDemo.needsSetup, false);
+
+      // Invalid nextDriver must reject with 400 WITHOUT wiping simulated rows
+      const badExit = await fetch(`${base}/api/setup/exit-demo`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ nextDriver: "simulated" }),
+      });
+      assert.equal(badExit.status, 400);
+      assert.equal(db.getReadingsSince(0, 100, 1).length, 2, "Failed exit-demo validation must not wipe readings");
+
+      // Valid exit-demo cleanly wipes all simulated telemetry & learned priors while preserving schedule/location/locale
+      const exitRes = await fetch(`${base}/api/setup/exit-demo`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ nextDriver: "ha_climate" }),
+      });
+      assert.equal(exitRes.status, 200);
+      const exitJson = await exitRes.json();
+      assert.equal(exitJson.ok, true);
+      assert.equal(exitJson.driver, "ha_climate");
+      assert.equal(exitJson.cleared.readings, 2);
+      assert.equal(exitJson.cleared.thermalSamples, 1);
+      assert.equal(exitJson.cleared.boilerTelemetry, 1);
+      assert.equal(exitJson.cleared.ekfState, 1);
+      assert.equal(exitJson.cleared.mpcShadowRuns, 1);
+      assert.equal(exitJson.cleared.fddIncidents, 1);
+      assert.ok(exitJson.cleared.heatingTotals >= 1);
+
+      assert.equal(db.getReadingsSince(0, 100, 1).length, 0);
+      assert.equal(db.getThermalSamplesSince(0).length, 0);
+      assert.equal(db.getBoilerTelemetrySince(0, 100).length, 0);
+      assert.equal(db.getEkfState(1), null);
+      assert.equal(db.getMpcShadowRunsSince(0, 100).length, 0);
+      assert.equal(db.getActiveFddIncidents().length, 0);
+
+      assert.equal(exitJson.status.demoMode, false);
+      assert.equal(exitJson.status.thermostatDriver, "ha_climate");
+      assert.equal(exitJson.status.needsSetup, true);
+      assert.equal(exitJson.status.config.location.city, "Berlin");
+      assert.equal(exitJson.status.config.locale.currency, "EUR");
+      assert.equal(exitJson.status.config.schedules.weekday[1].start, "06:15");
+      assert.equal(exitJson.status.config.schedules.weekday[1].targetC, 22.5);
+      assert.equal(exitJson.status.config.energy.learned.calibrationCount, 0);
+      assert.equal(exitJson.status.config.energy.boiler.calibratedHtcWPerK, null);
+      assert.equal(exitJson.status.config.rooms?.["1"], undefined, "Stale Demo room metadata must be cleared so real Node 1 is never misnamed '(Demo)'");
+
+      // Re-binding Node 1 to a real HA thermostat must receive its real name (not stale 'Living Room (Demo)')
+      const bindRealRes = await fetch(`${base}/api/thermostat/bindings`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          driver: "ha_climate",
+          binding: { driver: "ha_climate", externalId: "climate.master_bedroom", name: "Master Bedroom", role: "thermostat" },
+        }),
+      });
+      assert.equal(bindRealRes.status, 200);
+      const bindRealJson = await bindRealRes.json();
+      assert.equal(bindRealJson.status.config.rooms?.["1"]?.name, "Master Bedroom");
+
+      // Removing a binding must also clear its stale room name so a subsequent thermostat on Node 1 takes its own name
+      const remRes = await fetch(`${base}/api/thermostat/bindings`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ removeNodeId: 1 }),
+      });
+      assert.equal(remRes.status, 200);
+      const remJson = await remRes.json();
+      assert.equal(remJson.status.config.rooms?.["1"], undefined);
+
+      // Safety invariant: calling exit-demo when NOT in Demo Mode MUST reject (400) and never wipe real telemetry!
+      db.insertReading({ ts: Date.now(), nodeId: 1, indoorC: 21.0, targetC: 21.0, mode: "heat", heatingInferred: 0 });
+      const repeatExit = await fetch(`${base}/api/setup/exit-demo`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ nextDriver: "matter" }),
+      });
+      assert.equal(repeatExit.status, 400);
+      const repeatJson = await repeatExit.json();
+      assert.match(repeatJson.error, /Not currently in Demo Mode/i);
+      assert.equal(db.getReadingsSince(0, 100, 1).length, 1, "Real telemetry must NEVER be wiped when not in Demo Mode");
+    } finally {
+      hub?.stop();
+      if (app) {
+        app.closeAll();
+        await new Promise((r) => app.server.close(r));
+      }
+      cleanup();
+    }
+  });
+
+  it("verifies GET /api/bridges/ha/entities discovery contract, locale auto-suggestions & HA Add-on auto boot driver", async () => {
+    // 1. resolveInitialBootDriver covers fresh HA Add-on auto, Matter-configured, Docker env, and existing DB preservation
+    assert.deepEqual(
+      resolveInitialBootDriver({ hasSavedConfig: true, hasHaOptions: true, haOptions: { thermostat_driver: "auto", matter_ws_url: "" } }),
+      { driver: null, enableHaBridge: false },
+      "Existing saved DB config must never be overwritten"
+    );
+    assert.deepEqual(
+      resolveInitialBootDriver({ hasSavedConfig: false, hasHaOptions: true, haOptions: { thermostat_driver: "auto", matter_ws_url: "" }, hasSupervisorToken: true }),
+      { driver: "ha_climate", enableHaBridge: true },
+      "HA Add-on auto with blank matter_ws_url must default to ha_climate + enabled HA bridge"
+    );
+    assert.deepEqual(
+      resolveInitialBootDriver({ hasSavedConfig: false, hasHaOptions: true, haOptions: { thermostat_driver: "auto", matter_ws_url: "ws://127.0.0.1:5580/ws" }, hasSupervisorToken: true }),
+      { driver: "matter", enableHaBridge: true }
+    );
+    assert.deepEqual(
+      resolveInitialBootDriver({ hasSavedConfig: false, envDriver: "mqtt_climate" }),
+      { driver: "mqtt_climate", enableHaBridge: false }
+    );
+    assert.deepEqual(
+      resolveInitialBootDriver({ hasSavedConfig: false }),
+      { driver: null, enableHaBridge: false }
+    );
+
+    // 2. suggestLocaleForCountry maps worldwide countries & timezones cleanly
+    assert.deepEqual(suggestLocaleForCountry("GB", "Europe/London"), { countryCode: "GB", currency: "GBP", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("DE", "Europe/Berlin"), { countryCode: "DE", currency: "EUR", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("US", "America/New_York"), { countryCode: "US", currency: "USD", tempUnit: "F", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("CA", "America/Toronto"), { countryCode: "CA", currency: "CAD", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("AU", "Australia/Sydney"), { countryCode: "AU", currency: "AUD", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("CH", "Europe/Zurich"), { countryCode: "CH", currency: "CHF", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("SE", "Europe/Stockholm"), { countryCode: "SE", currency: "SEK", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("NO", "Europe/Oslo"), { countryCode: "NO", currency: "NOK", tempUnit: "C", tariffMode: "fixed" });
+    assert.deepEqual(suggestLocaleForCountry("DK", "Europe/Copenhagen"), { countryCode: "DK", currency: "DKK", tempUnit: "C", tariffMode: "fixed" });
+    assert.equal(suggestLocaleForCountry("", "America/Chicago").tempUnit, "F");
+    assert.equal(suggestLocaleForCountry("", "Europe/Paris").currency, "EUR");
+
+    // 3. GET /api/bridges/ha/entities HTTP contract with mocked HA bridge fetch
+    const { db, cleanup } = makeTempDb();
+    let app = null;
+    try {
+      db.saveConfig(deepMerge(DEFAULT_CONFIG, {
+        bridges: { ha: { enabled: true, baseUrl: "http://192.168.1.20:8123", token: "ha-test-token" } },
+      }));
+      const matter = new ContractStubMatter();
+      const weather = new EventEmitter();
+      weather.getData = () => null;
+      weather.refresh = () => {};
+      const presence = new EventEmitter();
+      presence.getState = () => ({ isHome: true });
+      presence.poll = () => {};
+      const engine = new HeatingAutomationEngine({ db, matter, weather, presence });
+      engine.haBridge.fetchImpl = async (url) => {
+        if (String(url).endsWith("/api/states")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              {
+                entity_id: "climate.living_room",
+                state: "heat",
+                attributes: {
+                  friendly_name: "Living Room Ecobee",
+                  current_temperature: 69.5,
+                  temperature: 70,
+                  temperature_unit: "°F",
+                  secret_internal_token: "must-be-stripped",
+                },
+              },
+              {
+                entity_id: "sensor.bedroom_temp",
+                state: "19.2",
+                attributes: { friendly_name: "Bedroom Temp", unit_of_measurement: "°C", device_class: "temperature" },
+              },
+              {
+                entity_id: "light.kitchen",
+                state: "on",
+                attributes: { friendly_name: "Kitchen Light" },
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+
+      app = createAppServer({ db, matter, weather, presence, engine, apiToken: "" });
+      const port = await new Promise((resolve) => app.server.listen(0, "127.0.0.1", () => resolve(app.server.address().port)));
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridges/ha/entities?domains=climate,sensor`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.entities.length, 2, "Must filter out unrequested light.* domain");
+      const clim = body.entities.find((e) => e.entityId === "climate.living_room");
+      assert.ok(clim);
+      assert.equal(clim.name, "Living Room Ecobee");
+      assert.equal(clim.attributes.secret_internal_token, undefined, "Allowlist must strip non-whitelisted attributes");
+
+      // Check audit-live.mjs Check 1 supports non-Matter thermostatConnected ?? matterConnected
+      const auditSrc = fs.readFileSync(path.join(ROOT, "scripts", "audit-live.mjs"), "utf8");
+      assert.match(auditSrc, /hz\.thermostatConnected\s*\?\?\s*hz\.matterConnected/);
+    } finally {
+      if (app) {
+        app.closeAll();
+        await new Promise((r) => app.server.close(r));
+      }
       cleanup();
     }
   });

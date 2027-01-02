@@ -1,22 +1,19 @@
 # Deployment & Operations Guide
 
-## 1. Pairing Matter-over-Thread Thermostats & TRVs (tado° X)
+## 1. Connecting Your Thermostat(s) via the 4-Step Setup Wizard (`v4.0.0`)
 
-1. Ensure your host machine is on the same Wi-Fi/LAN subnet as your **tado° Wireless Receiver X** or **Bridge X** and has IPv6 enabled.
-2. *(Optional check)* Verify IPv6 Thread routing is visible from your host:
-   ```bash
-   avahi-browse -r -t _matterc._udp
-   ip -6 route
-   ```
-3. In the tado° app, open your thermostat's **Matter Connections** screen and tap **Activate Matter** (this opens Basic Commissioning Mode `CM=1`, even if the phone app spinner times out).
-4. Start Unbound Heat (`docker compose up -d`, Home Assistant Add-on, or `./start.sh`) and pair using **either** method:
-   - **In-App Setup Wizard (Recommended):** Open `http://<host-lan-ip>:8080` in your browser. On first run, the **Welcome to Unbound Heat** card appears automatically. Enter a room name, paste the 11-digit Matter code printed on the back of the sensor, and click **Pair Thermostat Over Local Thread**. To add extra rooms or radiator valves (TRVs) later, open **Settings → Rooms & Matter Thermostats**.
-   - **Terminal CLI Alternative:**
-     ```bash
-     node matter_cli.mjs commission <11-DIGIT-CODE>
-     node matter_cli.mjs status
-     ```
-5. In the tado° app, go to **Settings → Rooms & Devices → [Room] → Manual control on tado° device** and select **Until ended by user**.
+Open `http://<host-lan-ip>:8080` (or **Open Web UI** in Home Assistant). When `0` thermostats are configured, the **4-Step Guided Setup Wizard** opens automatically (and can be reopened anytime from **Settings → Rooms & Thermostats → Launch 4-Step Setup Wizard**):
+
+1. **Step 1 — Connect Thermostat(s):**
+   - **Home Assistant (`climate.*`, default inside HA Add-on):** Auto-authenticates via `SUPERVISOR_TOKEN` (or enter local HA URL + Long-Lived Token). Tap **Discover HA Entities** to link any of 100+ HA thermostat brands (automatic `°F ↔ °C` conversion) and choose **Manual Hold** or **Enforce** override authority.
+   - **Matter-over-Thread (tado° X, Eve Thermo, Aqara, Nest 4, Bosch…):** Ensure your host shares the LAN/IPv6 subnet with your Thread Border Router and run `docker compose --profile matter up -d` (or the HA Matter Server add-on). Activate Matter commissioning in your vendor app, scan the QR code or enter the 11/21-digit code, and tap **Pair Thermostat Over Local Thread** *(terminal CLI alternative: `node matter_cli.mjs commission <CODE>`)*.
+   - **MQTT / Zigbee2MQTT / ESPHome / Shelly:** Enter your local broker host/port, pick a device preset, and enter your device topic.
+   - **Try Demo Mode (Zero Hardware):** Start the built-in 2R2C room simulator immediately. A persistent top banner provides a 1-tap **Switch to Real Hardware & Reset Demo Data** (`POST /api/setup/exit-demo`) that wipes simulated telemetry while keeping your schedules and location.
+2. **Step 2 — Heating System & Home:** Choose Gas Boiler, Heat Pump, or Direct Electric, select a generic auto-learn or brand preset, and enter floor area (`m²`) & wall construction.
+3. **Step 3 — Optional Live Bridges (1-Tap Skip):** Optionally enable a 5-protocol Boiler/Heat-Pump Bus (read-only telemetry by default) or Smart Meter (`HA Energy`, `Generic MQTT`, `UK Bright`), or skip in 1 tap.
+4. **Step 4 — Location, Units & Tariff:** Search any city or postcode worldwide to auto-suggest timezone, currency (`£`/`€`/`$`/`CHF`/`kr`), `°C`/`°F`, and tariff type.
+
+> **Vendor App Tip:** If your thermostat runs a built-in vendor schedule (e.g. tado° X, Ecobee, Nest), either disable it in the vendor app (on tado°, set *Manual control on tado° device* to **Until ended by user**) or switch that binding's Override Authority to **Enforce**.
 
 ---
 
@@ -53,19 +50,24 @@ journalctl --user -u unbound-heat.service -f
 
 ## 3. Running with Docker Compose or Home Assistant Add-on
 
-### Docker Compose (Pre-Built `amd64` + `arm64` GHCR Image)
+### Docker Compose (Pre-Built `amd64` + `arm64` GHCR Image, Matter-Optional)
 ```bash
+# Single lightweight Node 22 container (Home Assistant climate.*, MQTT / Zigbee2MQTT / ESPHome, or Demo Mode):
 docker compose up -d
+
+# Or include python-matter-server for direct Matter-over-Thread thermostats:
+docker compose --profile matter up -d
+
 docker compose logs -f unbound-heat
 ```
 
-> Both containers use `network_mode: host`, while `matter-server` binds its WebSocket API strictly to `127.0.0.1:5580` (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's auth. `unbound-heat` starts via `docker-entrypoint.sh` to ensure `./data` (or HA `/data`) permissions are writable before permanently dropping privileges to non-root `node` (`setpriv`), running with `cap_drop: [ALL]`, `cap_add: [CHOWN, SETUID, SETGID]`, and `no-new-privileges:true` — with zero host `avahi-daemon` or D-Bus socket mounts needed thanks to pure-JS multicast mDNS + TCP/62078 probes + kernel ARP/NDP. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
+> `matter-server` is gated behind `--profile matter` so Home Assistant / MQTT users never have to run it. When enabled, both containers use `network_mode: host`, while `matter-server` binds its WebSocket API strictly to `127.0.0.1:5580` (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's auth. `unbound-heat` starts via `docker-entrypoint.sh` to ensure `./data` (or HA `/data`) permissions are writable before permanently dropping privileges to non-root `node` (`setpriv`), running with `cap_drop: [ALL]`, `cap_add: [CHOWN, SETUID, SETGID]`, and `no-new-privileges:true` — with zero host `avahi-daemon` or D-Bus socket mounts needed thanks to pure-JS multicast mDNS + TCP/62078 probes + kernel ARP/NDP. Set `UNBOUND_HEAT_TOKEN` in `docker-compose.yml` to enable session-cookie login and Bearer token auth on `/api/*` and `/metrics` (`GET /healthz` stays unauthenticated for container healthchecks). Use `ALLOWED_HOSTS` (comma-separated) if exposing behind a custom reverse-proxy hostname.
 
 ### Home Assistant Add-on Store
 1. Open Home Assistant → **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
 2. Paste `https://github.com/rayan-azhari/Unbound-Heat` and click **Add**.
-3. Install **Unbound Heat** (ensure the official **Matter Server** add-on is running) and start it. Keep the default `port: 8080` when using Home Assistant Ingress (`ingress_port: 8080`).
-4. Click **Open Web UI** and pair additional Matter thermostats or TRVs directly in the browser.
+3. Install **Unbound Heat** and start it. Keep the default `port: 8080` for Ingress and `thermostat_driver: "auto"` (automatically uses Home Assistant `climate.*` discovery via `SUPERVISOR_TOKEN` when `matter_ws_url` is blank; set `matter_ws_url: "ws://127.0.0.1:5580/ws"` only if also using Matter).
+4. Click **Open Web UI** and complete the 4-Step Setup Wizard.
 
 ---
 
@@ -137,9 +139,9 @@ Open the **Settings** tab in the PWA:
    - For wall-mounted tablets or Nest Hub / Fully Kiosk Browser displays, tap the **`⊞`** Kiosk button in the header or bookmark `http://<host-lan-ip>:8080/?kiosk=1` (supports landscape orientation, 2-column grid on screens `>= 900px`, and automatic night dimming between `23:00` and `06:00` in your configured home timezone).
 7. **Optional Local Hardware & Ecosystem Bridges (`Settings → Local Hardware & Ecosystem Bridges`):**
    - **Local MQTT 3.1.1 Broker:** Connect directly to Mosquitto or any local LAN broker (zero external npm dependencies; DNS-pinned to RFC 1918 / loopback hosts by default).
-   - **Direct Boiler Bus (EMS-ESP / OpenTherm):** Point to your local BBQKees EMS-ESP or OpenTherm Gateway over HTTP or MQTT to unlock live **Home** (`Live Boiler`) and **Insights** (`Live Direct Boiler Bus`) telemetry cards (including live **Flue** exhaust temperature while condensing), **0-hour-lag live Space Heating (CH) & Hot Water (DHW) consumption and cost tracking** (revealing a dedicated Hot Water + Total Boiler row on Insights, `+£X.XX HW` on Home, Weekly Digest hot-water totals, and a live Boiler Bus fallback strip on the Smart Meter card whenever Bright/DCC is delayed), ground-truth dial/room heating sync, 30-second SQLite capture of flow/return/modulation/CH-vs-DHW/flue/pump/energy/`heat_starts` counters (automatically feeding a `τ_rad = 10 min` hydronic-lagged live 2R2C EKF, **0-hour-lag** boiler-backed offline EKF & physics calibration, burner-weighted FDD & Smart Meter disaggregation, and hardware `heat_starts` short-cycling detection), UI-configurable **Min Flow / Max Flow (°C)** bounds, startup grace suppressing false boot alerts, automatic physical EMS bus disconnect detection (`/api/system/info` `bus.busStatus`) with Home Watchdog alert banners & push disconnect/reconnect notifications, and optional closed-loop Inverse-EN442 condensing flow modulation with `60s` keep-alive and retryable automatic fail-safe reversion. *(Worcester Bosch Greenstar tip: the physical boiler front-panel CH dial acts as a hard hardware ceiling — keep `Max Flow` at or below your front-panel dial, or raise the front-panel dial to `65 °C` with `Max Flow = 65 °C` so EMS-ESP can modulate down to `38–46 °C` during steady hold and up to `65 °C` on freezing morning warm-ups; note that Greenstar 4000 uses `HT3` protocol and BBQKees V3.1 `H1` UART labels are straight-through `TX→TX` / `RX→RX` at `3.3V` only.)*
-   - **Glow CAD 10s MQTT, Octopus Account GraphQL & Solar PV:** Enable 10-second local smart-meter readings (merged with Bright DCC watermarks), automatic Octopus gas & electricity tariff discovery, or surplus Solar PV thermal-mass dumping (heat pump / electric).
-   - **Home Assistant Bridge:** Map `binary_sensor.*` window/door contacts for **0-second deterministic Open Window shutoff** and `person.*` entities for presence (with DNS-pinned WebSocket validation, `auth_ok` state resync, and 60-minute continuous-outage stale-state auto-expiry). Inside the Home Assistant Add-on, leave URL and Token blank to authenticate automatically via `SUPERVISOR_TOKEN`.
+   - **Direct Boiler / Heat-Pump Bus (5 Protocols — EMS-ESP, OpenTherm, eBUSd, HA Heat Source, Generic JSON):** Point to your local BBQKees EMS-ESP, OpenTherm Gateway, eBUSd daemon (Vaillant / Saunier Duval / Glow-worm), Home Assistant Heat-Pump/Boiler entities (with measured `liveCop`), or Generic JSON endpoint to unlock live **Home** & **Insights** telemetry cards, **0-hour-lag Space Heating (CH) & Hot Water (DHW) energy/cost accounting**, ground-truth dial/room sync, 30-second SQLite logging feeding the `τ_rad = 10 min` hydronic-lagged 2R2C EKF & FDD, physical bus disconnect alerts, and opt-in Inverse-EN442 condensing/weather-compensated flow control (`autoModulateFlow: false` by default, with retryable fail-safe reversion).
+   - **Global Local Smart Meters & Tariffs (`HA Energy`, `Generic MQTT Meter`, `HA Tariff Sensor`, `HA Carbon Sensor`):** Ingest local cumulative gas (`kWh`/`Wh`/`m³` with configurable `gasM3ToKwh`) and electricity readings from Home Assistant Energy sensors, EU P1/DSMR dongles, Shelly EM, Emporia, Tibber Pulse, or CT clamps; import 24h dynamic price vectors from Nord Pool, ENTSO-E, Tibber, or Amber Electric HA sensors; and track local grid carbon via Electricity Maps HA entities (alongside UK Bright DCC, Glow CAD 10s MQTT, Octopus Account GraphQL, and Solar PV thermal-mass dumping).
+   - **Home Assistant Bridge:** Map `climate.*` thermostats, `binary_sensor.*` window/door contacts for **0-second deterministic Open Window shutoff**, and `person.*` entities for presence (with DNS-pinned WebSocket validation, `auth_ok` state resync, and 60-minute outage auto-expiry). Inside the Home Assistant Add-on, leave URL and Token blank to authenticate automatically via `SUPERVISOR_TOKEN`.
 
 ---
 

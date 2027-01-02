@@ -11,6 +11,7 @@ import { EventEmitter } from "node:events";
 import { MatterThermostatClient } from "./matter-client.mjs";
 import { HaClimateDriver } from "./ha-climate-driver.mjs";
 import { MqttClimateDriver } from "./mqtt-climate-driver.mjs";
+import { SimulatedThermostatDriver } from "./simulated-thermostat-driver.mjs";
 import {
   createWriteEchoTracker,
   normalizeSetpointStepC,
@@ -52,12 +53,14 @@ export class ThermostatHub extends EventEmitter {
     haBridge = null,
     mqttClient = null,
     simulatedDriver = null,
+    getOutdoorTempC = null,
     echoWindowMs = 15000,
     enforceCooldownMs = 30000,
   } = {}) {
     super();
     this.getConfig = getConfig;
     this.matterConfig = { ...matterConfig };
+    this.getOutdoorTempC = typeof getOutdoorTempC === "function" ? getOutdoorTempC : null;
     this.echoWindowMs = Math.max(1000, Number(echoWindowMs) || 15000);
     this.enforceCooldownMs = Math.max(0, Number(enforceCooldownMs ?? 30000));
     this.echoTracker = createWriteEchoTracker(this.echoWindowMs);
@@ -75,6 +78,7 @@ export class ThermostatHub extends EventEmitter {
       echoTracker: this.echoTracker,
     });
     this.simulatedDriver = simulatedDriver || null;
+    this._simulatedListenersBound = false;
 
     this.started = false;
     this.connected = false;
@@ -96,10 +100,27 @@ export class ThermostatHub extends EventEmitter {
       this._bindMatterDriver(this.matterDriver);
     }
     if (this.simulatedDriver) {
+      this._simulatedListenersBound = true;
       this._bindSubDriver(this.simulatedDriver, "simulated");
     }
 
     this.reconcileConfig(this._readConfig());
+  }
+
+  _ensureSimulatedDriver() {
+    if (!this.simulatedDriver) {
+      this.simulatedDriver = new SimulatedThermostatDriver({
+        echoTracker: this.echoTracker,
+        defaultControlStyle: this.defaultControlStyle,
+        defaultDeadbandC: this.defaultDeadbandC,
+        getOutdoorTempC: () => this.getOutdoorTempC?.() ?? 7.0,
+      });
+    }
+    if (!this._simulatedListenersBound) {
+      this._simulatedListenersBound = true;
+      this._bindSubDriver(this.simulatedDriver, "simulated");
+    }
+    return this.simulatedDriver;
   }
 
   _readConfig() {
@@ -363,6 +384,12 @@ export class ThermostatHub extends EventEmitter {
     };
     this.haDriver.reconcileBindings(this.bindings, driverOpts);
     this.mqttDriver.reconcileBindings(this.bindings, driverOpts);
+    if (this._wantsSimulated()) {
+      const sim = this._ensureSimulatedDriver();
+      sim.reconcileBindings?.(this.bindings, driverOpts);
+    } else if (this.simulatedDriver?.reconcileBindings) {
+      this.simulatedDriver.reconcileBindings(this.bindings, driverOpts);
+    }
 
     if (this.started) {
       this._reconcileRunningDrivers();
@@ -403,7 +430,8 @@ export class ThermostatHub extends EventEmitter {
     }
 
     if (this._wantsSimulated()) {
-      if (this.simulatedDriver && !this.simulatedDriver.started) this.simulatedDriver.start?.();
+      const sim = this._ensureSimulatedDriver();
+      if (!sim.started) sim.start?.();
     } else if (this.simulatedDriver?.started) {
       this.simulatedDriver.stop?.();
     }
@@ -463,7 +491,9 @@ export class ThermostatHub extends EventEmitter {
     if (this._wantsMqtt() && (this.mqttDriver.hasNode(id) || (includeSensors && this.mqttDriver.sensors.has(id)))) {
       return { name: "mqtt_climate", drv: this.mqttDriver };
     }
-    if (this._wantsSimulated() && this.simulatedDriver?.hasNode?.(id)) return { name: "simulated", drv: this.simulatedDriver };
+    if (this._wantsSimulated() && (this.simulatedDriver?.hasNode?.(id) || (includeSensors && this.simulatedDriver?.sensors?.has(id)))) {
+      return { name: "simulated", drv: this.simulatedDriver };
+    }
     if (this._wantsMatter() && this.matterDriver) {
       if (this.matterDriver.nodes?.has(id) || (includeSensors && this.matterDriver.sensors?.has(id)) || this.driver === "matter") {
         return { name: "matter", drv: this.matterDriver };
@@ -472,6 +502,7 @@ export class ThermostatHub extends EventEmitter {
     const binding = this.bindingsByNode.get(id);
     if (binding?.driver === "ha_climate" && this._wantsHa()) return { name: "ha_climate", drv: this.haDriver };
     if (binding?.driver === "mqtt_climate" && this._wantsMqtt()) return { name: "mqtt_climate", drv: this.mqttDriver };
+    if (binding?.driver === "simulated" && this._wantsSimulated()) return { name: "simulated", drv: this._ensureSimulatedDriver() };
     if (binding?.driver === "matter" && this._wantsMatter() && this.matterDriver) return { name: "matter", drv: this.matterDriver };
     return null;
   }
@@ -489,7 +520,13 @@ export class ThermostatHub extends EventEmitter {
       nodeId: id,
       available: false,
       stale: false,
-      vendor: this.driver === "ha_climate" ? "Home Assistant" : this.driver === "mqtt_climate" ? "MQTT" : "Matter Thermostat",
+      vendor: this.driver === "ha_climate"
+        ? "Home Assistant"
+        : this.driver === "mqtt_climate"
+          ? "MQTT"
+          : this.driver === "simulated"
+            ? "Unbound Heat Demo"
+            : "Matter Thermostat",
       model: "No device configured",
       serial: null,
       firmware: null,
@@ -599,7 +636,7 @@ export class ThermostatHub extends EventEmitter {
     if (owner?.name === "matter") {
       return owner.drv.removeNode(id);
     }
-    if (owner?.name === "ha_climate" || owner?.name === "mqtt_climate") {
+    if (owner?.name === "ha_climate" || owner?.name === "mqtt_climate" || owner?.name === "simulated") {
       this.bindings = this.bindings.filter((b) => b.nodeId !== id);
       this.bindingsByNode.delete(id);
       const driverOpts = {
@@ -608,8 +645,10 @@ export class ThermostatHub extends EventEmitter {
       };
       if (owner.name === "ha_climate") {
         this.haDriver.reconcileBindings(this.bindings, driverOpts);
-      } else {
+      } else if (owner.name === "mqtt_climate") {
         this.mqttDriver.reconcileBindings(this.bindings, driverOpts);
+      } else {
+        this.simulatedDriver?.reconcileBindings?.(this.bindings, driverOpts);
       }
       this.echoTracker.clear(id);
       this._reconcilePrimaryNodeId();
@@ -637,9 +676,11 @@ export class ThermostatHub extends EventEmitter {
     return {
       driver: this.driver,
       connected: this.connected,
+      demoMode: this.driver === "simulated",
       matterConnected: this.isMatterConnected(),
       haConnected: Boolean(this._wantsHa() && this.haDriver.connected),
       mqttConnected: Boolean(this._wantsMqtt() && this.mqttDriver.connected),
+      simulatedConnected: Boolean(this._wantsSimulated() && this.simulatedDriver?.connected),
       nodeCount: this.getAllNodes().length,
       sensorCount: this.getAllSensors().filter((s) => s.isPassiveSensor).length,
     };

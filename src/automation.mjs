@@ -23,7 +23,7 @@ function readAppVersionMetadata() {
 }
 
 const APP_VERSION_META = readAppVersionMetadata();
-import { deepMerge, validateConfigPatch, redactConfigSecrets } from "./config.mjs";
+import { deepMerge, validateConfigPatch, redactConfigSecrets, DEFAULT_LEARNED_PHYSICS } from "./config.mjs";
 import { resolveLocale, formatCurrency, formatMinorRate, formatTemp, formatDeltaTemp } from "./units.mjs";
 import {
   formatWeeklyDigestNotification,
@@ -314,7 +314,18 @@ function extractOriginSafe(rawUrl) {
 }
 
 export class HeatingAutomationEngine extends EventEmitter {
-  constructor({ db, matter, weather, presence, notifications = null, energy = null, grid = null, smartMeter = null, haBridge = null }) {
+  constructor({
+    db,
+    matter,
+    weather,
+    presence,
+    notifications = null,
+    energy = null,
+    grid = null,
+    smartMeter = null,
+    haBridge = null,
+    haAddonMode = false,
+  }) {
     super();
     this.db = db;
     this.matter = matter;
@@ -322,6 +333,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     this.presence = presence;
     this.notifications = notifications;
     this.grid = grid;
+    this.haAddonMode = Boolean(haAddonMode);
 
     this.config = this.db.getConfig();
     this.configRevision = 1;
@@ -3363,12 +3375,152 @@ export class HeatingAutomationEngine extends EventEmitter {
       if (Object.keys(scPatch).length > 0) patch.sensorControl = scPatch;
     }
 
+    validateConfigPatch(patch, { currentConfig: this.config });
+    if (removedNodeId != null && this.config.rooms && typeof this.config.rooms === "object") {
+      const remKey = String(removedNodeId);
+      const stillBound = nextBindings.some((b) => Number(b.nodeId) === removedNodeId);
+      if (!stillBound && Object.prototype.hasOwnProperty.call(this.config.rooms, remKey)) {
+        delete this.config.rooms[remKey];
+      }
+    }
+
     this.updateConfig(patch);
     return {
       ok: true,
       driver: this.config.thermostat?.driver || "matter",
       bindings: this.config.thermostat?.bindings || [],
       allocatedNodeIds,
+    };
+  }
+
+  /**
+   * Cleanly exit opt-in Demo Mode ("simulated" driver), atomically clearing
+   * simulated telemetry tables & learned thermal parameters while preserving
+   * user schedules, temperatures, location, locale, and non-simulated settings.
+   * Refuses to execute unless thermostat.driver === "simulated" so real home
+   * telemetry can never be wiped accidentally.
+   */
+  async exitDemoMode(input = {}) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("Invalid config: JSON object required");
+    }
+    const curDriver = this.config.thermostat?.driver || "matter";
+    if (curDriver !== "simulated") {
+      throw new Error("Not currently in Demo Mode");
+    }
+    const defaultRealDriver = this.haAddonMode ? "ha_climate" : "matter";
+    const rawNext = input.nextDriver != null && input.nextDriver !== ""
+      ? String(input.nextDriver).trim().toLowerCase()
+      : defaultRealDriver;
+    if (!["matter", "ha_climate", "mqtt_climate", "hybrid"].includes(rawNext)) {
+      throw new Error("Invalid config: nextDriver must be matter, ha_climate, mqtt_climate, or hybrid");
+    }
+
+    const curBindings = Array.isArray(this.config.thermostat?.bindings) ? this.config.thermostat.bindings : [];
+    const simNodeIds = new Set(
+      curBindings
+        .filter((b) => b && b.driver === "simulated")
+        .map((b) => Number(b.nodeId))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    );
+    let nextBindings;
+    if (Array.isArray(input.bindings)) {
+      nextBindings = input.bindings.filter((b) => b && String(b.driver || "").trim().toLowerCase() !== "simulated");
+    } else {
+      nextBindings = curBindings.filter((b) => b && b.driver !== "simulated");
+    }
+    const nextBindingIds = new Set(nextBindings.map((b) => Number(b.nodeId)).filter((n) => Number.isInteger(n) && n > 0));
+    const firstRealThermostat = nextBindings.find((b) => b.role !== "sensor");
+
+    // Validate full config patch BEFORE wiping any rows so invalid inputs fail cleanly
+    const patch = {
+      thermostat: {
+        driver: rawNext,
+        bindings: nextBindings,
+        primaryNodeId: firstRealThermostat ? Number(firstRealThermostat.nodeId) : null,
+      },
+      energy: {
+        boiler: { calibratedHtcWPerK: null },
+        learned: { ...DEFAULT_LEARNED_PHYSICS },
+      },
+    };
+    const cleanupIds = new Set([...simNodeIds].filter((id) => !nextBindingIds.has(id)));
+    if (
+      simNodeIds.size === 0 &&
+      !nextBindingIds.has(1) &&
+      String(this.config.rooms?.["1"]?.name || "").includes("(Demo)")
+    ) {
+      cleanupIds.add(1);
+    }
+    if (cleanupIds.size > 0 && this.config.sensorControl && typeof this.config.sensorControl === "object") {
+      const scPatch = {};
+      if (Array.isArray(this.config.sensorControl.daySensorIds)) {
+        const filtered = this.config.sensorControl.daySensorIds.filter((x) => !cleanupIds.has(Number(x)));
+        if (filtered.length !== this.config.sensorControl.daySensorIds.length) scPatch.daySensorIds = filtered;
+      }
+      if (Array.isArray(this.config.sensorControl.nightSensorIds)) {
+        const filtered = this.config.sensorControl.nightSensorIds.filter((x) => !cleanupIds.has(Number(x)));
+        if (filtered.length !== this.config.sensorControl.nightSensorIds.length) scPatch.nightSensorIds = filtered;
+      }
+      if (Object.keys(scPatch).length > 0) patch.sensorControl = scPatch;
+    }
+    validateConfigPatch(patch, { currentConfig: this.config });
+
+    const cleared = typeof this.db.clearSimulatedTelemetry === "function"
+      ? this.db.clearSimulatedTelemetry()
+      : {};
+
+    // Remove stale simulated room names so newly paired real hardware on the same nodeId is never misnamed "(Demo)"
+    if (cleanupIds.size > 0 && this.config.rooms && typeof this.config.rooms === "object") {
+      for (const id of cleanupIds) {
+        delete this.config.rooms[String(id)];
+      }
+    }
+
+    // Clear all in-memory thermal/EKF/eMPC/override caches so real hardware starts uncontaminated
+    this.tempBuffers.clear();
+    this.roomDecisions.clear();
+    this.heatingWatch.clear();
+    this.offlineSince.clear();
+    this.staleAlerted.clear();
+    this.frostGuardActive.clear();
+    this.preheatLatch.clear();
+    this.optimalStopLatch.clear();
+    this.solarTrimLatch.clear();
+    this.coastInLatch.clear();
+    this.coastInCooldownUntil.clear();
+    this.followMeLastComp.clear();
+    this.followMeStallTracker.clear();
+    this.ekfStates.clear();
+    this.ekfLastSavedAt.clear();
+    this.lastEmpcPlan = null;
+    this.lastEmpcAction = null;
+    this.lastEmpcShadowLoggedAt = 0;
+    this.lastFddReport = null;
+    this.lastFddEvalAt = 0;
+    this._advisorCache = null;
+    this._boilerLiveRollup = null;
+    this.thermalTracker = null;
+    this.overshootTracker = null;
+    this.lastHeatupInfo = null;
+    this.actuatorLastState.clear();
+    this._boilerHydronic = { qEmitKw: 0, ts: null, lastBurnerNetKw: 0, energySumKwh: 0, durationHr: 0 };
+    this.roomOverrides = {};
+    this.openWindowClearedAt.clear();
+    this.preArrival = null;
+    this.persistRuntime();
+
+    this.updateConfig(patch);
+    this.db.logEvent(
+      "system",
+      "Exited Demo Mode",
+      `Cleared simulated telemetry (${cleared.readings || 0} readings, ${cleared.thermalSamples || 0} thermal samples) and switched driver to ${rawNext}.`
+    );
+    await this.evaluateAndApply("exit_demo");
+    return {
+      ok: true,
+      driver: rawNext,
+      cleared,
     };
   }
 
@@ -6698,6 +6850,7 @@ export class HeatingAutomationEngine extends EventEmitter {
     const grid = this.grid?.getData?.() || null;
     const electricityBand = this.energy?.getActiveElectricityBand?.(new Date(now)) || null;
 
+    const thermostatDriver = this.config.thermostat?.driver || "matter";
     const matterNodes = typeof this.matter.getAllNodes === "function"
       ? this.matter.getAllNodes()
       : (mState.temperatureC != null || mState.available ? [{ ...mState, nodeId: primaryId }] : []);
@@ -6713,6 +6866,7 @@ export class HeatingAutomationEngine extends EventEmitter {
         isPrimary: n.nodeId === primaryId,
         thermostat: {
           ...n,
+          driver: n.driver || thermostatDriver,
           heatingInferred: this.isHeatingInferred(n, n.nodeId),
           modulation: this.getBoilerModulationState(n, n.nodeId, thermal),
         },
@@ -6781,7 +6935,6 @@ export class HeatingAutomationEngine extends EventEmitter {
       bridges,
     });
 
-    const thermostatDriver = this.config.thermostat?.driver || "matter";
     const thermostatConnected = Boolean(this.matter?.connected);
     const matterConnected = typeof this.matter?.isMatterConnected === "function"
       ? this.matter.isMatterConnected()
@@ -6794,10 +6947,13 @@ export class HeatingAutomationEngine extends EventEmitter {
       thermostatDriver,
       thermostatConnected,
       matterConnected,
+      demoMode: thermostatDriver === "simulated",
+      haAddonMode: Boolean(this.haAddonMode),
       needsSetup: matterNodes.length === 0,
       primaryNodeId: primaryId,
       thermostat: {
         ...mState,
+        driver: mState.driver || thermostatDriver,
         heatingInferred: this.isHeatingInferred(mState, primaryId),
         modulation: this.getBoilerModulationState(mState, primaryId, thermal),
       },

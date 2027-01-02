@@ -1,14 +1,20 @@
 # Architecture & API Reference
 
-## 1. Local Matter-over-Thread Connectivity
+## 1. Universal Hybrid `ThermostatHub` & Local Connectivity (`v4.0.0`)
 
-Unbound Heat communicates exclusively over your local network using the open **Matter** specification:
+Unbound Heat decouples its hardware-agnostic SI thermal engine (`°C`, `kW`, `kWh`) from physical thermostats via **`ThermostatHub`** (`src/thermostat-hub.mjs`), multiplexing **5 driver modes** behind stable persisted integer `nodeId` bindings (requiring zero SQLite schema migrations):
 
-1. **Thread Border Router:** Devices like the tado° Wireless Receiver X or Bridge X expose an OpenThread 1.3.0 Border Router (`_meshcop._udp`) that advertises an Off-Mesh Routable (OMR) IPv6 prefix (`fdxx:...::/64`) via Router Advertisements onto the local Wi-Fi subnet.
-2. **Matter Controller (`python-matter-server`):** Runs with host networking (`--network=host`) to discover and talk directly to Matter nodes over IPv6 UDP port `5540`, while binding its WebSocket API strictly to loopback (`--listen-address 127.0.0.1`) so LAN/Tailnet peers cannot bypass Unbound Heat's authentication. Fabric keys and operational credentials live in gitignored `matter-data/`.
-3. **WebSocket Push Subscription (`src/matter-client.mjs`):** On connect to `ws://127.0.0.1:5580/ws`, the client issues `start_listening` and receives real-time `attribute_updated` events whenever temperature, humidity, setpoint, or mode changes.
+1. **Home Assistant `climate.*` (`src/ha-climate-driver.mjs`):** Connects over local WebSocket + REST (`src/ha-bridge.mjs`, auto-authenticating via `SUPERVISOR_TOKEN` scoped strictly to `http://supervisor/core` in Add-on mode or a local LLAT) to any Home Assistant thermostat brand, with automatic `°F ↔ °C` boundary conversion, dual-setpoint support, paired room sensors, and 1-click discovery (`GET /api/bridges/ha/entities`).
+2. **Matter-over-Thread (`src/matter-client.mjs`):** Connects over loopback `ws://127.0.0.1:5580/ws` to an optional `python-matter-server` container (`docker compose --profile matter`) talking directly over IPv6/UDP `5540` via your Thread Border Router.
+3. **MQTT Climate (`src/mqtt-climate-driver.mjs`):** Zero-dependency pure-JS MQTT 3.1.1 (`src/mqtt-client.mjs`) supporting `zigbee2mqtt_trv`, `esphome_climate`, `shelly_trv`, and prototype-pollution-safe `generic_json` thermostats and standalone sensors.
+4. **Hybrid Mode (`driver: "hybrid"`):** Mixes Matter, Home Assistant, and MQTT thermostats/sensors simultaneously in the same home (allocating non-Matter bindings at `nodeId >= 101`).
+5. **Opt-In Demo Mode (`src/simulated-thermostat-driver.mjs`):** Runs a lightweight in-memory 2R2C room + boiler simulator flagged `demoMode: true`, paired with safe atomic reset (`POST /api/setup/exit-demo`) that clears simulated telemetry tables while preserving user schedules and location.
 
-### Multi-Room Discovery & Matter Attributes
+### Shared Override Authority & Capability Awareness
+- **15s Write-Echo Tracker (`createWriteEchoTracker`):** Tracks `{ targetC, mode, ts }` per `nodeId` on every controller write across all drivers. External divergences trigger **`manual_hold`** by default, or rate-limited target re-assertion (`30s` cooldown) when a binding enables **`externalOverrideMode: "enforce"`**.
+- **Capability-Aware eMPC (`src/empc.mjs`):** Adapts setpoint quantization (`0.1 / 0.5 / 1.0 °C`) and coast-down shutoff margins (`relay_tpi`, `relay_hysteresis` with configurable `deadbandC`, and `modulating`) per device.
+
+### Multi-Room Discovery & Matter Attributes (When Matter / Hybrid Active)
 
 On `start_listening` (and dynamically on `node_added`, `node_updated`, and `node_removed`), `MatterThermostatClient` inspects every commissioned Matter node via `detectEndpoints()` to automatically discover all thermostats and radiator valves (TRVs), regardless of endpoint numbering:
 
@@ -101,7 +107,7 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 - **`occupancy_histograms`** *(v3.0.0)*: Exponentially weighted 96-slot weekday/weekend occupancy histograms (`key`, `json`, `updated_at`).
 - **`tariff_rates`** *(v3.1.0)*: Cached half-hourly dynamic tariff slots (`product`, `fuel`, `valid_from`, `valid_to`, `rate_pence`) synced from Octopus Account GraphQL / Agile / Cosy APIs and preserved in `UHBK3` backups.
 
-> **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port` and `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
+> **Home Assistant Add-on Storage:** When running inside Home Assistant Supervisor, `src/server.mjs` automatically detects `/data/options.json`, loads `port`, `thermostat_driver` (`"auto"` defaults to Home Assistant `climate.*` discovery whenever `matter_ws_url` is blank), and optional `matter_ws_url` from add-on options, and stores `thermostat.db` under `/data` (overridable via `DATA_DIR`).
 
 ---
 
@@ -116,16 +122,19 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 
 | Method | Endpoint | Body / Query | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/healthz` | None | Unauthenticated liveness probe (`ok`, `uptimeSec`, `matterConnected`, `dbIntegrity` verified via `PRAGMA quick_check` 3s after boot + weekly; returns HTTP `503` on DB failure) |
-| `GET` | `/metrics` | None | Prometheus text exposition metrics (auth-gated when `api_token` set) |
-| `GET` | `/api/diagnostics` | None | Redacted support bundle (versions, DB stats, integrity, recent events) |
-| `GET` | `/api/auth/status` | None | Returns `{ authRequired, authenticated }` session status |
+| `GET` | `/healthz` | None | Unauthenticated liveness probe (`ok`, `uptimeSec`, `thermostatDriver`, `thermostatConnected`, `matterConnected`, `dbIntegrity` verified via `PRAGMA quick_check` 3s after boot + weekly; returns HTTP `503` on DB failure) |
+| `GET` | `/metrics` | None | Prometheus text exposition metrics incl. `unbound_heat_thermostat_connected` & `unbound_heat_matter_connected` (auth-gated when `api_token` set) |
+| `GET` | `/api/diagnostics` | None | Redacted support bundle (versions, `thermostatDriver`, DB stats, integrity, recent events) |
+| `GET` | `/api/auth/status` | None | Returns `{ authRequired, authenticated, haIngress, lanUnprotected }` session status |
 | `POST` | `/api/auth/login` | `{ token }` | Exchanges access token for an `HttpOnly` session cookie (rate-limited) |
 | `POST` | `/api/auth/logout` | None | Clears the session cookie |
 | `POST` | `/api/tomorrow` | `{ schedule }` | Sets or clears Tomorrow Override (`weekday`, `weekend`, `wfh`, or `null`) |
-| `GET` | `/api/status` | None | Complete live state snapshot (`appVersion`, `pwaCache`, `rooms`, `thermal` including 2-node `initialCoolRateCPerHr` / `tauEnvelopeHours` / `adaptiveModel`, `ekf` incl. `qIntSchedKw` / `qDistKw` / `qIntEffectiveKw` / `elecHeatProfileLearned`, `vtt`, `empc`, `fdd`, `optimalAdvisor`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d` with slot-aligned `reconciliation` + `missingMeterSlots`, `electricityBand`) |
+| `GET` | `/api/status` | None | Complete live state snapshot (`appVersion`, `pwaCache`, `thermostatDriver`, `thermostatConnected`, `matterConnected`, `demoMode`, `haAddonMode`, `rooms`, `thermal`, `ekf`, `hygrothermal`, `empc`, `fdd`, `optimalAdvisor`, `airHealth`, `overheatingAdvisor`, `hydraulicBalance`, `watchdog`, `energy24h`, `energy7d`, `hddPerformance`, `tariffReplay`, `smartMeter24h`, `smartMeter7d`, `electricityBand`) |
 | `GET` | `/api/events` | None | Server-Sent Events stream (`text/event-stream`) |
-| `GET` | `/api/matter/nodes` | None | List all commissioned Matter thermostats and TRVs |
+| `GET` | `/api/bridges/ha/entities` | `?domains=climate,sensor` | Discover sanitized Home Assistant entities (`climate`, `sensor`, `number`, `binary_sensor`, `person`) for 1-click UI setup |
+| `POST` | `/api/thermostat/bindings` | `{ driver?, binding?, bindings?, removeNodeId? }` | Persist thermostat driver & stable integer `nodeId` bindings (HA `climate.*`, MQTT, Hybrid, Demo) with `manual_hold` vs `enforce` override authority |
+| `POST` | `/api/setup/exit-demo` | `{ nextDriver?, bindings? }` | Atomically clears simulated telemetry tables (`readings`, `thermal_samples`, `boiler_telemetry`, `ekf_state`, `mpc_shadow_runs`, `fdd_incidents`, `heating_totals`) & learned priors while preserving user schedules/location (refuses unless `thermostat.driver === "simulated"`) |
+| `GET` | `/api/matter/nodes` | None | List all active thermostat nodes |
 | `POST` | `/api/matter/commission` | `{ code, roomName? }` | Commission a new Matter thermostat/TRV over IPv6/Thread |
 | `DELETE` | `/api/matter/nodes/:id` | None | Remove a Matter node from the local fabric (`X-Confirm-Unpair: true`) |
 | `POST` | `/api/rooms/:id` | `{ name?, offsetC? }` | Rename a room or set its schedule temperature offset (`-5` to `+5 °C`) |
@@ -158,11 +167,11 @@ Stored locally at `data/thermostat.db` in **WAL mode** (`journal_mode = WAL`, `s
 | `GET` | `/api/empc/plan` | `?hours=4..24&nodeId=1` | Computes mode- and override-aware 4–24h (default `24h`) 2R2C Receding-Horizon eMPC plan, `forecastMode`/`forecastModeUntil`, trajectory, and counterfactual savings |
 | `POST` | `/api/empc/strategy` | `{ strategy?, empcPreset?, empcCarbonWeight? }` | Switches between `priority_rules`, `empc_shadow`, and `empc_active`, or updates preset/carbon weight |
 | `GET` | `/api/fdd` | None | Runs 5 CUSUM hardware fault detectors + thermostat-aligned 7-day Space/DHW/Hob/Standby multi-fuel gas breakdown |
-| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, EMS-ESP/OpenTherm Boiler Bus (incl. wind-compensated Inverse-EN442 flow rec & thermal-mass glide-slope, `busDisconnected`, and `liveMetrics` with `flowTempC`, `estReturnTempC`, `condensing`, `efficiencyPct`, `exhaustTempC`, `selFlowTempC`, `pumpModPct`, `gasMeterHeatKwh`, `nrgHeatKwh`, `heatStarts`), Glow CAD, Solar PV, and HA Bridge |
-| `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over EMS-ESP / OpenTherm (30–80 °C) |
+| `GET` | `/api/bridges/status` | None | Live status of optional MQTT, 5-protocol Boiler/Heat-Pump Bus (`ems_esp`, `opentherm`, `ebusd`, `ha_heat_source`, `generic_json` incl. wind-compensated Inverse-EN442 flow rec & live heat-pump `liveCop`), HA Energy, Generic MQTT Meter, Glow CAD, Solar PV, and HA Bridge |
+| `POST` | `/api/bridges/boiler/flow` | `{ flowTempC }` | Commands modulated flow temperature setpoint over the configured boiler/heat-pump bus (30–80 °C) |
 | `POST` | `/api/holiday` | `{ returnAt }` | Schedule or clear dated Holiday return pre-heating (`ISO-8601` or `null`) |
 | `POST` | `/api/suggestions/apply` | `{ id }` | Apply a learned behavioural schedule suggestion |
 | `POST` | `/api/suggestions/dismiss` | `{ id }` | Dismiss a learned schedule suggestion |
 | `POST` | `/api/maintenance/ack-bleed` | `{}` | Reset cumulative heating-hour counter after boiler pressure / radiator check |
-| `POST` | `/api/location/lookup` | `{ query }` | Resolve UK postcode (`postcodes.io`) or global city (`open-meteo`) |
+| `POST` | `/api/location/lookup` | `{ query }` | Resolve UK postcode (`postcodes.io`) or global city (`open-meteo`), returning coordinates, IANA timezone, and auto-suggested currency / `°C`–`°F` locale |
 | `PUT` | `/api/config` | Partial config JSON | Deep-merge and persist config updates |

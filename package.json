@@ -1,8 +1,8 @@
 {
   "name": "unbound-heat",
-  "version": "3.6.0",
+  "version": "4.0.0",
   "type": "module",
-  "description": "Unbound Heat: local Matter-over-Thread smart heating controller, adaptive thermal learner, and mobile PWA",
+  "description": "Unbound Heat: local-first universal smart heating controller (Matter, Home Assistant, MQTT), 2R2C thermal twin, eMPC optimizer, and mobile PWA",
   "license": "MIT",
   "repository": {
     "type": "git",
